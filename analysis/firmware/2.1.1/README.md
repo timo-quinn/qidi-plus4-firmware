@@ -2,6 +2,11 @@
 
 [Findings](../../../docs/firmware/FIRMWARE-2.1.1.md) · [Firmware evidence](../README.md)
 
+The [20 November installed-file comparison](../../../docs/firmware/FIRMWARE-2.1.1-INSTALLED-FILES.md)
+and [live follow-up](../../../docs/firmware/FIRMWARE-2.1.1-LIVE-REVIEW.md) add a
+fuller immediate pre-upgrade baseline and read-only installed-printer evidence.
+The original static outputs retain their original scope and capture date.
+
 These reviewed outputs compare the Aliyun Plus4 2.1.1 OTA overlay downloaded
 on 11 November 2026 with matching paths in the retained installed 1.8.2
 snapshot. They contain hashes, a readable source diff and named API/function
@@ -17,6 +22,8 @@ binary strings remain local.
 | [native-api-diff.json](native-api-diff.json) | Added, removed and retained Cython wrapper names for the five changed extensions |
 | [selected-native-evidence.json](selected-native-evidence.json) | Selected methods, ELF symbol addresses, identifiers and local raw-output locators |
 | [moonraker.patch](moonraker.patch) | All three readable Moonraker source changes, normalized for line endings |
+| [installed-files-summary.json](installed-files-summary.json) | Immediate pre-upgrade/payload counts, previously uncaptured files and sanitized provenance |
+| [live-runtime-summary.json](live-runtime-summary.json) | Installed payload verification, preserved overrides, Box schemas, guards, commands, endpoints and LAN notifications |
 
 `not_in_snapshot` means a supplied path was not captured in the baseline;
 it does not mean the file was introduced by 2.1.1. Paths omitted from the

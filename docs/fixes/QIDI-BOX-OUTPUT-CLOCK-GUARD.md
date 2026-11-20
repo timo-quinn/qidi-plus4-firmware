@@ -94,6 +94,11 @@ inside QIDI's host process and is not sufficient after changing this file.
 Removal is the reverse: remove the managed section, restore/remove the extra,
 and restart `klipper.service`.
 
+The [20 November 2026 live 2.1.1 review](../firmware/FIRMWARE-2.1.1-LIVE-REVIEW.md#the-output-clock-defect-remains-the-status-shim-needs-a-different-assessment)
+observed the guard correcting both output references again with the new vendor
+`box_extras.so`. The cross-MCU reference defect therefore remains present in
+that release; upgrading alone is not evidence that this guard is redundant.
+
 ## Safety boundary
 
 This overlay addresses the cross-MCU scheduling error that can cause a

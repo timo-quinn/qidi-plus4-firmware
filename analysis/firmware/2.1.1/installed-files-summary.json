@@ -1,0 +1,278 @@
+{
+  "schema": 1,
+  "review_date": "2026-11-20",
+  "comparison": "Immediate pre-upgrade installation versus reviewed 2.1.1 payload; this is not a clean pair of factory release images",
+  "recovery_archive_sha256": "36cf8569ce171f68ed494e288427c5ecaed8aff9d74dfd70833a09037fc34490",
+  "payload_soc_sha256": "2548a0e1b0a59f6bb78ac28cb6955f828701bbbc6050ab015080a7010c4bb813",
+  "regular_payload_files": 1165,
+  "status_counts": {
+    "identical": 1147,
+    "changed": 17,
+    "absent_before_upgrade": 1
+  },
+  "previously_uncaptured_paths": {
+    "total": 1045,
+    "status_counts": {
+      "identical": 1042,
+      "changed": 2,
+      "absent_before_upgrade": 1
+    }
+  },
+  "subsystems": {
+    "Fluidd": {
+      "files": 447,
+      "status_counts": {
+        "identical": 447
+      }
+    },
+    "Moonraker supplied Python environment": {
+      "files": 522,
+      "status_counts": {
+        "identical": 522
+      }
+    },
+    "Klippy supplied Python environment": {
+      "files": 39,
+      "status_counts": {
+        "identical": 39
+      }
+    },
+    "Wireless firmware": {
+      "files": 24,
+      "status_counts": {
+        "identical": 24
+      }
+    },
+    "Wireless kernel modules": {
+      "files": 4,
+      "status_counts": {
+        "identical": 4
+      }
+    },
+    "Klipper supplied host files": {
+      "files": 23,
+      "status_counts": {
+        "identical": 20,
+        "changed": 3
+      }
+    },
+    "Moonraker supplied host files": {
+      "files": 77,
+      "status_counts": {
+        "identical": 72,
+        "changed": 5
+      }
+    }
+  },
+  "local_customizations": {
+    "home/mks/scripts/plr/plr.sh": {
+      "before_matches_rendered_repository_template": "plr-hardening/plr.sh.in",
+      "before_bytes": 434,
+      "payload_bytes": 2777,
+      "payload_behavior": "Legacy saved_variables/cache-first shell builder, including historical M106 replay; local hardened wrapper is not a vendor release change"
+    },
+    "home/mks/cfg_with_1": {
+      "before_has_local_unload_validation_and_gcode_state_save": true,
+      "before_and_payload_use_irq": true,
+      "before_and_payload_debounce_us": 50
+    }
+  },
+  "selected_file_records": [
+    {
+      "path": "home/mks/cfg_with_1",
+      "status": "changed",
+      "previous_comparison_status": "not_in_snapshot",
+      "before_size": 1363,
+      "payload_size": 931,
+      "payload_sha256": "1f82de3e4780fa95af516d784b1cb864b6f9da09125d466e7dcf883d80fae166",
+      "before_sha256_omitted": "private or locally customized configuration"
+    },
+    {
+      "path": "home/mks/fluidd/Fluidd/release_info.json",
+      "status": "identical",
+      "previous_comparison_status": "not_in_snapshot",
+      "before_size": 75,
+      "payload_size": 75,
+      "before_sha256": "dcbe102ee6ed98ed88584f0a1abfe5a48d8a3ade00acfc9c5fe33c0e74c259bd",
+      "payload_sha256": "dcbe102ee6ed98ed88584f0a1abfe5a48d8a3ade00acfc9c5fe33c0e74c259bd"
+    },
+    {
+      "path": "home/mks/fluidd/release_info.json",
+      "status": "identical",
+      "previous_comparison_status": "not_in_snapshot",
+      "before_size": 75,
+      "payload_size": 75,
+      "before_sha256": "dcbe102ee6ed98ed88584f0a1abfe5a48d8a3ade00acfc9c5fe33c0e74c259bd",
+      "payload_sha256": "dcbe102ee6ed98ed88584f0a1abfe5a48d8a3ade00acfc9c5fe33c0e74c259bd"
+    },
+    {
+      "path": "home/mks/klipper/klippy/extras/box_extras.so",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 3880952,
+      "payload_size": 5125088,
+      "before_sha256": "fdeb7df7366e7712d9a74e46267f28781c44680f9c00da954b051fa7cb652d4c",
+      "payload_sha256": "c563d1352623774ca92fd2c500ef80bcb8f0407381981fa811c7476234fcaac7",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/klipper/klippy/extras/box_stepper.so",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 2581392,
+      "payload_size": 2709328,
+      "before_sha256": "09bccb521762f318df59be8d9ac26693e4853e1f302ba0fe8f29bc12f3abb3d5",
+      "payload_sha256": "5de15644d3af91b7cf9afa25a68f73b95e98f3ae6a66a6690f9e5f73f583a1c7",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/klipper/klippy/extras/multi_color_controller.so",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 7206256,
+      "payload_size": 4335776,
+      "before_sha256": "7d1025390705f6d8b108b8345f7b3ad81c2bdb516d6bde897b9ccd1bb4ab5b6c",
+      "payload_sha256": "f572e26dbe0f62fa1b6d963d2dcf9bb14a31b8a9c3e146043dff92f4cd7de63f",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/moonraker/moonraker/common.py",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 44942,
+      "payload_size": 45390,
+      "before_sha256": "a51797d56e7d19852269ad587aef98e5e7026fc71c1afbb5ef315529e2dc904e",
+      "payload_sha256": "ccd7081d6e77ea0bf8de7b46155642b891b2a04509d7ffae5877f1efd32fcccf",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/moonraker/moonraker/components/database.py",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 80600,
+      "payload_size": 80734,
+      "before_sha256": "d865a7abcdb0b6b95e0dae876a17e630cfcc64755b31745de22a0544346638df",
+      "payload_sha256": "bcf83f0888348a93e9b5e29540dce5dce804a0d33d3ea097829d56716b91069f",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/moonraker/moonraker/components/extensions.so",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 1416032,
+      "payload_size": 1464136,
+      "before_sha256": "a02201d8cbfe1dbf5fbcfac81a3a9bbd967302da8e02276eec05ca256808711a",
+      "payload_sha256": "2156f7c42b79f81eef7ecc7e93f8e068e401039cc0c7e78f8e3ff8c19620ad92",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/moonraker/moonraker/components/klippy_apis.py",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 19263,
+      "payload_size": 22678,
+      "before_sha256": "1296567a29a0fdecc49b9b7b70a4a0861d1c622f7a1421f4ed3232a17a2c33be",
+      "payload_sha256": "48252ae404c48112dcac4e99b9abce992c439eea24beb4f92522ecda89e02080",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/moonraker/moonraker/components/mqtt.so",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 5193768,
+      "payload_size": 6757768,
+      "before_sha256": "1e722c8683eeffd82e79eb82875855914162eafd3a032c08f50789f44ce8e49e",
+      "payload_sha256": "3a267362329b7aea0a21514b6560c711e256737e1a59aec530aad722f81650ad",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "home/mks/printer_data/config/box.cfg",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 1275,
+      "payload_size": 83,
+      "payload_sha256": "54a931924f95c3f620e575f5f76e7930c851ccab0216fb53f81168064af81253",
+      "preupgrade_matches_retained_1_8_2": false,
+      "before_sha256_omitted": "private or locally customized configuration"
+    },
+    {
+      "path": "home/mks/printer_data/config/box1.cfg",
+      "status": "changed",
+      "previous_comparison_status": "identical",
+      "before_size": 15332,
+      "payload_size": 9210,
+      "payload_sha256": "7f176350467b0dd897b90b0d0a4a23eb995e9e5a9d9519d3336f1ad54b680f0e",
+      "preupgrade_matches_retained_1_8_2": false,
+      "before_sha256_omitted": "private or locally customized configuration"
+    },
+    {
+      "path": "home/mks/printer_data/config/filament-0.4.json",
+      "status": "absent_before_upgrade",
+      "previous_comparison_status": "not_in_snapshot",
+      "before_size": null,
+      "payload_size": 51826,
+      "payload_sha256": "e5bea3b0f87f0462779a5d3c8847943f4b5ad22c31d731141a4367646dd1289d",
+      "before_sha256_omitted": "private or locally customized configuration"
+    },
+    {
+      "path": "home/mks/printer_data/config/gcode_macro.cfg",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 74664,
+      "payload_size": 26159,
+      "payload_sha256": "30d6aa8ad119fe4ce99005213e5bfbd9e7fa2889f17027c19ecfa260409082f0",
+      "preupgrade_matches_retained_1_8_2": false,
+      "before_sha256_omitted": "private or locally customized configuration"
+    },
+    {
+      "path": "home/mks/printer_data/config/moonraker.conf",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 749,
+      "payload_size": 687,
+      "payload_sha256": "319d7830b3948065debc9b57eddb5cc0d13eca6c427f005705fbf007420b39f7",
+      "preupgrade_matches_retained_1_8_2": true,
+      "before_sha256_omitted": "private or locally customized configuration"
+    },
+    {
+      "path": "home/mks/printer_data/config/printer.cfg",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 26944,
+      "payload_size": 8669,
+      "payload_sha256": "2865d9cbcb8a1c294f350861022a81ef7d006417169e503532181091344c1062",
+      "preupgrade_matches_retained_1_8_2": false,
+      "before_sha256_omitted": "private or locally customized configuration"
+    },
+    {
+      "path": "home/mks/scripts/plr/plr.sh",
+      "status": "changed",
+      "previous_comparison_status": "not_in_snapshot",
+      "before_size": 434,
+      "payload_size": 2777,
+      "before_sha256": "6360c319aaa359d241572bb26d8e23690ba118635e0bf096d0b2b624069f4c2d",
+      "payload_sha256": "5df88ff796bbc56e5f230c1ef0385dfa1a587932616962c6e999ee28606ecfdb"
+    },
+    {
+      "path": "root/xindi/build/xindi",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 14284000,
+      "payload_size": 16302184,
+      "before_sha256": "492d57792b08ffba9b9f1567ca21a8999140f4dfab7d8a04f63ef62938de8efd",
+      "payload_sha256": "31aaa1d6bac1c0aec8d84d9948910c07d0646645f1708c0adcdebe9183e2bb9f",
+      "preupgrade_matches_retained_1_8_2": true
+    },
+    {
+      "path": "root/xindi/version",
+      "status": "changed",
+      "previous_comparison_status": "changed",
+      "before_size": 86,
+      "payload_size": 86,
+      "before_sha256": "333cda9a173302925acf7ee6ab946b6873a265e391941163c6308d4dc9e4e94d",
+      "payload_sha256": "94a1dd8d0d5cd7629eaefe0448daf69d20c0af2f2f77205c818396a09ef0b241",
+      "preupgrade_matches_retained_1_8_2": true
+    }
+  ],
+  "privacy": "No private configuration bytes or device identifiers included; before hashes of locally customized configuration omitted"
+}

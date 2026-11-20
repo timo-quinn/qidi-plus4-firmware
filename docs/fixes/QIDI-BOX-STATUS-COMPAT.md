@@ -9,6 +9,14 @@ provide that attribute, although its native `TOOL_CHANGE_START` and
 `TOOL_CHANGE_END` handlers already maintain the saved `is_tool_change` flag.
 The result is a recurring adapter exception and incomplete Box status.
 
+For **2.1.1**, distinguish that old consumer failure from a shim still reporting
+`corrected`. The rewritten controller no longer references `tool_change` or
+`is_tool_change` in the inspected binary/recovered routines, even though the
+native property is still absent. Continued need for this shim on that new
+status path is therefore unproven. The
+[live follow-up](../firmware/FIRMWARE-2.1.1-LIVE-REVIEW.md#the-output-clock-defect-remains-the-status-shim-needs-a-different-assessment)
+records the evidence; removal and a fresh unshimmed startup were not tested.
+
 [`box_status_compat.py`](../../qidibox-modules/box_status_compat.py) adds the
 missing read-only property at `klippy:connect`. It reads the current saved flag
 on every access, including changes made by native commands and macros. It

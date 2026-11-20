@@ -15,6 +15,14 @@ status notification, and expanded agent/P2P integration. Several Box V2
 operations remain stubs, and accepted cloud-print parameters do not all reach
 Klipper.
 
+The **20 November 2026 installed-printer follow-up** adds
+[a fuller pre-upgrade file comparison](FIRMWARE-2.1.1-INSTALLED-FILES.md) and
+[live runtime findings](FIRMWARE-2.1.1-LIVE-REVIEW.md). It confirms that the
+previously uncaptured Fluidd/environment/wireless payload was already present,
+verifies the running Box schemas and command registry, and reassesses the
+existing output-clock and status-property workarounds. The original report
+below retains its static-analysis scope and capture date.
+
 ## Inputs and scope
 
 The Aliyun OTA host and screen payloads were downloaded on **11 November 2026**.

@@ -1,0 +1,405 @@
+{
+  "capture_date": "2026-11-20",
+  "scope": "read-only installed firmware and idle runtime review; no G-code operations or service changes",
+  "versions": {
+    "soc": "V2.1.1",
+    "ui": "V211",
+    "klipper": "v0.12.0-65-g96ab9069-dirty",
+    "moonraker": "v0.8.0-379-g346a3d7-dirty"
+  },
+  "payload_live_counts": {
+    "matches_payload": 1158,
+    "preserved_override": 7
+  },
+  "payload_live_differences": [
+    {
+      "path": "home/mks/cfg_with_1",
+      "classification": "preserved_override",
+      "matches_before_upgrade": true
+    },
+    {
+      "path": "home/mks/printer_data/config/box.cfg",
+      "classification": "preserved_override",
+      "matches_before_upgrade": true
+    },
+    {
+      "path": "home/mks/printer_data/config/box1.cfg",
+      "classification": "preserved_override",
+      "matches_before_upgrade": true
+    },
+    {
+      "path": "home/mks/printer_data/config/gcode_macro.cfg",
+      "classification": "preserved_override",
+      "matches_before_upgrade": true
+    },
+    {
+      "path": "home/mks/printer_data/config/moonraker.conf",
+      "classification": "preserved_override",
+      "matches_before_upgrade": true
+    },
+    {
+      "path": "home/mks/printer_data/config/printer.cfg",
+      "classification": "preserved_override",
+      "matches_before_upgrade": true
+    },
+    {
+      "path": "home/mks/scripts/plr/plr.sh",
+      "classification": "preserved_override",
+      "matches_before_upgrade": true
+    }
+  ],
+  "selected_preserved_files_unchanged": {
+    "home/mks/printer_data/config/printer.cfg": true,
+    "home/mks/printer_data/config/gcode_macro.cfg": true,
+    "home/mks/printer_data/config/moonraker.conf": true,
+    "home/mks/printer_data/config/box.cfg": true,
+    "home/mks/cfg_with_1": true,
+    "home/mks/scripts/plr/plr.sh": true
+  },
+  "server": {
+    "failed_components": [],
+    "warning_count": 0
+  },
+  "registered_commands": {
+    "MULTI_COLOR_LOAD": false,
+    "MULTI_COLOR_UNLOAD": false,
+    "MULTI_COLOR_SWAP": false,
+    "QUERY_MULTI_COLOR": false,
+    "QUERY_SAVE_VARIABLES": false,
+    "USER_CONFIRM_CONTINUE": false,
+    "LOAD_FILAMENT_CONTROL": true,
+    "UNLOAD_FILAMENT_CONTROL": true,
+    "EJECT_FILAMENT_CONTROL": true,
+    "FLOW_RETRY": true,
+    "FLOW_STOP": true,
+    "EXTRUDER_LOAD": true,
+    "EXTRUDER_UNLOAD": true,
+    "BOX_PRINT_START": true,
+    "INIT_MAPPING_VALUE": true,
+    "TOOL_CHANGE_START": true,
+    "TOOL_CHANGE_END": true,
+    "RELOAD_ALL": true,
+    "READ_RFID": true,
+    "RFID_READ": true,
+    "SLOT_RFID_READ": false,
+    "SET_FILAMENT_DRY": true
+  },
+  "registered_command_total": 360,
+  "extended_help_command_total": 272,
+  "klipper_endpoints": [
+    "list_endpoints",
+    "info",
+    "emergency_stop",
+    "register_remote_method",
+    "gcode/help",
+    "gcode/script",
+    "gcode/restart",
+    "gcode/firmware_restart",
+    "gcode/subscribe_output",
+    "objects/list",
+    "objects/query",
+    "objects/subscribe",
+    "motion_report/dump_stepper",
+    "query_endstops/status",
+    "pause_resume/cancel",
+    "pause_resume/pause",
+    "pause_resume/resume",
+    "breakheater",
+    "adxl345/dump_adxl345",
+    "breakmacro",
+    "resumemacro",
+    "multi_color_controller/set_filament_info",
+    "multi_color_controller/flow_stop",
+    "beacon/status",
+    "beacon/dump",
+    "motion_report/dump_trapq",
+    "beacon/dump_accel"
+  ],
+  "controller": {
+    "top_level_keys": [
+      "task",
+      "box",
+      "box_warning_info",
+      "extra",
+      "filament_dry_extra",
+      "extruder_limit_state",
+      "auto_init_detect",
+      "auto_read_rfid",
+      "auto_reload_detect",
+      "enable_box",
+      "load_retry_num",
+      "box_count",
+      "operation"
+    ],
+    "box_type": "dict",
+    "box_field_count": 441,
+    "box_online": {
+      "box0_is_online": 1,
+      "box1_is_online": 0,
+      "box2_is_online": 0,
+      "box3_is_online": 0
+    },
+    "box_count": 1,
+    "task": {},
+    "operation": {
+      "box_button_state": 0,
+      "operate_state": 0,
+      "active_slot": "slot16"
+    },
+    "extra_shape": {
+      "identity": "str",
+      "filament_info": {
+        "filament_id": "str",
+        "filament_str": "str",
+        "filament_type": "str",
+        "color_rgb_str": {
+          "length": 1,
+          "item_shapes": [
+            "str"
+          ]
+        },
+        "vendor_str": "str",
+        "min_temp": "int",
+        "max_temp": "int",
+        "box_min_temp": "int",
+        "box_max_temp": "int",
+        "filament_per": "int"
+      }
+    }
+  },
+  "box_extras": {
+    "shape": {
+      "buffer": {
+        "hall0_adc": "int",
+        "hall1_adc": "int",
+        "photo0": "bool",
+        "photo1": "bool",
+        "version": "str"
+      },
+      "last_load_slot": "str",
+      "loaded_slot": "str",
+      "boxes": {
+        "length": 4,
+        "item_shapes": [
+          {
+            "aht20_humidity": "int",
+            "aht20_temp": "float",
+            "box_target_temp": "float",
+            "hall_pulses": "int",
+            "box_inserted_0": "int",
+            "box_inserted_1": "int",
+            "box_inserted_2": "int",
+            "box_inserted_3": "int",
+            "filament_inserted_0": "int",
+            "filament_inserted_1": "int",
+            "filament_inserted_2": "int",
+            "filament_inserted_3": "int",
+            "limit_load_change_count": {
+              "length": 4,
+              "item_shapes": [
+                "int"
+              ]
+            },
+            "limit_4in1_change_count": {
+              "length": 4,
+              "item_shapes": [
+                "int"
+              ]
+            },
+            "is_online": "int",
+            "dry_state": "int",
+            "end_time": "int",
+            "test_date": {
+              "box_instert_state": "str",
+              "filament_instert_state": "str",
+              "box_instert_change_count": "str",
+              "filament_instert_change_count": "str"
+            },
+            "slots": {
+              "length": 4,
+              "item_shapes": [
+                {
+                  "index": "int",
+                  "vendor": "int",
+                  "type": "int",
+                  "info_from_rfid": "int",
+                  "read_rfid_state": "int",
+                  "color_rgb": "int",
+                  "temp": "int"
+                }
+              ]
+            },
+            "filament_info": {
+              "length": 4,
+              "item_shapes": [
+                {
+                  "index": "int",
+                  "filament_id": "str",
+                  "info_from_rfid": "int",
+                  "read_rfid_state": "int",
+                  "vendor_str": "str",
+                  "filament_str": "str",
+                  "filament_type": "str",
+                  "color_rgb_str": {
+                    "length": 1,
+                    "item_shapes": [
+                      "str"
+                    ]
+                  },
+                  "filament_per": "int",
+                  "min_temp": "int",
+                  "max_temp": "int",
+                  "box_min_temp": "int",
+                  "box_max_temp": "int"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "auto_refill": {
+        "length": 0,
+        "item_shapes": []
+      },
+      "box_button_state": "int",
+      "b_endstop_state": "int",
+      "e_endstop_state": "int"
+    },
+    "online": [
+      1,
+      0,
+      0,
+      0
+    ],
+    "loaded_slot": "slot1",
+    "last_load_slot": "slot1",
+    "auto_refill_group_count": 0
+  },
+  "selected_saved_state": {
+    "enable_box": 1,
+    "extrude_state": 1,
+    "slot_sync": "slot1",
+    "is_tool_change": 0,
+    "qidi_box_auto_insert": 1
+  },
+  "status_compat": {
+    "state": "corrected",
+    "is_tool_change": false
+  },
+  "clock_guard": {
+    "state": "corrected",
+    "corrected_count": 2,
+    "corrected_outputs": [
+      "b_output",
+      "e_output"
+    ],
+    "outputs": {
+      "b_output": {
+        "state": "corrected",
+        "previous_mcu": "mcu",
+        "pin_mcu": "mcu_box1"
+      },
+      "e_output": {
+        "state": "corrected",
+        "previous_mcu": "mcu",
+        "pin_mcu": "mcu_box1"
+      }
+    },
+    "reload_all_guarded": true
+  },
+  "motion_sensor_config": {
+    "detection_length": "50",
+    "use_irq": "True",
+    "debounce_us": "50"
+  },
+  "missing_legacy_macro_calls": [],
+  "services": {
+    "klipper": {
+      "NRestarts": "0",
+      "ActiveState": "active",
+      "SubState": "running",
+      "UnitFileState": "enabled"
+    },
+    "moonraker": {
+      "NRestarts": "0",
+      "ActiveState": "active",
+      "SubState": "running",
+      "UnitFileState": "enabled"
+    },
+    "makerbase-client": {
+      "NRestarts": "0",
+      "ActiveState": "active",
+      "SubState": "running",
+      "UnitFileState": "enabled"
+    },
+    "QIDILink-client": {
+      "NRestarts": "0",
+      "ActiveState": "inactive",
+      "SubState": "dead",
+      "UnitFileState": "masked"
+    }
+  },
+  "mcu_versions": {
+    "mcu": "v0.12.0-65-g96ab9069-dirty-20240301_100458-mkspi",
+    "mcu U_1": "v0.12.0-65-g96ab9069-dirty-20240301_100654-mkspi",
+    "mcu mcu_box1": "KLP_MCU_MKS_V1_1.1.1"
+  },
+  "recent_klippy_tail_error_counts": {
+    "attribute_errors": 0,
+    "unknown_commands": 0,
+    "timer_too_close": 0,
+    "mcu_shutdown": 0,
+    "tracebacks": 0
+  },
+  "websocket_observation": {
+    "sample_seconds": 6,
+    "local_subscription_ok": true,
+    "subscribed_objects": [
+      "box_extras",
+      "multi_color_controller",
+      "print_stats"
+    ],
+    "notification_top_level_fields": {
+      "notify_proc_stat_update": [
+        "config_items",
+        "cpu_temp",
+        "moonraker_stats",
+        "mqtt_state",
+        "network",
+        "system_cpu_usage",
+        "system_memory",
+        "timelapse",
+        "websocket_connections"
+      ],
+      "notify_status_update": [
+        "box_extras",
+        "multi_color_controller"
+      ]
+    },
+    "new_config_defaults_present": {
+      "user.userId": true,
+      "mqtt.shard": true,
+      "p2p.license": true,
+      "p2p.connect": true,
+      "p2p.peer": true,
+      "p2p.p2pPassword": true
+    },
+    "config_values_excluded": true
+  },
+  "status_shim_static_review": {
+    "old_consumer_locator": "analysis/components/1.8.2/klipper/multi_color_controller/decompiled.c:103711",
+    "observations": [
+      {
+        "version": "1.8.2",
+        "is_tool_change_literal_count": 4,
+        "tool_change_literal_count": 9
+      },
+      {
+        "version": "2.1.1",
+        "is_tool_change_literal_count": 0,
+        "tool_change_literal_count": 0
+      }
+    ],
+    "conclusion": "New controller no longer references the old property; the installed shim still adds it, but continued need is not proven. No removal or restart was tested."
+  }
+}
