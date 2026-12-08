@@ -1,0 +1,430 @@
+{
+  "model": "QIDI Plus4",
+  "analysis_date": "2026-12-09",
+  "scope": "Static package comparison. Compare relative archive paths, entry type, mode, uid/gid, link target, size, and SHA-256. Ignore order, timestamps and compression. No execution or printer access.",
+  "inputs": {
+    "2.1.1-usb": {
+      "release": "https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_v2.1.1",
+      "published_at_utc": "2026-11-18T08:06:45Z",
+      "tag_commit": "ec595fc903540564be757bcafa745cd5c4a52cd0",
+      "archive": {
+        "url": "https://github.com/QIDITECH/QIDI_PLUS4/releases/download/Plus4_v2.1.1/Plus4_V2.1.1.rar",
+        "asset_created_at_utc": "2026-12-03T03:30:11Z",
+        "bytes": 24420080,
+        "sha256": "bf60eea42d9bb9c841705fa0abfa28980285a47122c92f676855615a97db9998"
+      },
+      "soc": {
+        "bytes": 17690392,
+        "sha256": "ef432bd700ef2b93a4f4f76a3975449f2e981d0200c1e3e58e21236d09fc1d47"
+      },
+      "ui": {
+        "bytes": 20540552,
+        "sha256": "df71c47d89a513a587a1ce7c50e0ed94af6f4cfc52aa26d4a359abd47a49071c"
+      },
+      "reported_versions": {
+        "mcu": "V0.12.0",
+        "ui": "V211",
+        "soc": "V2.1.1"
+      },
+      "debian_control": {
+        "package": "QIDI-X-Plus4",
+        "version": "1.0.1",
+        "architecture": "arm64"
+      }
+    },
+    "2.1.3-usb": {
+      "release": "https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_v2.1.3",
+      "published_at_utc": "2026-12-03T03:30:52Z",
+      "tag_commit": "c4398bedad11e85ddfaf197e25a2c7154315d498",
+      "archive": {
+        "url": "https://github.com/QIDITECH/QIDI_PLUS4/releases/download/Plus4_v2.1.3/Plus4_V2.1.3.rar",
+        "asset_created_at_utc": "2026-12-03T03:29:44Z",
+        "bytes": 24502241,
+        "sha256": "c85df74e2fcc870d25aa5feec44decd4c2025c3943ced249927569a300d8c7c9"
+      },
+      "soc": {
+        "bytes": 17772628,
+        "sha256": "836fb5cbe95debd5142c2b125471d9241192f758388b051d9260824e32d3c459"
+      },
+      "ui": {
+        "bytes": 20540552,
+        "sha256": "2b015092b9409887f2323e3e815741bb1350956a3c1b3a8c0618f010ef54e3ca"
+      },
+      "reported_versions": {
+        "mcu": "V0.12.0",
+        "ui": "V213",
+        "soc": "V2.1.3"
+      },
+      "debian_control": {
+        "package": "QIDI-X-Plus4",
+        "version": "1.0.1",
+        "architecture": "arm64"
+      }
+    },
+    "2.1.1-ota": {
+      "source": "Retained Aliyun OTA sample downloaded 2026-11-11",
+      "soc": {
+        "bytes": 17691376,
+        "sha256": "2548a0e1b0a59f6bb78ac28cb6955f828701bbbc6050ab015080a7010c4bb813"
+      },
+      "ui": {
+        "bytes": 20540552,
+        "sha256": "df71c47d89a513a587a1ce7c50e0ed94af6f4cfc52aa26d4a359abd47a49071c"
+      },
+      "reported_versions": {
+        "mcu": "V0.12.0",
+        "ui": "V211",
+        "soc": "V2.1.1"
+      },
+      "debian_control": {
+        "package": "QIDI-X-Plus4",
+        "version": "1.0.1",
+        "architecture": "arm64"
+      }
+    }
+  },
+  "usb_2.1.1_to_usb_2.1.3": {
+    "entry_counts": {
+      "control.tar.xz": {
+        "files": {
+          "changed": 1,
+          "identical": 3
+        },
+        "directories": {
+          "identical": 1
+        }
+      },
+      "data.tar.xz": {
+        "files": {
+          "added": 1,
+          "changed": 4,
+          "identical": 1161
+        },
+        "directories": {
+          "added": 1,
+          "identical": 99
+        }
+      }
+    },
+    "changed_entries": [
+      {
+        "path": "/postinst",
+        "status": "changed",
+        "old": {
+          "mode": "0o755",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 4101,
+          "sha256": "34a9b0e9fa15503ab935db11dc5b0389dc3a2f1f8b55add6c43e228170b7e033",
+          "type": "file"
+        },
+        "new": {
+          "mode": "0o755",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 4695,
+          "sha256": "38ffb4544eb368fa8c62c25250252cc199ac30b02f2209cd0125b89b6d1f8448",
+          "type": "file"
+        },
+        "archive": "control.tar.xz"
+      },
+      {
+        "path": "/etc",
+        "status": "added",
+        "old": null,
+        "new": {
+          "mode": "0o755",
+          "uid": 0,
+          "gid": 0,
+          "type": "directory"
+        },
+        "archive": "data.tar.xz"
+      },
+      {
+        "path": "/etc/dhcpcd.exit-hook",
+        "status": "added",
+        "old": null,
+        "new": {
+          "mode": "0o755",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 1582,
+          "sha256": "fa26eb33720ca7d41f653c6f14a5bd85f7fb717934a25a044093ef9d5bd19e02",
+          "type": "file"
+        },
+        "archive": "data.tar.xz"
+      },
+      {
+        "path": "/home/mks/klipper/klippy/extras/multi_color_controller.so",
+        "status": "changed",
+        "old": {
+          "mode": "0o644",
+          "uid": 1000,
+          "gid": 1000,
+          "bytes": 4335776,
+          "sha256": "f572e26dbe0f62fa1b6d963d2dcf9bb14a31b8a9c3e146043dff92f4cd7de63f",
+          "type": "file"
+        },
+        "new": {
+          "mode": "0o644",
+          "uid": 1000,
+          "gid": 1000,
+          "bytes": 4339480,
+          "sha256": "415a93a54f3a8da470b2023b00f819c5d19e6e742a2597d463f3f2a8d45b20ef",
+          "type": "file"
+        },
+        "archive": "data.tar.xz"
+      },
+      {
+        "path": "/home/mks/moonraker/moonraker/components/mqtt.so",
+        "status": "changed",
+        "old": {
+          "mode": "0o644",
+          "uid": 1000,
+          "gid": 1000,
+          "bytes": 6757768,
+          "sha256": "3a267362329b7aea0a21514b6560c711e256737e1a59aec530aad722f81650ad",
+          "type": "file"
+        },
+        "new": {
+          "mode": "0o644",
+          "uid": 1000,
+          "gid": 1000,
+          "bytes": 6936624,
+          "sha256": "ff62addbbc4f2a1d48de41788b9037d05701b4a737287cd92489558870ef76b5",
+          "type": "file"
+        },
+        "archive": "data.tar.xz"
+      },
+      {
+        "path": "/root/xindi/build/xindi",
+        "status": "changed",
+        "old": {
+          "mode": "0o700",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 16302184,
+          "sha256": "29d98488c0de0b6f3afbc24f1132828d6bb7c11601990fb7665471fb533d7e52",
+          "type": "file"
+        },
+        "new": {
+          "mode": "0o700",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 16598256,
+          "sha256": "5da1243be8c5e1ee73cf074cd0d5529c7f5d124b5328a1adbb2115fb5adf4fdc",
+          "type": "file"
+        },
+        "archive": "data.tar.xz"
+      },
+      {
+        "path": "/root/xindi/version",
+        "status": "changed",
+        "old": {
+          "mode": "0o700",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 86,
+          "sha256": "94a1dd8d0d5cd7629eaefe0448daf69d20c0af2f2f77205c818396a09ef0b241",
+          "type": "file"
+        },
+        "new": {
+          "mode": "0o700",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 86,
+          "sha256": "91101f8014abbef2f260b1f72921e169daefaad50c316f6fe9d5f10c8ba217f6",
+          "type": "file"
+        },
+        "archive": "data.tar.xz"
+      }
+    ],
+    "selected_identical_files": [
+      {
+        "path": "/home/mks/klipper/klippy/extras/box_detect.so",
+        "bytes": 1676864,
+        "sha256": "36479013701a4d896b15cbb38bc95c2f2616302afcbf23c29dfb74f6de60d5e5"
+      },
+      {
+        "path": "/home/mks/klipper/klippy/extras/box_extras.so",
+        "bytes": 5125088,
+        "sha256": "c563d1352623774ca92fd2c500ef80bcb8f0407381981fa811c7476234fcaac7"
+      },
+      {
+        "path": "/home/mks/klipper/klippy/extras/box_rfid.so",
+        "bytes": 539144,
+        "sha256": "d5282be85179a826b56f04d51cea24a0f7630940f0b3e9607c8a2b2f4169cdca"
+      },
+      {
+        "path": "/home/mks/klipper/klippy/extras/box_stepper.so",
+        "bytes": 2709328,
+        "sha256": "5de15644d3af91b7cf9afa25a68f73b95e98f3ae6a66a6690f9e5f73f583a1c7"
+      },
+      {
+        "path": "/home/mks/mcu_box_to_v1_1.1.1.bin",
+        "bytes": 36280,
+        "sha256": "eb5c326e95b739b4c16be957cea18682f1b4eee972ca47061077d28cf86ef362"
+      },
+      {
+        "path": "/home/mks/moonraker/moonraker/components/extensions.so",
+        "bytes": 1464136,
+        "sha256": "2156f7c42b79f81eef7ecc7e93f8e068e401039cc0c7e78f8e3ff8c19620ad92"
+      },
+      {
+        "path": "/home/mks/moonraker/moonraker/components/frp_manager.so",
+        "bytes": 1049360,
+        "sha256": "6358703140c69822444f539a2b9053169200d4f680843d89d479473afc9eb5c9"
+      }
+    ],
+    "screen_delta": {
+      "differing_offsets_in_shared_length": 6,
+      "bytes_changed": [
+        {
+          "offset": 16138821,
+          "old": "31",
+          "new": "33"
+        },
+        {
+          "offset": 16139206,
+          "old": "85",
+          "new": "87"
+        },
+        {
+          "offset": 20540548,
+          "old": "4d",
+          "new": "60"
+        },
+        {
+          "offset": 20540549,
+          "old": "88",
+          "new": "81"
+        },
+        {
+          "offset": 20540550,
+          "old": "5f",
+          "new": "89"
+        },
+        {
+          "offset": 20540551,
+          "old": "a2",
+          "new": "c9"
+        }
+      ],
+      "offsets_are_zero_based": true
+    },
+    "native": {
+      "xindi": {
+        "old": {
+          "build_id": "de3f7c3adbd52271396121afeeb36a2a8e4f2ed2",
+          "text_bytes": 3772040
+        },
+        "new": {
+          "build_id": "99c533de77bff9421dc44efa5199b7a68f12dbba",
+          "text_bytes": 3856528
+        },
+        "needed_libraries_added": [
+          "libresolv.so.2"
+        ],
+        "diagnostics_symbols_added": [
+          "check_network",
+          "resolve_host_with_timeout",
+          "print_config",
+          "print_moonraker_users",
+          "print_system_time"
+        ]
+      },
+      "mqtt": {
+        "old": {
+          "build_id": "ec7aa133b33e8a79e43bc00bb52a470f021b9f8a",
+          "text_bytes": 895016
+        },
+        "new": {
+          "build_id": "cea1ce30b0ba0eb5cad8d25cbe2618ffc9ab23a7",
+          "text_bytes": 920448
+        },
+        "needed_libraries_added": [],
+        "cython_wrapper_names": {
+          "old_count": 87,
+          "new_count": 89,
+          "added": [
+            "moonraker.components.mqtt.MQTTClient._apply_report_topics",
+            "moonraker.components.mqtt.MQTTClient._handle_summary_timer"
+          ],
+          "removed": []
+        }
+      },
+      "multi_color_controller": {
+        "old": {
+          "build_id": "36e518a5d081d414c03e3a1bc799bfcfd2bf18e7",
+          "text_bytes": 517272
+        },
+        "new": {
+          "build_id": "60828f41856180b7bd8b94ccb4d28db71a614f41",
+          "text_bytes": 517464
+        },
+        "needed_libraries_added": [],
+        "cython_wrapper_names": {
+          "old_count": 146,
+          "new_count": 146,
+          "added": [],
+          "removed": []
+        },
+        "selected_raw_literal_counts": {
+          "is_tool_change": {
+            "old": 0,
+            "new": 0
+          },
+          "tool_change": {
+            "old": 0,
+            "new": 0
+          }
+        }
+      }
+    }
+  },
+  "ota_2.1.1_to_usb_2.1.1": {
+    "entry_counts": {
+      "control.tar.xz": {
+        "files": {
+          "identical": 4
+        },
+        "directories": {
+          "identical": 1
+        }
+      },
+      "data.tar.xz": {
+        "files": {
+          "changed": 1,
+          "identical": 1164
+        },
+        "directories": {
+          "identical": 99
+        }
+      }
+    },
+    "changed_entries": [
+      {
+        "path": "/root/xindi/build/xindi",
+        "status": "changed",
+        "old": {
+          "mode": "0o700",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 16302184,
+          "sha256": "31aaa1d6bac1c0aec8d84d9948910c07d0646645f1708c0adcdebe9183e2bb9f",
+          "type": "file"
+        },
+        "new": {
+          "mode": "0o700",
+          "uid": 0,
+          "gid": 0,
+          "bytes": 16302184,
+          "sha256": "29d98488c0de0b6f3afbc24f1132828d6bb7c11601990fb7665471fb533d7e52",
+          "type": "file"
+        },
+        "archive": "data.tar.xz"
+      }
+    ],
+    "screen_identical": true
+  }
+}

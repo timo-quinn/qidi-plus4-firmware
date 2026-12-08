@@ -12,6 +12,11 @@ with the newer OTA overlay against installed 1.8.2. Its
 [reviewed evidence](2.1.1/README.md) includes input hashes, matching-file and
 native component inventories, API deltas and the readable Moonraker patch.
 
+The [2.1.3 comparison](../../docs/firmware/FIRMWARE-2.1.3.md) compares official
+USB releases and cross-checks the 2.1.1 OTA input. Its
+[package evidence](2.1.3/comparison.json) records provenance, file hashes, path
+and screen-byte deltas, and selected ELF findings.
+
 Supporting evidence:
 
 * `file-changes.csv` and `file-change-summary.json` contain the selected

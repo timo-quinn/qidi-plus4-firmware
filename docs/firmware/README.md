@@ -9,6 +9,7 @@ or controller-specific reference.
 | --- | --- |
 | [Firmware lineage](FIRMWARE-LINEAGE.md) | Factory 1.1.2 → installed 1.7.3 → installed 1.8.2 |
 | [Firmware changes](FIRMWARE-CHANGES.md) | Detailed 1.7.3 vs. 1.8.2 comparison: Klipper, Moonraker, QIDI services, touchscreen, update payloads |
+| [Firmware 2.1.3](FIRMWARE-2.1.3.md) | 2.1.3 vs. 2.1.1 USB packages, including DNS policy, host diagnostics, MQTT, Box, and screen changes |
 | [Firmware 2.1.1](FIRMWARE-2.1.1.md) | 2.1.1 OTA overlay vs. installed 1.8.2: Box controller rewrite, Moonraker/MQTT integration, P2P and compatibility limits |
 | [2.1.1 installed-file comparison](FIRMWARE-2.1.1-INSTALLED-FILES.md) | Fuller pre-upgrade baseline resolves Fluidd, environment, wireless and local-preservation gaps |
 | [2.1.1 live follow-up](FIRMWARE-2.1.1-LIVE-REVIEW.md) | Installed hashes, live Box schemas, registered commands, existing mitigations and LAN notifications |

@@ -23,6 +23,10 @@ verifies the running Box schemas and command registry, and reassesses the
 existing output-clock and status-property workarounds. The original report
 below retains its static-analysis scope and capture date.
 
+The [2.1.3 follow-up](FIRMWARE-2.1.3.md) compares the official USB packages.
+It also identifies the different `xindi` builds in the 2.1.1 USB package
+and the retained Aliyun OTA sample used below.
+
 ## Inputs and scope
 
 The Aliyun OTA host and screen payloads were downloaded on **11 November 2026**.
