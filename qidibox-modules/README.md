@@ -85,10 +85,10 @@ USB/power reset.
 
 ## Caveat: three commands are missing (and the macros that cover them)
 
-The 1.7.0 source predates the shipped firmware by three `BoxExtras`
-commands — `cmd_TRY_RESUME_PRINT`, `cmd_BOX_PRINT_START`, and
-`cmd_INIT_MAPPING_VALUE` (see
-[`../analysis/components/LINEAGE-ANALYSIS.md`](../analysis/components/LINEAGE-ANALYSIS.md)).
+The installed 1.7.3 and 1.8.2 binaries add `cmd_TRY_RESUME_PRINT`,
+`cmd_BOX_PRINT_START` and `cmd_INIT_MAPPING_VALUE` to `BoxExtras`.
+These commands are absent from the 1.7.0 source and USB package.
+[Later binary lineage](../analysis/components/LINEAGE-ANALYSIS.md)
 Neither build provides those commands. The equivalent print-start / resume /
 filament-change behaviour is restored by the companion macro set
 [`box_macros.cfg`](box_macros.cfg), included here. Full Box parity is not

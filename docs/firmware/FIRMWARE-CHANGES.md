@@ -436,10 +436,12 @@ already transformed Python control flow, argument parsing, exceptions and
 reference counting into optimized C. The binaries contain native code, not
 Python bytecode, so tools such as `uncompyle6` are not applicable.
 
-QIDI's own source for `aht20_f`, `box_detect`, `box_extras`, `box_rfid` and
-`box_stepper` is available: it shipped as open `.py` in firmware 1.7.0 (GPLv3,
-in QIDI's Klipper fork) and is preserved at
-`../../analysis/github-releases/qidi-klipper-1.7.0-box-source/`. A community
+QIDI published GPLv3 Python source for `aht20_f`, `box_detect`,
+`box_extras`, `box_rfid` and `box_stepper` in the Klipper tree pinned by
+the 1.7.0 tag. The source is preserved at
+`../../analysis/github-releases/qidi-klipper-1.7.0-box-source/`. The
+[1.7.0 USB package](FIRMWARE-1.6.0.md#recovery-and-the-170-box-update)
+already ships compiled extensions. A community
 snapshot published as "MIT" is byte-identical to it and is therefore also
 GPLv3. All 116 published APIs occur in both firmware binary sets, with no
 published-only APIs, making this source the preferred readable lineage baseline

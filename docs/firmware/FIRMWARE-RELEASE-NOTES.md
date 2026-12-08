@@ -82,22 +82,26 @@ checked on 9 December 2026.
 
 - Improves print resume and the message shown when material wraps during
   printing.
-- In the published source lineage, the five original Box Python modules are
-  replaced by compiled extensions. The public configuration adds Box profiles,
-  drying settings and filament data.
+- The published Klipper tree replaces the five readable Box modules with
+  compiled extensions, and the public configuration adds Box profiles, drying
+  settings and filament data. The official 1.7.0 USB package already contained
+  compiled Box modules and Box configuration.
 
 [QIDI release](https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_v1.7.1) ·
-[Source lineage](../../analysis/github-releases/README.md)
+[Source lineage](../../analysis/github-releases/README.md) · [1.7.0 package evidence](FIRMWARE-1.6.0.md#recovery-and-the-170-box-update)
 
 ## 1.7.0 — 22 July 2025
 
 - Introduces QIDI Box multi-colour printing support and fixes a bug that
   prevented prints from being paused.
 - The tagged Klipper tree includes readable Python for Box detection, control,
-  RFID, stepper control and humidity sensing.
+  RFID, stepper control and humidity sensing. The official USB package
+  supplies all five as compiled extensions, adds Box configuration and
+  templates, and bundles Box MCU application firmware 1.0.5.
 
 [QIDI release](https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_v1.7.0) ·
-[Preserved Box source](../../analysis/github-releases/qidi-klipper-1.7.0-box-source/README.md)
+[Preserved Box source](../../analysis/github-releases/qidi-klipper-1.7.0-box-source/README.md) ·
+[USB package evidence](FIRMWARE-1.6.0.md#recovery-and-the-170-box-update)
 
 ## 1.6.0 — 16 November 2024
 
@@ -105,23 +109,25 @@ checked on 9 December 2026.
   operation. Fixes an online-update crash on disconnection and preserves settings
   across reboot after a language change.
 - Starts chamber heating after the bed reaches the specified temperature.
-  Adds chamber, bed and nozzle temperature limits and reminders in Fluidd.
-- The published Klipper source predates the Box modules introduced in 1.7.0.
-  The narrower package review behind hlab’s 1.6.0 maintenance profile records
-  the legacy configuration, print-start macro and saved-variable behavior.
+  The packaged print-start macro adds Z tilt before mesh generation and
+  defers the chamber request until after hotend warmup. The 40% chamber
+  power cap carries forward from the 1.4.3 package.
+- The USB package adds AIC8800 wireless drivers, a diagnostics page, and
+  Fluidd 1.30.4. QIDI lists chamber, bed and nozzle temperature limits and
+  reminders in Fluidd. Box host modules and MCU firmware appear in the
+  next reviewed package, 1.7.0.
 
 [QIDI release](https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_V1.6.0) ·
-[Source lineage](../../analysis/github-releases/README.md) ·
-[hlab package review](https://github.com/cl-tim/hlab/blob/d2f34225ef0925d39836f7d7ab79ef384f67a463/internal/printerlab/migration/SOURCES.md#legacy-plus4-160-profile)
+[USB package comparison](FIRMWARE-1.6.0.md)
 
 ## 1.4.3 — 21 September 2024
 
-- QIDI lists revised chamber-heating logic. Compared with the 1.4.2 source
-  tag, only the public README changes. The source tags leave the packaged
-  heater implementation undetermined.
+- QIDI lists revised chamber-heating logic. The downloaded 1.4.3 USB package
+  already sets the chamber power cap to 40%. Its configuration matches
+  QIDI’s October post-tag source update, which lowered the cap from 70%.
 
 [QIDI release](https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_V1.4.3) ·
-[Source comparison](https://github.com/QIDITECH/QIDI_PLUS4/compare/946cbe8792619b358a5a15791e83de9842669348...9e244730a67065647a78047d7f8d5372defc331a)
+[USB package comparison](FIRMWARE-1.6.0.md#chamber-heating-and-print-start)
 
 ## 1.4.2 — Source tag
 

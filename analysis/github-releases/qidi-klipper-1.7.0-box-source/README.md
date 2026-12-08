@@ -2,9 +2,11 @@
 
 These are QIDI's own Python source files for the QIDI Box Klipper extension
 modules, taken from QIDI's public Klipper fork at the commit pinned by the
-`Plus4_v1.7.0` release. This is the last firmware version in which QIDI shipped
-these modules as open source; from `Plus4_v1.7.1` onward they are compiled
-Cython `.so` binaries.
+`Plus4_v1.7.0` release. This tagged tree publishes readable Python. The official
+1.7.0 USB package already supplies the five modules as compiled Cython
+extensions. Each of the 116 published functions and methods has a
+corresponding wrapper in those binaries.
+[1.7.0 USB package evidence](../../../docs/firmware/FIRMWARE-1.6.0.md#recovery-and-the-170-box-update)
 
 ## Provenance
 
@@ -51,6 +53,7 @@ This directory records the authoritative GPLv3 origin.
 
 The repository's decompilation lineage matched this same published source to the
 compiled 1.7.3 and 1.8.2 `box_*.so` binaries (all 116 public APIs present). The
-binaries additionally expose three `BoxExtras` commands not in this snapshot
-(`cmd_TRY_RESUME_PRINT`, `cmd_BOX_PRINT_START`, `cmd_INIT_MAPPING_VALUE`); see
-[`../../components/LINEAGE-ANALYSIS.md`](../../components/LINEAGE-ANALYSIS.md).
+binaries additionally expose `cmd_TRY_RESUME_PRINT`, `cmd_BOX_PRINT_START`,
+and `cmd_INIT_MAPPING_VALUE`. The three `BoxExtras` commands are absent from
+both this snapshot and the 1.7.0 USB package.
+[Later binary lineage](../../components/LINEAGE-ANALYSIS.md)

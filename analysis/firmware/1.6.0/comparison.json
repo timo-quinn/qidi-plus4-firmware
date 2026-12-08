@@ -1,0 +1,251 @@
+{
+  "model": "QIDI Plus4",
+  "analysis_date": "2026-12-09",
+  "method": "Static comparison of release asset contents. Tar order and timestamps excluded. No firmware execution or printer access.",
+  "inputs": {
+    "1.4.3": {
+      "release": "https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_V1.4.3",
+      "tag_commit": "9e244730a67065647a78047d7f8d5372defc331a",
+      "published_at_utc": "2024-09-21T00:48:08Z",
+      "archive": {
+        "url": "https://github.com/QIDITECH/QIDI_PLUS4/releases/download/Plus4_V1.4.3/PLUS4_V1.4.3.rar",
+        "asset_created_at_utc": "2024-10-23T12:06:06Z",
+        "github_sha256": null,
+        "bytes": 12329120,
+        "sha256": "a11d09008f9ff3aec9999f6c185f287c82e4f9f6403c7189f71722d27e3b9887"
+      },
+      "soc": {
+        "path": "QD_Update/QD_Plus4_SOC",
+        "bytes": 1024428,
+        "sha256": "743039a032b827e6ca4600175b9fd8694e383e04643ee4e6799cc3c3491af6d0"
+      },
+      "screen": {
+        "path": "QD_Update/QD_Plus4_UI",
+        "bytes": 29233992,
+        "sha256": "7e48245aed7bb4b0fe94dd500ca6475d654fdd36635e81223ed4304eb68a0528",
+        "label": "UI:143",
+        "label_offset_zero_based": 26099523
+      },
+      "debian_control": {
+        "package": "QIDI-X-Plus4",
+        "version": "1.0.1",
+        "architecture": "arm64"
+      },
+      "version_file": {
+        "mcu": "V0.12.0",
+        "ui": "V143",
+        "soc": "V1.4.3"
+      }
+    },
+    "1.6.0": {
+      "release": "https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_V1.6.0",
+      "tag_commit": "f2b5caf92080c19acf7ab86630db99bdea8ee845",
+      "published_at_utc": "2024-11-16T08:35:29Z",
+      "archive": {
+        "url": "https://github.com/QIDITECH/QIDI_PLUS4/releases/download/Plus4_V1.6.0/PLUS4_V1.6.0.rar",
+        "asset_created_at_utc": "2024-12-04T06:08:45Z",
+        "github_sha256": null,
+        "bytes": 16333696,
+        "sha256": "dbf869c69b9c8d5c42d9b11396be33f739942ecb114a420793e14a15ffc3cc30"
+      },
+      "soc": {
+        "path": "QD_Update/QD_Plus4_SOC",
+        "bytes": 5021808,
+        "sha256": "75360ee7fe577c0e0c5a4f71b14bbe58c636d50b2c0dae793bbb9c0c4e687b3d"
+      },
+      "screen": {
+        "path": "QD_Update/QD_Plus4_UI",
+        "bytes": 29446792,
+        "sha256": "8f8be197175202487b8fe7742d7f9fc906f7945156425fc22a57ea977378e7a9",
+        "label": "UI:160",
+        "label_offset_zero_based": 26230762
+      },
+      "debian_control": {
+        "package": "QIDI-X-Plus4",
+        "version": "1.0.1",
+        "architecture": "arm64"
+      },
+      "version_file": {
+        "mcu": "V0.12.0",
+        "ui": "V160",
+        "soc": "V1.6.0"
+      }
+    },
+    "1.7.0": {
+      "release": "https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_v1.7.0",
+      "tag_commit": "62312c15712c633b7e44c00be7ff352727c6ba40",
+      "published_at_utc": "2025-07-22T07:32:09Z",
+      "archive": {
+        "url": "https://github.com/QIDITECH/QIDI_PLUS4/releases/download/Plus4_v1.7.0/PLUS4_V1.7.0.rar",
+        "asset_created_at_utc": "2025-07-22T07:27:10Z",
+        "github_sha256": "b0de034c334314f42e96e903daa850ff227227caaf9e505a1b8b0cee9407db9e",
+        "bytes": 17478224,
+        "sha256": "b0de034c334314f42e96e903daa850ff227227caaf9e505a1b8b0cee9407db9e"
+      },
+      "soc": {
+        "path": "QD_Update/QD_Plus4_SOC",
+        "bytes": 10769396,
+        "sha256": "595ca7c79079b7fde7c93b6ab4951a1a70b6c8a05a8361920eddf3eac776df5a"
+      },
+      "screen": {
+        "path": "QD_Update/QD_Plus4_UI",
+        "bytes": 20463548,
+        "sha256": "bcbeb963c969402e2599e274f6be53d0059bd0a8f5a0a17efc2ea999ec701563",
+        "label": "UI:170",
+        "label_offset_zero_based": 16138548
+      },
+      "debian_control": {
+        "package": "QIDI-X-Plus4",
+        "version": "1.0.1",
+        "architecture": "arm64"
+      },
+      "version_file": {
+        "mcu": "V0.12.0",
+        "ui": "V170",
+        "soc": "V1.7.0"
+      }
+    }
+  },
+  "comparison_1_4_3_to_1_6_0": {
+    "entry_counts": {
+      "control.tar.xz": {
+        "directories": {
+          "identical": 1
+        },
+        "files": {
+          "changed": 1,
+          "identical": 3
+        }
+      },
+      "data.tar.xz": {
+        "directories": {
+          "added": 19,
+          "identical": 17
+        },
+        "files": {
+          "added": 200,
+          "changed": 6,
+          "identical": 6
+        }
+      }
+    },
+    "added_data_files_by_path_group": {
+      "home/mks/fluidd": 170,
+      "home/mks/klipper/klippy/extras/heater_bed.py": 1,
+      "root/QIDILink-client/udp_server": 1,
+      "usr/lib/firmware/aic8800D80": 9,
+      "usr/lib/firmware/aic8800DC": 15,
+      "usr/lib/modules": 4
+    }
+  },
+  "source_checks": {
+    "config_files": {
+      "1.4.3": {
+        "printer.cfg": {
+          "bytes": 8302,
+          "sha256": "ba78960d4614ec3da786ca2a6338300a53528e2a18754e30ad1c6a615bf1cff4",
+          "matches_package": true
+        },
+        "gcode_macro.cfg": {
+          "bytes": 21339,
+          "sha256": "fa250ac7b562dc8129082f8d6cfb240ab1601656378fbce95fa97a440a886938",
+          "matches_package": true
+        },
+        "public_source_commit": "d944264bea72b721ad834b6b7c3a7c6317903d8f"
+      },
+      "1.6.0": {
+        "printer.cfg": {
+          "bytes": 8398,
+          "sha256": "fcd37f9d390f1f4693754ad001364309dd1130028ac816e348cb2d463d230d88",
+          "matches_package": true
+        },
+        "gcode_macro.cfg": {
+          "bytes": 22323,
+          "sha256": "8399017d98d3661d48ec6d95f1294d5db62ccbb7d76885ecf2cfae57b3174d1b",
+          "matches_package": false
+        },
+        "public_source_commit": "f2b5caf92080c19acf7ab86630db99bdea8ee845"
+      }
+    },
+    "lowercase_1_6_0_tag_commit": "2d7f69441f27a9cee0dfff6a290d465ba405534b",
+    "vendor_save_variables_py_supplied": {
+      "1.4.3": false,
+      "1.6.0": false,
+      "1.7.0": true
+    }
+  },
+  "xindi": {
+    "1.4.3": {
+      "build_id": "96b240262c0aeefb12c76bba806afa0a60da0981",
+      "bytes": 9047624
+    },
+    "1.6.0": {
+      "build_id": "180ebbcf65965fc8d03f5306fd938c974db3294d",
+      "bytes": 11011864
+    },
+    "added_named_routines": [
+      "begin_network_detect",
+      "initial_network_detect_page",
+      "get_delay"
+    ],
+    "needed_libraries_added": []
+  },
+  "fluidd": {
+    "version": "v1.30.4",
+    "scope": "Value reported by the bundled .version and release_info.json"
+  },
+  "box_in_1_7_0": {
+    "compiled_modules": {
+      "aht20_f": {
+        "path": "/home/mks/klipper/klippy/extras/aht20_f.so",
+        "sha256": "158aa899571907654d6baa187d4b399f577584f4ad652631ff4d6e2fa50dd0fd",
+        "bytes": 842368,
+        "python_init_symbol": "PyInit_aht20_f",
+        "decoded_cython_wrappers": 13,
+        "source_functions_and_methods_matched": 13
+      },
+      "box_detect": {
+        "path": "/home/mks/klipper/klippy/extras/box_detect.so",
+        "sha256": "2f480a825ad5b34d8eb47769246cf440ff73d0001c24a0149f339c17c6aee02e",
+        "bytes": 1565720,
+        "python_init_symbol": "PyInit_box_detect",
+        "decoded_cython_wrappers": 12,
+        "source_functions_and_methods_matched": 12
+      },
+      "box_extras": {
+        "path": "/home/mks/klipper/klippy/extras/box_extras.so",
+        "sha256": "8c606280c0279a47693375002cdc1416e7cc11c209c2c34314e5f15f2058684b",
+        "bytes": 3476544,
+        "python_init_symbol": "PyInit_box_extras",
+        "decoded_cython_wrappers": 60,
+        "source_functions_and_methods_matched": 58,
+        "later_commands_present": {
+          "cmd_TRY_RESUME_PRINT": false,
+          "cmd_BOX_PRINT_START": false,
+          "cmd_INIT_MAPPING_VALUE": false
+        }
+      },
+      "box_rfid": {
+        "path": "/home/mks/klipper/klippy/extras/box_rfid.so",
+        "sha256": "d5282be85179a826b56f04d51cea24a0f7630940f0b3e9607c8a2b2f4169cdca",
+        "bytes": 539144,
+        "python_init_symbol": "PyInit_box_rfid",
+        "decoded_cython_wrappers": 8,
+        "source_functions_and_methods_matched": 8
+      },
+      "box_stepper": {
+        "path": "/home/mks/klipper/klippy/extras/box_stepper.so",
+        "sha256": "b0aa7676e5ce83d4512e816a093e7bb3dda0b55be98a9dc83bb75d0fa0677d4a",
+        "bytes": 2511424,
+        "python_init_symbol": "PyInit_box_stepper",
+        "decoded_cython_wrappers": 27,
+        "source_functions_and_methods_matched": 25
+      }
+    },
+    "box_mcu_image": {
+      "path": "/home/mks/mcu_box_to_v1_1.0.5.bin",
+      "bytes": 35156,
+      "sha256": "cc434efda1b3845563d6127c321f7203da3b469e107ae99e2184b8585b3a4e1f"
+    }
+  }
+}

@@ -8,9 +8,10 @@ QIDI also published tagged source releases (1.3.2 through 1.7.1) to
 <https://github.com/QIDITECH/QIDI_PLUS4>. Those intermediate versions are
 analyzed from source — not decompilation — in
 [`../../analysis/github-releases/`](../../analysis/github-releases/), which fills the
-gap between the 1.1.2 factory image and the 1.7.3 backup. Its headline result:
-the QIDI Box Klipper modules were shipped as **open `.py` source at 1.7.0 and
-compiled to `.so` at 1.7.1**, pinpointing when QIDI closed that source.
+gap between the 1.1.2 factory image and the 1.7.3 backup. QIDI published
+readable Box Python in the tagged 1.7.0 Klipper tree. The official 1.7.0 USB
+package already supplies five compiled extensions, verified in the
+[USB comparison](FIRMWARE-1.6.0.md#recovery-and-the-170-box-update).
 
 ## Evidence boundary
 
@@ -192,7 +193,8 @@ so page/component mapping still requires TJC project data or UART capture.
 
 - Mainline migration must account for QIDI's core fork behavior even on a
   printer with no Box; those modifications already exist in factory 1.1.2.
-- The low-level QIDI Box protocol stack is principally a 1.7.3 addition.
+- The low-level Box protocol stack ships in the 1.7.0 USB package and is
+  present in the installed 1.7.3 snapshot.
 - The coordinating AMS object, deep Moonraker integration and current cloud
   layer are principally 1.8.2 additions.
 - QIDI Box functionality can be treated as layers: stock Box MCU protocol,

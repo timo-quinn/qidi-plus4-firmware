@@ -80,10 +80,10 @@ code, so the community deliberately does not do this.
 This repo independently validates the fix and surfaces a caveat the bare
 archive does not:
 
-- **The source is QIDI's own, and a confirmed match.** The five modules shipped
-  as open `.py` in QIDI's GPLv3 Klipper fork at firmware 1.7.0, preserved at
-  [`../../analysis/github-releases/qidi-klipper-1.7.0-box-source/`](../../analysis/github-releases/qidi-klipper-1.7.0-box-source/);
-  the Plus4 Wiki snapshot cited as MIT is byte-identical to it (hence also
+- **The source is QIDI's own, and a confirmed match.** QIDI published the five
+  Python modules in the GPLv3 Klipper tree pinned by the 1.7.0 tag. Their
+  source is [preserved in this repository](../../analysis/github-releases/qidi-klipper-1.7.0-box-source/).
+  The Plus4 Wiki snapshot cited as MIT is byte-identical to it (hence also
   GPLv3). Their 116 public functions/methods each have a corresponding Cython
   wrapper symbol in both the 1.7.3 and 1.8.2 binaries — a genuine lineage match,
   not a guess.

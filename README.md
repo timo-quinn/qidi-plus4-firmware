@@ -2,8 +2,8 @@
 
 Firmware research, recovery references, and mainline Klipper migration tools
 for the QIDI Plus4. The research covers factory 1.1.2, installed 1.7.3 and
-1.8.2 systems, the 2.1.1 OTA overlay, the 2.1.1 and 2.1.3 USB packages,
-and QIDI's published source releases from 1.3.2 to 1.7.1.
+1.8.2 systems, USB packages for 1.4.3, 1.6.0, 1.7.0, 2.1.1 and 2.1.3,
+the 2.1.1 OTA overlay, and published source tags from 1.3.2 to 1.7.1.
 
 ## Find what you need
 

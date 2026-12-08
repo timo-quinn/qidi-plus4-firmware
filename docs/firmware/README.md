@@ -9,6 +9,7 @@ or controller-specific reference.
 | --- | --- |
 | [Firmware release notes](FIRMWARE-RELEASE-NOTES.md) | Version-by-version stock Plus4 changes from QIDI’s releases, source tags and reviewed firmware |
 | [Firmware lineage](FIRMWARE-LINEAGE.md) | Factory 1.1.2 → installed 1.7.3 → installed 1.8.2 |
+| [Firmware 1.6.0](FIRMWARE-1.6.0.md) | 1.6.0 vs. 1.4.3 USB packages, including chamber control, print start, Wi-Fi, Fluidd, and the 1.7.0 Box payload |
 | [Firmware changes](FIRMWARE-CHANGES.md) | Detailed 1.7.3 vs. 1.8.2 comparison: Klipper, Moonraker, QIDI services, touchscreen, update payloads |
 | [Firmware 2.1.3](FIRMWARE-2.1.3.md) | 2.1.3 vs. 2.1.1 USB packages, including DNS policy, host diagnostics, MQTT, Box, and screen changes |
 | [Firmware 2.1.1](FIRMWARE-2.1.1.md) | 2.1.1 OTA overlay vs. installed 1.8.2: Box controller rewrite, Moonraker/MQTT integration, P2P and compatibility limits |

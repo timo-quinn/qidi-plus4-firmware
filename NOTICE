@@ -81,8 +81,9 @@ QIDI Box source lineage (GPLv3)
 -------------------------------
 
 The QIDI Box Klipper modules originate in QIDI's GPLv3 fork of Klipper
-(https://github.com/QIDITECH/klipper, branch PLUS4). QIDI shipped them as open
-Python source through firmware 1.7.0 and as compiled Cython .so from 1.7.1.
+(https://github.com/QIDITECH/klipper, branch PLUS4). QIDI published readable
+Python in the Klipper tree pinned by the 1.7.0 tag. The official 1.7.0 USB
+archive already supplies compiled Cython .so files.
 
 QIDI's authoritative 1.7.0 source is preserved at
 analysis/github-releases/qidi-klipper-1.7.0-box-source/ (GPLv3).

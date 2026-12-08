@@ -16,6 +16,7 @@ documents QIDI's update sources and package flow.
 | Stock 1.8.2 analysis snapshot | `data/printer-backups/retained/analysis-1.8.2.tar.gz` |
 | Downloaded 2.1.1 host and screen payloads | `artifacts/vendor-firmware/2026-11-11/aliyun/QD_Plus4_SOC` and `QD_Plus4_UI` |
 | Unpacked 2.1.1 host payload | `artifacts/vendor-firmware/2026-11-11/aliyun/rootfs/` |
+| Downloaded 1.4.3, 1.6.0 and 1.7.0 USB release archives | `artifacts/vendor-firmware/2026-12-09/plus4-1.6.0/` |
 | Downloaded 2.1.1 and 2.1.3 USB release archives | `artifacts/vendor-firmware/2026-12-09/` (`Plus4_V2.1.1.rar` and `Plus4_V2.1.3.rar`) |
 | Stock 1.8.2 mainboard flash readback | `data/printer-backups/retained/recovery/1.8.2/mainboard-full-flash-1.8.2.bin` |
 | Stock 1.8.2 toolhead flash readback | `data/printer-backups/retained/recovery/1.8.2/toolhead-full-flash-1.8.2.bin` |
@@ -35,6 +36,8 @@ reviewed hashes, source changes and API metadata are published under
 
 The [2.1.3 comparison](../docs/firmware/FIRMWARE-2.1.3.md) links to QIDI's USB
 downloads and records the archive and payload hashes.
+The [1.6.0 comparison](../docs/firmware/FIRMWARE-1.6.0.md) records the same
+evidence for 1.4.3, 1.6.0 and 1.7.0.
 
 ## Private input layout
 

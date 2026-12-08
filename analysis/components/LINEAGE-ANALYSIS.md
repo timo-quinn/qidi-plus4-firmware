@@ -50,8 +50,9 @@ build flags.
 
 ## APIs added after the published baseline
 
-Both binary versions add the same three externally callable `BoxExtras`
-methods:
+The 1.7.3 and 1.8.2 binaries both add the same three externally callable
+`BoxExtras` methods absent from the compiled extensions in the
+[1.7.0 USB package](../../docs/firmware/FIRMWARE-1.6.0.md#recovery-and-the-170-box-update).
 
 * `cmd_TRY_RESUME_PRINT(self, gcmd)`;
 * `cmd_BOX_PRINT_START(self, gcmd)`;
