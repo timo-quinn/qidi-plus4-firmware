@@ -15,8 +15,11 @@ checked on 9 December 2026.
   can append public DNS resolvers and rewrite `/etc/resolv.conf` even in LAN-only
   mode. The installer can restart `dhcpcd`, and the host app adds DNS and
   connectivity diagnostics.
-- Moonraker’s MQTT module adds acknowledgement and retries for status summaries.
-  The screen changes from `V211` to `V213` with six differing bytes.
+- [Moonraker MQTT](FIRMWARE-2.1.3-MQTT.md) combines rapid state changes,
+  waits for acknowledgement and retries failed summaries. Focused status
+  can now start with the subscription snapshot. The explicit offline
+  last will is gone, though a clean shutdown still sends offline presence.
+- The screen changes from `V211` to `V213` with six differing bytes.
 - The [Box controller](FIRMWARE-2.1.3-CONTROLLER.md) supplies seven additional
   defaults before initialization, including `box_count=0`. Both releases
   return the same 13 top-level keys after initialization and bundle the same

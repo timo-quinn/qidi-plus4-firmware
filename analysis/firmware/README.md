@@ -24,6 +24,9 @@ and screen-byte deltas, and selected ELF findings.
 The [Box controller follow-up](../../docs/firmware/FIRMWARE-2.1.3-CONTROLLER.md)
 links the [status defaults and ARM64 call sites](2.1.3/controller-diff.json)
 to a [paired inventory of all 146 Cython wrappers](2.1.3/controller-wrappers.csv).
+The [Moonraker MQTT comparison](../../docs/firmware/FIRMWARE-2.1.3-MQTT.md)
+records [timer constants and call sites](2.1.3/mqtt-diff.json) and pairs
+[wrappers with their asynchronous bodies](2.1.3/mqtt-routines.csv).
 
 Supporting evidence:
 

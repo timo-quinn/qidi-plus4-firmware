@@ -40,14 +40,14 @@ LAN-only or Internet mode. The rest of the maintainer script is byte-identical.
   state, the API's HTTPS endpoint, and MQTT connectivity and TLS. This
   evidence concerns diagnostic reporting. The timing and contents of
   device-side reports were outside the static review.
-- The `mqtt.so` Cython wrappers add `MQTTClient._apply_report_topics` and
-  `MQTTClient._handle_summary_timer`. The embedded docstrings describe
-  building upstream report topics from the shard and user ID and restarting
-  the summary timer when the state changes. The timer publishes the latest
-  state with MQTT QoS 1, waits for `PUBACK`, and describes a retry interval
-  of five seconds and a retry window of up to five minutes. The listed event
-  types remain `summary`, `jobState`, and `klipper`. Live broker behavior
-  and delivery timing remain unverified.
+- The [Moonraker MQTT decompilation](FIRMWARE-2.1.3-MQTT.md) shows a
+  one-second timer that combines rapid state changes. It publishes the
+  latest summary with QoS 1 and records it after the publish completes.
+  A five-second timeout and five-second retry delay apply, with a
+  300-second retry window. A new focused subscription can publish the
+  returned Klipper snapshot immediately. Startup and reconnect share
+  report-topic setup and drop the explicit offline last will. Clean
+  shutdown still sends offline presence.
 - `extensions.so`, `frp_manager.so`, and all other supplied Moonraker files
   match 2.1.1 by SHA-256.
 

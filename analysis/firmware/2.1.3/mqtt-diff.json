@@ -1,0 +1,511 @@
+{
+  "analysis_date": "2026-12-30",
+  "module": "/home/mks/moonraker/moonraker/components/mqtt.so",
+  "source": "Official USB packages in comparison.json",
+  "scope": "Static analysis only. ELF virtual addresses before Ghidra image base 0x100000. Local Ghidra export lines are one-based.",
+  "local_root": "artifacts/vendor-firmware/2026-12-30/native/mqtt/",
+  "ghidra_image": "blacktop/ghidra@sha256:2561c4ef8a3eb4c851bf8ce7eec4737c93f067fe607d773af021b60a62bf6a68",
+  "tools": {
+    "Ghidra": "12.1.2",
+    "pyelftools": "0.33",
+    "Capstone": "5.0.9"
+  },
+  "inputs": {
+    "2.1.1": {
+      "module_sha256": "3a267362329b7aea0a21514b6560c711e256737e1a59aec530aad722f81650ad",
+      "initializer_va": "0x141f4",
+      "primary_export": {
+        "named": {
+          "successful": 102,
+          "selected": 103
+        },
+        "bodies": {
+          "successful": 40,
+          "selected": 40
+        },
+        "failure": "__pyx_pymod_exec_mqtt"
+      },
+      "initializer_normalize_retry_180s": "timeout",
+      "local_exports_sha256": {
+        "coroutines.c": "38a7defff93d2a59f7a5ef8d2e4be68c654620c5eab11d127e7d07e153ed54e6",
+        "decompiled.c": "0be420ccbbf2889e4790edc4f16f149c3b77e1397f022d43336d405bca937289",
+        "disassembly.txt": "dad70bf70f904770dbf296476ce6aaccbb2d4a1b97e945d7ec93dbc2f03b4a79",
+        "initializer.c": "191e17773197d52c5ddd176939cb8c7ddb1dbdead1ef3dc44508deccab494d43"
+      }
+    },
+    "2.1.3": {
+      "module_sha256": "ff62addbbc4f2a1d48de41788b9037d05701b4a737287cd92489558870ef76b5",
+      "initializer_va": "0x14bb8",
+      "primary_export": {
+        "named": {
+          "successful": 110,
+          "selected": 111
+        },
+        "bodies": {
+          "successful": 41,
+          "selected": 41
+        },
+        "failure": "__pyx_pymod_exec_mqtt"
+      },
+      "initializer_normalize_retry_180s": "timeout",
+      "local_exports_sha256": {
+        "coroutines.c": "7aeac370273d40914d25cbda6857e2dc1d6610379f2808b566f6dcc932bf2418",
+        "decompiled.c": "4c365ace91f9a44eff72ac16f61cba67ef9bc50c1053ade04e0a03e2d83e9a83",
+        "disassembly.txt": "d39d223d250259cf5319006a6140cec8ee62ff541705e24445bd7bfa7e9443c8",
+        "initializer.c": "b4819532848da3e7a03e8e1752c8a6726c6841863d74d4e2f4c0facb50790eca"
+      }
+    }
+  },
+  "routine_inventory": "mqtt-routines.csv",
+  "summary_constants": [
+    {
+      "name": "_SUMMARY_QOS",
+      "value": 1,
+      "cython_object": "__pyx_int_1",
+      "object_store_va": "0x14f7c",
+      "key_load_va": "0x1df4c",
+      "value_load_va": "0x1df54",
+      "dict_set_va": "0x1df64",
+      "generic_set_va": "0x1df74"
+    },
+    {
+      "name": "_SUMMARY_DEBOUNCE_SEC",
+      "value": 1.0,
+      "cython_object": "__pyx_float_1_0",
+      "object_store_va": "0x14f24",
+      "key_load_va": "0x1df8c",
+      "value_load_va": "0x1df94",
+      "dict_set_va": "0x1dfa4",
+      "generic_set_va": "0x1dfb4"
+    },
+    {
+      "name": "_SUMMARY_PUBACK_TIMEOUT_SEC",
+      "value": 5.0,
+      "cython_object": "__pyx_float_5_0",
+      "object_store_va": "0x14f44",
+      "key_load_va": "0x1dfcc",
+      "value_load_va": "0x1dfd4",
+      "dict_set_va": "0x1dfe4",
+      "generic_set_va": "0x1dff4"
+    },
+    {
+      "name": "_SUMMARY_RETRY_INTERVAL_SEC",
+      "value": 5.0,
+      "cython_object": "__pyx_float_5_0",
+      "object_store_va": "0x14f44",
+      "key_load_va": "0x1e00c",
+      "value_load_va": "0x1e014",
+      "dict_set_va": "0x1e024",
+      "generic_set_va": "0x1e034"
+    },
+    {
+      "name": "_SUMMARY_RETRY_WINDOW_SEC",
+      "value": 300.0,
+      "cython_object": "__pyx_float_300_0",
+      "object_store_va": "0x14f5c",
+      "key_load_va": "0x1e04c",
+      "value_load_va": "0x1e054",
+      "dict_set_va": "0x1e064",
+      "generic_set_va": "0x1e074"
+    }
+  ],
+  "roles": {
+    "wrapper": {
+      "both": 87,
+      "added": 2
+    },
+    "body": {
+      "both": 40,
+      "added": 1
+    },
+    "implementation": {
+      "both": 4
+    }
+  },
+  "added_wrappers": [
+    "MQTTClient._apply_report_topics",
+    "MQTTClient._handle_summary_timer"
+  ],
+  "common_config_defaults": {
+    "default_qos": {
+      "value": 0,
+      "tuple_pack_va": {
+        "2.1.1": "0x14994",
+        "2.1.3": "0x15384"
+      }
+    },
+    "publish_split_status": {
+      "value": false,
+      "tuple_pack_va": {
+        "2.1.1": "0x149b4",
+        "2.1.3": "0x153a4"
+      }
+    }
+  },
+  "fields": {
+    "Timer registration": {
+      "method": "MQTTClient.__init__",
+      "role": "implementation",
+      "local_lines": {
+        "2.1.1": {
+          "last_summary": [62274]
+        },
+        "2.1.3": {
+          "bind": [75144],
+          "last_summary": [75155],
+          "handle_summary_timer": [75215],
+          "summary_publish_timer": [75304],
+          "summary_restarted": [75323],
+          "summary_retry_deadline": [75335]
+        }
+      }
+    },
+    "Summary trigger": {
+      "method": "MQTTClient._check_and_publish_summary",
+      "role": "wrapper",
+      "local_lines": {
+        "2.1.1": {
+          "last_summary": [37554, 37650, 38256, 38321],
+          "jobState": [37692],
+          "failCause": [37746],
+          "uid": [37798],
+          "wrap_payload": [37841],
+          "publish_topic": [37902],
+          "moonraker_status_topic": [37909]
+        },
+        "2.1.3": {
+          "summary_restarted": [3790],
+          "summary_retry_deadline": [3802],
+          "summary_publish_timer": [3820, 3924],
+          "stop": [3830],
+          "start": [3937],
+          "SUMMARY_DEBOUNCE_SEC": [3961]
+        }
+      }
+    },
+    "Summary delivery": {
+      "method": "MQTTClient._handle_summary_timer",
+      "role": "body",
+      "local_lines": {
+        "2.1.3": {
+          "current_print_state": [28414],
+          "get_work_state": [28416],
+          "get_event_type": [28487],
+          "is_connected": [28552, 29162],
+          "is_account_bound": [28615],
+          "last_summary": [28678, 28739, 28796, 28862, 30925],
+          "summary": [28852, 28934],
+          "bind": [28867, 28948, 30915],
+          "jobState": [28956],
+          "failCause": [29002],
+          "uid": [29054],
+          "wrap_payload": [29100],
+          "wait_for": [29382],
+          "publish_topic": [29396],
+          "moonraker_status_topic": [29404],
+          "SUMMARY_QOS": [29426],
+          "SUMMARY_PUBACK_TIMEOUT_SEC": [29487],
+          "CancelledError": [29677],
+          "get_loop_time": [29771],
+          "summary_retry_deadline": [29851, 29896, 30094, 30417, 30941],
+          "SUMMARY_RETRY_WINDOW_SEC": [29872, 30247],
+          "SUMMARY_RETRY_INTERVAL_SEC": [30133],
+          "summary_restarted": [28399, 31253],
+          "SUMMARY_DEBOUNCE_SEC": [31286],
+          "stop": [31345]
+        }
+      }
+    },
+    "Publish completion": {
+      "method": "MQTTClient.publish_topic",
+      "role": "wrapper",
+      "local_lines": {
+        "2.1.1": {
+          "pending_acks": [49348],
+          "set_result": [49219, 49793]
+        },
+        "2.1.3": {
+          "pending_acks": [48833],
+          "set_result": [48704, 49278]
+        }
+      }
+    },
+    "Acknowledgement": {
+      "method": "MQTTClient._on_publish",
+      "role": "wrapper",
+      "local_lines": {
+        "2.1.1": {
+          "pending_acks": [21458],
+          "set_result": [21639]
+        },
+        "2.1.3": {
+          "pending_acks": [22371],
+          "set_result": [22552]
+        }
+      }
+    },
+    "Topic defaults": {
+      "method": "MQTTClient.switch_server_information",
+      "role": "wrapper",
+      "local_lines": {
+        "2.1.1": {
+          "publish_split_status": [74207],
+          "klipper_state_prefix": [76565],
+          "moonraker_status_topic": [76634],
+          "moonraker_status_update_topic": [76719]
+        },
+        "2.1.3": {
+          "publish_split_status": [66995],
+          "klipper_state_prefix": [69347],
+          "moonraker_status_topic": [69355],
+          "moonraker_status_update_topic": [69379]
+        }
+      }
+    },
+    "Topic assignments": {
+      "method": "MQTTClient._apply_report_topics",
+      "role": "wrapper",
+      "local_lines": {
+        "2.1.3": {
+          "shard": [4346, 4772],
+          "up": [4806],
+          "up_shard_topic": [4381, 4405, 4438, 4472, 4506],
+          "api_resp_topic": [4418],
+          "moonraker_traffic_topic": [4452],
+          "moonraker_status_update_topic": [4486],
+          "moonraker_status_topic": [4520],
+          "userId": [4540, 4571],
+          "u": [4606],
+          "user_notify_topic": [4626, 4647, 4682, 4717],
+          "moonraker_event_topic": [4661],
+          "klipper_status_topic": [4696],
+          "jobstate_changed_topic": [4731]
+        }
+      }
+    },
+    "Startup": {
+      "method": "MQTTClient.component_init",
+      "role": "body",
+      "local_lines": {
+        "2.1.1": {
+          "shard": [21111, 21175, 21920, 21946],
+          "userId": [21587, 21651, 22125, 22152],
+          "api_resp_topic": [22019],
+          "jobstate_changed_topic": [22277],
+          "will_set": [23335],
+          "offline": [23440],
+          "retain": [23552]
+        },
+        "2.1.3": {
+          "shard": [19782, 19846],
+          "userId": [20238, 20302],
+          "apply_report_topics": [20573]
+        }
+      }
+    },
+    "Reconnect": {
+      "method": "MQTTClient._do_reconnect",
+      "role": "body",
+      "local_lines": {
+        "2.1.1": {
+          "shard": [12694, 12732, 12743, 12987],
+          "userId": [13454, 13498, 13509, 13732],
+          "api_resp_topic": [12829],
+          "jobstate_changed_topic": [13655],
+          "will_set": [14162],
+          "offline": [14253],
+          "retain": [14349]
+        },
+        "2.1.3": {
+          "shard": [11989, 12030, 12087],
+          "userId": [12497, 12538, 12595],
+          "apply_report_topics": [12739]
+        }
+      }
+    },
+    "Online presence": {
+      "method": "MQTTClient._on_connect",
+      "role": "wrapper",
+      "local_lines": {
+        "2.1.1": {
+          "online": [82313],
+          "presence": [82335, 82339, 82350, 82354],
+          "moonraker_status_topic": [82403],
+          "retain": [82451],
+          "check_and_publish_summary": [84145]
+        },
+        "2.1.3": {
+          "online": [83347],
+          "presence": [83369, 83373, 83384, 83388],
+          "moonraker_status_topic": [83437],
+          "retain": [83485],
+          "check_and_publish_summary": [85179]
+        }
+      }
+    },
+    "Offline presence and timer stop": {
+      "method": "MQTTClient.close",
+      "role": "body",
+      "local_lines": {
+        "2.1.1": {
+          "offline": [4997],
+          "presence": [5031, 5035],
+          "moonraker_status_topic": [5123],
+          "retain": [5148],
+          "stop": [6647]
+        },
+        "2.1.3": {
+          "offline": [4999],
+          "presence": [5033, 5037],
+          "moonraker_status_topic": [5125],
+          "retain": [5150],
+          "summary_publish_timer": [6628],
+          "stop": [6635, 6736]
+        }
+      }
+    },
+    "Focus command": {
+      "method": "MQTTClient._process_focus_command",
+      "role": "body",
+      "local_lines": {
+        "2.1.1": {
+          "focus_objects": [49048, 49321],
+          "focus_need_full_sync": [49082],
+          "sync_klipper_subscription": [49537],
+          "trigger_focus_full_report": [48772]
+        },
+        "2.1.3": {
+          "focus_objects": [50108, 50374],
+          "sync_klipper_subscription": [50590],
+          "trigger_focus_full_report": [49833]
+        }
+      }
+    },
+    "Focus subscription": {
+      "method": "MQTTClient._sync_klipper_subscription",
+      "role": "body",
+      "local_lines": {
+        "2.1.1": {
+          "focus_objects": [9929, 10383],
+          "subscribe_from_transport": [10361]
+        },
+        "2.1.3": {
+          "focus_need_full_sync": [54799, 55518, 55727, 55878],
+          "focus_objects": [54816, 54847, 55504, 55707, 55844, 55897],
+          "items": [55015, 55020],
+          "subscribe_from_transport": [54975],
+          "is_connected": [55919],
+          "publish_status_update": [56013],
+          "get_loop_time": [56041],
+          "initial_full": [56130]
+        }
+      }
+    },
+    "Focus publication": {
+      "method": "MQTTClient._publish_status_update",
+      "role": "wrapper",
+      "local_lines": {
+        "2.1.1": {
+          "check_focus_active": [51198],
+          "focus_need_full_sync": [52229, 52477, 52522],
+          "check_focus_interval": [51437],
+          "filter_status_by_focus": [51647],
+          "focus_last_full_sync_time": [52667],
+          "check_full_sync_interval": [52266],
+          "collect_focus_full_status": [52374],
+          "publish_split_status": [53067],
+          "klipper_state_prefix": [53362],
+          "klipper_status_topic": [54034, 54401]
+        },
+        "2.1.3": {
+          "initial_full": [52315, 52426, 57264, 57269],
+          "check_focus_active": [52892],
+          "focus_need_full_sync": [53119],
+          "check_focus_interval": [53271],
+          "filter_status_by_focus": [53193],
+          "focus_last_report_time": [54066],
+          "focus_last_full_sync_time": [54247],
+          "status_cache": [54264],
+          "clear": [54283],
+          "check_full_sync_interval": [54626],
+          "collect_focus_full_status": [54939],
+          "publish_split_status": [55246],
+          "klipper_state_prefix": [56265],
+          "klipper_status_topic": [55467, 55857]
+        }
+      }
+    },
+    "Manual report": {
+      "method": "MQTTClient._trigger_focus_full_report",
+      "role": "body",
+      "local_lines": {
+        "2.1.1": {
+          "collect_focus_full_status": [40082],
+          "publish_split_status": [40357],
+          "klipper_state_prefix": [40850],
+          "klipper_status_topic": [40494]
+        },
+        "2.1.3": {
+          "collect_focus_full_status": [40991],
+          "publish_split_status": [41261],
+          "klipper_state_prefix": [41729],
+          "klipper_status_topic": [41390]
+        }
+      }
+    }
+  },
+  "report_topics": {
+    "up_shard_topic": {
+      "prefix": "up/",
+      "key": "shard",
+      "targets": [
+        "api_resp_topic",
+        "moonraker_traffic_topic",
+        "moonraker_status_update_topic",
+        "moonraker_status_topic"
+      ]
+    },
+    "user_notify_topic": {
+      "prefix": "u/",
+      "key": "userId",
+      "targets": [
+        "moonraker_event_topic",
+        "klipper_status_topic",
+        "jobstate_changed_topic"
+      ]
+    }
+  },
+  "field_legend": "Selected Cython module-state references by symbol suffix. A line locates the start of the reference. Body entries use coroutines.c, others use decompiled.c. Only the listed names were sampled.",
+  "focus_subscription": {
+    "2.1.1": {
+      "call_lines": [10361, 10428],
+      "result_discarded_lines": [10493, 10504],
+      "first_full": "Collect on a subsequent eligible update."
+    },
+    "2.1.3": {
+      "new_dict_line": 54992,
+      "falsey_fields_as_none_lines": [55050, 55114],
+      "call_lines": [55150, 55167],
+      "use_result_lines": [55812, 56130],
+      "first_full": "Publish the returned status for the current focus while connected and active, if nonempty."
+    },
+    "companion_files": {
+      "components/klippy_apis.py": [493, 507],
+      "components/klippy_connection.py": [695, 719]
+    }
+  },
+  "summary_delivery": {
+    "2.1.1": {
+      "remember_before_publish_lines": [37629, 37650],
+      "publish_line": 37902
+    },
+    "2.1.3": {
+      "change_check_lines": [28707, 28920],
+      "disconnected_skip_lines": [29317, 29345],
+      "await_lines": [29382, 29626],
+      "retry_lines": [29771, 30417],
+      "remember_after_completion_lines": [30840, 30941],
+      "schedule_lines": [31253, 31442]
+    }
+  }
+}

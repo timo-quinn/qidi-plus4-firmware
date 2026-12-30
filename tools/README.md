@@ -40,6 +40,10 @@ backups; MCU flash readbacks use the procedures in the
   2.1.1 and 2.1.3 Ghidra controller exports and DWARF inline records. See
   [inputs and reproduction](../docs/firmware/FIRMWARE-2.1.3-CONTROLLER.md#reproduce-the-comparison)
   for the optional `pyelftools` dependency and command.
+- [`Compare-QidiMqtt.py`](Compare-QidiMqtt.py) matches the 2.1.1 and 2.1.3
+  Moonraker MQTT wrappers, implementations and asynchronous bodies.
+  See [MQTT reproduction](../docs/firmware/FIRMWARE-2.1.3-MQTT.md#reproduction)
+  for the required exports and command.
 - [`Generate-QidiLineageSource.py`](Generate-QidiLineageSource.py) combines the published QIDI Box source with
   recovered API evidence.
 - [`Generate-QidiCythonBaseline.py`](Generate-QidiCythonBaseline.py) creates Cython C templates from the published
