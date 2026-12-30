@@ -2,12 +2,14 @@
 
 import configparser
 import json
+import sys
 from itertools import product
 
 import jinja2
 import pytest
 
 from unofficial.printer import OBJECTS, assess, render, verify
+from unofficial.printer.__main__ import main
 
 STOCK = {
     "stage": "commission",
@@ -24,6 +26,9 @@ BEACON = {
     "x_offset": 14,
     "y_offset": -11,
 }
+# Synthetic parser fixtures only.
+PID = {"pid_kp": 11.25, "pid_ki": 2, "pid_kd": 3.41}
+SHAPER = {"shaper_type_x": "mzv", "shaper_freq_x": 40.2}
 
 
 def config(out, *, operations=False, **settings):
@@ -102,6 +107,117 @@ def test_optional_sensors_are_local_and_disabled_until_calibrated(tmp_path):
     assert not hall.getboolean("enable")
 
 
+@pytest.mark.parametrize("probe", [STOCK, BEACON])
+def test_local_calibration_changes_only_selected_controls(tmp_path, probe):
+    out = tmp_path / "tuned"
+    calibration = {
+        "heater_generic chamber": PID | {"pid_kp": 44},
+        "heater_bed": PID | {"pid_kp": 33},
+        "extruder": PID,
+        "input_shaper": SHAPER
+        | {"shaper_type_y": "ei", "shaper_freq_y": 48.5, "damping_ratio_y": 0.18},
+    }
+    cfg = config(out, **probe, chamber=True, calibration=calibration)
+    base = config(tmp_path / "base", **probe, chamber=True)
+    for section, options in calibration.items():
+        if section != "input_shaper":
+            base[section]["control"] = "pid"
+        base[section].update({k: str(v) for k, v in options.items()})
+    assert cfg == base
+    assert json.loads((out / "profile.json").read_bytes())["settings"]["calibration"] == calibration
+    assert "include operations.cfg" not in cfg
+    assert cfg["heater_generic chamber"].getfloat("max_power") == 0.4
+    assert "[verify_heater chamber]" in (out / "printer.cfg").read_text()
+    assert (out / "operations.cfg").read_bytes() == (tmp_path / "base/operations.cfg").read_bytes()
+    # Verification replays the recorded measurements, independent of the source JSON.
+    metadata = out / "profile.json"
+    metadata.write_text(metadata.read_text().replace("11.25", "21.25"))
+    with pytest.raises(ValueError, match="differ"):
+        verify(out)
+
+
+@pytest.mark.parametrize("kind", ["zv", "mzv", "zvd", "ei", "2hump_ei", "3hump_ei"])
+def test_partial_calibration_preserves_unmeasured_heaters_and_axes(tmp_path, kind):
+    values = {"extruder": PID, "input_shaper": SHAPER | {"shaper_type_x": kind}}
+    cfg = config(tmp_path / "x", **STOCK, chamber=True, calibration=values)
+    assert cfg["extruder"]["control"] == "pid"
+    assert cfg["heater_bed"]["control"] == cfg["heater_generic chamber"]["control"] == "watermark"
+    assert dict(cfg["input_shaper"]) == {"shaper_type_x": kind, "shaper_freq_x": "40.2"}
+
+
+@pytest.mark.parametrize(
+    "calibration",
+    [
+        {},
+        [],
+        False,
+        {"heater_generic chamber": PID},
+        {"extruder": None},
+        {"heater_bed": {"pid_kp": 1}},
+        {"extruder": PID | {"max_temp": 999}},
+        {"heater_bed": PID | {"pid_ki": True}},
+        {"heater_bed": PID | {"pid_kd": -1}},
+        {"heater_bed": PID | {"pid_kd": 0}},
+        {"heater_bed": PID | {"pid_kp": 10**1000}},
+        {"extruder": PID | {"pid_kp": float("inf")}},
+        {"extruder": PID | {"pid_kp": float("nan")}},
+        {"extruder": PID | {"pid_kp": "5\n[force_move]"}},
+        {"verify_heater extruder": PID},
+        {"input_shaper": {}},
+        {"input_shaper": {"shaper_type_y": "zv"}},
+        {"input_shaper": SHAPER | {"shaper_freq_x": 0}},
+        {"input_shaper": SHAPER | {"shaper_freq_x": float("nan")}},
+        {"input_shaper": SHAPER | {"shaper_type_x": "mzv\n[force_move]"}},
+        {"input_shaper": SHAPER | {"shaper_type_x": ["mzv"]}},
+        {"input_shaper": SHAPER | {"damping_ratio_y": 0.1}},
+        {"input_shaper": SHAPER | {"shaper_type_x": "ei", "damping_ratio_x": 0.41}},
+        {"input_shaper": SHAPER | {"shaper_freq_z": 48}},
+    ],
+)
+def test_invalid_calibration_leaves_no_output(tmp_path, calibration):
+    out = tmp_path / "invalid"
+    with pytest.raises(ValueError):
+        render(out, **STOCK, calibration=calibration)
+    assert not out.exists()
+
+
+def test_calibration_cli_reads_only_unambiguous_json(tmp_path, monkeypatch):
+    data = tmp_path / "measurements.json"
+    out = tmp_path / "review"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "printer",
+            "render",
+            "--out",
+            str(out),
+            "--stage",
+            "commission",
+            "--part-fan",
+            "stock",
+            "--x-offset",
+            "0",
+            "--y-offset",
+            "1",
+            "--z-offset",
+            "2",
+            "--calibration",
+            str(data),
+        ],
+    )
+    for raw in ("null", "[]", '{"extruder": {"pid_kp": 1, "pid_kp": 2, "pid_ki": 3, "pid_kd": 4}}'):
+        data.write_text(raw)
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 2 and not out.exists()
+    data.write_text(json.dumps({"heater_bed": PID}))
+    main()
+    data.unlink()
+    verify(out)
+    assert "[heater_bed]\ncontrol: pid" in (out / "printer.cfg").read_text()
+
+
 def test_beacon_accelerometer_and_homing_model_gate(tmp_path):
     cfg = config(tmp_path / "rev-h", **BEACON, beacon_axes="-y,x,z")
     assert cfg["beacon"]["accel_axes_map"] == "-y,x,z"
@@ -125,6 +241,7 @@ def test_beacon_accelerometer_and_homing_model_gate(tmp_path):
     "options",
     [
         {"chamber": True},
+        {"calibration": {"heater_bed": PID}},
         {"stage": "commission"},
         {"probe": "unknown"},
         STOCK | {"part_fan": "../fan"},

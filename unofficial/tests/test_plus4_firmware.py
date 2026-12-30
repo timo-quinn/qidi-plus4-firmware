@@ -6,10 +6,12 @@ import runpy
 import struct
 import tarfile
 import zlib
+from unittest.mock import Mock
 
 import pytest
 
 from unofficial import plus4_firmware as fw
+from unofficial.sim_snapshot import load_config
 
 
 def vector(board: str, project: str) -> bytes:
@@ -106,6 +108,24 @@ def test_no_stock_inputs():
         "[mcu toolhead]",
         "[printer]",
     ]
+
+
+def test_simulator_helpers_are_kept_out_of_klippy_extras():
+    inputs = fw.package_inputs()
+    for module in ("stack.py", "sim_snapshot.py", "box/inventory.py", "screen/session.py"):
+        assert f"recipe/unofficial/{module}" in inputs
+    assert {name.split("/")[-1] for name in inputs if name.startswith("host/")} == {
+        "plus4_box.py",
+        "plus4_box_drive.py",
+        "plus4_box_rfid.py",
+    }
+    config = Mock(error=ValueError)
+    host = config.get_printer.return_value
+    for args in ({}, {"debuginput": "file"}, {"debugoutput": "file"}):
+        host.get_start_args.return_value = args
+        with pytest.raises(ValueError, match="file input and file output"):
+            load_config(config)
+        host.lookup_object.assert_not_called()
 
 
 def test_extracted_recipe_resolves_all_its_inputs(tmp_path):

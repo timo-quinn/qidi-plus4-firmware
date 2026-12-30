@@ -63,6 +63,7 @@ python -m unofficial.printer render --stage commission --probe beacon \
 | `--adxl345` | Include the stock toolhead SPI accelerometer and resonance tester. No frequency sweep runs automatically. |
 | `--hall-raw A B` | Supply local Hall sensor readings for 1.50 and 2.00 mm gauges. The width sensor and flow correction start disabled. |
 | `--chamber` | Replace passive PA1 temperature reporting with the PC8 chamber heater and its dedicated fan. Keep PC2 as an independent sensor. Chamber heating stays opt-in, with a 0.4 power cap. |
+| `--calibration FILE` | Add measured PID gains or input shaping to a commissioning profile. See [local measurements](#local-measurements). |
 
 The reviewed [hardware map](hardware.cfg) uses the STM32F103 toolhead as
 `mcu` on UART2 and the STM32F401 mainboard as `U_1` on UART0, both at
@@ -75,9 +76,51 @@ recomputes screw and tilt positions for the probe mount and clips the mesh
 to reachable points.
 
 The hardware map adapts this project's reviewed mainline X-7 configuration.
-Wiring choices follow the factory and modified toolhead layouts. No saved PID
-constants for the bed, hotend or chamber, measured Hall readings, input shaper
-values, Beacon models, meshes or machine identifiers are embedded.
+Wiring choices follow the factory and modified toolhead layouts. The base
+profile includes no measured heater PID gains, Hall readings, input shaper
+values, Beacon models, meshes or machine identifiers.
+
+## Local measurements
+
+Supply a private JSON file with measurements from the specific machine and
+hardware configuration under review. The renderer accepts a nonempty object
+with any of the following sections. The Python API accepts the same object
+as `render(..., calibration=measurements)`.
+
+| JSON section | Measurements |
+| --- | --- |
+| `extruder`, `heater_bed`, `heater_generic chamber` | Each supplied heater needs all three numeric fields `pid_kp`, `pid_ki` and `pid_kd`. The chamber also requires `--chamber`. |
+| `input_shaper` | Supply `shaper_type_x` and `shaper_freq_x` for X or the corresponding `_y` keys for Y. Both axes may be supplied. Each measured axis also accepts an optional `damping_ratio_x` or `damping_ratio_y`. |
+
+For example, this synthetic file exercises only the X-axis parser.
+
+```json
+{"input_shaper": {"shaper_type_x": "mzv", "shaper_freq_x": 42.5}}
+```
+
+Use your local file to generate a fresh review directory.
+
+```sh
+python -m unofficial.printer render --stage commission --probe stock \
+  --x-offset "$PROBE_X" --y-offset "$PROBE_Y" --z-offset "$PROBE_Z" \
+  --part-fan stock --calibration "$MEASUREMENTS_JSON" --out artifacts/plus4-measured
+python -m unofficial.printer verify --out artifacts/plus4-measured
+```
+
+The renderer accepts PID coefficients from 0.001 to 1,000,000 and shaper
+frequencies from 5 to 200 Hz. These input limits cannot establish that a
+measurement is appropriate for the hardware. Damping ratios must be
+nonnegative. The [pinned Klipper definitions](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/shaper_defs.py#L146-L159)
+limit them to 0.99 for `zv`, `mzv` and `zvd`, 0.4 for `ei`, 0.3 for
+`2hump_ei` and 0.2 for `3hump_ei`. Omitting damping leaves Klipper's
+default in effect. Duplicate or unknown fields and incomplete measurements
+are rejected before creating the output directory.
+
+Only supplied heaters switch to PID. Others keep `watermark` control.
+Unmeasured axes have no shaping configured. The print layer stays disabled
+and the chamber guard, verification settings and power limits remain in
+place. Verification uses the measurements recorded in `profile.json` and
+does not need the original file. Keep both files outside Git.
 
 ## Beacon host integration
 

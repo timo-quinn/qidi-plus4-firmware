@@ -37,9 +37,11 @@ The four lane switches on PA0, PB3, PA13 and PA7 report presence when
 low. PB1 is the shared path signal and PB0 is the motion encoder. Both
 have pull-ups. One Klipper `buttons` group polls all six pins together.
 `PLUS4_BOX_STATUS BOX=box1` reports the four lanes, shared path and edge
-count. The first sample sets the baseline. Before a sample, presence
-remains unknown. No callback can start a feed, retry, RFID scan or tool
-change. The encoder count has no calibrated distance conversion or
+count. Each switch transition also increments one of the four
+`lane_changes` counters. The first sample sets the baseline. Before a
+sample, presence and lane counters remain unknown. No callback can
+start a feed, retry, RFID scan or tool change. The encoder count has
+no calibrated distance conversion or
 automatic runout action. Validate polarity and missed edges on a bench.
 
 ## Optional equipment
@@ -155,7 +157,8 @@ for t, (request, lane, path, downstream, edges) in enumerate(trace):
 ```
 
 For a recorded trace, run
-`python -m unofficial.box.transport --max-age 2 --stall-timeout 3 --operation-timeout 6 < trace.jsonl`.
+`python -m unofficial.box replay --max-age 2 --stall-timeout 3 --operation-timeout 6 < trace.jsonl`.
+The earlier `python -m unofficial.box.transport` entry point remains available.
 Each line has `status`, `sampled_at`, `now`, optional `action` and optional
 `slot`, corresponding to the method arguments above. Times are seconds
 on one monotonic clock. Preserve the actual acquisition timestamp when
@@ -183,6 +186,58 @@ testing. The shared encoder cannot identify which drive moved or prove
 filament direction, nozzle engagement, geometry or travel distance.
 `loaded_slot` here records which simulated request completed. It must not
 be used as an actuator interlock or as evidence of a physical load.
+
+### Map slicer tools to spools
+
+For a replay with known spools, supply a local JSON file such as
+`tools.json`. Each tool (`T0`–`T15`) maps to one distinct lane
+(`slot0`–`slot15`), a short material label and an optional RGB color.
+Here T0 uses lane A of Box 1 and T1 uses lane D of Box 4.
+
+```json
+{
+  "T0": {"slot": "slot0", "material": "PLA", "color": "#336699"},
+  "T1": {"slot": "slot15", "material": "PETG-CF"}
+}
+```
+
+```sh
+python -m unofficial.box replay --tools tools.json \
+  --max-age 2 --stall-timeout 3 --operation-timeout 6 < trace.jsonl
+```
+
+Pass the same dictionary as `tools=` to `Transport` in Python. In the
+trace above, include `"lane_changes": [0, 0, 0, 0]` in each Box's starting
+status. Replace `slot` with `tool` for `select` and `change` requests. A
+single-Box trace can use `slot1` for T1 in the map. One example input
+line selects T0 on a single Box.
+
+```json
+{"sampled_at":0,"now":0,"action":"select","tool":"T0","status":{"webhooks":{"state":"ready"},"print_stats":{"state":"standby"},"pause_resume":{"is_paused":false},"filament_switch_sensor filament":{"enabled":true,"filament_detected":false},"plus4_box box1":{"online":true,"motion_mode":"polling","auto_insert":false,"present":[true,true,false,false],"lane_changes":[0,0,0,0],"path_occupied":false,"motion_edges":0}}}
+```
+
+The [inventory](inventory.py) checks the first snapshot against the
+operator's map. It accepts labels only for present lanes when the sample
+is fresh, the printer is idle and both paths are clear. A tool on a
+missing Box has `present: null`.
+Each report includes `tools`, `selected_tool`, `loaded_tool` and
+`target_tool`. A tool's `confirmed` flag describes continuity of the
+manual assignment. Sensors cannot verify the material, color or identity
+of a spool. The replay never sends a tool command to the printer.
+
+Increment each lane's counter on both removal and insertion. A change of
+two invalidates the label even when presence looks unchanged. A change
+on the active lane during loading, printing or unloading latches runout.
+Faults and runout clear every confirmation. After any necessary `reset`,
+check the spool against the original map and submit a new full snapshot
+with `"action":"confirm","tool":"T0"` while idle with clear paths. This
+restores the matching label without selecting or loading a tool. For a
+different material, start a new replay with a corrected map.
+
+Keep traces and maps private. A switch event missed by the controller, or
+a restart that preserves the same apparent state, can escape detection.
+Include a `power_lost` event at observed disconnects. Earlier firmware
+without lane counters supports only the slot-based replay.
 
 ## Moonraker
 

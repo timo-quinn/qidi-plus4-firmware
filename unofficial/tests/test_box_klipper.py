@@ -74,6 +74,26 @@ def bench():
     )
 
 
+def test_lane_counters_preserve_a_swap_between_queries(bench):
+    bench.events["klippy:ready"]()
+    assert bench.box.get_status(0)["lane_changes"] is None
+    bench.sample(1, 0b111110)
+    before = bench.box.get_status(1)
+    bench.sample(2, 0b011111)  # A removed and encoder edge
+    bench.sample(3, 0b101110)  # A present again and path occupied
+    after = bench.box.get_status(3)
+    assert before["present"] == after["present"]
+    assert before["lane_changes"] == [0, 0, 0, 0]
+    assert after["lane_changes"] == [2, 0, 0, 0]
+    bench.sample(4, 0b100000)
+    assert bench.box.get_status(4)["lane_changes"] == [2, 1, 1, 1]
+    bench.events["klippy:disconnect"]()
+    assert bench.box.get_status(5)["lane_changes"] is None
+    bench.events["klippy:ready"]()
+    bench.sample(6, 0b111111)
+    assert bench.box.get_status(6)["lane_changes"] == [0] * 4
+
+
 def test_grouped_samples_insertion_and_disconnect(bench):
     assert bench.pins == [
         "mcu_box1:PA0",

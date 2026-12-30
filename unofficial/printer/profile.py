@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import math
 import re
+import stat
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BOARD = "X-7 V1.0"
 SERIAL = re.compile(r"/dev/serial/by-id/usb-Beacon_[a-zA-Z0-9_.-]+")
 SCREWS = ((25, 21), (285, 21), (285, 281), (25, 281))
+PID_KEYS = ("pid_kp", "pid_ki", "pid_kd")
+# Maximum damping ratios from the pinned Klipper extras/shaper_defs.py.
+MAX_DAMPING = {"zv": 0.99, "mzv": 0.99, "zvd": 0.99, "ei": 0.4, "2hump_ei": 0.3, "3hump_ei": 0.2}
 
 
 def fragment(name: str) -> str:
@@ -21,6 +25,58 @@ def measurement(value: float | None, label: str) -> float:
     if type(value) not in (int, float) or not -305 <= value <= 305 or not math.isfinite(value):
         raise ValueError(f"Supply a finite measured {label}")
     return round(value, 5)
+
+
+def _bounded(value, key: str, low: float, high: float) -> None:
+    if type(value) not in (int, float) or not low <= value <= high:
+        raise ValueError(f"Expected a numeric {key} between {low} and {high}")
+
+
+def _shaper_settings(values: dict) -> list[str]:
+    lines = []
+    for axis in "xy":
+        kind, frequency, damping = (
+            f"{name}_{axis}" for name in ("shaper_type", "shaper_freq", "damping_ratio")
+        )
+        if not values.keys() & {kind, frequency, damping}:
+            continue
+        name = values.get(kind)
+        if type(name) is not str or name not in MAX_DAMPING:
+            raise ValueError(f"Supply a supported {kind}")
+        _bounded(values.get(frequency), frequency, 5, 200)
+        lines.extend((f"{kind}: {name}", f"{frequency}: {values[frequency]}"))
+        if damping in values:
+            _bounded(values[damping], damping, 0, MAX_DAMPING[name])
+            lines.append(f"{damping}: {values[damping]}")
+    if len(lines) != len(values):
+        raise ValueError("Unexpected input_shaper setting")
+    return lines
+
+
+def _apply_calibration(text: str, calibration: dict) -> str:
+    """Allow measured settings only at the existing heater and input shaper declarations."""
+    if type(calibration) is not dict or not calibration:
+        raise ValueError("Expected a nonempty calibration object")
+    for section, values in calibration.items():
+        if type(values) is not dict or not values:
+            raise ValueError("Each calibration section requires measurements")
+        if section == "input_shaper":
+            marker = "[input_shaper]"
+            lines = _shaper_settings(values)
+        elif section in ("extruder", "heater_bed", "heater_generic chamber"):
+            if values.keys() != set(PID_KEYS):
+                raise ValueError(f"Expected pid_kp, pid_ki and pid_kd for {section}")
+            marker = f"[{section}]\ncontrol: watermark"
+            lines = ["control: pid"]
+            for key in PID_KEYS:
+                _bounded(values[key], key, 0.001, 1_000_000)
+                lines.append(f"{key}: {values[key]}")
+        else:
+            raise ValueError("Unexpected calibration section")
+        if text.count(marker) != 1:
+            raise ValueError(f"Expected one active [{section}] in the selected hardware profile")
+        text = text.replace(marker, "\n".join([f"[{section}]", *lines]))
+    return text
 
 
 def probe_config(
@@ -148,6 +204,7 @@ def _files(
     adxl345: bool,
     beacon_axes: str | None,
     hall_raw: list[int] | None,
+    calibration: dict | None = None,
 ) -> dict[str, bytes]:
     if stage not in ("diagnostics", "commission") or probe not in ("stock", "beacon"):
         raise ValueError("Unknown stage or probe")
@@ -183,6 +240,7 @@ max_temp: 70""")
             chamber
             or adxl345
             or hall_raw is not None
+            or calibration is not None
             or any(
                 item is not None for item in (part_fan, x_offset, y_offset, z_offset, beacon_serial)
             )
@@ -231,7 +289,11 @@ enable_flow_compensation: false
 pause_on_runout: true""")
         sections += [fragment("controls.cfg"), "# [include operations.cfg]"]
         files["operations.cfg"] = (fragment("operations.cfg") + "\n").encode()
-    files["printer.cfg"] = ("\n\n".join(sections) + "\n").encode()
+    config = "\n\n".join(sections) + "\n"
+    if calibration is not None:
+        config = _apply_calibration(config, calibration)
+        settings["calibration"] = calibration
+    files["printer.cfg"] = config.encode()
     report = {"board": BOARD, "settings": settings}
     files["profile.json"] = (json.dumps(report, sort_keys=True, indent=2) + "\n").encode()
     return files
@@ -251,6 +313,7 @@ def render(
     adxl345: bool = False,
     beacon_axes: str | None = None,
     hall_raw: list[int] | None = None,
+    calibration: dict | None = None,
 ) -> None:
     """Create a fresh offline directory without modifying an existing profile."""
     files = _files(
@@ -265,6 +328,7 @@ def render(
         adxl345=adxl345,
         beacon_axes=beacon_axes,
         hall_raw=hall_raw,
+        calibration=calibration,
     )
     out.mkdir(parents=True, exist_ok=False)
     for name, data in files.items():
@@ -273,13 +337,21 @@ def render(
     verify(out)
 
 
+def linked(path: Path) -> bool:
+    """Reject symlinks and Windows directory junctions, including on Python 3.10."""
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def verify(out: Path) -> None:
     """Require exactly the files the current renderer would produce."""
-    if out.is_symlink() or not out.is_dir():
+    if not out.is_dir() or linked(out):
         raise ValueError("Expected a rendered directory")
     actual = {}
     for path in out.iterdir():
-        if path.is_symlink() or not path.is_file():
+        if linked(path) or not path.is_file():
             raise ValueError("Expected regular configuration files")
         actual[path.name] = path.read_bytes()
     try:

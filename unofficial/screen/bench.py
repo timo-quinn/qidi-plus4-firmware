@@ -89,16 +89,25 @@ def _check_owner(own_fd: int | None = None) -> None:
         ) from exc
 
 
+class _Traffic(ValueError):
+    """Extra bytes invalidate a page confirmation, even partway through a batch."""
+
+    def __init__(self, *, prefix=b"", page=None):
+        super().__init__("Unexpected panel traffic")
+        self.prefix = prefix
+        self.page = page
+
+
 def _refresh(
     port, panel: str, status: dict, *, deadline=None, stop=None, seen=None
 ) -> tuple[int, int]:
-    def check():
+    def check(page=None):
         if stop is not None and stop.is_set():
             raise InterruptedError("Panel monitor cancelled")
         if deadline is not None and monotonic() >= deadline:
             raise ValueError("Stale Moonraker sample")
         if port.in_waiting:
-            raise ValueError("Unexpected panel traffic")
+            raise _Traffic(page=page)
 
     if panel not in _LIVE_PAGES:
         raise ValueError("Unknown panel profile")
@@ -109,8 +118,9 @@ def _refresh(
     if port.write(PAGE_QUERY) != len(PAGE_QUERY):
         raise OSError("Short page query")
     reply = port.read(5)
-    check()
     if len(reply) != 5 or reply[0] != 0x66 or reply[2:] != END:
+        if reply:
+            raise _Traffic(prefix=reply)
         raise ValueError("Expected one fresh page report")
     page = reply[1]
     if page not in _LIVE_PAGES[panel]:
@@ -122,14 +132,14 @@ def _refresh(
     fields = {frame.split(b".", 1)[0] for frame in frames}
     if not _REQUIRED[page] <= fields or (seen is not None and not seen.get(page, set()) <= fields):
         raise ValueError("Incomplete status for this page")
+    if seen is not None:
+        seen[page] = fields
     # Each property is page-local. Stop on event traffic, including startup,
     # instead of assuming a touch's originating page is still in view.
     for frame in frames:
-        check()
+        check(page)
         if port.write(frame) != len(frame):
             raise OSError("Short status write")
-    if seen is not None:
-        seen[page] = fields
     return page, len(frames)
 
 
@@ -155,15 +165,18 @@ def _exclusive_port(panel: str, host_ui: str, write_status: bool):
             fcntl.ioctl(port.fileno(), termios.TIOCNXCL)
 
 
+def _check_sample_time(stamp, previous, now, started):
+    if not previous < stamp <= now or now - min(started, stamp) >= _MAX_AGE:
+        raise ValueError("Stale or out-of-order Moonraker sample")
+
+
 def _sample(port, previous: float = -1) -> tuple[float, dict]:
     # This is strictly localhost. Klipper's eventtime shares the host's
     # monotonic clock. Do not compare a remote printer's uptime to this one.
     _check_owner(port.fileno())
     started = monotonic()
     stamp, status = moonraker.query_timed(PANEL_OBJECTS, timeout=0.75)
-    now = monotonic()
-    if not previous < stamp <= now or now - min(started, stamp) >= _MAX_AGE:
-        raise ValueError("Stale or out-of-order Moonraker sample")
+    _check_sample_time(stamp, previous, monotonic(), started)
     return stamp, status
 
 
@@ -183,23 +196,33 @@ def monitor(
     stop: Event | None = None,
 ) -> int:
     """Keep a dedicated connection until cancelled or a status/transport check fails."""
+    seen = {}
+    stamp = -1
+
+    def update(port, stop):
+        nonlocal stamp
+        stamp, status = _sample(port, stamp)
+        _refresh(port, panel, status, deadline=stamp + _MAX_AGE, stop=stop, seen=seen)
+        return True
+
+    return _watch(panel, host_ui, write_status, interval, stop, update)
+
+
+def _watch(panel, host_ui, write_status, interval, stop, update):
     if type(interval) not in (float, int) or not 1 <= interval <= 10:
         raise ValueError("Refresh interval must be between 1 and 10 seconds")
     if stop is None:
         stop = Event()
     count = 0
-    seen = {}
-    stamp = -1
     with _exclusive_port(panel, host_ui, write_status) as port:
         while not stop.is_set():
-            stamp, status = _sample(port, stamp)
             try:
-                _refresh(port, panel, status, deadline=stamp + _MAX_AGE, stop=stop, seen=seen)
+                if update(port, stop):
+                    count += 1
             except InterruptedError:
                 if stop.is_set():
                     break
                 raise
-            count += 1
             if stop.wait(interval):
                 break
     return count

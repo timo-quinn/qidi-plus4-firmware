@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.3"
+VERSION = "0.1.0-alpha.4"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -58,11 +58,20 @@ MODULES = {
         "__init__.py",
         "__main__.py",
         "config.py",
+        "inventory.py",
         "transport.py",
         "README.md",
         *(f"{name}.py" for name in EXTRAS),
     ),
-    "screen": ("__init__.py", "__main__.py", "bench.py", "protocol.py", "status.py", "README.md"),
+    "screen": (
+        "__init__.py",
+        "__main__.py",
+        "bench.py",
+        "protocol.py",
+        "session.py",
+        "status.py",
+        "README.md",
+    ),
 }
 FLASH = 0x08000000
 # The pinned Katapult src/generic/usb_cdc.c device descriptor and default VID/PID.
@@ -412,6 +421,8 @@ def local_inputs() -> dict[str, Path]:
         ROOT.parent / "NOTICE",
         ROOT / "plus4_firmware.py",
         ROOT / "simulate.py",
+        ROOT / "sim_snapshot.py",
+        ROOT / "stack.py",
         ROOT / "moonraker.py",
         ROOT / "__main__.py",
         *(ROOT / component / name for component, files in MODULES.items() for name in files),

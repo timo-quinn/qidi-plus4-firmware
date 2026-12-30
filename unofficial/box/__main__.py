@@ -1,12 +1,20 @@
 """Render a Plus4 Box Klipper include to stdout."""
 
 import argparse
+import sys
 
 from .config import render_config
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["replay"]:
+        from .transport import main as replay
+
+        return replay(sys.argv[2:])
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Use 'python -m unofficial.box replay --help' for material traces.",
+    )
     parser.add_argument(
         "--device",
         dest="devices",

@@ -154,6 +154,46 @@ action is sent. These commands cannot clear a startup banner or recover
 a disconnected screen. Bench behavior has been tested with synthetic HTTP
 responses and simulated serial ports only.
 
+## Follow a panel through a restart
+
+[Session mode](session.py) adds event handling to the status display. It uses
+the same serial ownership, profile, freshness and page checks as `monitor`.
+To rehearse a session offline, save these synthetic cycles as `cycles.jsonl`.
+
+```json
+{"events_hex":"88 ff ff ff","now":1.1,"result":{"eventtime":1,"status":{"webhooks":{"state":"ready"},"extruder":{"temperature":23},"heater_bed":{"temperature":22},"heater_generic chamber":{"temperature":21}}},"reply_hex":"66 03 ff ff ff"}
+{"events_hex":"86 ff ff ff"}
+{"events_hex":"87 ff ff ff","now":5.1,"result":{"eventtime":5,"status":{"webhooks":{"state":"ready"},"extruder":{"temperature":24},"heater_bed":{"temperature":22},"heater_generic chamber":{"temperature":21}}},"reply_hex":"66 03 ff ff ff"}
+```
+
+```sh
+python -m unofficial.screen session --panel 2.1.3 --host-ui 2.1.3 --trace cycles.jsonl
+```
+
+Each line represents one poll. Optional `events_hex` holds framed notifications
+already waiting at the start of the poll. For an awake panel, provide the
+Moonraker query `result`, observation time `now` on the same monotonic clock
+and the bytes returned after `sendme` in `reply_hex`. The example refreshes
+three main-page temperatures, sleeps without a query and refreshes again
+after waking. Replay prints event kinds, sleep state, confirmed page and
+property count. An interrupted batch has no completed page and reports zero
+even if a few properties were already written.
+
+To use the same logic with an isolated bench panel, replace `--trace cycles.jsonl`
+with `--write-status`. The options are mutually exclusive. The live interval
+defaults to one second and accepts `--interval` from 1 to 10 seconds.
+
+- Ready (`88`) and wake (`87`) discard the previous page. Sleep (`86`)
+  suspends queries and writes until ready or wake.
+- A mapped touch (`65`, type 0 or 1) on the last confirmed page is ignored.
+  Local navigation takes effect only when the panel confirms its new page.
+  A notification during a query or refresh interrupts it. The next awake
+  poll fetches a fresh local snapshot and queries the current page again.
+- Unknown input, unsolicited page reports, unsupported pages, malformed
+  frames and bursts of more than eight events per poll end the session.
+  The bridge never forwards touches, edits or print controls. It cannot
+  force the panel past a startup banner, update page or version mismatch.
+
 ## Protocol evidence
 
 The [2.1.3 comparison](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md) documents

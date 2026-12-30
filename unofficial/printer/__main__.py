@@ -1,9 +1,17 @@
 """Render or check an offline Plus4 X-7 configuration."""
 
 import argparse
+import json
 from pathlib import Path
 
 from .profile import render, verify
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate calibration key")
+    return result
 
 
 def main() -> None:
@@ -23,11 +31,19 @@ def main() -> None:
     create.add_argument("--chamber", action="store_true", help="Include active chamber hardware")
     create.add_argument("--adxl345", action="store_true", help="Include the toolhead accelerometer")
     create.add_argument("--hall-raw", nargs=2, type=int, metavar=("RAW_1.50", "RAW_2.00"))
+    create.add_argument(
+        "--calibration", type=Path, help="Measured heater PID and/or input shaper JSON"
+    )
     check = actions.add_parser("verify", help="Verify an unmodified rendered configuration")
     check.add_argument("--out", required=True, type=Path)
     options = vars(cli.parse_args())
     action = options.pop("action")
     try:
+        if path := options.get("calibration"):
+            values = json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
+            if not isinstance(values, dict):
+                raise ValueError("Expected a calibration JSON object")
+            options["calibration"] = values
         (render if action == "render" else verify)(**options)
     except (OSError, ValueError) as exc:
         cli.error(str(exc))

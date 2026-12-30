@@ -159,6 +159,9 @@ def status_report(status: dict) -> dict:
                     "slot": slot,
                     "label": f"{i + 1}{'ABCD'[lane]}",
                     "present": present,
+                    "presence_changes": _uint(_at(own.get("lane_changes"), lane))
+                    if native
+                    else None,
                     "loaded": None if adapter["loaded_slot"] is None else slot == loaded,
                     "rfid": None if native else _bit(record.get("info_from_rfid")),
                     "material": None if native else _uint(record.get("type")),

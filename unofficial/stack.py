@@ -1,0 +1,221 @@
+"""Assemble and verify a static printer, Moonraker and optional Box profile."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+from pathlib import Path
+
+from . import box, printer
+from .box.config import DEVICE, render_config
+from .printer.profile import linked
+from .printer.status import DRIVERS, controller_checks
+
+BOX_CONTROLLERS = tuple(f"mcu mcu_box{i}" for i in range(1, 5))
+
+
+def compare(layout: dict, status: dict) -> dict:
+    """Compare the exposed object names and MCU constants, never USB serial numbers."""
+    expected = {
+        "webhooks",
+        "toolhead",
+        "mcu",
+        "mcu U_1",
+        "temperature_sensor host",
+        "temperature_sensor mainboard_mcu",
+        "temperature_sensor toolhead_mcu",
+        "temperature_sensor chamber_guard",
+    }
+    observe = {
+        "temperature_sensor hotend_probe",
+        "temperature_sensor bed_probe",
+        "gcode_button filament",
+    }
+    active = {
+        "extruder",
+        "heater_fan hotend_fan",
+        "heater_fan hotend_fan3",
+        "temperature_fan adaptive_board_fan",
+        "heater_bed",
+        "filament_switch_sensor filament",
+        "fan",
+        "pause_resume",
+        "fan_generic auxiliary_cooling_fan",
+        "fan_generic chamber_circulation_fan",
+        "output_pin caselight",
+        "output_pin beeper",
+        "bed_mesh",
+        "z_tilt",
+    }
+    known = set(printer.OBJECTS) | set(box.OBJECTS) | set(BOX_CONTROLLERS) | {"virtual_sdcard"}
+    if layout["chamber"]:
+        expected.update(("heater_generic chamber", "heater_fan chamber_heater_fan"))
+    else:
+        expected.add("temperature_sensor chamber_probe")
+    if layout["hall"]:
+        expected.add("hall_filament_width_sensor")
+    if layout["stage"] == "diagnostics":
+        expected.update(observe)
+        if layout["probe"] == "stock":
+            expected.update(("gcode_button primary_input", "gcode_button contact_input"))
+    else:
+        expected.update(active, DRIVERS)
+        if layout["probe"] == "stock":
+            expected.update(("probe", "gcode_button contact_input"))
+        else:
+            expected.add("beacon")
+            # A Beacon host may also expose a generic probe adapter.
+            known.difference_update(("probe", "temperature_sensor beacon_coil"))
+        if layout["part_fan"] == "stock":
+            expected.add("heater_fan hotend_fan2")
+    if layout["reader_probe"]:
+        expected.add("print_stats")
+    objects = {key: value for key, value in status.items() if isinstance(value, dict)}
+    mismatches = {
+        name
+        for name, checks in controller_checks(objects).items()
+        if name in objects and not all(checks.values())
+    }
+    for n, controller in enumerate(BOX_CONTROLLERS, 1):
+        base = {controller, f"plus4_box box{n}"}
+        climate = {
+            f"aht10 box{n}",
+            f"temperature_sensor heater_temp_a_box{n}",
+            f"temperature_sensor heater_temp_b_box{n}",
+        }
+        readers = {f"plus4_box_rfid reader{2 * n - 1}", f"plus4_box_rfid reader{2 * n}"}
+        if n > layout["boxes"]:
+            continue
+        expected.update(base)
+        if layout["environment"]:
+            expected.update(climate)
+        if layout["reader_probe"]:
+            expected.update(readers)
+        if controller in objects:
+            cfg = objects[controller].get("mcu_constants")
+            if (
+                not isinstance(cfg, dict)
+                or cfg.get("MCU") != "stm32f401xc"
+                or str(cfg.get("CLOCK_FREQ")) != "84000000"
+                or cfg.get("RESERVE_PINS_USB") != "PA11,PA12"
+                or "SERIAL_BAUD" in cfg
+            ):
+                mismatches.add(controller)
+    return {
+        **layout,
+        "missing": sorted(expected - objects.keys()),
+        "unexpected": sorted((known - expected) & objects.keys()),
+        "controller_mismatch": sorted(mismatches),
+    }
+
+
+def _files(profile: bytes, devices: list[str], environment: bool, reader_probe: bool):
+    if type(environment) is not bool or type(reader_probe) is not bool:
+        raise ValueError("Box options must be booleans")
+    if not isinstance(devices, list) or any(
+        not isinstance(path, str)
+        or not (match := DEVICE.fullmatch(path))
+        or match[1] != "stm32f401xc"
+        for path in devices
+    ):
+        raise ValueError("The combined profile requires independent Box firmware")
+    if (environment or reader_probe) and not devices:
+        raise ValueError("Box options require a device")
+    manifest = {
+        "profile_sha256": hashlib.sha256(profile).hexdigest(),
+        "devices": devices,
+        "environment": environment,
+        "reader_probe": reader_probe,
+    }
+    files = {
+        "stack.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
+        "moonraker.conf": (
+            b"[server]\nhost: 127.0.0.1\nport: 7125\n"
+            b"klippy_uds_address: ~/printer_data/comms/klippy.sock\n"
+        ),
+    }
+    includes = ["[include printer/printer.cfg]"]
+    if devices:
+        files["box.cfg"] = render_config(
+            devices, environment=environment, reader_probe=reader_probe
+        ).encode()
+        if reader_probe:
+            # Reader idle checks need print_stats even without virtual_sdcard.
+            includes.append("[print_stats]")
+        includes.append("[include box.cfg]")
+    files["printer.cfg"] = ("\n".join(includes) + "\n").encode()
+    return files
+
+
+def verify(out: Path) -> dict:
+    """Check the entire generated tree and return a device-identity-free description."""
+    if not out.is_dir() or linked(out):
+        raise ValueError("Expected a rendered stack directory")
+    printer.verify(out / "printer")
+    profile = (out / "printer/profile.json").read_bytes()
+    settings = json.loads(profile)["settings"]
+    actual = {}
+    for path in out.iterdir():
+        if path.name == "printer":
+            continue
+        if (
+            linked(path)
+            or not path.is_file()
+            or path.name not in {"stack.json", "printer.cfg", "moonraker.conf", "box.cfg"}
+        ):
+            raise ValueError("Unexpected stack entry")
+        actual[path.name] = path.read_bytes()
+    try:
+        metadata = json.loads(actual["stack.json"])
+        devices = metadata["devices"]
+        expected = _files(profile, devices, metadata["environment"], metadata["reader_probe"])
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Invalid stack metadata") from exc
+    if actual != expected:
+        raise ValueError("Files differ from the rendered stack")
+    return {
+        "stage": settings["stage"],
+        "probe": settings["probe"],
+        "part_fan": settings["part_fan"],
+        "chamber": settings["chamber"],
+        "hall": settings["hall_raw"] is not None,
+        "boxes": len(devices),
+        "environment": metadata["environment"],
+        "reader_probe": metadata["reader_probe"],
+    }
+
+
+def prepare(
+    out: Path,
+    *,
+    probe=None,
+    devices=(),
+    environment=False,
+    reader_probe=False,
+    commission_from: Path | None = None,
+) -> None:
+    """Stage a new offline directory. Never install files or enable operation macros."""
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite {out}")
+    if commission_from is None:
+        settings = {"probe": "stock" if probe is None else probe}
+    else:
+        if probe is not None:
+            raise ValueError("The commission profile already specifies its probe")
+        if out.resolve().is_relative_to(commission_from.resolve()):
+            raise ValueError("Choose a destination outside the source profile")
+        printer.verify(commission_from)
+        settings = json.loads((commission_from / "profile.json").read_bytes())["settings"]
+        if settings["stage"] != "commission":
+            raise ValueError("Expected a printer profile rendered for commissioning")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent) as parent:
+        root = Path(parent) / "config"
+        # Regenerate from validated options. Never copy user-supplied G-code.
+        printer.render(root / "printer", **settings)
+        profile = (root / "printer/profile.json").read_bytes()
+        for name, body in _files(profile, list(devices), environment, reader_probe).items():
+            (root / name).write_bytes(body)
+        verify(root)
+        root.rename(out)

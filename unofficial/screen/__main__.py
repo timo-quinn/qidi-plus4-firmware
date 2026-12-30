@@ -8,7 +8,7 @@ import signal
 import subprocess
 from pathlib import Path
 
-from . import check_versions, startup_plan
+from . import check_versions, session, startup_plan
 from .bench import monitor, preview
 from .protocol import VERSIONS, PanelDecoder, decode
 from .status import PAGES, render
@@ -66,7 +66,14 @@ def main(argv=None):
         command.add_argument("--panel", choices=VERSIONS, required=True)
         command.add_argument("--host-ui", choices=VERSIONS, required=True)
         command.add_argument("--write-status", action="store_true", required=True)
-    watch.add_argument("--interval", type=float, default=1.0, help="Seconds between batches (1–10)")
+    connect = sub.add_parser("session", help="Replay or run an event-aware status session")
+    for command in (watch, connect):
+        command.add_argument("--interval", type=float, help="Seconds between bench batches (1–10)")
+    connect.add_argument("--panel", choices=VERSIONS, required=True)
+    connect.add_argument("--host-ui", choices=VERSIONS, required=True)
+    mode = connect.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--trace", type=Path, help="Offline JSONL session cycles")
+    mode.add_argument("--write-status", action="store_true", help="Dedicated bench panel only")
     args = parser.parse_args(argv)
     try:
         if args.action == "replay":
@@ -78,14 +85,22 @@ def main(argv=None):
         elif args.action == "preview":
             page, count = preview(args.panel, host_ui=args.host_ui, write_status=args.write_status)
             print(json.dumps({"page": page, "properties": count}))
-        elif args.action == "monitor":
+        elif args.action == "session" and args.trace:
+            if args.interval is not None:
+                raise ValueError("--interval is only available for a bench session")
+            with args.trace.open(encoding="utf-8") as stream:
+                cycles = (json.loads(line) for line in stream if line.strip())
+                for report in session.replay(cycles, args.panel, host_ui=args.host_ui):
+                    print(json.dumps(report))
+        elif args.action in ("monitor", "session"):
             previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
             try:
-                monitor(
+                runner = monitor if args.action == "monitor" else session.watch
+                runner(
                     args.panel,
                     host_ui=args.host_ui,
                     write_status=args.write_status,
-                    interval=args.interval,
+                    interval=1.0 if args.interval is None else args.interval,
                 )
             finally:
                 signal.signal(signal.SIGTERM, previous)

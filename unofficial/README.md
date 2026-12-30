@@ -1,4 +1,4 @@
-# Plus4 Unofficial 0.1.0-alpha.3
+# Plus4 Unofficial 0.1.0-alpha.4
 
 [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
@@ -12,9 +12,9 @@ flasher. Physical boot, recovery and printing remain unverified.
 
 | Component | Implemented | Remaining limits |
 | --- | --- | --- |
-| [Printer](printer/README.md) | Sensor-only diagnostics, stock or Beacon probe profiles, dual Z and CoreXY configuration, thermal and fan controls, guarded print macros | Machine-specific calibration, probe switching, cutter, wipe and purge travel require commissioning. Operations are disabled by default. |
-| [Screen](screen/README.md) | Original TJC protocol implementation, six page previews, touch decoding, version checks, continuous status on an exclusive bench UART | The panel needs its resident UI. There is no TFT image or independent on-panel OS. Touch events do not command the printer. |
-| [Box](box/README.md) | USB Klipper target, four polled lanes per Box, encoder and path inputs, climate telemetry, optional LEDs, reader identification and unloaded drive checks | Material transport, tool changes and runout recovery run in simulation. The native build cannot yet decode spool tags or control dryer heat. |
+| [Printer](printer/README.md) | Sensor diagnostics, stock or Beacon profiles, dual Z and CoreXY, optional measured PID and input shaper settings, guarded print macros | Calibration quality, probe switching, cutter, wipe and purge travel still require commissioning. Printing is disabled by default. |
+| [Screen](screen/README.md) | Six TJC page previews, touch decoding, version checks, replay and status refresh after ready or wake events on an isolated bench | The panel needs its resident UI. There is no TFT image or independent on-panel OS. Touches cannot command the printer. |
+| [Box](box/README.md) | USB Klipper target, four polled lanes per Box, path and encoder inputs, climate telemetry, optional LEDs, reader identification, unloaded drive checks and manual tool maps | Tool selection, loading, changes and runout recovery run in simulation. The native build cannot decode spool tags or control dryer heat. |
 | [Beacon](printer/README.md#beacon-host-integration) | Pinned Python extra, proximity profile, model checks and optional accelerometer mapping | The optional probe retains its own compatible firmware and requires NumPy and measured offsets. No updater is bundled. |
 
 The printer and independent Box profiles share no vendor controller modules.
@@ -35,16 +35,17 @@ python -m unofficial status --snapshot /path/to/private-query-response.json
 ```
 
 The report contains printer telemetry, Box and lane status, and a count of
-fields that can be rendered for each panel page. A ready status describes the
-observed host, not whether the mechanics or thermal protections have passed
-commissioning. Screen previews do not detect the physical display. Keep
+fields available for each panel page. For the drying page, `fields_by_box`
+lists coverage separately for each online Box. A ready status describes the
+observed host. It cannot confirm mechanical or thermal commissioning.
+Screen previews do not detect the physical display. Keep
 snapshots, device IDs and rendered configurations out of Git.
 
 ## Make an offline diagnostics directory
 
 ```sh
 python -m unofficial prepare --out artifacts/diagnostics
-python -m unofficial.printer verify --out artifacts/diagnostics/printer
+python -m unofficial verify --out artifacts/diagnostics
 ```
 
 For a Beacon-equipped build, use `--probe beacon` to omit the stock probe
@@ -55,9 +56,39 @@ loads `print_stats` for the idle check without enabling virtual SD printing.
 These options leave motion, heating and automatic insertion disabled.
 
 The output combines `printer.cfg`, its verified `printer/` profile, optional
-`box.cfg` and a loopback-only `moonraker.conf`. The directory must be new.
-No files on a printer are installed or changed. For the earlier two-UART-only
-check, use the separate [smoke test](configs/smoke-test-printer.cfg).
+`box.cfg` and a loopback-only `moonraker.conf`. Private `stack.json` records
+the device order, options and a checksum of the printer profile. The directory
+must be new. No files on a printer are installed or changed. For the earlier
+two-UART-only check, use the separate [smoke test](configs/smoke-test-printer.cfg).
+
+## Review a combined commissioning profile
+
+First [render a printer commissioning profile](printer/README.md#review-the-commissioning-profile)
+with the measured offsets, fan wiring and any [local calibration](printer/README.md#local-measurements).
+Use its directory as the source. Keep the output outside that directory.
+The following example assumes an independent Box and a local Moonraker
+snapshot from the configuration under review.
+
+```sh
+python -m unofficial prepare --commission-from artifacts/plus4-stock \
+  --device "$BOX_BY_ID" --environment --reader-probe --out artifacts/bench
+python -m unofficial verify --out artifacts/bench
+python -m unofficial status --stack artifacts/bench --snapshot "$SNAPSHOT"
+```
+
+This profile includes active motion and heater declarations. It leaves
+`operations.cfg` commented out and omits Box drives, lights and automatic
+insertion. The [stack verifier](stack.py) regenerates the expected files
+and rejects extra, missing, linked or changed entries. It checks consistency
+with local metadata. It cannot authenticate measurements or detect deliberate
+replacement of the entire directory and metadata.
+
+`status --stack` verifies the directory before reading any telemetry. Its
+`stack` section lists missing and unexpected objects among the known printer
+and Box components. `controller_mismatch` flags absent or conflicting MCU
+constants on reported controllers. Use a complete query, since partial
+snapshots appear to have missing components. Empty lists cannot confirm
+physical device order, sensor polarity, calibration or readiness to print.
 
 ## Build and simulate
 
@@ -68,7 +99,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.3 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.4 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -83,10 +114,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.3
+cd artifacts/unofficial/0.1.0-alpha.4
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.3-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.3-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.4-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.4-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -101,7 +132,12 @@ corresponding extracted recipe.
 in a temporary directory and uses the three protocol dictionaries from the
 actual cross-build. It imports the Beacon host extension and exercises
 diagnostics, one and four Boxes with reader probes, the stock printer
-profile, and operations with the modified fan and guarded Box extras.
+profile, operations with the modified fan and guarded Box extras, and a
+synthetically calibrated printer with four Boxes. A [temporary test extra](sim_snapshot.py)
+reads Klippy status in file mode and injects simulated Box switch inputs.
+The screen session processes ready, sleep and wake events using this status.
+The final scenario maps T1 to Box 4 lane D and checks that selection
+does not imply a load. The test extra stays outside the packaged Klippy host.
 No serial port is used. File-output tests cover configuration
 and command generation. They cannot establish sensor polarity, real clock
 timing, MCU recovery, probe compatibility or physical safety.
@@ -128,4 +164,4 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
 requests, pushes to `main` and manual runs. It uploads the three verified
 files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.3` publishes a GitHub prerelease.
+`plus4-v0.1.0-alpha.4` publishes a GitHub prerelease.

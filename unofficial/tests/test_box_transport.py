@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from unofficial.box import transport
+from unofficial.box.__main__ import main as box_cli
 from unofficial.box.transport import Transport
 
 
@@ -264,3 +265,190 @@ def test_replay_stdin_is_dry_run_only(monkeypatch, capsys):
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [r["phase"] for r in rows] == ["selected", "entering_path", "fault"]
     assert all(r["dry_run"] is True for r in rows)
+
+
+TOOLS = {
+    "T0": {"slot": "slot0", "material": "PLA", "color": "#336699"},
+    "T1": {"slot": "slot15", "material": "PETG-CF"},
+}
+
+
+@pytest.fixture
+def inventory():
+    return Transport(max_age=2, stall_timeout=3, operation_timeout=6, tools=TOOLS)
+
+
+def four_boxes(*, changes=0, **kwargs):
+    frame = snapshot(**kwargs)
+    frame["plus4_box box1"]["lane_changes"] = [changes, 0, 0, 0]
+    for i in range(2, 5):
+        frame[f"plus4_box box{i}"] = {
+            **box(present=(False, False, False, i == 4)),
+            "lane_changes": [0, 0, 0, 0],
+        }
+    return frame
+
+
+def mapped(plan, t, action="observe", tool=None, **kwargs):
+    return plan.step(four_boxes(**kwargs), sampled_at=t, now=t, action=action, tool=tool)
+
+
+def test_four_box_tool_change_with_no_implicit_feed(inventory):
+    start = mapped(inventory, 0, "select", "T0")
+    assert start["selected_tool"] == "T0" and start["loaded_tool"] is None
+    assert start["tools"]["T0"] == {**TOOLS["T0"], "present": True, "confirmed": True}
+    mapped(inventory, 1, "load")
+    mapped(inventory, 2, path=True, edges=1)
+    assert mapped(inventory, 3, path=True, edges=2, filament=True)["loaded_tool"] == "T0"
+    swap = mapped(inventory, 4, "change", "T1", path=True, edges=2, filament=True)
+    assert swap["target_tool"] == "T1" and swap["target_slot"] == "slot15"
+    mapped(inventory, 5, path=True, edges=3)
+    selected = mapped(inventory, 6, edges=4)
+    assert selected["phase"] == "selected"
+    assert selected["selected_tool"] == "T1" and selected["loaded_tool"] is None
+    assert mapped(inventory, 7, edges=4)["phase"] == "selected"
+
+
+def test_no_automatic_reassignment_after_removal_or_unseen_swap(inventory):
+    mapped(inventory, 0, "select", "T0")
+    swap = mapped(inventory, 1, "load", changes=2)
+    assert swap["phase"] == "empty" and swap["selected_tool"] is None
+    assert swap["tools"]["T0"]["present"] and not swap["tools"]["T0"]["confirmed"]
+    assert swap["tools"]["T0"]["material"] is None
+    assert swap["tools"]["T1"]["confirmed"]
+    assert mapped(inventory, 2, "select", "T0", changes=2)["selected_slot"] is None
+    removed = mapped(inventory, 3, "confirm", "T0", changes=3, present=(False, True, False, False))
+    assert removed["tools"]["T0"]["present"] is False
+    assert not mapped(inventory, 4, "confirm", "T0", changes=4, paused=True)["tools"]["T0"][
+        "confirmed"
+    ]
+    assert not mapped(inventory, 5, changes=4)["tools"]["T0"]["confirmed"]
+    confirmed = mapped(inventory, 6, "confirm", "T0", changes=4)
+    assert confirmed["tools"]["T0"]["confirmed"] and confirmed["selected_tool"] is None
+    assert mapped(inventory, 7, "select", "T0", changes=4)["selected_slot"] == "slot0"
+
+
+def test_counter_detects_runout_between_observations(inventory):
+    mapped(inventory, 0, "select", "T0")
+    mapped(inventory, 1, "load")
+    mapped(inventory, 2, path=True, edges=1)
+    mapped(inventory, 3, path=True, edges=2, filament=True)
+    loss = mapped(inventory, 4, state="printing", path=True, edges=3, filament=True, changes=2)
+    assert loss["phase"] == "runout" and loss["loaded_tool"] is None
+    assert "T0" in loss["reason"] and "slot0" in loss["reason"]
+    assert not mapped(inventory, 5, "reset", changes=2, edges=3)["tools"]["T0"]["confirmed"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["offline", "missing", "stale", "invalid", "rollback", "parity", "power"]
+)
+def test_lost_evidence_invalidates_labels_across_reset(inventory, failure):
+    mapped(inventory, 0, "select", "T1", changes=4)
+    frame = four_boxes(changes=4)
+    if failure == "offline":
+        frame["plus4_box box4"]["online"] = False
+    elif failure == "missing":
+        del frame["plus4_box box2"]
+    elif failure == "invalid":
+        frame["plus4_box box1"]["lane_changes"] = [4, False, 0, 0]
+    elif failure == "rollback":
+        frame["plus4_box box1"]["lane_changes"][0] = 2
+    elif failure == "parity":
+        frame["plus4_box box1"]["lane_changes"][0] = 5
+    if failure == "stale":
+        report = inventory.check(3)
+    elif failure == "power":
+        report = inventory.power_lost()
+    else:
+        report = inventory.step(frame, sampled_at=1, now=1)
+    assert report["phase"] == "fault"
+    assert report["selected_tool"] is None and report["loaded_tool"] is None
+    assert all(not entry["confirmed"] for entry in report["tools"].values())
+    assert mapped(inventory, 4, "reset")["phase"] == "empty"
+    assert mapped(inventory, 5, "select", "T1")["selected_slot"] is None
+
+
+def test_missing_counter_or_unknown_tool_never_selects(inventory):
+    assert mapped(inventory, 0, "select", "T3")["selected_slot"] is None
+    raw = inventory.step(four_boxes(), sampled_at=1, now=1, action="select", slot="slot0")
+    assert raw["selected_slot"] is None and raw["reason"]
+    assert inventory.step(snapshot(), sampled_at=2, now=2)["phase"] == "fault"
+
+
+def test_missing_box_does_not_report_mapped_lane_as_empty(inventory):
+    frame = snapshot()
+    frame["plus4_box box1"]["lane_changes"] = [0] * 4
+    result = inventory.step(frame, sampled_at=0, now=0, action="select", tool="T1")
+    assert result["tools"]["T1"]["present"] is None
+    assert result["tools"]["T1"]["material"] is None and result["selected_slot"] is None
+    assert result["tools"]["T0"]["confirmed"]
+
+
+def test_inserted_spool_requires_confirmation_while_another_tool_is_selected(inventory):
+    first = four_boxes()
+    first["plus4_box box4"]["present"] = [False] * 4
+    inventory.step(first, sampled_at=0, now=0, action="select", tool="T0")
+    second = four_boxes()
+    second["plus4_box box4"]["lane_changes"][3] = 1
+    changed = inventory.step(second, sampled_at=1, now=1, action="select", tool="T1")
+    assert changed["selected_tool"] == "T0" and not changed["tools"]["T1"]["confirmed"]
+    check = inventory.step(second, sampled_at=2, now=2, action="confirm", tool="T1")
+    assert check["selected_tool"] == "T0" and check["tools"]["T1"]["confirmed"]
+
+
+@pytest.mark.parametrize("field", ["extra_box", "present", "lane_changes"])
+def test_unrecognized_switch_topology_stops_tool_replay(inventory, field):
+    frame = four_boxes()
+    if field == "extra_box":
+        frame["plus4_box box5"] = box()
+    else:
+        frame["plus4_box box1"][field].append(0)
+    assert inventory.step(frame, sampled_at=0, now=0)["phase"] == "fault"
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        {},
+        [],
+        {"T01": TOOLS["T0"]},
+        {"T16": TOOLS["T0"]},
+        {"T0": TOOLS["T0"], "T1": TOOLS["T0"]},
+        {"T0": {"slot": "slot16", "material": "PLA"}},
+        {"T0": {"slot": "slot1", "material": "PLA\nG28"}},
+        {"T0": {"slot": "slot1", "material": "PLA", "color": "blue"}},
+        {"T0": {"slot": "slot1", "material": "PLA", "id": "private"}},
+    ],
+)
+def test_invalid_or_duplicate_tool_mappings_are_rejected(tools):
+    with pytest.raises(ValueError):
+        Transport(max_age=2, stall_timeout=3, operation_timeout=6, tools=tools)
+
+
+def test_box_replay_cli_checks_for_ambiguous_json(monkeypatch, capsys, tmp_path):
+    path = tmp_path / "tools.json"
+    path.write_text(json.dumps(TOOLS))
+    row = {"sampled_at": 0, "now": 0, "status": four_boxes(), "action": "select", "tool": "T1"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(row)))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "box",
+            "replay",
+            "--tools",
+            str(path),
+            "--max-age",
+            "2",
+            "--stall-timeout",
+            "3",
+            "--operation-timeout",
+            "6",
+        ],
+    )
+    box_cli()
+    assert json.loads(capsys.readouterr().out)["selected_slot"] == "slot15"
+    path.write_text('{"T0": {"slot": "slot0", "slot": "slot1", "material": "PLA"}}')
+    with pytest.raises(SystemExit) as failure:
+        box_cli()
+    assert failure.value.code == 2 and "Duplicate" in capsys.readouterr().err

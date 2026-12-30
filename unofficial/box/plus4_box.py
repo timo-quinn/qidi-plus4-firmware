@@ -18,6 +18,7 @@ class Plus4Box:
         self.sample = None
         self.changed = None
         self.motion_edges = 0
+        self.lane_changes = [0] * 4
         self.last_edge = None
         mcu = "mcu_" + self.name
         pins = [f"{mcu}:{pin}" for pin in LANE_PINS] + [f"^{mcu}:PB1", f"^{mcu}:PB0"]
@@ -41,13 +42,21 @@ class Plus4Box:
         self.ready = False
         self.sample = self.last_edge = self.changed = None
         self.motion_edges = 0
+        self.lane_changes = [0] * 4
 
     def on_sample(self, eventtime, bits):
         # Only observe. No insertion, retraction, RFID scan or runout action here.
         self.changed = eventtime
-        if self.sample is not None and (self.sample ^ bits) & 0x20:
-            self.motion_edges += 1
-            self.last_edge = eventtime
+        if self.sample is not None:
+            changed = self.sample ^ bits
+            if changed & 0x20:
+                self.motion_edges += 1
+                self.last_edge = eventtime
+            # A spool can leave and return between two Moonraker queries.
+            if changed & 0x0F:
+                for i in range(4):
+                    if changed & (1 << i):
+                        self.lane_changes[i] += 1
         self.sample = bits
 
     def get_status(self, eventtime):
@@ -55,6 +64,7 @@ class Plus4Box:
         return {
             "online": self.ready,
             "present": [None if value is None else not bool(value & (1 << i)) for i in range(4)],
+            "lane_changes": None if value is None else self.lane_changes.copy(),
             "path_occupied": None if value is None else not bool(value & 0x10),
             "motion_edges": self.motion_edges,
             "last_motion": self.last_edge,
