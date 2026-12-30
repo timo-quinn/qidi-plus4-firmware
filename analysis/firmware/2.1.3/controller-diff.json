@@ -1,0 +1,250 @@
+{
+  "analysis_date": "2026-12-30",
+  "module": "/home/mks/klipper/klippy/extras/multi_color_controller.so",
+  "source": "Official USB packages in comparison.json",
+  "scope": "Static analysis only. ELF virtual addresses before Ghidra image base 0x100000. Line numbers are one-based in the local decompiled.c for each build.",
+  "local_root": "artifacts/vendor-firmware/2026-12-30/native/multi_color_controller/",
+  "ghidra_image": "blacktop/ghidra@sha256:2561c4ef8a3eb4c851bf8ce7eec4737c93f067fe607d773af021b60a62bf6a68",
+  "tools": {
+    "Ghidra": "12.1.2",
+    "pyelftools": "0.33",
+    "Capstone": "5.0.9"
+  },
+  "inputs": {
+    "2.1.1": {
+      "module_sha256": "f572e26dbe0f62fa1b6d963d2dcf9bb14a31b8a9c3e146043dff92f4cd7de63f",
+      "primary_export": {
+        "named_decompiled": 155,
+        "named_selected": 156,
+        "failure": "__pyx_pymod_exec_multi_color_controller",
+        "generators_decompiled": 2,
+        "generators_selected": 2
+      },
+      "initializer_retry_180s": "timeout",
+      "local_exports_sha256": {
+        "coroutines.c": "87e95a6ee2901fb8ee8da51b122be4120fcfdaeede458e175ed1c6e4458994f0",
+        "decompiled.c": "724008bfde7e136c3eceacca4eaeb34204cc0928cedea03fcc626ad356d625d9",
+        "disassembly.txt": "7e44f218b508beba08f29a83783d09212670ba40d4e997b2487a5253bf1a0040",
+        "initializer.c": "792cf84c3c7e5efd7d7b29e198d1b86174f1221642a2d707b31e350b92d23a0d"
+      }
+    },
+    "2.1.3": {
+      "module_sha256": "415a93a54f3a8da470b2023b00f819c5d19e6e742a2597d463f3f2a8d45b20ef",
+      "primary_export": {
+        "named_decompiled": 155,
+        "named_selected": 156,
+        "failure": "__pyx_pymod_exec_multi_color_controller",
+        "generators_decompiled": 2,
+        "generators_selected": 2
+      },
+      "initializer_retry_180s": "timeout",
+      "local_exports_sha256": {
+        "coroutines.c": "7a5fbb88dd77cbf4efd27ca14190e58d907a814d1cd0ba8161fdf9c1d0af62e0",
+        "decompiled.c": "c5fecb4c72e5606b241c6626de236fadc4236cd7d82f9fd6571b0444685dc727",
+        "disassembly.txt": "e4bb85d35ba8588ca859d88482b1428cec6a80c4e129d2ea65e120922dd856ac",
+        "initializer.c": "792cf84c3c7e5efd7d7b29e198d1b86174f1221642a2d707b31e350b92d23a0d"
+      }
+    }
+  },
+  "wrapper_inventory": "controller-wrappers.csv",
+  "wrappers": {
+    "total": 146,
+    "normalized_matches": 117,
+    "size_changes": 28,
+    "keyword_lookup_inlined": 13,
+    "keyword_lookup_outlined": 13,
+    "attribute_lookup_inlined": [
+      "ExternalAdapter.bite"
+    ],
+    "traceback_line_changes_only": [
+      "load_config"
+    ],
+    "status_shape_changed": [
+      "MultiColorController.get_status"
+    ]
+  },
+  "identical_named_cython_literals": 817,
+  "get_status": {
+    "symbol": "__pyx_pw_6extras_22multi_color_controller_20MultiColorController_53get_status",
+    "versions": {
+      "2.1.1": {
+        "elf_va": "0x42df0",
+        "bytes": 6016,
+        "local_symbol_line": 26006,
+        "initialized_false_line": 51687,
+        "initialized_true_line": 19689,
+        "initialized_test_line": 26164,
+        "branch_if_false_elf_va": "0x42fc8",
+        "fallback_elf_va": "0x43c6c",
+        "fallback_keys": [
+          "task",
+          "box",
+          "box_warning_info",
+          "extra",
+          "filament_dry_extra",
+          "operation"
+        ],
+        "fallback_dict_writes_including_operation": 9,
+        "initialized_path_start_line": 26363,
+        "initialized_keys": [
+          "task",
+          "box",
+          "box_warning_info",
+          "extra",
+          "filament_dry_extra",
+          "extruder_limit_state",
+          "auto_init_detect",
+          "auto_read_rfid",
+          "auto_reload_detect",
+          "enable_box",
+          "load_retry_num",
+          "box_count",
+          "operation"
+        ],
+        "initialized_normalized_sha256": "0b517c2ec576d7d62a74aeb2245d286c0f21194597ec0ca8ad26cfd8e8d64c87"
+      },
+      "2.1.3": {
+        "elf_va": "0x410b8",
+        "bytes": 6308,
+        "local_symbol_line": 24460,
+        "initialized_false_line": 51163,
+        "initialized_true_line": 19739,
+        "initialized_test_line": 24618,
+        "branch_if_false_elf_va": "0x41290",
+        "fallback_elf_va": "0x41f34",
+        "fallback_keys": [
+          "task",
+          "box",
+          "box_warning_info",
+          "extra",
+          "filament_dry_extra",
+          "extruder_limit_state",
+          "auto_init_detect",
+          "auto_read_rfid",
+          "auto_reload_detect",
+          "enable_box",
+          "load_retry_num",
+          "box_count",
+          "operation"
+        ],
+        "fallback_dict_writes_including_operation": 16,
+        "initialized_path_start_line": 24895,
+        "initialized_keys": [
+          "task",
+          "box",
+          "box_warning_info",
+          "extra",
+          "filament_dry_extra",
+          "extruder_limit_state",
+          "auto_init_detect",
+          "auto_read_rfid",
+          "auto_reload_detect",
+          "enable_box",
+          "load_retry_num",
+          "box_count",
+          "operation"
+        ],
+        "initialized_normalized_sha256": "0b517c2ec576d7d62a74aeb2245d286c0f21194597ec0ca8ad26cfd8e8d64c87"
+      }
+    },
+    "added_before_initialization": [
+      {
+        "key": "extruder_limit_state",
+        "default": false,
+        "elf_call_va": "0x4209c",
+        "local_line": 24760
+      },
+      {
+        "key": "auto_init_detect",
+        "default": 0,
+        "elf_call_va": "0x420b0",
+        "local_line": 24770
+      },
+      {
+        "key": "auto_read_rfid",
+        "default": 0,
+        "elf_call_va": "0x420c4",
+        "local_line": 24779
+      },
+      {
+        "key": "auto_reload_detect",
+        "default": 0,
+        "elf_call_va": "0x420d8",
+        "local_line": 24788
+      },
+      {
+        "key": "enable_box",
+        "default": 0,
+        "elf_call_va": "0x420ec",
+        "local_line": 24798
+      },
+      {
+        "key": "load_retry_num",
+        "default": 0,
+        "elf_call_va": "0x42100",
+        "local_line": 24807
+      },
+      {
+        "key": "box_count",
+        "default": 0,
+        "elf_call_va": "0x42114",
+        "local_line": 24817
+      }
+    ],
+    "operation_defaults_both": {
+      "box_button_state": 0,
+      "operate_state": 0,
+      "active_slot": "slot16"
+    },
+    "initialized_normalization": "From the first adapter lookup through the closing brace. Renumber branch labels in first-use order and map lVar16 to lVar15 and p_Var15 to p_Var16 in 2.1.1. Hash stripped UTF-8 LF text."
+  },
+  "direct_call_count_deltas": [
+    {
+      "example": "__pyx_pw_6extras_22multi_color_controller_16MaterialDatabase_7get_color_val",
+      "wrappers": 13,
+      "removed": {
+        "__Pyx_GetKwValue_FASTCALL": 1
+      },
+      "added": {
+        "PyObject_IsTrue": 1,
+        "PyObject_RichCompare": 1,
+        "_PyUnicode_Ready": 2,
+        "memcmp": 1
+      }
+    },
+    {
+      "example": "__pyx_pw_6extras_22multi_color_controller_20MultiColorController_53get_status",
+      "wrappers": 1,
+      "removed": {
+        "PyDict_New": 1
+      },
+      "added": {
+        "PyDict_SetItem": 7,
+        "_PyDict_NewPresized": 1
+      }
+    },
+    {
+      "example": "__pyx_pw_6extras_22multi_color_controller_15ExternalAdapter_21bite",
+      "wrappers": 1,
+      "removed": {
+        "__Pyx_PyObject_GetAttrStr": 1
+      },
+      "added": {
+        "PyObject_GetAttr": 1
+      }
+    },
+    {
+      "example": "__pyx_pw_6extras_22multi_color_controller_11BaseAdapter_17get_save_vars_color_str",
+      "wrappers": 13,
+      "removed": {
+        "PyObject_IsTrue": 1,
+        "PyObject_RichCompare": 1,
+        "_PyUnicode_Ready": 2,
+        "memcmp": 1
+      },
+      "added": {
+        "__Pyx_GetKwValue_FASTCALL": 1
+      }
+    }
+  ]
+}

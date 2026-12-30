@@ -53,12 +53,12 @@ LAN-only or Internet mode. The rest of the maintainer script is byte-identical.
 
 ## Box, motion controllers, and screen
 
-- `multi_color_controller.so` has a different build ID and machine code.
-  Its 146 decoded Cython wrapper names match 2.1.1. Function sizes changed
-  for several existing routines, including `get_status` and commands for
-  loading, unloading, and RFID. Names and sizes alone cannot establish
-  what behavior changed. The literal `is_tool_change` remains absent
-  from the controller, as it was in 2.1.1.
+- The [controller decompilation](FIRMWARE-2.1.3-CONTROLLER.md) found that
+  `MultiColorController.get_status` now returns 13 top-level fields instead
+  of six while `initialized` is false. The seven new defaults match the keys
+  already present after initialization. Changes in compiler inlining explain
+  the size differences in the load, unload and RFID wrappers. All 146 wrapper
+  names match 2.1.1. The literal `is_tool_change` remains absent.
 - The Box detection, extras, RFID, and stepper modules and
   `mcu_box_to_v1_1.1.1.bin` match 2.1.1 by SHA-256. The
   [2.1.1 live review](FIRMWARE-2.1.1-LIVE-REVIEW.md#the-output-clock-defect-remains-the-status-shim-needs-a-different-assessment)

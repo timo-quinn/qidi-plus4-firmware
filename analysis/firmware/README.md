@@ -21,6 +21,9 @@ The [2.1.3 comparison](../../docs/firmware/FIRMWARE-2.1.3.md) compares official
 USB releases and cross-checks the 2.1.1 OTA input. Its
 [package evidence](2.1.3/comparison.json) records provenance, file hashes, path
 and screen-byte deltas, and selected ELF findings.
+The [Box controller follow-up](../../docs/firmware/FIRMWARE-2.1.3-CONTROLLER.md)
+links the [status defaults and ARM64 call sites](2.1.3/controller-diff.json)
+to a [paired inventory of all 146 Cython wrappers](2.1.3/controller-wrappers.csv).
 
 Supporting evidence:
 

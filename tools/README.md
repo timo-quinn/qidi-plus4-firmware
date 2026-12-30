@@ -36,6 +36,10 @@ backups; MCU flash readbacks use the procedures in the
   drives the digest-pinned Ghidra container.
 - [`Generate-QidiEstimatedSource.py`](Generate-QidiEstimatedSource.py) creates API-oriented Python outlines from
   retained Cython symbols.
+- [`Compare-QidiController.py`](Compare-QidiController.py) indexes the paired
+  2.1.1 and 2.1.3 Ghidra controller exports and DWARF inline records. See
+  [inputs and reproduction](../docs/firmware/FIRMWARE-2.1.3-CONTROLLER.md#reproduce-the-comparison)
+  for the optional `pyelftools` dependency and command.
 - [`Generate-QidiLineageSource.py`](Generate-QidiLineageSource.py) combines the published QIDI Box source with
   recovered API evidence.
 - [`Generate-QidiCythonBaseline.py`](Generate-QidiCythonBaseline.py) creates Cython C templates from the published

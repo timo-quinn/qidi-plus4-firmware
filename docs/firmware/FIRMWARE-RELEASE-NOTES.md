@@ -16,9 +16,11 @@ checked on 9 December 2026.
   mode. The installer can restart `dhcpcd`, and the host app adds DNS and
   connectivity diagnostics.
 - Moonraker’s MQTT module adds acknowledgement and retries for status summaries.
-  The host-side Box controller was rebuilt, and the bundled Box MCU image
-  matches 2.1.1. The screen changes from `V211` to `V213` with six differing
-  bytes.
+  The screen changes from `V211` to `V213` with six differing bytes.
+- The [Box controller](FIRMWARE-2.1.3-CONTROLLER.md) supplies seven additional
+  defaults before initialization, including `box_count=0`. Both releases
+  return the same 13 top-level keys after initialization and bundle the same
+  Box MCU image.
 
 [QIDI release](https://github.com/QIDITECH/QIDI_PLUS4/releases/tag/Plus4_v2.1.3) ·
 [USB package comparison](FIRMWARE-2.1.3.md)
