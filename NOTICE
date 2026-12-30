@@ -21,7 +21,7 @@ Original work (covered by the MIT LICENSE)
 The following are original to this repository and are released under the MIT
 license in LICENSE:
 
-  - tools/            migration, backup, analysis, and export utilities
+  - tools/            firmware builder, migration, backup, analysis, and export utilities
   - docs/             written findings and migration guides
   - mainline-addons/  original Klipper macro scaffolds and integration templates
   - mainline-configs/ original commissioning/operating profiles (placeholders,
@@ -61,6 +61,11 @@ therefore remain under GPLv3, including in particular:
   - analysis/firmware/lineage/**               (transitions and readable patches)
   - reconstructed/estimated source under analysis/components/ that corresponds
     to Klipper or Moonraker modules
+
+Plus4 Unofficial packages include upstream Klipper, Moonraker and Katapult
+under their own licenses. The package contains the corresponding source
+archives and license texts under usr/share/plus4-unofficial/sources/, alongside
+the build recipe and board configurations. This build uses no QIDI binaries.
 
 Upstream projects and copyright:
 

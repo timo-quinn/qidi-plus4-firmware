@@ -1,6 +1,7 @@
 data/printer-backups/
 /artifacts/*
 !/artifacts/README.md
+plus4-unofficial-*-arm64.deb
 **/__pycache__/
 *.pyc
 *.log
