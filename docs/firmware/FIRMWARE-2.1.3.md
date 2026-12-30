@@ -75,7 +75,9 @@ LAN-only or Internet mode. The rest of the maintainer script is byte-identical.
   `mcu_box_to_v1_1.1.1.bin` match 2.1.1 by SHA-256. The
   [2.1.1 live review](FIRMWARE-2.1.1-LIVE-REVIEW.md#the-output-clock-defect-remains-the-status-shim-needs-a-different-assessment)
   observed the output-clock issue in the identical `box_extras.so`.
-  Behavior after installing 2.1.3 still needs live verification.
+  The [2.1.3 Box guard review](FIRMWARE-2.1.3-CONTROLLER.md#live-box-guard-review)
+  confirmed that both outputs still needed correction. The motion sensor
+  still used the PB0 interrupt path and automatic insertion remained enabled.
 - The archive supplies no separate mainboard or toolhead MCU image. The
   host version file changes SOC `V2.1.1` to `V2.1.3` and UI `V211`
   to `V213`, with MCU still labelled `V0.12.0`. The Debian package

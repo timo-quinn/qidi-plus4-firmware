@@ -149,6 +149,11 @@ commands until deliberate testing shows the Box stable.
 Apply both containment changes through the canonical managed configuration so
 QIDI's `box_detect` regeneration cannot silently restore `use_irq: True`.
 
+The [2.1.3 Box guard review](../firmware/FIRMWARE-2.1.3-CONTROLLER.md#live-box-guard-review)
+found the same Box application image on the host and the same sensor drivers.
+The polling mitigation still applies. The review did not reproduce a
+watchdog reset on 2.1.3.
+
 ### Controlled vendor-path comparison
 
 To test whether the original cable/hub path was the actual reset cause, the

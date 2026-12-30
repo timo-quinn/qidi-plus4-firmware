@@ -96,8 +96,9 @@ and restart `klipper.service`.
 
 The [20 November 2026 live 2.1.1 review](../firmware/FIRMWARE-2.1.1-LIVE-REVIEW.md#the-output-clock-defect-remains-the-status-shim-needs-a-different-assessment)
 observed the guard correcting both output references again with the new vendor
-`box_extras.so`. The cross-MCU reference defect therefore remains present in
-that release; upgrading alone is not evidence that this guard is redundant.
+`box_extras.so`. The [2.1.3 review](../firmware/FIRMWARE-2.1.3-CONTROLLER.md#live-box-guard-review)
+confirmed the same two corrections. Check `qidi_box_auto_insert` separately.
+With a saved value of `1`, the active wrapper permits automatic insertion.
 
 ## Safety boundary
 
