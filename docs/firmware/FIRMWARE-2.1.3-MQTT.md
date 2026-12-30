@@ -11,8 +11,9 @@ changes. The module also drops its previous MQTT last will.
 This comparison uses the ARM64 Cython extensions from the official Plus4
 USB packages. The 2.1.1 module also matches the
 [earlier OTA sample](FIRMWARE-2.1.1.md). All other Moonraker files in
-the two USB packages match by SHA-256. The findings describe static code
-paths. No vendor code ran and no printer or broker was contacted.
+the two USB packages match by SHA-256. The release comparison is static.
+The [startup investigation](#missing-job-uid-at-startup) also uses
+read-only observations from one Plus4. No broker or app was tested.
 
 ## Summary delivery
 
@@ -136,6 +137,74 @@ calls and the named literal disappear in 2.1.3. This removes that
 broker-side signal from this module on an abrupt connection loss.
 How quickly another service or the app notices a lost printer remains
 unverified.
+
+## Missing job UID at startup
+
+**Local printing needs no workaround for this error.** Both releases can log
+`KeyError: 'uid'` in `MQTTClient._handle_started` during
+`server:klippy_started`. The missing field identifies a print job.
+Changing account credentials or the MQTT topic's `userId` cannot supply it.
+
+### Why the lookup fails
+
+The callback subscribes to all fields of `print_stats` and
+`virtual_sdcard`. It copies `print_stats['state']` into
+`self.job_state['jobState']`, then reads `print_stats['uid']`
+unconditionally. The [routine index](../../analysis/firmware/2.1.3/mqtt-routines.csv)
+identifies the corresponding coroutine body in each build.
+
+| Firmware | Traceback in `mqtt.py` | Lookup and error path in `coroutines.c` |
+| --- | --- | --- |
+| 2.1.1 | Line 749 (`0x2ed`) | Lines 38813–38823 |
+| 2.1.3 | Line 758 (`0x2f6`) | Lines 39889–39899 |
+
+On 30 December 2026 the installed `mqtt.so` matched the reviewed 2.1.3
+hash. Klipper's `klippy/extras/print_stats.py` matched its checkout
+(`96ab906946ed`). Its `get_status()` omits `uid` in every print state.
+The update supplies a separate `print_stats_manager.py` and
+leaves `print_stats.py` in place. Moonraker accepts a UID for
+[cloud print requests](FIRMWARE-2.1.1.md#cloud-print-requests), but
+`start_print` passes only the filename to `SDCARD_PRINT_FILE`.
+
+To check another printer, inspect the keys of `result.status.print_stats`
+from `GET /printer/objects/query?print_stats`. The reviewed printer returned
+`filename`, `filament_used`, `info`, `message`, `print_duration`, `state`
+and `total_duration`. Requesting `?print_stats=state,uid` explicitly
+returned `uid: null`. Klipper's `webhooks.py` lines 499–509 fill in
+missing named fields with `None`. The all-fields subscription uses only
+the keys Klipper actually supplies.
+
+### What continues working
+
+Moonraker registers `_status_update` before returning the initial snapshot
+(`components/klippy_apis.py` lines 483–488). Its event dispatcher logs
+individual callback exceptions and completes the event (`server.py`
+lines 409–423). The subscription survives. Moonraker logged `Klippy ready`
+after each of the nine tracebacks in the retained logs across both
+versions. Local history recorded two completed prints after the earliest
+occurrence. Both predated the 2.1.3 upgrade.
+
+The exception skips the rest of this callback, including refreshing
+`current_print_state`, restoring an active focus subscription and checking
+whether to publish a summary. The initial `standby` default matches an
+idle startup. After a Klipper reconnect, MQTT can retain a stale state
+until another state update arrives. The effect on cloud job tracking
+remains unverified.
+
+### Where to fix it
+
+The 2.1.3 constructor initializes the job UID to `native` and the print
+state to `standby` (`decompiled.c` lines 74914–74915 and 75172–75174).
+Later updates already use `.get('uid')` and replace the UID only when
+the value is truthy (`coroutines.c` lines 42724–42777). State changes
+can still trigger summaries for local jobs (lines 42896–42907 and
+44652–44670).
+
+A vendor fix in `_handle_started` could use
+`self.job_state['uid'] = print_stats.get('uid') or 'native'` so startup
+can finish. This would preserve a real job UID when present. It would
+not recover a cloud identifier that never reached Klipper. No printer
+configuration or firmware was changed to suppress this error.
 
 ## Reproduction
 

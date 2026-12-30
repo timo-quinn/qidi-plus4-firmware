@@ -13,7 +13,7 @@ or controller-specific reference.
 | [Firmware changes](FIRMWARE-CHANGES.md) | Detailed 1.7.3 vs. 1.8.2 comparison: Klipper, Moonraker, QIDI services, touchscreen, update payloads |
 | [Firmware 2.1.3](FIRMWARE-2.1.3.md) | 2.1.3 vs. 2.1.1 USB packages, including DNS policy, host diagnostics, MQTT, Box, and screen changes |
 | [2.1.3 Box controller](FIRMWARE-2.1.3-CONTROLLER.md) | Decompiled status defaults before initialization and compiler changes across the 146 wrappers |
-| [2.1.3 Moonraker MQTT](FIRMWARE-2.1.3-MQTT.md) | Summary acknowledgements, retry timing, report topics and the first focused status update |
+| [2.1.3 Moonraker MQTT](FIRMWARE-2.1.3-MQTT.md) | Summary acknowledgements, retries, report topics, focused updates and the [missing job UID at startup](FIRMWARE-2.1.3-MQTT.md#missing-job-uid-at-startup) |
 | [2.1.3 xindi](FIRMWARE-2.1.3-XINDI.md) | Periodic device reports, account binding, P2P startup, USB logs and network diagnostics |
 | [Firmware 2.1.1](FIRMWARE-2.1.1.md) | 2.1.1 OTA overlay vs. installed 1.8.2: Box controller rewrite, Moonraker/MQTT integration, P2P and compatibility limits |
 | [2.1.1 installed-file comparison](FIRMWARE-2.1.1-INSTALLED-FILES.md) | Fuller pre-upgrade baseline resolves Fluidd, environment, wireless and local-preservation gaps |

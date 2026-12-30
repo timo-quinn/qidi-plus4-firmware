@@ -57,6 +57,9 @@ LAN-only or Internet mode. The rest of the maintainer script is byte-identical.
   returned Klipper snapshot immediately. Startup and reconnect share
   report-topic setup and drop the explicit offline last will. Clean
   shutdown still sends offline presence.
+- Both releases can log [a missing job UID at startup](FIRMWARE-2.1.3-MQTT.md#missing-job-uid-at-startup)
+  when Klipper omits `print_stats.uid`. The MQTT callback skips its initial
+  summary check, but Moonraker keeps the status subscription active.
 - `extensions.so`, `frp_manager.so`, and all other supplied Moonraker files
   match 2.1.1 by SHA-256.
 
