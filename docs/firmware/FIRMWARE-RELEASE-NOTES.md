@@ -13,8 +13,12 @@ checked on 9 December 2026.
 
 - QIDI lists improved IoT connectivity. The USB package adds a DHCP hook that
   can append public DNS resolvers and rewrite `/etc/resolv.conf` even in LAN-only
-  mode. The installer can restart `dhcpcd`, and the host app adds DNS and
-  connectivity diagnostics.
+  mode. The installer can restart `dhcpcd`.
+- [xindi](FIRMWARE-2.1.3-XINDI.md) shortens periodic device reporting from
+  twelve hours to one hour for bound printers. It stops P2P and clears
+  local account and connection settings when the service reports a
+  missing binding with code `40004`. USB log export now includes network
+  diagnostics and a Moonraker user report.
 - [Moonraker MQTT](FIRMWARE-2.1.3-MQTT.md) combines rapid state changes,
   waits for acknowledgement and retries failed summaries. Focused status
   can now start with the subscription snapshot. The explicit offline

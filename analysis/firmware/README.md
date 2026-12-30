@@ -27,6 +27,9 @@ to a [paired inventory of all 146 Cython wrappers](2.1.3/controller-wrappers.csv
 The [Moonraker MQTT comparison](../../docs/firmware/FIRMWARE-2.1.3-MQTT.md)
 records [timer constants and call sites](2.1.3/mqtt-diff.json) and pairs
 [wrappers with their asynchronous bodies](2.1.3/mqtt-routines.csv).
+The [xindi comparison](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md)
+records [decompiler coverage, call sites and P2P settings](2.1.3/xindi-diff.json)
+and indexes [54 reviewed routines](2.1.3/xindi-routines.csv).
 
 Supporting evidence:
 

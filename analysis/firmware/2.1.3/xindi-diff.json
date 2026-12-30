@@ -1,0 +1,461 @@
+{
+  "path": "/root/xindi/build/xindi",
+  "inputs": {
+    "2.1.1": {
+      "sha256": "29d98488c0de0b6f3afbc24f1132828d6bb7c11601990fb7665471fb533d7e52",
+      "text_bytes": 3772040,
+      "function_symbols": 32383,
+      "distinct_entries": 26248,
+      "first_pass_successes": 26244,
+      "retry_successes": [
+        "0x4f1844",
+        "0x4f19e8",
+        "0x4f1c3c",
+        "0x4f2168"
+      ],
+      "local_exports_sha256": {
+        "decompiled.c": "7efcf6125894b046611119a760fa848a90026c193411dc85033f2408817451d9",
+        "retry.c": "9102547ccbc26e9df623b96b2076b977ecffd133fa91537dee92e09c9b37d858"
+      }
+    },
+    "2.1.3": {
+      "sha256": "5da1243be8c5e1ee73cf074cd0d5529c7f5d124b5328a1adbb2115fb5adf4fdc",
+      "text_bytes": 3856528,
+      "function_symbols": 33103,
+      "distinct_entries": 26847,
+      "first_pass_successes": 26843,
+      "retry_successes": [
+        "0x4fce1c",
+        "0x4fcfc0",
+        "0x4fd214",
+        "0x4fd740"
+      ],
+      "local_exports_sha256": {
+        "decompiled.c": "dc82b244cae5f5d31de9b741b242b88e5878f3eb24b5588c50ba7171366402af",
+        "retry.c": "410806ac537c698371f6901cdd4b8f4f4fb98d521f670be9297ba6f0b57ceb7f"
+      }
+    }
+  },
+  "scope": "Nonempty STT_FUNC entries in .text. Each address uses the first sorted alias and occurrence in address order.",
+  "inventory": "xindi-routines.csv",
+  "entry_counts": {
+    "added": 713,
+    "removed": 114,
+    "size changed": 11,
+    "same size": 26123
+  },
+  "within_same_size": {
+    "identical_bytes": 14186,
+    "different_direct_calls": 0,
+    "different_ascii_references": 4
+  },
+  "direct_calls": {
+    "2.1.1": {
+      "Binding observer": {
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x709de4"
+        ]
+      },
+      "Old system resolver": {
+        "getaddrinfo": [
+          "0x6292c0"
+        ]
+      },
+      "P2PManager::initialize": {
+        "P2PManager::stopInternal": [
+          "0x7a87f4"
+        ],
+        "P2P::start": [
+          "0x7a8bc0"
+        ]
+      },
+      "P2PManager::stop": {
+        "P2PManager::stopInternal": [
+          "0x7a8d94"
+        ]
+      },
+      "PrinterDataManager::clearUserInfo": {
+        "P2PManager::stop": [
+          "0x720bc0"
+        ]
+      },
+      "PrinterDataManager::parseConfigItem": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x71a290"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x71a2c8"
+        ],
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x71a6cc"
+        ]
+      },
+      "PrinterDataManager::parseMoonrakerDatabase": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x72b398"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x72b3d0"
+        ],
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x72b710"
+        ]
+      },
+      "PrinterDataManager::saveUserInfo": {
+        "PrinterDataManager::notifyObservers": [
+          "0x7204e4"
+        ]
+      },
+      "PrinterDataManager::startSSE callback": {
+        "PrinterDataManager::saveUserInfo": [
+          "0x721f60"
+        ],
+        "PrinterDataManager::getUserBindingState": [
+          "0x722174"
+        ],
+        "PrinterDataManager::saveMqttConfig": [
+          "0x7227f0"
+        ],
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x722d24"
+        ]
+      },
+      "PrinterDataManager::tryStartP2PConfig": {
+        "P2PManager::initialize": [
+          "0x70b02c"
+        ]
+      },
+      "QRCodeUtils::reportDevice": {
+        "QRCodeUtils::generateCommonHeaders": [
+          "0x755ce0"
+        ]
+      },
+      "check_network_log": {
+        "Old system resolver": [
+          "0x62ab14",
+          "0x62aca0",
+          "0x62ae70"
+        ],
+        "Old TCP check": [
+          "0x62b104",
+          "0x62b18c",
+          "0x62b3dc"
+        ]
+      },
+      "json_parse": {
+        "PrinterDataManager::parseConfigItem": [
+          "0x565710",
+          "0x565894"
+        ],
+        "PrinterDataManager::getUserBindingState": [
+          "0x565d4c"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x565d94"
+        ]
+      },
+      "main": {
+        "pthread_create": [
+          "0x4d696c",
+          "0x4d6f9c",
+          "0x4d6fbc",
+          "0x4d7234",
+          "0x4d725c",
+          "0x4d7290",
+          "0x4d72c8"
+        ]
+      },
+      "print_log": {
+        "check_network_log": [
+          "0x62bd58"
+        ],
+        "system": [
+          "0x62bd88",
+          "0x62bd94",
+          "0x62bda0",
+          "0x62bdac",
+          "0x62bdb8"
+        ]
+      },
+      "runPeriodicReport": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x4d6374"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x4d63b4"
+        ]
+      },
+      "tjc_event_clicked_handler": {
+        "print_log": [
+          "0x7717b4"
+        ],
+        "PrinterDataManager::clearUserInfo": [
+          "0x775bc8"
+        ]
+      }
+    },
+    "2.1.3": {
+      "Binding observer": {
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x728dac"
+        ]
+      },
+      "Clear-user observer": {
+        "PrinterDataManager::stopP2P": [
+          "0x728e00"
+        ],
+        "PrinterDataManager::clearUserInfo": [
+          "0x728e0c"
+        ],
+        "PrinterDataManager::saveMqttConfig": [
+          "0x728ecc"
+        ]
+      },
+      "P2PManager::initialize": {
+        "P2PManager::stopInternal": [
+          "0x7c8570"
+        ],
+        "P2P::start": [
+          "0x7c893c"
+        ]
+      },
+      "P2PManager::stop": {
+        "P2PManager::stopInternal": [
+          "0x7c8b10"
+        ]
+      },
+      "Per-server DNS lookup": {
+        "__res_ninit": [
+          "0x6367f4"
+        ],
+        "__res_nquery": [
+          "0x6368f0"
+        ]
+      },
+      "PrinterDataManager::clearUserInfo": {
+        "P2PManager::stop": [
+          "0x7403c8"
+        ]
+      },
+      "PrinterDataManager::parseConfigItem": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x739a58"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x739a90"
+        ],
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x739e94"
+        ]
+      },
+      "PrinterDataManager::parseMoonrakerDatabase": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x74aba0"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x74abd8"
+        ],
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x74af18"
+        ]
+      },
+      "PrinterDataManager::saveUserInfo": {
+        "PrinterDataManager::notifyObservers": [
+          "0x73fcac"
+        ],
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x73fd00"
+        ]
+      },
+      "PrinterDataManager::startSSE callback": {
+        "PrinterDataManager::saveUserInfo": [
+          "0x741768"
+        ],
+        "PrinterDataManager::getUserBindingState": [
+          "0x74197c"
+        ],
+        "PrinterDataManager::saveMqttConfig": [
+          "0x741ff8"
+        ],
+        "PrinterDataManager::tryStartP2PConfig": [
+          "0x74252c"
+        ]
+      },
+      "PrinterDataManager::stopP2P": {
+        "P2PManager::stop": [
+          "0x72b74c"
+        ]
+      },
+      "PrinterDataManager::triggerClearUserInfo": {
+        "PrinterDataManager::stopP2P": [
+          "0x72b680"
+        ],
+        "PrinterDataManager::notifyObservers": [
+          "0x72b6cc"
+        ],
+        "PrinterDataManager::clearUserInfo": [
+          "0x72b6ec"
+        ]
+      },
+      "PrinterDataManager::tryStartP2PConfig": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x729fc4"
+        ],
+        "P2PManager::stop": [
+          "0x729fe0"
+        ],
+        "P2PManager::initialize": [
+          "0x72a294"
+        ]
+      },
+      "QRCodeUtils::reportDevice": {
+        "QRCodeUtils::generateCommonHeaders": [
+          "0x776954"
+        ]
+      },
+      "Resolver worker": {
+        "getaddrinfo": [
+          "0x634674"
+        ]
+      },
+      "System DNS lookup": {
+        "resolve_host_with_timeout": [
+          "0x636424"
+        ]
+      },
+      "TCP check": {
+        "resolve_host_with_timeout": [
+          "0x63754c"
+        ]
+      },
+      "UDP check": {
+        "resolve_host_with_timeout": [
+          "0x637b10"
+        ]
+      },
+      "check_network": {
+        "Read active nameservers": [
+          "0x6397c8"
+        ],
+        "Physical link check": [
+          "0x639a6c"
+        ],
+        "Wireless link report": [
+          "0x639bb0"
+        ],
+        "Ping statistics": [
+          "0x63afe4",
+          "0x63b0c0",
+          "0x63b120",
+          "0x63b228",
+          "0x63b288",
+          "0x63bfbc"
+        ],
+        "UDP check": [
+          "0x63b3d0",
+          "0x63b460"
+        ],
+        "TCP check": [
+          "0x63b4f0",
+          "0x63b580",
+          "0x63c5ec",
+          "0x63cbe8"
+        ],
+        "System DNS lookup": [
+          "0x63bcd0",
+          "0x63be74"
+        ],
+        "Per-server DNS lookup": [
+          "0x63c01c",
+          "0x63c2a8",
+          "0x63c3e4"
+        ]
+      },
+      "json_parse": {
+        "PrinterDataManager::parseConfigItem": [
+          "0x570cc8",
+          "0x570e4c"
+        ],
+        "PrinterDataManager::getUserBindingState": [
+          "0x571304"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x57134c"
+        ]
+      },
+      "main": {
+        "pthread_create": [
+          "0x4e1ea0",
+          "0x4e24d0",
+          "0x4e24f0",
+          "0x4e2780",
+          "0x4e27b8"
+        ]
+      },
+      "print_config": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x634a80"
+        ],
+        "get_linux_uptime_str": [
+          "0x634b34"
+        ]
+      },
+      "print_log": {
+        "print_config": [
+          "0x63e47c"
+        ],
+        "print_system_time": [
+          "0x63e484"
+        ],
+        "print_moonraker_users": [
+          "0x63e48c"
+        ],
+        "check_network": [
+          "0x63e494"
+        ],
+        "system": [
+          "0x63e544",
+          "0x63e574",
+          "0x63e5a4",
+          "0x63e5b0",
+          "0x63e5bc"
+        ]
+      },
+      "reportDevice error callback": {
+        "PrinterDataManager::triggerClearUserInfo": [
+          "0x776690"
+        ]
+      },
+      "runPeriodicReport": {
+        "PrinterDataManager::getUserBindingState": [
+          "0x4e15c4",
+          "0x4e1600"
+        ],
+        "QRCodeUtils::reportDevice": [
+          "0x4e18d4"
+        ]
+      },
+      "tjc_event_clicked_handler": {
+        "print_log": [
+          "0x7905b4"
+        ],
+        "PrinterDataManager::clearUserInfo": [
+          "0x7949c8"
+        ]
+      }
+    }
+  },
+  "p2p_start_options": {
+    "2.1.1": {
+      "ForwardSpeed": 1000000,
+      "Digest": 0,
+      "NetCardFilterMode": 2
+    },
+    "2.1.3": {
+      "ForwardSpeed": 0,
+      "Digest": 1,
+      "Debug": 0,
+      "NetCardFilterMode": 2
+    }
+  }
+}

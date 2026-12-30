@@ -4,7 +4,8 @@
 
 QIDI released 2.1.3 on 3 December 2026 and lists improved IoT connectivity as
 the change. The USB package adds a DHCP-driven DNS policy, expands the host
-network diagnostics, and changes how Moonraker publishes MQTT status. It also
+network diagnostics, changes device reporting and account handling, and
+changes how Moonraker publishes MQTT status. It also
 replaces the compiled host-side Box controller. The bundled Box MCU image is
 byte-identical to 2.1.1, and the screen payload differs by six bytes. The
 release notes carry a 2.1.1 heading, while the release tag and embedded SOC
@@ -31,15 +32,23 @@ LAN-only or Internet mode. The rest of the maintainer script is byte-identical.
 
 ## Host application and MQTT
 
+- The [xindi decompilation](FIRMWARE-2.1.3-XINDI.md) shows that the periodic
+  device report now runs at hourly intervals when the printer is bound
+  and twelve-hour intervals when unbound. The worker skips a missing IP
+  and resets its clock when it observes a binding change. The report
+  error callback now handles application code `40004` by stopping P2P
+  and clearing local account, P2P and MQTT settings. Both startup thread
+  launches for device update and binding disappear from `main`.
 - The ARM64 host application `/root/xindi/build/xindi` adds a dependency on
   `libresolv.so.2` and imports `__res_ninit`, `__res_nquery`, and
   `__res_nclose`. Its `print_log()` routine now calls helpers for network
   checks, printer configuration, time, and a Moonraker user report. The new
   `check_network()` calls a timed hostname resolver through its helpers.
   Diagnostic labels cover DHCP and active DNS, routing and physical link
-  state, the API's HTTPS endpoint, and MQTT connectivity and TLS. This
-  evidence concerns diagnostic reporting. The timing and contents of
-  device-side reports were outside the static review.
+  state, the API's HTTPS endpoint, and MQTT connectivity and TLS. The
+  [USB log export](FIRMWARE-2.1.3-XINDI.md#usb-log-export) now checks
+  for a disk first. Review device identifiers, network details and
+  Moonraker usernames in the resulting logs before sharing them.
 - The [Moonraker MQTT decompilation](FIRMWARE-2.1.3-MQTT.md) shows a
   one-second timer that combines rapid state changes. It publishes the
   latest summary with QoS 1 and records it after the publish completes.

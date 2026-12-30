@@ -44,6 +44,10 @@ backups; MCU flash readbacks use the procedures in the
   Moonraker MQTT wrappers, implementations and asynchronous bodies.
   See [MQTT reproduction](../docs/firmware/FIRMWARE-2.1.3-MQTT.md#reproduction)
   for the required exports and command.
+- [`Compare-QidiXindi.py`](Compare-QidiXindi.py) prepares ELF address lists for
+  [`ExportXindi.java`](ghidra/ExportXindi.java) and compares the two Plus4
+  USB executables, including direct calls and literal references. See
+  [xindi reproduction](../docs/firmware/FIRMWARE-2.1.3-XINDI.md#reproduction).
 - [`Generate-QidiLineageSource.py`](Generate-QidiLineageSource.py) combines the published QIDI Box source with
   recovered API evidence.
 - [`Generate-QidiCythonBaseline.py`](Generate-QidiCythonBaseline.py) creates Cython C templates from the published
