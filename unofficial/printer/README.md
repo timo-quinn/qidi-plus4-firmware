@@ -160,8 +160,11 @@ omitted. Neither a successful render nor a `ready` state authorizes a print.
   G-code queue can delay that check. It does not reproduce the vendor's
   coupled bed heating policy or act as a hardware cutoff.
 - [Controls](controls.cfg) map P0, P2 and P3 to part, auxiliary and circulation
-  cooling. Cancellation and idle timeout turn off the heaters, those fans
-  and the beeper. They send no park, retract or motor-release commands.
+  cooling. Cancellation and idle timeout use `PLUS_FOUR_STOP` to turn off
+  the heaters, those fans and the beeper. They send no park, retract or
+  motor-release commands. The previous name `PLUS4_STOP` splits at the
+  embedded digit in the [Klipper command parser](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/gcode.py#L201-L216).
+  Regenerate old profiles before comparing them with this revision.
   Hotend and chamber heater fans remain under dedicated thermal control.
 - [Operations](operations.cfg) adds virtual SD, object exclusion, arcs and
   slicer entry points. `PRINT_START` requires homed axes, a completed Z tilt,
@@ -170,7 +173,8 @@ omitted. Neither a successful render nor a `ready` state authorizes a print.
   or `BED_TEMP`, `EXTRUDER_TEMP` and optional `CHAMBER_TEMP`. It performs no
   automatic homing, leveling, purge or tool change. Re-homing after tramming
   and correct mesh selection remain operator responsibilities.
-- Native pause preserves the G-code state. Resume checks homing, filament
+- Native pause preserves the G-code state. The operations layer accepts
+  `RESUME` only for paused virtual SD jobs. It checks homing, filament
   and hotend readiness before invoking Klipper's original resume. End aliases
   `PRINT_END` and `END_PRINT` finish queued motion, stop heating and clear
   the mesh. The macros are convenience checks. Direct commands bypass them.
@@ -183,3 +187,41 @@ omitted. Neither a successful render nor a `ready` state authorizes a print.
   appear as `null`. When available, the report includes Beacon coil temperature
   and whether a model is loaded. It does not assess model quality, print
   safety or sensor accuracy.
+
+## Manual filament change
+
+The optional operations layer supports a bare `M600` in a virtual SD
+print on either probe profile. Use the standalone command without slicer
+arguments. A trailing semicolon comment is accepted. Extra parameters
+raise a command error and can cancel the virtual SD job.
+
+1. `M600` records a pending change, invokes Klipper's native `PAUSE` and
+   displays a host message. The macro leaves heater targets unchanged.
+   It adds no parking move, extrusion, retraction, cutting or Box action.
+2. Wait for both Klipper's pause flag and the virtual SD print's `paused`
+   state. The `gcode_macro M600` object exposes `pending`. The printer
+   status report calls it `filament_change_pending` and reports `null`
+   if the object or flag is unavailable.
+3. After the manual change, check the path back to the saved position.
+   Klipper's [native resume](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/pause_resume.py#L59-L86)
+   can move the toolhead back to that position. Resume this change only
+   with `RESUME CONFIRM=FILAMENT_CHANGED`. The switch must be enabled and
+   report filament, all axes must be homed, and the hotend must allow
+   extrusion with a target inside its configured extrusion range.
+
+The confirmation applies to one request. A failed check retains the
+pending change and requires a new confirmation. Plain `RESUME` remains
+available for ordinary virtual SD pauses. While a change is pending,
+`M24`, `CLEAR_PAUSE`, `SDCARD_PRINT_FILE` and a new `PRINT_START` are
+refused. Cancellation, print end, `PLUS_FOUR_STOP` or the idle timeout
+cancel a pending change and its job. The 1,800-second idle timeout
+depends on Klipper's idle detection and is not a separate pause timer.
+
+When the optional [Box guard](../box/README.md) is present, a latched
+runout fault also blocks `PRINT_START` and `RESUME`. Both commands
+recheck the guard before heating or resuming. The SD entry points
+`M24` and `SDCARD_PRINT_FILE` request the same check. Resolve a latched fault
+using the guard's recovery procedure or cancel the job. A filament change
+never arms, selects or feeds a Box lane. These checks are macro-level
+controls. Direct access to renamed commands or macro variables bypasses
+them.

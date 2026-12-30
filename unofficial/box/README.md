@@ -36,13 +36,17 @@ printer configuration. Each `[plus4_box boxN]` expects its own
 The four lane switches on PA0, PB3, PA13 and PA7 report presence when
 low. PB1 is the shared path signal and PB0 is the motion encoder. Both
 have pull-ups. One Klipper `buttons` group polls all six pins together.
-`PLUS4_BOX_STATUS BOX=box1` reports the four lanes, shared path and edge
+`PLUS_FOUR_BOX_STATUS BOX=box1` reports the four lanes, shared path and edge
 count. Each switch transition also increments one of the four
 `lane_changes` counters. The first sample sets the baseline. Before a
 sample, presence and lane counters remain unknown. No callback can
 start a feed, retry, RFID scan or tool change. The encoder count has
-no calibrated distance conversion or
-automatic runout action. Validate polarity and missed edges on a bench.
+no calibrated distance conversion or automatic runout action.
+Validate polarity and missed edges on a bench.
+
+Use the spelled-out `PLUS_FOUR_` prefix for these commands. The
+[pinned Klipper command parser](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/gcode.py#L201-L216)
+splits a name such as `PLUS4_BOX_STATUS` after the digit.
 
 ## Optional equipment
 
@@ -52,6 +56,7 @@ automatic runout action. Validate polarity and missed edges on a bench.
 | `--lights` | Built-in `output_pin` | Separate white and red lane indicators with low startup and shutdown values. |
 | `--reader-probe` | [plus4_box_rfid.py](plus4_box_rfid.py) | Read the FM17550 version register on standard upstream SPI. |
 | `--bench-drives` | [plus4_box_drive.py](plus4_box_drive.py) | Guarded, unloaded drive checks on an isolated bench. |
+| `--runout-guard` | [plus4_box_guard.py](plus4_box_guard.py) | Optional native pause for one operator-confirmed loaded lane. |
 | `--retained-rfid` | [plus4_box_rfid.py](plus4_box_rfid.py) | Optional compatibility with an existing Box MCU advertising the FM17550 tag command. Excluded from the native reader path. |
 
 Both reader modes and drive checks require known idle print and motion
@@ -62,14 +67,63 @@ The modes are independent of the stock `box_extras` and
 `multi_color_controller` modules. Never assign the same pins to multiple
 drivers or run another material controller alongside these extras.
 
+### Supervised runout pause
+
+The optional `[plus4_box_guard]` section covers all independent Boxes in
+the include. It requires the [printer operations profile](../printer/README.md)
+with virtual SD, print statistics, pause/resume, idle timeout and the
+printer filament switch. It starts disarmed on every connection and
+forgets its lane on shutdown or disconnect. The diagnostics profile
+does not use it. The following commands describe the simulation interface.
+
+| Command | Effect |
+| --- | --- |
+| `PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED` | Manually identify the loaded lane while idle. Accepts `slot0` through `slot15`. |
+| `PLUS_FOUR_BOX_GUARD_STATUS` | Report state, current lane and latch reason. |
+| `PLUS_FOUR_BOX_GUARD_CHECK` | Recheck the armed lane immediately. The print start and resume macros call this check. A latch blocks both. |
+| `PLUS_FOUR_BOX_DISARM` | Clear supervision after finishing or cancelling a job, with the printer idle. |
+
+Arming requires at least two seconds of stable readings. The selected
+lane must be present. Only its Box may have an occupied shared path,
+and the enabled printer switch must detect filament. Several spools
+may be present. These observations cannot identify the physical loaded
+spool. The operator must check the complete path independently. An SD
+job cannot arm or disarm the guard.
+
+Every 200 ms the host checks the lane, all shared paths and the printer
+switch. Changes to the selected lane counter or any path counter catch
+observed removal and reinsertion between checks. A loss of evidence or
+a gap longer than one second latches `runout`. A healthy encoder alone
+cannot prove filament movement, and a stalled encoder does not trigger
+this guard. The detector cannot catch transitions missed by the sensors.
+
+An armed guard requests at most one [native Klipper pause](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/pause_resume.py#L47-L67)
+for the same active virtual SD print. It waits for the current G-code
+command and checks for an existing pause again. Long commands can delay
+the request. The printer's own runout handling remains enabled. Direct
+commands can bypass macro checks. A pause leaves heater targets unchanged.
+The guard cannot stop a job if the host fails.
+
+For a manual replacement, verify the complete new path. Once both
+virtual SD and native pause are settled with no motion and two stable
+seconds of evidence, issue the arm command again. This clears a latch
+and establishes a new lane without resuming. If verification fails,
+cancel the job and disarm while idle. The guard performs no feeding,
+retraction, retry, heating, parking or automatic resume.
+
+Moonraker exposes `plus4_box_guard` with `state` (`disarmed`, `armed` or
+`runout`), `slot`, `latched`, `reason` and `pause_requested`. Only an armed
+guard reports a slot. A request does not confirm that pausing succeeded.
+Check `pause_resume` and `print_stats` separately. Coverage is synthetic.
+
 ### Reader identity and stationary tags
 
 Each Box has two chip selects on PC6 and PC7 sharing SPI2. The first
 reader covers A and B, the second C and D. Numbering continues across
 Boxes. The two generator options for readers are mutually exclusive.
 
-In the independent mode, `PLUS4_BOX_READER_ID READER=reader1` and
-`PLUS4_BOX_READER_ID READER=reader2` each issue two fixed SPI reads on
+In the independent mode, `PLUS_FOUR_BOX_READER_ID READER=reader1` and
+`PLUS_FOUR_BOX_READER_ID READER=reader2` each issue two fixed SPI reads on
 their respective chip selects. Both must return the documented revision
 to identify the part. The [FM17550 data sheet, sections 3.2.4.8 and 4.2](https://doc.chipmall.com/datasheet/rev_2412240058_fudan-micro-fm17550-qna-t-g_c80279230.pdf)
 specifies VersionReg at 0x37 with value 0xA1. The command clocks out
@@ -78,7 +132,7 @@ no register writes, RF operations or tag reads. Validate SPI2 routing
 and the chip revision on the actual board.
 
 The optional retained mode requires a compatible device identity and
-MCU command dictionary. `PLUS4_BOX_RFID READER=reader1` samples a stationary
+MCU command dictionary. `PLUS_FOUR_BOX_RFID READER=reader1` samples a stationary
 tag twice. The full responses must agree, with material in 1–99 and
 palette entry in 1–24. Only those indices are exposed. They belong to
 the reader's latest sample. The host cannot infer which lane presented

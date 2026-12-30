@@ -175,8 +175,9 @@ already waiting at the start of the poll. For an awake panel, provide the
 Moonraker query `result`, observation time `now` on the same monotonic clock
 and the bytes returned after `sendme` in `reply_hex`. The example refreshes
 three main-page temperatures, sleeps without a query and refreshes again
-after waking. Replay prints event kinds, sleep state, confirmed page and
-property count. An interrupted batch has no completed page and reports zero
+after waking. Replay prints event kinds, sleep state, confirmed page,
+property count and the one-based Box number for a completed climate update.
+An interrupted batch has no completed page and reports zero
 even if a few properties were already written.
 
 To use the same logic with an isolated bench panel, replace `--trace cycles.jsonl`
@@ -185,7 +186,8 @@ defaults to one second and accepts `--interval` from 1 to 10 seconds.
 
 - Ready (`88`) and wake (`87`) discard the previous page. Sleep (`86`)
   suspends queries and writes until ready or wake.
-- A mapped touch (`65`, type 0 or 1) on the last confirmed page is ignored.
+- A mapped touch (`65`, type 0 or 1) on the last confirmed page never
+  controls the printer. The Box tabs select telemetry for display only.
   Local navigation takes effect only when the panel confirms its new page.
   A notification during a query or refresh interrupts it. The next awake
   poll fetches a fresh local snapshot and queries the current page again.
@@ -193,6 +195,32 @@ defaults to one second and accepts `--interval` from 1 to 10 seconds.
   frames and bursts of more than eight events per poll end the session.
   The bridge never forwards touches, edits or print controls. It cannot
   force the panel past a startup banner, update page or version mismatch.
+
+### Temperature and Box pages on 2.1.3
+
+Only the 2.1.3 `session` uses these additional pages for bench writes.
+Pages 99 and 100 require both bed and chamber temperatures from the
+heaters or diagnostic probes. They show whole degrees in `t11` and `t13`.
+The independent Box profile needs `--environment` for page 135.
+
+1. Open page 135 on the isolated panel. The first page confirmation
+   (`66 87 ff ff ff`) sends no fields, even for a single Box.
+2. Tap the desired Box tab. For example, `65 87 01 01 ff ff ff` selects
+   Box 2. The session requires consecutive online independent Boxes
+   starting at Box 1 and a stable count while this page is open.
+3. After a fresh Moonraker query and another page 135 confirmation,
+   `t0` shows relative humidity and `t1` shows temperature, both from
+   `aht10 box2` in this example. A missing or invalid field or the
+   sensor's zero/zero reset value blocks both writes.
+
+Leaving the page, ready, sleep, wake, a nonselection touch or an
+interrupted refresh clears the selection. Tap again after the page is
+confirmed. Conflicting touches, missing Boxes or mixed stock and
+independent hosts end the session. The two assignments are separate UART
+writes. An interruption can leave old or partial values visible until
+the next complete refresh. The bridge does not draw a tab highlight,
+set targets or start or stop drying. Check the selected Box and readings
+in Moonraker before relying on the display.
 
 ## Protocol evidence
 
@@ -204,7 +232,9 @@ the local export format. These line ranges refer to that USB host export.
 | Boot, UART and pending TFT handling | `main` lines 221–240 and 430–509, `mks_get_version` 44192–44237 |
 | Page routing | `refresh_page_show` dispatch at ELF `0x60fd50`, indexed from page 3, with table at `0x8b5e14` |
 | Main, print and control fields | `refresh_page_main` 39542–40011, `refresh_page_printing` 37607–38780 and `refresh_page_control` 35906–37584 |
-| Drying display | `MultiColorSlots` 85357–85360 and `RefreshBoxDrying` 96065–96088 |
+| Bed and chamber | Pages 99 and 100 call `show_temperature` at ELF `0x610390` and `0x610398`. Lines 55320–55336 map `t11` and `t13`. Lines 77762–77771 and 73769–73777 tie the second field to the chamber. |
+| Box climate | Page 135 calls `RefreshBoxDrying` at ELF `0x610420`. Lines 85357–85360 and 96065–96088 map `t0` and `t1` to humidity and temperature. |
+| Box tabs | Lines 162028–162041 map widgets 0–3 to Box indexes 0–3. `SetSelectedBoxIndex` lines 94765–94774 checks the index against the count. |
 | Framing | `send_cmd_txt` 155807–155835 and `send_cmd_val` 155985–156009 reference `ff ff ff` at ELF `0x8f6a88`. The framed `sendme` is at `0x8f6b00`. |
 | Input | `parse_cmd_msg_from_tjc_screen` 156878–157066, click handler 157114–162539 and setting handler 162544–162723 |
 

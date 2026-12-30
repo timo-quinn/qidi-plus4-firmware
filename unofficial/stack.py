@@ -69,8 +69,12 @@ def compare(layout: dict, status: dict) -> dict:
             known.difference_update(("probe", "temperature_sensor beacon_coil"))
         if layout["part_fan"] == "stock":
             expected.add("heater_fan hotend_fan2")
-    if layout["reader_probe"]:
+    if layout["operations"]:
+        expected.update(("virtual_sdcard", "print_stats", "gcode_macro M600"))
+    elif layout["reader_probe"]:
         expected.add("print_stats")
+    if layout["runout_guard"]:
+        expected.add("plus4_box_guard")
     objects = {key: value for key, value in status.items() if isinstance(value, dict)}
     mismatches = {
         name
@@ -110,9 +114,32 @@ def compare(layout: dict, status: dict) -> dict:
     }
 
 
-def _files(profile: bytes, devices: list[str], environment: bool, reader_probe: bool):
-    if type(environment) is not bool or type(reader_probe) is not bool:
-        raise ValueError("Box options must be booleans")
+def _files(
+    profile: bytes,
+    devices: list[str],
+    environment: bool,
+    reader_probe: bool,
+    operations: bool,
+    runout_guard: bool,
+):
+    if any(
+        type(flag) is not bool for flag in (environment, reader_probe, operations, runout_guard)
+    ):
+        raise ValueError("Stack options must be booleans")
+    if operations:
+        settings = json.loads(profile)["settings"]
+        heaters = {"extruder", "heater_bed"}
+        if settings["chamber"]:
+            heaters.add("heater_generic chamber")
+        if (
+            settings["stage"] != "commission"
+            or not heaters <= settings.get("calibration", {}).keys()
+        ):
+            raise ValueError(
+                "Operations require a commission profile with PID values for each enabled heater"
+            )
+    if runout_guard and not operations:
+        raise ValueError("The Box runout guard requires operations")
     if not isinstance(devices, list) or any(
         not isinstance(path, str)
         or not (match := DEVICE.fullmatch(path))
@@ -120,7 +147,7 @@ def _files(profile: bytes, devices: list[str], environment: bool, reader_probe: 
         for path in devices
     ):
         raise ValueError("The combined profile requires independent Box firmware")
-    if (environment or reader_probe) and not devices:
+    if (environment or reader_probe or runout_guard) and not devices:
         raise ValueError("Box options require a device")
     manifest = {
         "profile_sha256": hashlib.sha256(profile).hexdigest(),
@@ -128,6 +155,9 @@ def _files(profile: bytes, devices: list[str], environment: bool, reader_probe: 
         "environment": environment,
         "reader_probe": reader_probe,
     }
+    # Preserve the format of existing observation-only stacks.
+    if operations:
+        manifest.update(operations=True, runout_guard=runout_guard)
     files = {
         "stack.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
         "moonraker.conf": (
@@ -136,11 +166,13 @@ def _files(profile: bytes, devices: list[str], environment: bool, reader_probe: 
         ),
     }
     includes = ["[include printer/printer.cfg]"]
+    if operations:
+        includes.append("[include printer/operations.cfg]")
     if devices:
         files["box.cfg"] = render_config(
-            devices, environment=environment, reader_probe=reader_probe
+            devices, environment=environment, reader_probe=reader_probe, runout_guard=runout_guard
         ).encode()
-        if reader_probe:
+        if reader_probe and not operations:
             # Reader idle checks need print_stats even without virtual_sdcard.
             includes.append("[print_stats]")
         includes.append("[include box.cfg]")
@@ -169,7 +201,16 @@ def verify(out: Path) -> dict:
     try:
         metadata = json.loads(actual["stack.json"])
         devices = metadata["devices"]
-        expected = _files(profile, devices, metadata["environment"], metadata["reader_probe"])
+        operations = metadata.get("operations", False)
+        runout_guard = metadata.get("runout_guard", False)
+        expected = _files(
+            profile,
+            devices,
+            metadata["environment"],
+            metadata["reader_probe"],
+            operations,
+            runout_guard,
+        )
     except (KeyError, TypeError) as exc:
         raise ValueError("Invalid stack metadata") from exc
     if actual != expected:
@@ -183,6 +224,8 @@ def verify(out: Path) -> dict:
         "boxes": len(devices),
         "environment": metadata["environment"],
         "reader_probe": metadata["reader_probe"],
+        "operations": operations,
+        "runout_guard": runout_guard,
     }
 
 
@@ -193,9 +236,11 @@ def prepare(
     devices=(),
     environment=False,
     reader_probe=False,
+    operations=False,
+    runout_guard=False,
     commission_from: Path | None = None,
 ) -> None:
-    """Stage a new offline directory. Never install files or enable operation macros."""
+    """Stage a fresh offline directory. Operations require explicit opt-in."""
     if out.exists() or out.is_symlink():
         raise FileExistsError(f"Refusing to overwrite {out}")
     if commission_from is None:
@@ -215,7 +260,9 @@ def prepare(
         # Regenerate from validated options. Never copy user-supplied G-code.
         printer.render(root / "printer", **settings)
         profile = (root / "printer/profile.json").read_bytes()
-        for name, body in _files(profile, list(devices), environment, reader_probe).items():
+        for name, body in _files(
+            profile, list(devices), environment, reader_probe, operations, runout_guard
+        ).items():
             (root / name).write_bytes(body)
         verify(root)
         root.rename(out)

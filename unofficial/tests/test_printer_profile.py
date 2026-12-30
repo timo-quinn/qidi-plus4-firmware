@@ -2,6 +2,7 @@
 
 import configparser
 import json
+import re
 import sys
 from itertools import product
 
@@ -302,6 +303,9 @@ def macros(tmp_path):
     printer = {
         "configfile": {"settings": settings},
         "pause_resume": {"is_paused": False},
+        "gcode_macro M600": {"pending": cfg["gcode_macro M600"].getboolean("variable_pending")},
+        "print_stats": {"state": "printing"},
+        "virtual_sdcard": {"is_active": True, "file_size": 300, "file_position": 100},
         "extruder": {"target": 220, "can_extrude": True},
         "z_tilt": {"applied": True},
         "toolhead": {"homed_axes": "xyz", "position": {"z": 100}},
@@ -312,8 +316,10 @@ def macros(tmp_path):
     def fail(msg):
         raise ValueError(msg)
 
-    def execute(name, **params):
-        text = templates[name].render(printer=printer, params=params, action_raise_error=fail)
+    def execute(name, *, rawparams="", **params):
+        text = templates[name].render(
+            printer=printer, params=params, rawparams=rawparams, action_raise_error=fail
+        )
         return [line.strip() for line in text.splitlines() if line.strip()]
 
     return execute, printer
@@ -350,18 +356,20 @@ def test_print_start_validates_before_heating(macros):
 
 def test_stop_is_first_on_cancel_no_blind_park_or_motor_release(macros):
     execute, printer = macros
-    assert execute("CANCEL_PRINT") == ["PLUS4_STOP", "CANCEL_PRINT_BASE"]
-    assert execute("PLUS4_STOP") == [
+    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP", "CANCEL_PRINT_BASE"]
+    assert execute("PLUS_FOUR_STOP") == [
         "TURN_OFF_HEATERS",
         "M107 P0",
         "M107 P2",
         "M107 P3",
         "SET_PIN PIN=beeper VALUE=0",
     ]
-    assert execute("PRINT_END")[:2] == ["M400", "PLUS4_STOP"]
+    assert execute("PRINT_END")[:2] == ["M400", "PLUS_FOUR_STOP"]
     with pytest.raises(ValueError):
         execute("RESUME")
     printer["pause_resume"]["is_paused"] = True
+    printer["print_stats"]["state"] = "paused"
+    printer["virtual_sdcard"]["is_active"] = False
     assert execute("RESUME") == ["RESUME_BASE"]
     printer["filament_switch_sensor filament"]["filament_detected"] = False
     with pytest.raises(ValueError, match="filament"):
@@ -370,6 +378,156 @@ def test_stop_is_first_on_cancel_no_blind_park_or_motor_release(macros):
     printer["extruder"]["target"] = 0
     with pytest.raises(ValueError):
         execute("RESUME")
+
+
+@pytest.mark.parametrize("probe", [STOCK, BEACON])
+def test_operations_use_dispatchable_macro_names(tmp_path, probe):
+    cfg = config(tmp_path / "review", **probe, operations=True)
+    assert cfg["idle_timeout"]["gcode"].strip() == "PLUS_FOUR_STOP"
+    assert cfg["virtual_sdcard"]["on_error_gcode"] == "CANCEL_PRINT"
+    assert not cfg["gcode_macro M600"].getboolean("variable_pending")
+    for section in cfg.sections():
+        if section.startswith("gcode_macro "):
+            # Pinned gcode.py parses a digit as the beginning of a traditional command suffix.
+            name = section.split()[1]
+            assert re.fullmatch("[A-Z_]+[0-9]*", name)
+
+
+def pause_for_change(execute, printer):
+    # Traditional Klipper M commands include an M parameter even without options.
+    commands = execute("M600", M="600", rawparams="; manual colour change")
+    assert commands[:2] == ["SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=True", "PAUSE"]
+    assert len(commands) == 3 and commands[2].startswith("RESPOND ")
+    assert "RESUME CONFIRM=FILAMENT_CHANGED" in commands[2]
+    printer["gcode_macro M600"]["pending"] = True
+    printer["pause_resume"]["is_paused"] = True
+    printer["print_stats"]["state"] = "paused"
+    printer["virtual_sdcard"]["is_active"] = False
+
+
+def test_manual_change_requires_one_shot_confirmation(macros):
+    execute, printer = macros
+    with pytest.raises(ValueError):
+        execute("M600", M="600", E="4", rawparams="E4")
+    pause_for_change(execute, printer)
+    assert assess(printer)["filament_change_pending"] is True
+    assert assess({})["filament_change_pending"] is None
+    for command in ("M600", "RESUME", "M24", "CLEAR_PAUSE", "SDCARD_PRINT_FILE"):
+        with pytest.raises(ValueError):
+            execute(command)
+    for params in ({"CONFIRM": "YES"}, {"CONFIRM": "FILAMENT_CHANGED", "VELOCITY": 1000}):
+        with pytest.raises(ValueError):
+            execute("RESUME", **params)
+    assert execute("RESUME", CONFIRM="FILAMENT_CHANGED") == [
+        "RESUME_BASE",
+        "SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=False",
+    ]
+    printer["gcode_macro M600"]["pending"] = False
+    with pytest.raises(ValueError):
+        execute("RESUME", CONFIRM="FILAMENT_CHANGED")
+    assert execute("RESUME") == ["RESUME_BASE"]
+
+
+@pytest.mark.parametrize(
+    "obj,field,value",
+    [
+        ("pause_resume", "is_paused", False),
+        ("print_stats", "state", "printing"),
+        ("print_stats", "state", "cancelled"),
+        ("virtual_sdcard", "is_active", True),
+        ("virtual_sdcard", "file_size", 0),
+        ("toolhead", "homed_axes", "xy"),
+        ("filament_switch_sensor filament", "enabled", False),
+        ("filament_switch_sensor filament", "filament_detected", False),
+        ("extruder", "can_extrude", False),
+        ("extruder", "target", 0),
+        ("extruder", "target", float("nan")),
+        ("gcode_macro M600", "pending", None),
+    ],
+)
+def test_conflicting_manual_change_resume_is_refused(macros, obj, field, value):
+    execute, printer = macros
+    pause_for_change(execute, printer)
+    printer[obj][field] = value
+    with pytest.raises(ValueError):
+        execute("RESUME", CONFIRM="FILAMENT_CHANGED")
+    with pytest.raises(ValueError):
+        execute("RESUME")
+
+
+def test_only_active_jobs_can_enter_manual_change(macros):
+    execute, printer = macros
+    for obj, field, value in (
+        ("print_stats", "state", "standby"),
+        ("pause_resume", "is_paused", True),
+        ("virtual_sdcard", "is_active", False),
+        ("gcode_macro M600", "pending", True),
+    ):
+        original = printer[obj][field]
+        printer[obj][field] = value
+        with pytest.raises(ValueError):
+            execute("M600")
+        printer[obj][field] = original
+    printer["gcode_macro M600"]["pending"] = True
+    with pytest.raises(ValueError):
+        execute("PRINT_START", HOTEND=220, BED=60)
+
+
+def test_end_cancel_and_timeout_abort_pending_change(macros):
+    execute, printer = macros
+    pause_for_change(execute, printer)
+    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP"]
+    assert execute("PRINT_END")[:2] == ["M400", "PLUS_FOUR_STOP"]
+    assert execute("PLUS_FOUR_STOP") == [
+        "TURN_OFF_HEATERS",
+        "M107 P0",
+        "M107 P2",
+        "M107 P3",
+        "SET_PIN PIN=beeper VALUE=0",
+        "CANCEL_PRINT_BASE",
+        "SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=False",
+    ]
+    # Controls without the operations include have no change state.
+    del printer["gcode_macro M600"]
+    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP", "CANCEL_PRINT_BASE"]
+    assert execute("PLUS_FOUR_STOP")[-1] == "SET_PIN PIN=beeper VALUE=0"
+
+
+@pytest.mark.parametrize(
+    "state,latched",
+    [("runout", True), ("disarmed", True), ("armed", None), ("runout", False), ("unknown", False)],
+)
+def test_guard_fault_blocks_start_and_both_resume_paths(macros, state, latched):
+    execute, printer = macros
+    printer["plus4_box_guard"] = {"latched": latched, "state": state}
+    with pytest.raises(ValueError, match="Box"):
+        execute("PRINT_START", BED=60, HOTEND=220)
+    pause_for_change(execute, printer)
+    with pytest.raises(ValueError, match="Box"):
+        execute("RESUME", CONFIRM="FILAMENT_CHANGED")
+    printer["gcode_macro M600"]["pending"] = False
+    with pytest.raises(ValueError, match="Box"):
+        execute("RESUME")
+
+
+@pytest.mark.parametrize("state", ["disarmed", "armed"])
+def test_guard_rechecks_immediately_before_heating_or_native_resume(macros, state):
+    execute, printer = macros
+    printer["plus4_box_guard"] = {"latched": False, "state": state}
+    assert execute("M24") == ["PLUS_FOUR_BOX_GUARD_CHECK", "M99024"]
+    assert execute("SDCARD_PRINT_FILE", rawparams='FILENAME="a b.gcode"') == [
+        "PLUS_FOUR_BOX_GUARD_CHECK",
+        'SDCARD_PRINT_FILE_BASE FILENAME="a b.gcode"',
+    ]
+    assert execute("PRINT_START", BED=60, HOTEND=220)[:2] == [
+        "PLUS_FOUR_BOX_GUARD_CHECK",
+        "M141 S0.0",
+    ]
+    pause_for_change(execute, printer)
+    assert execute("RESUME", CONFIRM="FILAMENT_CHANGED")[:2] == [
+        "PLUS_FOUR_BOX_GUARD_CHECK",
+        "RESUME_BASE",
+    ]
 
 
 def test_print_start_requires_current_beacon_model(macros):

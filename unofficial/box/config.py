@@ -27,6 +27,7 @@ def render_config(
     bench_drives=False,
     reader_probe=False,
     retained_rfid=False,
+    runout_guard=False,
 ) -> str:
     """Render Klipper sections in operator-supplied Box order, one to four devices."""
     if not 1 <= len(devices) <= 4 or len(set(devices)) != len(devices):
@@ -38,6 +39,8 @@ def render_config(
         match = DEVICE.fullmatch(device)
         if not match:
             raise ValueError("Expected a Plus4 Box /dev/serial/by-id device")
+        if runout_guard and match[1] != "stm32f401xc":
+            raise ValueError("Runout guard requires independent Box firmware")
         box = f"box{number}"
         mcu = f"mcu_{box}"
         sections.append(f"[mcu {mcu}]\nserial: {device}\nrestart_method: command")
@@ -76,4 +79,6 @@ def render_config(
                     f"[plus4_box_rfid reader{reader}]\ncs_pin: {mcu}:{pin}\nspi_bus: spi2"
                     + ("\nretained_protocol: True" if retained_rfid else "")
                 )
+    if runout_guard:
+        sections.append("[plus4_box_guard]")
     return "\n\n".join(sections) + "\n"

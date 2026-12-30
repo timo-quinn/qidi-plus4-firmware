@@ -103,7 +103,7 @@ def test_grouped_samples_insertion_and_disconnect(bench):
         "^mcu_box1:PB1",
         "^mcu_box1:PB0",
     ]
-    assert set(bench.commands) == {("PLUS4_BOX_STATUS", "BOX", "box1")}
+    assert set(bench.commands) == {("PLUS_FOUR_BOX_STATUS", "BOX", "box1")}
     bench.events["klippy:ready"]()
     assert bench.box.get_status(0)["present"] == [None] * 4
     bench.sample(0, 0b111111)
@@ -119,7 +119,7 @@ def test_grouped_samples_insertion_and_disconnect(bench):
     assert after["motion_edges"] == 2
     assert after["auto_insert"] is False
     cmd = Command()
-    bench.commands["PLUS4_BOX_STATUS", "BOX", "box1"](cmd)
+    bench.commands["PLUS_FOUR_BOX_STATUS", "BOX", "box1"](cmd)
     assert "A=present B=empty" in cmd.responses[0]
     assert not bench.objects["toolhead"].mock_calls
     bench.events["klippy:shutdown"]()
@@ -172,7 +172,7 @@ def test_two_independent_spi_readers_fixed_version_reads_only(bench):
     for reader_id, cs in ((1, "PC6"), (2, "PC7")):
         reader = make_spi_reader(bench, reader_id, cs)
         spi = reader.spi
-        scan = bench.commands["PLUS4_BOX_READER_ID", "READER", f"reader{reader_id}"]
+        scan = bench.commands["PLUS_FOUR_BOX_READER_ID", "READER", f"reader{reader_id}"]
         spi.spi_transfer.return_value = {"oid": reader_id, "response": b"\x00\xa1"}
         scan(Command())
         assert reader.get_status(10) == {"state": "identified", "version": 161}
@@ -247,7 +247,7 @@ def test_verified_pair_and_invalidated_tag_on_next_failure(bench, reader):
         call("config_fm17550 oid=11 spi_oid=7"),
         call("query_fm17550 oid=11 rest_ticks=0", on_restart=True),
     ]
-    scan = bench.commands["PLUS4_BOX_RFID", "READER", "reader1"]
+    scan = bench.commands["PLUS_FOUR_BOX_RFID", "READER", "reader1"]
     good = {"oid": 11, "status": 1, "data": bytearray([99, 24, 1])}
     reader.query.send.side_effect = [good, good, good, {**good, "data": bytes([99, 24, 2])}]
     scan(Command())

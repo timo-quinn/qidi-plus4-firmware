@@ -8,6 +8,7 @@ import re
 OBJECTS = (
     "box_extras",
     "multi_color_controller",
+    "plus4_box_guard",
     *(f"box_stepper slot{i}" for i in range(16)),
     *(f"plus4_box box{i}" for i in range(1, 5)),
     *(f"plus4_box_rfid reader{i}" for i in range(1, 9)),
@@ -60,6 +61,23 @@ def _reader(status, number):
         "version": _uint(data.get("version")) if state == "identified" else None,
         "material": _uint(data.get("material")) if state == "verified" else None,
         "color": _uint(data.get("color")) if state == "verified" else None,
+    }
+
+
+def _guard(data):
+    if not isinstance(data, dict):
+        return None
+    state = data.get("state")
+    reason = data.get("reason")
+    slot = _slot(data.get("slot"))
+    return {
+        "state": state if state in ("armed", "runout", "disarmed") else None,
+        "slot": slot if state == "armed" and slot != "slot16" else None,
+        "reason": reason
+        if reason in ("gap", "filament", "offline", "path", "changed", "pause_failed")
+        else None,
+        "latched": _bit(data.get("latched")),
+        "pause_requested": _bit(data.get("pause_requested")),
     }
 
 
@@ -179,5 +197,6 @@ def status_report(status: dict) -> dict:
         "boxes": boxes,
         "slots": slots,
         "adapter": adapter,
+        "guard": _guard(status.get("plus4_box_guard")),
         "issues": issues,
     }

@@ -16,13 +16,17 @@ from unofficial import moonraker
 from .protocol import END, PAGE_QUERY, check_versions
 from .status import PANEL_OBJECTS, render
 
-# Only these state pages are enabled for hardware writes. Other page
-# layouts, selections, dialogs and startup transitions remain offline.
+# Preview and monitor stop on any incoming event. Extra status pages require
+# the session's page tracking and the independently identified 2.1.3 layout.
 _LIVE_PAGES = {"2.1.1": (3, 17), "2.1.3": (3, 17, 35)}
+_SESSION_PAGES = {"2.1.1": (), "2.1.3": (99, 100, 135)}
 _REQUIRED = {
     3: {b"n0", b"n1", b"n2"},
     17: {b"n0", b"n1", b"n2", b"t7", b"t8", b"t9", b"t10"},
     35: {f"n{i}".encode("ascii") for i in range(9)},
+    99: {b"t11", b"t13"},
+    100: {b"t11", b"t13"},
+    135: {b"t0", b"t1"},
 }
 _MAX_AGE = 2.0
 _TTY = "/dev/ttyS1"
@@ -92,22 +96,21 @@ def _check_owner(own_fd: int | None = None) -> None:
 class _Traffic(ValueError):
     """Extra bytes invalidate a page confirmation, even partway through a batch."""
 
-    def __init__(self, *, prefix=b"", page=None):
+    def __init__(self, *, prefix=b""):
         super().__init__("Unexpected panel traffic")
         self.prefix = prefix
-        self.page = page
 
 
 def _refresh(
-    port, panel: str, status: dict, *, deadline=None, stop=None, seen=None
+    port, panel: str, status: dict, *, deadline=None, stop=None, seen=None, session=None
 ) -> tuple[int, int]:
-    def check(page=None):
+    def check():
         if stop is not None and stop.is_set():
             raise InterruptedError("Panel monitor cancelled")
         if deadline is not None and monotonic() >= deadline:
             raise ValueError("Stale Moonraker sample")
         if port.in_waiting:
-            raise _Traffic(page=page)
+            raise _Traffic()
 
     if panel not in _LIVE_PAGES:
         raise ValueError("Unknown panel profile")
@@ -123,12 +126,16 @@ def _refresh(
             raise _Traffic(prefix=reply)
         raise ValueError("Expected one fresh page report")
     page = reply[1]
-    if page not in _LIVE_PAGES[panel]:
+    if page not in _LIVE_PAGES[panel] and (session is None or page not in _SESSION_PAGES[panel]):
         raise ValueError(f"Unsupported preview page {page}")
+    box = session.confirm(page, status) if session is not None else None
+    check()
+    if page == 135 and box is None:
+        return page, 0
     job = status.get("print_stats")
     if page == 17 and (not isinstance(job, dict) or job.get("state") not in ("printing", "paused")):
         raise ValueError("Printing page without an active job")
-    frames = render(status, page)
+    frames = render(status, page, box=box)
     fields = {frame.split(b".", 1)[0] for frame in frames}
     if not _REQUIRED[page] <= fields or (seen is not None and not seen.get(page, set()) <= fields):
         raise ValueError("Incomplete status for this page")
@@ -137,7 +144,7 @@ def _refresh(
     # Each property is page-local. Stop on event traffic, including startup,
     # instead of assuming a touch's originating page is still in view.
     for frame in frames:
-        check(page)
+        check()
         if port.write(frame) != len(frame):
             raise OSError("Short status write")
     return page, len(frames)
@@ -170,12 +177,12 @@ def _check_sample_time(stamp, previous, now, started):
         raise ValueError("Stale or out-of-order Moonraker sample")
 
 
-def _sample(port, previous: float = -1) -> tuple[float, dict]:
+def _sample(port, previous: float = -1, objects=PANEL_OBJECTS) -> tuple[float, dict]:
     # This is strictly localhost. Klipper's eventtime shares the host's
     # monotonic clock. Do not compare a remote printer's uptime to this one.
     _check_owner(port.fileno())
     started = monotonic()
-    stamp, status = moonraker.query_timed(PANEL_OBJECTS, timeout=0.75)
+    stamp, status = moonraker.query_timed(objects, timeout=0.75)
     _check_sample_time(stamp, previous, monotonic(), started)
     return stamp, status
 

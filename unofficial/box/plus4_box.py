@@ -19,6 +19,7 @@ class Plus4Box:
         self.changed = None
         self.motion_edges = 0
         self.lane_changes = [0] * 4
+        self.path_changes = 0
         self.last_edge = None
         mcu = "mcu_" + self.name
         pins = [f"{mcu}:{pin}" for pin in LANE_PINS] + [f"^{mcu}:PB1", f"^{mcu}:PB0"]
@@ -28,7 +29,7 @@ class Plus4Box:
         self.printer.register_event_handler("klippy:shutdown", self.on_stop)
         self.printer.register_event_handler("klippy:disconnect", self.on_stop)
         self.printer.lookup_object("gcode").register_mux_command(
-            "PLUS4_BOX_STATUS",
+            "PLUS_FOUR_BOX_STATUS",
             "BOX",
             self.name,
             self.cmd_status,
@@ -43,12 +44,15 @@ class Plus4Box:
         self.sample = self.last_edge = self.changed = None
         self.motion_edges = 0
         self.lane_changes = [0] * 4
+        self.path_changes = 0
 
     def on_sample(self, eventtime, bits):
         # Only observe. No insertion, retraction, RFID scan or runout action here.
         self.changed = eventtime
         if self.sample is not None:
             changed = self.sample ^ bits
+            if changed & 0x10:
+                self.path_changes += 1
             if changed & 0x20:
                 self.motion_edges += 1
                 self.last_edge = eventtime
@@ -66,6 +70,7 @@ class Plus4Box:
             "present": [None if value is None else not bool(value & (1 << i)) for i in range(4)],
             "lane_changes": None if value is None else self.lane_changes.copy(),
             "path_occupied": None if value is None else not bool(value & 0x10),
+            "path_changes": self.path_changes if value is not None else None,
             "motion_edges": self.motion_edges,
             "last_motion": self.last_edge,
             "motion_mode": "polling",

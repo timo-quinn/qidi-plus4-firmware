@@ -52,6 +52,16 @@ def main():
     render.add_argument("--device", action="append", default=[], help="Independent Box by-id path")
     render.add_argument("--environment", action="store_true")
     render.add_argument("--reader-probe", action="store_true")
+    render.add_argument(
+        "--operations",
+        action="store_true",
+        help="Include print macros for offline review with a calibrated profile",
+    )
+    render.add_argument(
+        "--runout-guard",
+        action="store_true",
+        help="Include the manually armed Box guard with operations",
+    )
     check = actions.add_parser("verify", help="Check a previously staged stack offline")
     check.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -64,6 +74,8 @@ def main():
                 devices=args.device,
                 environment=args.environment,
                 reader_probe=args.reader_probe,
+                operations=args.operations,
+                runout_guard=args.runout_guard,
             )
             print(f"Staged configuration in {args.out}. No services or devices changed.")
         elif args.action == "verify":

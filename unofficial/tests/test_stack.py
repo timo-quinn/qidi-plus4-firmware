@@ -13,6 +13,7 @@ from unofficial.__main__ import OBJECTS, main, prepare, summary
 from unofficial.stack import verify
 
 DEVICE = "/dev/serial/by-id/usb-Klipper_stm32f401xc_SYNTHETIC-if00"
+PID = {"pid_kp": 10, "pid_ki": 1, "pid_kd": 20}
 
 
 def commission(folder, fan="pb4"):
@@ -37,6 +38,93 @@ def test_combine_commissioned_printer_with_boxes_without_enabling_operations(tmp
     assert "plus4_box_drive" not in (out / "box.cfg").read_text()
     assert "output_pin" not in (out / "box.cfg").read_text()
     assert (out / "printer.cfg").read_text().count("[print_stats]") == 1
+
+
+def test_operations_and_runout_guard_are_explicit_and_checked(tmp_path, monkeypatch, capsys):
+    source, out = tmp_path / "commission", tmp_path / "combined"
+    printer.render(
+        source,
+        stage="commission",
+        part_fan="stock",
+        x_offset=0,
+        y_offset=0,
+        z_offset=1,
+        calibration={"extruder": PID, "heater_bed": PID},
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plus4",
+            "prepare",
+            "--out",
+            str(out),
+            "--commission-from",
+            str(source),
+            "--device",
+            DEVICE,
+            "--reader-probe",
+            "--operations",
+            "--runout-guard",
+        ],
+    )
+    main()
+    assert "SYNTHETIC" not in capsys.readouterr().out
+    layout = verify(out)
+    assert layout["operations"] and layout["runout_guard"]
+    assert (out / "printer.cfg").read_text().splitlines() == [
+        "[include printer/printer.cfg]",
+        "[include printer/operations.cfg]",
+        "[include box.cfg]",
+    ]
+    boxes = (out / "box.cfg").read_text()
+    assert boxes.count("[plus4_box_guard]") == 1 and "plus4_box_drive" not in boxes
+    missing = summary({}, layout=layout)["stack"]["missing"]
+    assert {"virtual_sdcard", "print_stats", "gcode_macro M600", "plus4_box_guard"} <= set(missing)
+    assert "plus4_box_guard" in OBJECTS and "gcode_macro M600" in OBJECTS
+    manifest = out / "stack.json"
+    manifest.write_bytes(
+        manifest.read_bytes().replace(b'"operations": true', b'"operations": false')
+    )
+    with pytest.raises(ValueError):
+        verify(out)
+
+
+def test_operations_reject_incomplete_profiles_without_creating_directories(tmp_path):
+    source, out = tmp_path / "commission", tmp_path / "combined"
+    commission(source)
+    for options in (
+        {"operations": True},
+        {"operations": "false"},
+        {"commission_from": source, "operations": True},
+        {"commission_from": source, "runout_guard": True, "devices": [DEVICE]},
+        {"commission_from": source, "runout_guard": True, "operations": True},
+    ):
+        with pytest.raises(ValueError):
+            prepare(out, **options)
+        assert not out.exists()
+
+
+def test_operations_without_box_never_require_one(tmp_path):
+    source, out = tmp_path / "commission", tmp_path / "combined"
+    printer.render(
+        source,
+        stage="commission",
+        part_fan="pb4",
+        x_offset=0,
+        y_offset=0,
+        z_offset=1,
+        calibration={"extruder": PID, "heater_bed": PID},
+    )
+    prepare(out, commission_from=source, operations=True)
+    layout = verify(out)
+    assert layout["operations"] and not layout["runout_guard"]
+    assert not (out / "box.cfg").exists()
+    assert (
+        "plus4_box_guard" in summary({"plus4_box_guard": {}}, layout=layout)["stack"]["unexpected"]
+    )
+    with pytest.raises(ValueError):
+        prepare(tmp_path / "bad", commission_from=source, operations=True, runout_guard=True)
 
 
 def test_refuse_edited_or_wrong_stage_printer_before_staging(tmp_path):

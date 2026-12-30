@@ -58,6 +58,7 @@ OBJECTS = (
     "mcu",
     "mcu U_1",
     "pause_resume",
+    "gcode_macro M600",
     *HEATERS,
     *SENSORS,
     *FANS,
@@ -181,6 +182,7 @@ def assess(status: dict) -> dict:
         "state": state,
         "homed_axes": "".join(c for c in "xyz" if isinstance(axes, str) and c in axes),
         "paused": flag(data.get("pause_resume", {}).get("is_paused")),
+        "filament_change_pending": flag(data.get("gcode_macro M600", {}).get("pending")),
         "probe": "beacon" if "beacon" in data else "probe" if "probe" in data else "unknown",
         "beacon_model_loaded": (
             bool(isinstance(model, str) and model.strip()) if "model" in beacon else None

@@ -59,7 +59,7 @@ class BoxReader:
         self.state = "idle"
         self.tag = None
         self.printer.lookup_object("gcode").register_mux_command(
-            "PLUS4_BOX_RFID" if self.retained else "PLUS4_BOX_READER_ID",
+            "PLUS_FOUR_BOX_RFID" if self.retained else "PLUS_FOUR_BOX_READER_ID",
             "READER",
             self.name,
             self.scan,

@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import runpy
 import struct
 import tarfile
@@ -12,6 +13,7 @@ import pytest
 
 from unofficial import plus4_firmware as fw
 from unofficial.sim_snapshot import load_config
+from unofficial.simulate import check_snapshot
 
 
 def vector(board: str, project: str) -> bytes:
@@ -117,6 +119,7 @@ def test_simulator_helpers_are_kept_out_of_klippy_extras():
     assert {name.split("/")[-1] for name in inputs if name.startswith("host/")} == {
         "plus4_box.py",
         "plus4_box_drive.py",
+        "plus4_box_guard.py",
         "plus4_box_rfid.py",
     }
     config = Mock(error=ValueError)
@@ -126,6 +129,33 @@ def test_simulator_helpers_are_kept_out_of_klippy_extras():
         with pytest.raises(ValueError, match="file input and file output"):
             load_config(config)
         host.lookup_object.assert_not_called()
+
+
+def test_file_output_refuses_unreachable_commands_and_unknown_command_responses(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "objects.json").write_text("[]")
+    config = Mock()
+    host = config.get_printer.return_value
+    host.get_start_args.return_value = {"debuginput": "file", "debugoutput": "file"}
+    host.get_reactor.return_value.monotonic.return_value = 1.0
+    gcode = host.lookup_object.return_value
+    gcode.args_r = re.compile("([A-Z_]+|[A-Z*])")
+    gcode.get_status.return_value = {"commands": {"PLUS4_STOP": {}}}
+    capture = load_config(config)
+    with pytest.raises(ValueError, match="Unreachable registered command PLUS4_STOP"):
+        capture(Mock(error=ValueError))
+
+    # An informational reply is enough to invalidate the run even if
+    # Klippy exits successfully. Use the real collector and result check.
+    output = gcode.register_output_handler.call_args.args[0]
+    output('// Unknown command:"PLUS4"')
+    finish = host.register_event_handler.call_args.args[1]
+    host.lookup_object.return_value = None
+    assert finish()
+    with pytest.raises(RuntimeError, match="Unknown command"):
+        check_snapshot(tmp_path, None, "operations")
 
 
 def test_extracted_recipe_resolves_all_its_inputs(tmp_path):
