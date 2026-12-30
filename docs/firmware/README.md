@@ -9,7 +9,7 @@ or controller-specific reference.
 | --- | --- |
 | [Firmware release notes](FIRMWARE-RELEASE-NOTES.md) | Version-by-version stock Plus4 changes from QIDI’s releases, source tags and reviewed firmware |
 | [Firmware lineage](FIRMWARE-LINEAGE.md) | Factory 1.1.2 → installed 1.7.3 → installed 1.8.2 |
-| [Plus4 Unofficial](../../unofficial/README.md) | Independent ARM64 host and controller package built from upstream source, verification and GitHub prereleases |
+| [Plus4 Unofficial](../../unofficial/README.md) | Source-built ARM64 host, printer and Box controllers, stock-panel bridge and offline checks |
 | [Firmware 1.6.0](FIRMWARE-1.6.0.md) | 1.6.0 vs. 1.4.3 USB packages, including chamber control, print start, Wi-Fi, Fluidd, and the 1.7.0 Box payload |
 | [Firmware changes](FIRMWARE-CHANGES.md) | Detailed 1.7.3 vs. 1.8.2 comparison: Klipper, Moonraker, QIDI services, touchscreen, update payloads |
 | [Firmware 2.1.3](FIRMWARE-2.1.3.md) | 2.1.3 vs. 2.1.1 USB packages, including DNS policy, host diagnostics, MQTT, Box, and screen changes |

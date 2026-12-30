@@ -1,0 +1,98 @@
+"""Klipper extra for the Plus4 Box switches and motion encoder."""
+
+from __future__ import annotations
+
+import re
+
+# One standard Klipper button group. A callback includes all six bits.
+LANE_PINS = ("PA0", "PB3", "PA13", "PA7")
+
+
+class Plus4Box:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.name = config.get_name().split()[-1]
+        if not re.fullmatch(r"box[1-4]", self.name):
+            raise config.error("Expected [plus4_box box1] through [plus4_box box4]")
+        self.ready = False
+        self.sample = None
+        self.changed = None
+        self.motion_edges = 0
+        self.last_edge = None
+        mcu = "mcu_" + self.name
+        pins = [f"{mcu}:{pin}" for pin in LANE_PINS] + [f"^{mcu}:PB1", f"^{mcu}:PB0"]
+        buttons = self.printer.load_object(config, "buttons")
+        buttons.register_buttons(pins, self.on_sample)
+        self.printer.register_event_handler("klippy:ready", self.on_ready)
+        self.printer.register_event_handler("klippy:shutdown", self.on_stop)
+        self.printer.register_event_handler("klippy:disconnect", self.on_stop)
+        self.printer.lookup_object("gcode").register_mux_command(
+            "PLUS4_BOX_STATUS",
+            "BOX",
+            self.name,
+            self.cmd_status,
+            desc="Inspect the polled Plus4 Box inputs",
+        )
+
+    def on_ready(self):
+        self.ready = True
+
+    def on_stop(self):
+        self.ready = False
+        self.sample = self.last_edge = self.changed = None
+        self.motion_edges = 0
+
+    def on_sample(self, eventtime, bits):
+        # Only observe. No insertion, retraction, RFID scan or runout action here.
+        self.changed = eventtime
+        if self.sample is not None and (self.sample ^ bits) & 0x20:
+            self.motion_edges += 1
+            self.last_edge = eventtime
+        self.sample = bits
+
+    def get_status(self, eventtime):
+        value = self.sample if self.ready else None
+        return {
+            "online": self.ready,
+            "present": [None if value is None else not bool(value & (1 << i)) for i in range(4)],
+            "path_occupied": None if value is None else not bool(value & 0x10),
+            "motion_edges": self.motion_edges,
+            "last_motion": self.last_edge,
+            "motion_mode": "polling",
+            "auto_insert": False,
+        }
+
+    def cmd_status(self, gcmd):
+        state = self.get_status(self.printer.get_reactor().monotonic())
+        marks = {None: "?", True: "present", False: "empty"}
+        lanes = " ".join(
+            f"{letter}={marks[present]}" for letter, present in zip("ABCD", state["present"])
+        )
+        gcmd.respond_info(
+            f"{self.name} {lanes} path={marks[state['path_occupied']]} "
+            f"motion_edges={self.motion_edges} polling auto_insert=off"
+        )
+
+
+def require_idle(printer, box_name, gcmd):
+    """Require positive evidence of an idle printer before any explicit operation."""
+    now = printer.get_reactor().monotonic()
+    stats = printer.lookup_object("print_stats", None)
+    timeout = printer.lookup_object("idle_timeout", None)
+    box = printer.lookup_object("plus4_box " + box_name, None)
+    if not stats or stats.get_status(now).get("state") not in ("standby", "complete", "cancelled"):
+        raise gcmd.error("A known idle print state is required")
+    if not timeout or timeout.get_status(now).get("state") not in ("Ready", "Idle"):
+        raise gcmd.error("Printer motion or idle state is unknown")
+    if not box or not box.ready or box.sample is None:
+        raise gcmd.error("Box has no current input sample")
+    state = box.get_status(now)
+    if state["path_occupied"] is not False:
+        raise gcmd.error("Box path is occupied")
+    if box.changed is None or now - box.changed < 2:
+        raise gcmd.error("Box inputs must remain stable for two seconds")
+    return state
+
+
+def load_config_prefix(config):
+    return Plus4Box(config)

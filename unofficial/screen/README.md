@@ -1,0 +1,161 @@
+# Plus4 stock panel
+
+[Plus4 Unofficial](../README.md) · [Widgets](status.py) · [Events](protocol.py) · [Bench preview](bench.py)
+
+This bridge uses the installed TJC display and upstream Moonraker status.
+It includes no TFT, vendor daemon, screen flasher or printer command channel.
+The display still needs its existing panel firmware. Page assignments come
+from host protocol analysis and need testing on each physical UI revision.
+Keep the web interface available for actual control.
+
+## Offline use
+
+Run from the repository root or an extracted package's `recipe/` directory.
+No serial library or network is needed for these commands.
+
+```sh
+python -m unofficial.screen startup --panel 2.1.1
+python -m unofficial.screen check --panel 2.1.1 --host-ui 2.1.1
+python -m unofficial.screen render snapshot.json --page 17
+python -m unofficial.screen render snapshot.json --page 135 --box 1
+python -m unofficial.screen replay panel.jsonl
+```
+
+`render` takes the status dictionary from a Moonraker object query or the
+complete JSON response. A minimal synthetic `snapshot.json` is shown below.
+
+```json
+{
+  "webhooks": {"state": "ready"},
+  "extruder": {"temperature": 23.5, "target": 0},
+  "heater_bed": {"temperature": 22.1, "target": 0},
+  "display_status": {"progress": 0.42},
+  "box_extras": {"boxes": [{"is_online": 1, "aht20_humidity": 39, "aht20_temp": 27}]}
+}
+```
+
+Output lists one ASCII assignment and the corresponding framed hex per line.
+Missing or invalid values are omitted. A reported Klipper state other than
+`ready` prevents rendering. The dryer's one-based Box number must be explicit.
+Disconnected Box records take precedence over cached fallback telemetry.
+
+| Page | Fields supported in the simulator |
+| --- | --- |
+| 3, main | Extruder, bed and chamber temperatures in `n0` through `n2` |
+| 17, printing | Temperatures and targets, progress, elapsed time, flow and speed factors, speed in mm/s, sanitized basename and layer counts |
+| 35, control | Temperatures and targets, part cooling, auxiliary cooling and chamber circulation percentages |
+| 99 and 100 | Bed and chamber readings |
+| 135, Box drying | Relative humidity and temperature from a selected online Box through `plus4_box` and `aht10`, stock Box telemetry or older `aht20_f` data |
+
+The sensor-only printer profile supplies hotend, bed and chamber measurements
+without heater targets. Part cooling uses `fan_generic cooling_fan` or the
+mainline `fan` object. Auxiliary and circulation use the matching `fan_generic`
+objects. Older hosts can supply `output_pin fan0`, `fan2` and `fan3`.
+
+For `replay`, supply one JSON object per line. `raw_hex` contains a complete
+body **without** the three `ff` terminators, matching the repository's passive
+capture format. `chunk_hex` contains part or all of a framed byte stream. This
+example decodes a startup, a page report, a click and a numeric setting.
+
+```json
+{"raw_hex":"88"}
+{"chunk_hex":"66 11 ff"}
+{"chunk_hex":"ff ff 65 11 01 01 ff ff ff"}
+{"raw_hex":"71 23 00 cd 00"}
+```
+
+A click's `intent` is a diagnostic label. For example, page 17 widget 1 maps
+to the pause/resume button and page 115 widget 3 to Box load. The decoder
+does not act on a press or release. The Plus4 host treats `71` as a page,
+widget and little-endian 16-bit value. In the example, the final setting
+requests 205 °C for the nozzle. Keyboard contents and unknown payloads stay
+out of decoded output. Keep captures and snapshots private.
+
+## Startup and reconnect
+
+The normal GLOBAL host startup sequence writes the host compatibility value
+to `logo.version.val`, writes `1` to `logo.region.val` and selects page 3.
+The 2.1.1 and 2.1.3 profiles send `0020101` and `0020103` respectively.
+A pending TFT selects page 46 and first-run setup can select page 76.
+The `startup` command **only simulates** the normal path. These values describe
+what the host announces and cannot identify the firmware in the display.
+
+A panel connected after the host has entered its refresh loop can miss these
+initial writes. The stock 2.1.3 event handler logs a ready indication (`88`)
+without repeating the startup sequence. A panel showing a startup error while
+the host reports ready could be out of sync. UART counters, a host version
+file and that banner alone cannot establish why. Check the current page and
+a synchronized boot trace before inferring a firmware mismatch. The host
+can start the TFT updater when a pending resource is present, so restarting
+the stock service can have side effects.
+
+On a reference printer updated to 2.1.3 with its display disconnected,
+restarting the stock display daemon cleared the startup banner. The panel
+then reported **UI version doesn't match firmware**. Reconnecting the UART
+did not update the panel. This observation does not identify its exact
+revision. The bridge never flashes a panel or overrides its version check.
+
+Use `check` with the independently known panel and host UI versions. A
+2.1.1 panel with a 2.1.3 host UI profile, for example, fails the check. A
+successful check compares the declared profiles only. Neither the reader nor
+the UART preview can discover the panel version from host metadata. If the
+panel revision is uncertain or the display reports a mismatch, stay offline.
+
+## Isolated bench preview and monitor
+
+Use only on a Linux bench host with an independently identified 2.1.1 or
+2.1.3 panel, a dedicated `/dev/ttyS1`, pyserial and local Moonraker. No other
+process may be using the UART. Leave the panel on a supported page.
+The bridge does not stop services. It checks that `makerbase-client` is
+inactive, checks for the stock UI and updater, requests an exclusive serial
+lock and sets Linux `TIOCEXCL`. These locks cannot evict another process
+that already owns an open descriptor.
+
+```sh
+python -m unofficial.screen preview --panel 2.1.3 --host-ui 2.1.3 --write-status
+python -m unofficial.screen monitor --panel 2.1.3 --host-ui 2.1.3 --write-status --interval 1
+```
+
+Both commands require matching profiles before opening any connection.
+`preview` refreshes once. `monitor` holds the same exclusive connection
+and waits 1–10 seconds between batches, defaulting to one second. Stop
+it with Ctrl+C or SIGTERM. Each batch requires all of the following.
+
+- A fresh, read-only HTTP query to Moonraker on the same host and a ready
+  Klipper state. The local monotonic clock must agree with the query
+  timestamp. Repeated, out-of-order, future and two-second-old samples
+  stop the monitor.
+- A new `sendme` request at 115200 8N1 and exactly one current page reply.
+  Both profiles support pages 3 and 17. Only 2.1.3 supports page 35.
+- All three temperatures. The printing page also needs an active or paused
+  job, progress and all three targets. The control page requires targets
+  and all three fan speeds. A field that disappears after an earlier batch
+  on the same page also stops the monitor.
+
+Interrupted or unexpected serial traffic, including a touch, stops updates
+and releases the port. Errors end the session without retries. A screen
+may retain the last values after the session ends. Use Moonraker directly
+to confirm current status. No startup, page change, heater, motor or Box
+action is sent. These commands cannot clear a startup banner or recover
+a disconnected screen. Bench behavior has been tested with synthetic HTTP
+responses and simulated serial ports only.
+
+## Protocol evidence
+
+The [2.1.3 comparison](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md) documents
+the local export format. These line ranges refer to that USB host export.
+
+| Evidence | Relevant routines or export lines |
+| --- | --- |
+| Boot, UART and pending TFT handling | `main` lines 221–240 and 430–509, `mks_get_version` 44192–44237 |
+| Page routing | `refresh_page_show` dispatch at ELF `0x60fd50`, indexed from page 3, with table at `0x8b5e14` |
+| Main, print and control fields | `refresh_page_main` 39542–40011, `refresh_page_printing` 37607–38780 and `refresh_page_control` 35906–37584 |
+| Drying display | `MultiColorSlots` 85357–85360 and `RefreshBoxDrying` 96065–96088 |
+| Framing | `send_cmd_txt` 155807–155835 and `send_cmd_val` 155985–156009 reference `ff ff ff` at ELF `0x8f6a88`. The framed `sendme` is at `0x8f6b00`. |
+| Input | `parse_cmd_msg_from_tjc_screen` 156878–157066, click handler 157114–162539 and setting handler 162544–162723 |
+
+The 2.1.1 export also maps main and print to pages 3 and 17, and contains
+the same framing and page query. The [Nextion instruction set](https://nextion.ca/nis/)
+describes `sendme`, the `66` reply and `88` ready indication. The stock
+host reads arbitrary UART chunks. A real trace still needs to confirm the
+inbound frame boundaries on each panel revision.

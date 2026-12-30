@@ -1,0 +1,481 @@
+"""Synthetic Plus4 panel sessions, including disconnects and hostile text."""
+
+import io
+import json
+import sys
+from contextlib import nullcontext
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from unofficial import moonraker
+from unofficial.screen import PanelDecoder, bench, render, startup_plan
+from unofficial.screen.__main__ import main
+from unofficial.screen.protocol import END, PAGE_QUERY
+
+
+@pytest.fixture
+def status():
+    return {
+        "webhooks": {"state": "ready"},
+        "extruder": {"temperature": 201.5, "target": 205},
+        "heater_bed": {"temperature": 59.2, "target": 60},
+        "heater_generic chamber": {"temperature": 30.25, "target": 0},
+        "output_pin fan0": {"value": 0.64},
+        "output_pin fan2": {"value": 1},
+        "output_pin fan3": {"value": 0},
+        "display_status": {"progress": 0.425},
+        "virtual_sdcard": {"progress": 0.25},
+        "gcode_move": {"speed": 7200, "speed_factor": 0.5, "extrude_factor": 1.1},
+        "print_stats": {
+            "state": "printing",
+            "print_duration": 3784,
+            "filename": "test/cube.gcode",
+            "info": {"current_layer": 12, "total_layer": 48},
+        },
+    }
+
+
+def commands(status, page, **kwargs):
+    frames = render(status, page, **kwargs)
+    assert all(frame.endswith(END) and frame.count(END) == 1 for frame in frames)
+    return [frame[:-3].decode("ascii") for frame in frames]
+
+
+def test_main_control_and_bed_status(status):
+    assert commands(status, 3) == ["n0.val=202", "n1.val=59", "n2.val=30"]
+    assert commands(status, 35) == [
+        "n0.val=202",
+        "n3.val=205",
+        "n1.val=59",
+        "n4.val=60",
+        "n2.val=30",
+        "n5.val=0",
+        "n6.val=64",
+        "n7.val=100",
+        "n8.val=0",
+    ]
+    assert commands(status, 99) == commands(status, 100) == ['t11.txt="59"', 't13.txt="30"']
+
+
+def test_printing_values_keep_page_specific_units(status):
+    assert set(commands(status, 17)) == {
+        "n0.val=202",
+        "n1.val=59",
+        "n2.val=30",
+        "n3.val=60",
+        "n4.val=12",
+        't0.txt="1h3m"',
+        't7.txt="42%"',
+        't2.txt="110"',
+        't3.txt="50"',
+        't5.txt="cube.gcode"',
+        't6.txt="/48"',
+        't8.txt="/205"',
+        't9.txt="/60"',
+        't10.txt="/0"',
+    }
+    del status["display_status"]
+    assert 't7.txt="25%"' in commands(status, 17)
+
+
+@pytest.mark.parametrize("cooling", ["fan_generic cooling_fan", "fan"])
+def test_live_and_independent_fan_names_take_precedence(status, cooling):
+    status[cooling] = {"speed": 0.32}
+    status["fan_generic auxiliary_cooling_fan"] = {"speed": 0.50}
+    status["fan_generic chamber_circulation_fan"] = {"speed": 0.25}
+    assert commands(status, 35)[-3:] == ["n6.val=32", "n7.val=50", "n8.val=25"]
+
+
+def test_independent_sensor_only_profile_does_not_invent_targets():
+    status = {
+        "temperature_sensor hotend_probe": {"temperature": 21.5},
+        "temperature_sensor bed_probe": {"temperature": 24},
+        "temperature_sensor chamber_probe": {"temperature": 20},
+    }
+    assert commands(status, 35) == ["n0.val=22", "n1.val=24", "n2.val=20"]
+
+
+def test_independent_box_temperature_and_humidity_are_gated_by_controller():
+    status = {
+        "plus4_box box1": {"online": True},
+        "aht10 box1": {"temperature": 30.8, "humidity": 20.5},
+    }
+    assert commands(status, 135, box=1) == ['t0.txt="20"', 't1.txt="30"']
+    status["plus4_box box1"]["online"] = False
+    assert render(status, 135, box=1) == ()
+
+
+def test_no_arbitrary_text_or_commands(status):
+    status["print_stats"]["filename"] = 'private/abc"\xff\xff\xff\r\npage 46.gcode'
+    assert 't5.txt="abc______page 46.gcode"' in commands(status, 17)
+    status["print_stats"]["filename"] = "x" * 4096
+    assert 't5.txt="' + "x" * 48 + '"' in commands(status, 17)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -3, 1000, True, "42", {}, [], None])
+def test_bad_or_missing_status_never_converted_to_zero(bad):
+    assert render({"extruder": {"temperature": bad}}) == ()
+    assert render({"heater_bed": bad}) == ()
+    assert render({"display_status": {"progress": bad}}, 17) == ()
+
+
+def test_never_render_overlay_or_unready_state(status):
+    for page in (0, 18, 19, 36, 46, 76, 255, None):
+        assert render(status, page) == ()
+    status["webhooks"]["state"] = "shutdown"
+    assert render(status) == ()
+
+
+def test_selected_drying_box_requires_a_real_online_reading():
+    status = {
+        "box_extras": {
+            "boxes": [
+                {"is_online": 0},
+                {"is_online": 1, "aht20_humidity": 42.4, "aht20_temp": 38.9},
+            ]
+        },
+        "aht20_f heater_box1": {"temperature": 11, "humidity": 64},
+    }
+    assert render(status, 135) == ()
+    assert render(status, 135, box=1) == ()
+    assert render(status, 135, box=3) == ()
+    assert commands(status, 135, box=2) == ['t0.txt="42"', 't1.txt="38"']
+    with pytest.raises(ValueError):
+        render(status, 135, box=5)
+    del status["box_extras"]
+    assert commands(status, 135, box=1) == ['t0.txt="64"', 't1.txt="11"']
+
+
+@pytest.mark.parametrize("split", range(18))
+def test_incremental_decoder_preserves_ff_in_numeric_payload(split):
+    stream = b"\x88" + END + b"\x66\x11" + END + b"\x71\x23\x01\xff\xff" + END
+    decoder = PanelDecoder()
+    events = decoder.feed(stream[:split]) + decoder.feed(stream[split:])
+    decoder.finish()
+    assert events == [
+        {"kind": "ready"},
+        {"kind": "page", "page": 17},
+        {"kind": "setting", "page": 35, "widget": 1, "value": 65535, "intent": "bed.target"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("page", "widget", "intent"),
+    [
+        (3, 0, "light.toggle"),
+        (17, 1, "print.pause_resume"),
+        (35, 10, "axes.home"),
+        (53, 0, "cancel.confirm"),
+        (114, 71, "box.rfid"),
+        (115, 3, "box.load"),
+        (121, 10, "slot.change.4"),
+        (135, 2, "box.select.3"),
+        (135, 30, "drying.stop"),
+        (222, 1, None),
+    ],
+)
+def test_decoded_intent_is_only_a_label(page, widget, intent):
+    assert PanelDecoder().feed(bytes([0x65, page, widget, 1]) + END) == [
+        {"kind": "touch", "page": page, "widget": widget, "type_id": 1, "intent": intent}
+    ]
+
+
+def test_bounded_private_and_malformed_input():
+    decoder = PanelDecoder()
+    assert decoder.feed(b"\x70sensitive" + END) == [{"kind": "keyboard", "size": 9}]
+    assert decoder.feed(b"\x01" + END + b"\x91" + END) == [
+        {"kind": "ack"},
+        {"kind": "screen.update_page"},
+    ]
+    assert decoder.feed(b"\x66\x01\x02" + END)[0]["kind"] == "malformed"
+    with pytest.raises(ValueError, match="exceeds"):
+        decoder.feed(b"x" * 4097)
+    decoder.feed(b"\x65\x03")
+    with pytest.raises(ValueError, match="Incomplete"):
+        decoder.finish()
+
+
+def test_status_cli_and_capture_replay(tmp_path, capsys, status):
+    snapshot = tmp_path / "fixture.json"
+    snapshot.write_text(json.dumps({"result": {"status": status}}))
+    main(["render", str(snapshot)])
+    assert [
+        bytes.fromhex(json.loads(s)["frame_hex"]) for s in capsys.readouterr().out.splitlines()
+    ] == list(render(status))
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text('{"raw_hex":"88"}\n{"chunk_hex":"66 11 ff"}\n{"chunk_hex":"ff ff"}\n')
+    main(["replay", str(trace)])
+    assert [json.loads(s) for s in capsys.readouterr().out.splitlines()] == [
+        {"kind": "ready"},
+        {"kind": "page", "page": 17},
+    ]
+
+
+def test_normal_startup_is_an_offline_plan_only(capsys):
+    assert startup_plan("2.1.1") == (
+        b"logo.version.val=0020101" + END,
+        b"logo.region.val=1" + END,
+        b"page 3" + END,
+    )
+    main(["startup", "--panel", "2.1.3"])
+    assert (
+        json.loads(capsys.readouterr().out.splitlines()[0])["command"] == "logo.version.val=0020103"
+    )
+    with pytest.raises(ValueError):
+        startup_plan("unknown")
+    with pytest.raises(ValueError):
+        bench.preview("2.1.3", host_ui="2.1.3")
+    with pytest.raises(SystemExit):
+        main(["preview", "--panel", "2.1.3", "--host-ui", "2.1.3"])
+
+
+def test_host_only_update_blocks_preview_before_any_io(capsys):
+    with pytest.raises(ValueError, match="versions differ"):
+        bench.preview("2.1.1", host_ui="2.1.3", write_status=True)
+    with pytest.raises(ValueError, match="versions differ"):
+        startup_plan("2.1.1", host_ui="2.1.3")
+    with pytest.raises(SystemExit):
+        main(["check", "--panel", "2.1.1", "--host-ui", "2.1.3"])
+    assert "versions differ" in capsys.readouterr().err
+    main(["check", "--panel", "2.1.3", "--host-ui", "2.1.3"])
+    assert json.loads(capsys.readouterr().out)["matching_profiles"] is True
+
+
+class Port:
+    def __init__(self, reply):
+        self.in_waiting = 0
+        self.reply = reply
+        self.written = []
+
+    def write(self, frame):
+        self.written.append(frame)
+        return len(frame)
+
+    def read(self, size):
+        assert size == 5
+        return self.reply
+
+
+def test_status_preview_requires_a_fresh_confirmation(status):
+    port = Port(b"\x66\x03" + END)
+    assert bench._refresh(port, "2.1.1", status) == (3, 3)
+    assert port.written == [PAGE_QUERY, *render(status)]
+    port.in_waiting = 1
+    with pytest.raises(ValueError):
+        bench._refresh(port, "2.1.1", status)
+    assert len(port.written) == 4
+
+
+@pytest.mark.parametrize(
+    "reply", [b"", b"\x66\x03", b"\x66\x00" + END, b"\x88" + END, b"\x66\x2e" + END]
+)
+def test_no_status_sent_on_error_boot_or_unknown_page(reply, status):
+    port = Port(reply)
+    with pytest.raises(ValueError):
+        bench._refresh(port, "2.1.3", status)
+    assert port.written == [PAGE_QUERY]
+
+
+def test_active_vendor_service_refused(monkeypatch):
+    monkeypatch.setattr(
+        bench.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="active\n")
+    )
+    with pytest.raises(ValueError, match="inactive"):
+        bench._check_owner()
+
+
+def test_disappearing_widget_aborts_before_writing_incomplete_batch(status):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", status, seen=seen)
+    port.written.clear()
+    del status["print_stats"]["info"]["current_layer"]
+    with pytest.raises(ValueError, match="Incomplete"):
+        bench._refresh(port, "2.1.3", status, seen=seen)
+    assert port.written == [PAGE_QUERY]
+
+
+@pytest.mark.parametrize("page", [3, 46, 17])
+def test_preview_holds_and_releases_uart_on_success_or_refusal(monkeypatch, status, page):
+    port = Port(bytes([0x66, page]) + END)
+    locks = []
+    port.fileno = lambda: 9
+
+    def open_port(*args, **kwargs):
+        assert args == ("/dev/ttyS1", 115200)
+        assert kwargs["exclusive"] is True
+        return nullcontext(port)
+
+    monkeypatch.setattr(bench, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(bench, "_check_owner", lambda: None)
+    monkeypatch.setattr(moonraker, "query_timed", lambda *a, **kw: (bench.monotonic(), status))
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=open_port))
+    monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(TIOCEXCL=1, TIOCNXCL=2))
+
+    def ioctl(fd, op):
+        locks.append((fd, op))
+
+    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(ioctl=ioctl))
+    if page == 3:
+        assert bench.preview("2.1.3", host_ui="2.1.3", write_status=True) == (3, 3)
+    elif page == 17:
+
+        def interrupt(size):
+            raise KeyboardInterrupt
+
+        port.read = interrupt
+        with pytest.raises(KeyboardInterrupt):
+            bench.monitor("2.1.3", host_ui="2.1.3", write_status=True)
+        assert port.written == [PAGE_QUERY]
+    else:
+        with pytest.raises(ValueError, match="Unsupported preview page"):
+            bench.preview("2.1.3", host_ui="2.1.3", write_status=True)
+        assert port.written == [PAGE_QUERY]
+    assert locks == [(9, 1), (9, 2)]
+
+
+class ReplayClock(Event):
+    """Advance a synthetic host clock at the same points the monitor would wait."""
+
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+        self.now = 1000.0
+        self.waits = []
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        self.now += timeout
+        if len(self.waits) == self.limit:
+            self.set()
+        return self.is_set()
+
+
+def mock_monitor(monkeypatch, port, clock):
+    opened = []
+
+    def acquire(panel, host_ui, write_status):
+        opened.append((panel, host_ui, write_status))
+        return nullcontext(port)
+
+    monkeypatch.setattr(bench, "_exclusive_port", acquire)
+    monkeypatch.setattr(bench, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(bench, "_check_owner", lambda: None)
+    return opened
+
+
+def test_monitor_replays_http_and_panel_pages_with_fresh_values(monkeypatch, status):
+    snapshots = [
+        status,
+        {**status, "display_status": {"progress": 0.83}},
+        {**status, "heater_bed": {"temperature": 40, "target": 0}},
+    ]
+    pages = [3, 17, 35]
+    clock = ReplayClock(len(snapshots))
+    requests, replies = [], iter(pages)
+
+    class LocalHTTP:
+        def __init__(self, host, port, timeout):
+            assert (host, port, timeout) == ("127.0.0.1", 7125, 0.75)
+
+        def request(self, method, route, headers):
+            assert method == "GET"
+            requests.append(route)
+
+        def getresponse(self):
+            current = snapshots[len(clock.waits)]
+            if requests[-1] == "/printer/objects/list":
+                result = {"objects": list(current)}
+            else:
+                assert requests[-1].startswith("/printer/objects/query?")
+                result = {"eventtime": clock.now, "status": current}
+            body = json.dumps({"result": result}).encode()
+            return SimpleNamespace(status=200, read=io.BytesIO(body).read)
+
+        def close(self):
+            pass
+
+    port = Port(None)
+    port.read = lambda size: bytes([0x66, next(replies)]) + END
+    opened = mock_monitor(monkeypatch, port, clock)
+    monkeypatch.setattr(moonraker.http.client, "HTTPConnection", LocalHTTP)
+    count = bench.monitor("2.1.3", host_ui="2.1.3", write_status=True, interval=1.5, stop=clock)
+    assert count == 3
+    assert clock.waits == [1.5, 1.5, 1.5]
+    assert len(requests) == 6
+    assert opened == [("2.1.3", "2.1.3", True)]
+    assert port.written == [
+        frame
+        for sample, page in zip(snapshots, pages, strict=True)
+        for frame in (PAGE_QUERY, *render(sample, page))
+    ]
+    assert b't7.txt="83%"' + END in port.written
+    assert b"n1.val=40" + END in port.written
+
+
+@pytest.mark.parametrize("bad", [0.5, 10.1, float("nan"), True])
+def test_monitor_rejects_unbounded_refresh_rates(bad):
+    with pytest.raises(ValueError, match="interval"):
+        bench.monitor("2.1.3", host_ui="2.1.3", interval=bad, write_status=True)
+
+
+def test_monitor_requires_explicit_opt_in_and_matching_versions():
+    with pytest.raises(ValueError, match="versions differ"):
+        bench.monitor("2.1.1", host_ui="2.1.3", write_status=True)
+    with pytest.raises(ValueError, match="write-status"):
+        bench.monitor("2.1.3", host_ui="2.1.3")
+
+
+@pytest.mark.parametrize("failure", ["repeated", "delayed", "future", "shutdown", "disconnect"])
+def test_monitor_never_reuses_stale_status(monkeypatch, status, failure):
+    clock = ReplayClock(2)
+    port = Port(b"\x66\x03" + END)
+    mock_monitor(monkeypatch, port, clock)
+
+    def query(*a, **kw):
+        if not clock.waits:
+            return clock.now, status
+        if failure == "disconnect":
+            raise OSError("connection lost")
+        if failure == "shutdown":
+            return clock.now, {"webhooks": {"state": "shutdown"}}
+        if failure == "delayed":
+            clock.now += 3
+            return clock.now, status
+        return clock.now + (1 if failure == "future" else -1), status
+
+    monkeypatch.setattr(moonraker, "query_timed", query)
+    with pytest.raises((OSError, ValueError)):
+        bench.monitor("2.1.3", host_ui="2.1.3", write_status=True, stop=clock)
+    assert port.written == [PAGE_QUERY, *render(status)]
+
+
+@pytest.mark.parametrize("failure", ["touch", "incomplete", "expired", "partial", "cancel"])
+def test_monitor_stops_when_confirmation_or_data_is_lost(monkeypatch, status, failure):
+    port = Port(b"\x66\x03" + END)
+    clock = ReplayClock(1)
+    mock_monitor(monkeypatch, port, clock)
+
+    def read_page(size):
+        if failure == "touch":
+            port.in_waiting = 7
+        elif failure == "expired":
+            clock.now += 3
+        elif failure == "cancel":
+            clock.set()
+        return port.reply
+
+    port.read = read_page
+    if failure == "incomplete":
+        del status["heater_bed"]
+    if failure == "partial":
+        port.write = lambda frame: port.written.append(frame) or 1
+    monkeypatch.setattr(moonraker, "query_timed", lambda *a, **kw: (clock.now, status))
+    if failure == "cancel":
+        assert bench.monitor("2.1.3", host_ui="2.1.3", write_status=True, stop=clock) == 0
+    else:
+        with pytest.raises((OSError, ValueError)):
+            bench.monitor("2.1.3", host_ui="2.1.3", write_status=True, stop=clock)
+    assert port.written == [PAGE_QUERY]

@@ -31,8 +31,8 @@ license in LICENSE:
 
 The macro and integration templates are original work that is designed to be
 used alongside third-party projects (Beacon, Happy Hare, KAMP, KlipperScreen,
-FreeDi, Kalico). Those projects are referenced and integrated with, not
-redistributed here; each remains under its own license and copyright.
+FreeDi, Kalico). Those projects retain their own licenses and copyrights.
+The independent package includes the Beacon host extension described below.
 
 
 Reverse-engineered analysis of QIDI firmware (NOT MIT)
@@ -62,7 +62,8 @@ therefore remain under GPLv3, including in particular:
   - reconstructed/estimated source under analysis/components/ that corresponds
     to Klipper or Moonraker modules
 
-Plus4 Unofficial packages include upstream Klipper, Moonraker and Katapult
+Plus4 Unofficial packages include upstream Klipper, Moonraker, Katapult
+and the Beacon Python host extension
 under their own licenses. The package contains the corresponding source
 archives and license texts under usr/share/plus4-unofficial/sources/, alongside
 the build recipe and board configurations. This build uses no QIDI binaries.
@@ -75,6 +76,8 @@ Upstream projects and copyright:
                  https://github.com/Arksine/moonraker
   - Katapult   - Copyright (C) Eric Callahan (Arksine) and contributors - GPLv3
                  https://github.com/Arksine/katapult
+  - Beacon     - Copyright (C) Matt Baker, Lasse Dalegaard and Beacon - GPLv3
+                 https://github.com/beacon3d/beacon_klipper
 
 Copyright headers preserved inside these artifacts (for example Kevin O'Connor,
 Eric Callahan, Scott Mudge, and Christoph Frei) belong to their respective

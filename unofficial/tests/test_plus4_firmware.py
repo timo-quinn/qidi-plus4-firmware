@@ -35,10 +35,14 @@ def test_image_vectors_and_flash_boundaries(board, project):
 
 
 @pytest.mark.parametrize("board,project", fw.IMAGES.values())
-def test_resolved_configuration_must_match_the_two_bootloaders(board, project):
+def test_resolved_configuration_must_match_its_bootloader_and_transport(board, project):
     fragment = fw.CONFIGS / project / f"plus4-{board}.config"
-    app = {"toolhead": 0x08002000, "mainboard": 0x08008000}[board]
+    app = {"toolhead": 0x08002000, "mainboard": 0x08008000, "box": 0x08008000}[board]
     config = fragment.read_text()
+    if board == "box":
+        assert "CONFIG_SERIAL_BAUD" not in config
+        assert "CONFIG_STM32_USB_PA11_PA12=y" in config
+        config += "\nCONFIG_USBSERIAL=y\n"
     if project == "katapult":
         assert f"CONFIG_STM32_APP_START_{app - fw.FLASH:X}=y" in config
         config += f"\nCONFIG_FLASH_START=0x8000000\nCONFIG_LAUNCH_APP_ADDRESS={app:#x}\n"
@@ -46,9 +50,22 @@ def test_resolved_configuration_must_match_the_two_bootloaders(board, project):
         assert f"CONFIG_STM32_FLASH_START_{app - fw.FLASH:X}=y" in config
         config += f"\nCONFIG_FLASH_APPLICATION_ADDRESS={app:#x}\n"
     fw.check_config(board, project, config)
-    for invalid in (config.replace("500000", "115200"), config.replace(hex(app), "0")):
+    transport = (
+        config.replace("CONFIG_STM32_USB_PA11_PA12=y", "CONFIG_STM32_SERIAL_USART1=y")
+        if board == "box"
+        else config.replace("500000", "115200")
+    )
+    for invalid in (transport, config.replace(hex(app), "0")):
         with pytest.raises(ValueError):
             fw.check_config(board, project, invalid)
+
+
+def test_box_is_a_distinct_usb_target():
+    assert set(fw.BOARDS) == {"box", "mainboard", "toolhead"}
+    for project in ("katapult", "klipper"):
+        assert fw.IMAGES[f"firmware/plus4-box-{project}.bin"] == ("box", project)
+    cfg = (fw.CONFIGS / "klipper/plus4-box.config").read_text()
+    assert 'CONFIG_INITIAL_PINS="!PA1,!PA2,!PB4,!PB5,!PA14,!PA15,!PC4,!PC5"' in cfg
 
 
 def test_checkout_requires_exact_source_revision(monkeypatch, tmp_path):
@@ -66,6 +83,7 @@ def test_no_stock_inputs():
         "Klipper3d/klipper",
         "Arksine/katapult",
         "Arksine/moonraker",
+        "beacon3d/beacon_klipper",
     }
     for _, sha in fw.SOURCES.values():
         assert len(sha) == 40 and int(sha, 16)
@@ -110,9 +128,20 @@ def synthetic_tar(files, pin=None):
 def package(monkeypatch, tmp_path):
     base = f"./{fw.PREFIX}/"
     files = {base + k: vector(*args) for k, args in fw.IMAGES.items()}
-    files.update({base + k: path.read_bytes() for k, path in fw.local_inputs().items()})
+    files.update({base + k: path.read_bytes() for k, path in fw.package_inputs().items()})
+    for path, board in fw.DICTIONARIES.items():
+        config = {"MCU": "stm32f103xe" if board == "toolhead" else "stm32f401xc"}
+        if board == "box":
+            config["RESERVE_PINS_USB"] = "PA11,PA12"
+        else:
+            config["SERIAL_BAUD"] = 500000
+            config["RESERVE_PINS_serial"] = "PB7,PB6" if board == "toolhead" else "PA10,PA9"
+        files[base + path] = json.dumps({"config": config}).encode()
     for name, (_, pin) in fw.SOURCES.items():
         upstream = {f"{name}/Makefile": b"build"}
+        if name == "beacon":
+            upstream = {f"beacon/{filename}": b"source" for filename in fw.BEACON_INPUTS}
+            files.update({base + path: b"source" for path in fw.BEACON_INPUTS.values()})
         if name in fw.HOST_MODULES:
             module = fw.HOST_MODULES[name]
             entry = "klippy.py" if name == "klipper" else "server.py"
@@ -138,6 +167,20 @@ def package(monkeypatch, tmp_path):
     deb = tmp_path / fw.DEB
     deb.write_bytes(b"fixture")
     return deb, control, files
+
+
+def test_reject_beacon_updater_or_mixed_controller_transport(package):
+    deb, _, files = package
+    base = f"./{fw.PREFIX}/"
+    files[base + "firmware/plus4-box-klipper.dict"] = files[
+        base + "firmware/plus4-mainboard-klipper.dict"
+    ]
+    with pytest.raises(ValueError, match="USB"):
+        fw.inspect_package(deb)
+    with pytest.raises(ValueError, match="Unexpected Beacon"):
+        fw.source_files(
+            "beacon", synthetic_tar({"beacon/update_firmware.py": b""}, fw.SOURCES["beacon"][1])
+        )
 
 
 def test_reject_scripts_mismatched_cpu_and_extraneous_binaries(package):
@@ -179,7 +222,7 @@ def test_release_verification_and_no_overwrite(package):
     checksums = out / "SHA256SUMS"
     checksums.write_bytes(fw.sums(out))
     fw.verify(out)
-    assert len([n for n in json.loads(report.read_bytes())["files"] if n.endswith(".bin")]) == 4
+    assert len([n for n in json.loads(report.read_bytes())["files"] if n.endswith(".bin")]) == 6
     with pytest.raises(FileExistsError):
         fw.build(out)
     report.write_bytes(b"{}")

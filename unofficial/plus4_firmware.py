@@ -1,4 +1,4 @@
-"""Build the independent, headless Plus4 commissioning package on Linux."""
+"""Build the independent Plus4 commissioning package on Linux."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.2"
+VERSION = "0.1.0-alpha.3"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -27,19 +27,55 @@ SOURCES = {
     "klipper": ("Klipper3d/klipper", "214fdb2877ff4640e9316a663c1b8b2e232c86fd"),
     "moonraker": ("Arksine/moonraker", "1cfb0c41e468645951a371621f06d32777b6107c"),
     "katapult": ("Arksine/katapult", "ec59b9bb9ad6c2ec8d4dc6831fbc77f0b308e29e"),
+    "beacon": ("beacon3d/beacon_klipper", "7c71e984abfa889721b36409989ed34067d40240"),
+}
+BEACON_INPUTS = {
+    "beacon.py": "host/klipper/klippy/extras/beacon.py",
+    "LICENSE": "host/beacon/LICENSE",
 }
 HOST_MODULES = {"klipper": "klippy", "moonraker": "moonraker"}
+EXTRAS = ("plus4_box", "plus4_box_drive", "plus4_box_rfid")
+# An explicit input list keeps local profiles, captures and hardware IDs out of releases.
+MODULES = {
+    "printer": (
+        "__init__.py",
+        "__main__.py",
+        "profile.py",
+        "status.py",
+        "README.md",
+        "sensors.cfg",
+        "diagnostics.cfg",
+        "hardware.cfg",
+        "controls.cfg",
+        "operations.cfg",
+        "fan-pb4.cfg",
+        "fan-stock.cfg",
+        "accelerometer.cfg",
+        "chamber.cfg",
+    ),
+    "box": (
+        "__init__.py",
+        "__main__.py",
+        "config.py",
+        "transport.py",
+        "README.md",
+        *(f"{name}.py" for name in EXTRAS),
+    ),
+    "screen": ("__init__.py", "__main__.py", "bench.py", "protocol.py", "status.py", "README.md"),
+}
 FLASH = 0x08000000
-# Application address, end of flash used by the build, top of SRAM, MCU, USART1 route.
+# Application address, end of flash used by the build, top of SRAM, MCU, transport.
 BOARDS = {
     "mainboard": (0x08008000, 0x08040000, 0x20010000, "F401", "USART1"),
     "toolhead": (0x08002000, 0x08010000, 0x20005000, "F103", "USART1_ALT_PB7_PB6"),
+    "box": (0x08008000, 0x08040000, 0x20010000, "F401", "USB_PA11_PA12"),
 }
 IMAGES = {
     f"firmware/plus4-{board}-{project}.bin": (board, project)
     for board in BOARDS
     for project in ("klipper", "katapult")
 }
+DICTIONARIES = {f"firmware/plus4-{board}-klipper.dict": board for board in BOARDS}
 
 
 def digest(data: bytes) -> str:
@@ -51,8 +87,16 @@ def fetch(name: str, directory: Path) -> None:
     repo, pin = SOURCES[name]
     subprocess.run(["git", "init", "-q", directory], check=True)
     git = ["git", "-C", directory]
+    target = [f"https://github.com/{repo}.git"]
+    if name == "beacon":
+        # Only the host extension and its license. The probe updater and firmware stay upstream.
+        subprocess.run([*git, "remote", "add", "origin", target[0]], check=True)
+        subprocess.run(
+            [*git, "sparse-checkout", "set", "--no-cone", "/beacon.py", "/LICENSE"], check=True
+        )
+        target = ["--filter=blob:none", "origin"]
     subprocess.run(
-        [*git, "fetch", "-q", "--no-tags", "--depth=1", f"https://github.com/{repo}.git", pin],
+        [*git, "fetch", "-q", "--no-tags", "--depth=1", *target, pin],
         check=True,
     )
     subprocess.run([*git, "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
@@ -66,10 +110,16 @@ def check_config(board: str, project: str, config: str) -> None:
     values = dict(line.split("=", 1) for line in config.splitlines() if line.startswith("CONFIG_"))
     expected = {
         f"CONFIG_MACH_STM32{mcu}": "y",
-        f"CONFIG_STM32_SERIAL_{route}": "y",
         "CONFIG_STM32_CLOCK_REF_8M": "y",
-        "CONFIG_SERIAL_BAUD": "500000",
     }
+    if route == "USB_PA11_PA12":
+        expected["CONFIG_STM32_USB_PA11_PA12"] = "y"
+        expected["CONFIG_USBSERIAL"] = "y"
+        if project == "klipper":
+            expected["CONFIG_INITIAL_PINS"] = '"!PA1,!PA2,!PB4,!PB5,!PA14,!PA15,!PC4,!PC5"'
+    else:
+        expected[f"CONFIG_STM32_SERIAL_{route}"] = "y"
+        expected["CONFIG_SERIAL_BAUD"] = "500000"
     for option, value in expected.items():
         if values.get(option) != value:
             raise ValueError(f"{board} {project} requires {option}={value}")
@@ -103,6 +153,22 @@ def check_helper(data: bytes) -> None:
         raise ValueError("Expected an ARM64 Klipper shared library")
 
 
+def check_dictionary(board: str, data: bytes) -> None:
+    """Validate the protocol metadata which Klippy will use for file-output tests."""
+    cfg = json.loads(data)["config"]
+    if board == "toolhead":
+        model, pins = "stm32f103", "PB7,PB6"
+    else:
+        model, pins = "stm32f401", "PA10,PA9"
+    if not cfg["MCU"].startswith(model):
+        raise ValueError(f"Unexpected MCU in {board} dictionary")
+    if board == "box":
+        if cfg.get("RESERVE_PINS_USB") != "PA11,PA12" or "SERIAL_BAUD" in cfg:
+            raise ValueError("Box dictionary does not describe USB")
+    elif cfg.get("RESERVE_PINS_serial") != pins or int(cfg.get("SERIAL_BAUD", 0)) != 500000:
+        raise ValueError(f"Unexpected UART in {board} dictionary")
+
+
 def stage_sources(work: Path, payload: Path) -> None:
     sources = payload / "sources"
     sources.mkdir(parents=True)
@@ -121,9 +187,17 @@ def stage_sources(work: Path, payload: Path) -> None:
                 "-o",
                 sources / f"{name}.tar.gz",
                 pin,
+                *(["--", *BEACON_INPUTS] if name == "beacon" else []),
             ],
             check=True,
         )
+        if name == "beacon":
+            for file, path in BEACON_INPUTS.items():
+                target = payload / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    raise ValueError("Unexpected Beacon target collision")
+                shutil.copyfile(repo / file, target)
         if name not in HOST_MODULES:
             continue
         module = HOST_MODULES[name]
@@ -151,6 +225,11 @@ def source_files(name: str, data: bytes) -> dict[str, str]:
                 raise ValueError(f"Unexpected source archive member {member.name}")
             if path.lower().endswith((".bin", ".so", ".deb", ".pyc", ".elf", ".img")):
                 raise ValueError(f"Unexpected binary in source archive: {member.name}")
+            if name == "beacon":
+                if path not in BEACON_INPUTS or not member.isfile():
+                    raise ValueError(f"Unexpected Beacon file: {member.name}")
+                expected[BEACON_INPUTS[path]] = digest(archive.extractfile(member).read())
+                continue
             if not module:
                 continue
             if path == ("COPYING" if name == "klipper" else "LICENSE"):
@@ -162,6 +241,8 @@ def source_files(name: str, data: bytes) -> dict[str, str]:
             if not member.isfile():
                 raise ValueError(f"Expected a regular host file: {member.name}")
             expected[f"host/{name}/{path}"] = digest(archive.extractfile(member).read())
+    if name == "beacon" and set(expected) != set(BEACON_INPUTS.values()):
+        raise ValueError("Incomplete Beacon source archive")
     return expected
 
 
@@ -215,6 +296,10 @@ def build_controllers(work: Path, payload: Path) -> None:
         image = (repo / "out" / f"{project}.bin").read_bytes()
         check_image(board, project, image)
         (payload / path).write_bytes(image)
+        if project == "klipper":
+            dictionary = (repo / "out/klipper.dict").read_bytes()
+            check_dictionary(board, dictionary)
+            (payload / path).with_suffix(".dict").write_bytes(dictionary)
 
 
 def control() -> bytes:
@@ -222,7 +307,7 @@ def control() -> bytes:
         f"Package: {PACKAGE}\nVersion: {DEB_VERSION}\nArchitecture: arm64\n"
         "Section: utils\nPriority: optional\n"
         "Maintainer: Plus4 Unofficial <noreply@example.invalid>\n"
-        "Description: Experimental Plus4 X-7 V1.0 headless commissioning files\n"
+        "Description: Experimental Plus4 X-7 V1.0 commissioning files\n"
         " For offline inspection. No installation scripts or automatic flashing.\n"
     ).encode()
 
@@ -242,7 +327,7 @@ def inspect_package(package: Path) -> dict:
     data_tar = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", package])
     files = {}
     archives = {f"sources/{name}.tar.gz": name for name in SOURCES}
-    expected = {k: digest(v.read_bytes()) for k, v in local_inputs().items()}
+    expected = {k: digest(v.read_bytes()) for k, v in package_inputs().items()}
     with tarfile.open(fileobj=io.BytesIO(data_tar)) as archive:
         for member in archive:
             if member.isdir():
@@ -260,6 +345,8 @@ def inspect_package(package: Path) -> dict:
             body = archive.extractfile(member).read()
             if path in IMAGES:
                 check_image(*IMAGES[path], body)
+            elif path in DICTIONARIES:
+                check_dictionary(DICTIONARIES[path], body)
             elif path == HELPER:
                 check_helper(body)
             elif path in archives:
@@ -267,6 +354,7 @@ def inspect_package(package: Path) -> dict:
             files[path] = digest(body)
     required = {
         *IMAGES,
+        *DICTIONARIES,
         HELPER,
         "host/klipper/klippy/klippy.py",
         "host/moonraker/moonraker/server.py",
@@ -291,12 +379,26 @@ def local_inputs() -> dict[str, Path]:
         ROOT.parent / "LICENSE",
         ROOT.parent / "NOTICE",
         ROOT / "plus4_firmware.py",
+        ROOT / "simulate.py",
+        ROOT / "moonraker.py",
+        ROOT / "__main__.py",
+        *(ROOT / component / name for component, files in MODULES.items() for name in files),
         ROOT / "README.md",
         CONFIGS / "README.md",
         CONFIGS / "smoke-test-printer.cfg",
         *(CONFIGS / project / f"plus4-{board}.config" for board, project in IMAGES.values()),
     ]
+    for path in inputs:
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"Missing or linked build input: {path.name}")
     return {f"recipe/{path.relative_to(ROOT.parent).as_posix()}": path for path in inputs}
+
+
+def package_inputs() -> dict[str, Path]:
+    inputs = local_inputs()
+    for name in EXTRAS:
+        inputs[f"host/klipper/klippy/extras/{name}.py"] = ROOT / "box" / f"{name}.py"
+    return inputs
 
 
 def manifest(package: Path) -> bytes:
@@ -305,7 +407,7 @@ def manifest(package: Path) -> bytes:
         "version": VERSION,
         "architecture": "arm64",
         "board": "X-7 V1.0",
-        "scope": "Experimental headless build for inspection only. Do not flash.",
+        "scope": "Experimental printer, panel and Box integration. Do not install or flash.",
         "sources": {
             name: {"repository": repo, "commit": pin} for name, (repo, pin) in SOURCES.items()
         },
@@ -342,9 +444,11 @@ def build(out: Path) -> None:
         stage_sources(work, payload)
         build_helper(payload)
         build_controllers(work, payload)
-        for name, source in local_inputs().items():
+        for name, source in package_inputs().items():
             target = payload / name
             target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                raise ValueError(f"Build input collides with upstream: {name}")
             shutil.copyfile(source, target)
         (tree / "DEBIAN").mkdir()
         (tree / "DEBIAN/control").write_bytes(control())

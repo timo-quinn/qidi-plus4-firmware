@@ -1,0 +1,272 @@
+"""Virtual Klipper host with no serial ports, pin writes or G-code dispatch."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+
+from unofficial.box import plus4_box, plus4_box_drive, plus4_box_rfid
+
+
+class Command:
+    def __init__(self, **params):
+        self.params = params
+        self.responses = []
+
+    error = ValueError
+
+    def get(self, key):
+        return self.params[key]
+
+    def get_command_parameters(self):
+        return self.params
+
+    def get_int(self, key, minval, maxval):
+        value = int(self.params[key])
+        if not minval <= value <= maxval:
+            raise ValueError("outside limits")
+        return value
+
+    def respond_info(self, message):
+        self.responses.append(message)
+
+
+@pytest.fixture
+def bench():
+    registrations = {}
+    events = {}
+    buttons = Mock()
+    clock = SimpleNamespace(now=10)
+    states = {"print_stats": "standby", "idle_timeout": "Ready"}
+    gcode = SimpleNamespace(
+        register_mux_command=lambda name, key, value, callback, desc: registrations.update(
+            {(name, key, value): callback}
+        )
+    )
+    objects = {
+        "gcode": gcode,
+        "print_stats": SimpleNamespace(get_status=lambda _: {"state": states["print_stats"]}),
+        "idle_timeout": SimpleNamespace(get_status=lambda _: {"state": states["idle_timeout"]}),
+        "toolhead": Mock(),
+    }
+    printer = SimpleNamespace(
+        register_event_handler=events.__setitem__,
+        lookup_object=objects.get,
+        load_object=lambda cfg, kind: {"buttons": buttons}[kind],
+        get_reactor=lambda: SimpleNamespace(monotonic=lambda: clock.now),
+        config_error=ValueError,
+    )
+    config = SimpleNamespace(
+        get_name=lambda: "plus4_box box1", get_printer=lambda: printer, error=ValueError
+    )
+    box = objects["plus4_box box1"] = plus4_box.load_config_prefix(config)
+    pins, sample = buttons.register_buttons.call_args.args
+    return SimpleNamespace(
+        events=events,
+        objects=objects,
+        box=box,
+        sample=sample,
+        printer=printer,
+        pins=pins,
+        clock=clock,
+        states=states,
+        commands=registrations,
+    )
+
+
+def test_grouped_samples_insertion_and_disconnect(bench):
+    assert bench.pins == [
+        "mcu_box1:PA0",
+        "mcu_box1:PB3",
+        "mcu_box1:PA13",
+        "mcu_box1:PA7",
+        "^mcu_box1:PB1",
+        "^mcu_box1:PB0",
+    ]
+    assert set(bench.commands) == {("PLUS4_BOX_STATUS", "BOX", "box1")}
+    bench.events["klippy:ready"]()
+    assert bench.box.get_status(0)["present"] == [None] * 4
+    bench.sample(0, 0b111111)
+    before = bench.box.get_status(0)
+    bench.sample(1, 0b111110)
+    bench.sample(2, 0b011110)
+    bench.sample(3, 0b101110)
+    after = bench.box.get_status(3)
+    assert before["present"] == [False] * 4
+    assert before["motion_edges"] == 0
+    assert after["present"] == [True, False, False, False]
+    assert after["path_occupied"] is True
+    assert after["motion_edges"] == 2
+    assert after["auto_insert"] is False
+    cmd = Command()
+    bench.commands["PLUS4_BOX_STATUS", "BOX", "box1"](cmd)
+    assert "A=present B=empty" in cmd.responses[0]
+    assert not bench.objects["toolhead"].mock_calls
+    bench.events["klippy:shutdown"]()
+    assert bench.box.get_status(4)["online"] is False
+    assert bench.box.get_status(4)["present"] == [None] * 4
+
+
+@pytest.fixture
+def reader(bench):
+    bench.events["klippy:ready"]()
+    bench.sample(0, 0b111110)
+    mcu = Mock()
+    mcu.create_oid.return_value = 11
+    spi = Mock()
+    spi.get_mcu.return_value = mcu
+    spi.get_oid.return_value = 7
+    cfg = SimpleNamespace(
+        get_name=lambda: "plus4_box_rfid reader1",
+        get_printer=lambda: bench.printer,
+        error=ValueError,
+        get={"cs_pin": "mcu_box1:PC6", "spi_bus": "spi2"}.get,
+        getboolean=lambda key, default: key == "retained_protocol",
+    )
+    driver = plus4_box_rfid.BoxReader(
+        cfg, SimpleNamespace(MCU_SPI_from_config=lambda *args, **kw: spi)
+    )
+    return driver
+
+
+def test_two_independent_spi_readers_fixed_version_reads_only(bench):
+    bench.events["klippy:ready"]()
+    bench.sample(0, 63)
+    for reader_id, cs in ((1, "PC6"), (2, "PC7")):
+        cfg = SimpleNamespace(
+            get_name=lambda num=reader_id: f"plus4_box_rfid reader{num}",
+            get_printer=lambda: bench.printer,
+            error=ValueError,
+            get={"cs_pin": f"mcu_box1:{cs}", "spi_bus": "spi2"}.get,
+            getboolean=lambda key, default: default,
+        )
+        spi, bus = Mock(), Mock()
+        spi.get_oid.return_value = reader_id
+        bus.MCU_SPI_from_config.return_value = spi
+        reader = plus4_box_rfid.BoxReader(cfg, bus)
+        bus.MCU_SPI_from_config.assert_called_once_with(cfg, 0, default_speed=1_000_000)
+        assert not spi.mock_calls
+        scan = bench.commands["PLUS4_BOX_READER_ID", "READER", f"reader{reader_id}"]
+        spi.spi_transfer.return_value = {"oid": reader_id, "response": b"\x00\xa1"}
+        scan(Command())
+        assert reader.get_status(10) == {"state": "identified", "version": 161}
+        assert spi.spi_transfer.call_args_list == [call([0xEE, 0]), call([0xEE, 0])]
+        spi.spi_transfer.return_value = {"oid": reader_id, "response": b"\xff\xff"}
+        with pytest.raises(ValueError, match="Unrecognized"):
+            scan(Command())
+        assert reader.get_status(10) == {"state": "failed", "version": None}
+        spi.get_mcu.assert_not_called()
+        spi.spi_send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "reply", [None, {"oid": 7, "response": b"\x00\xa1"}, {"oid": 1, "response": b"\xa1"}]
+)
+def test_misdirected_or_truncated_spi_response(reply):
+    spi = Mock()
+    spi.get_oid.return_value = 1
+    spi.spi_transfer.return_value = reply
+    with pytest.raises(ValueError):
+        plus4_box_rfid.version(spi)
+
+
+def test_no_rfid_commands_on_mainline_without_extension(reader):
+    reader.mcu.try_lookup_command.return_value = None
+    with pytest.raises(ValueError, match="FM17550"):
+        reader.configure()
+    reader.mcu.add_config_cmd.assert_not_called()
+    reader.mcu.lookup_query_command.assert_not_called()
+
+
+def test_verified_pair_and_invalidated_tag_on_next_failure(bench, reader):
+    reader.configure()
+    reader.mcu.lookup_query_command.assert_called_once_with(
+        plus4_box_rfid.READ, plus4_box_rfid.REPLY, oid=11, cq=reader.spi.get_command_queue()
+    )
+    assert reader.mcu.add_config_cmd.call_args_list == [
+        call("config_fm17550 oid=11 spi_oid=7"),
+        call("query_fm17550 oid=11 rest_ticks=0", on_restart=True),
+    ]
+    scan = bench.commands["PLUS4_BOX_RFID", "READER", "reader1"]
+    good = {"oid": 11, "status": 1, "data": bytearray([99, 24, 1])}
+    reader.query.send.side_effect = [good, good, good, {**good, "data": bytes([99, 24, 2])}]
+    scan(Command())
+    assert reader.get_status(0) == {"state": "verified", "material": 99, "color": 24}
+    with pytest.raises(ValueError, match="disagree"):
+        scan(Command())
+    assert reader.get_status(0) == {"state": "failed", "material": None, "color": None}
+    assert reader.query.send.call_count == 4
+    assert not bench.objects["toolhead"].mock_calls
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        None,
+        {"oid": 6},
+        {"oid": 11, "status": 0, "data": bytes([2, 1])},
+        *(
+            {"oid": 11, "status": 1, "data": payload}
+            for payload in ("12", b"", b"\x01", b"\x00\x01", b"\x01\x19", b"\x64\x01")
+        ),
+    ],
+)
+def test_unknown_rfid_frames_rejected(params):
+    with pytest.raises(ValueError):
+        plus4_box_rfid.decode(11, params)
+
+
+@pytest.mark.parametrize(
+    "state,idle,bits,when",
+    [
+        ("printing", "Ready", 63, 0),
+        ("paused", "Idle", 63, 0),
+        ("standby", "Printing", 63, 0),
+        ("standby", "Idle", 47, 0),
+        ("standby", "Idle", 63, 9),
+        (None, None, 63, 0),
+    ],
+)
+def test_guard_blocks_before_query_or_movement(bench, reader, state, idle, bits, when):
+    reader.configure()
+    bench.states.update(print_stats=state, idle_timeout=idle)
+    bench.sample(when, bits)
+    with pytest.raises(ValueError):
+        reader.scan(Command())
+    reader.query.send.assert_not_called()
+    drive = Mock(printer=bench.printer, box="box1", commanded_pos=0)
+    with pytest.raises(ValueError):
+        plus4_box_drive.bench_move(
+            drive, Command(STEPPER="plus4_lane0", CONFIRM="EMPTY_BOX", MOVE=1)
+        )
+    assert not drive.mock_calls
+
+
+def test_drive_accepts_only_one_empty_bench_step_and_disables_after_fault(bench):
+    bench.events["klippy:ready"]()
+    drive = Mock(printer=bench.printer, box="box1", commanded_pos=0)
+    args = {"STEPPER": "plus4_lane0", "CONFIRM": "EMPTY_BOX", "MOVE": 1}
+    for bits in (None, 62):
+        if bits is not None:
+            bench.sample(0, bits)
+        with pytest.raises(ValueError):
+            plus4_box_drive.bench_move(drive, Command(**args))
+    bench.sample(1, 63)
+    for override in (
+        {"CONFIRM": "no"},
+        {"SPEED": 500},
+        {"SET_POSITION": 1},
+        {"MOVE": 0},
+        {"MOVE": 2},
+    ):
+        with pytest.raises(ValueError):
+            plus4_box_drive.bench_move(drive, Command(**(args | override)))
+    assert not drive.mock_calls
+    drive.do_move.side_effect = RuntimeError("simulated disconnect")
+    with pytest.raises(RuntimeError):
+        plus4_box_drive.bench_move(drive, Command(**args))
+    assert drive.mock_calls == [
+        call.do_enable(True),
+        call.do_move(1, speed=1.0, accel=5.0, sync=True),
+        call.do_enable(False),
+    ]

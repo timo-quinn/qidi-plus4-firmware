@@ -1,92 +1,127 @@
-# Plus4 Unofficial 0.1.0-alpha.2
+# Plus4 Unofficial 0.1.0-alpha.3
 
-[Firmware index](../docs/firmware/README.md) · [Builder](plus4_firmware.py) · [Tests](tests/test_plus4_firmware.py) · [Board settings](configs/README.md)
+[Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
-Plus4 Unofficial is an experimental, headless ARM64 package for the Plus4
-X-7 V1.0 reference hardware. It builds the host helper, both Klipper
-applications and both Katapult bootloaders from upstream source. The
-build needs no QIDI firmware download, printer backup or vendor binary.
+**For development and inspection only. Do not install or flash this alpha.**
+The X-7 V1.0 ARM64 package builds from upstream source without a QIDI firmware
+download, compiled vendor module, printer backup or saved calibration. It has
+no operating system, installation scripts, automatic service activation or
+flasher. Physical boot, recovery and printing remain unverified.
 
-**For inspection only. Do not install or flash this alpha.** The mainboard
-Katapult image is experimental. Boot, printing and recovery on physical
-hardware remain unverified.
+## What works and what still needs hardware
 
-## Package contents
+| Component | Implemented | Remaining limits |
+| --- | --- | --- |
+| [Printer](printer/README.md) | Sensor-only diagnostics, stock or Beacon probe profiles, dual Z and CoreXY configuration, thermal and fan controls, guarded print macros | Machine-specific calibration, probe switching, cutter, wipe and purge travel require commissioning. Operations are disabled by default. |
+| [Screen](screen/README.md) | Original TJC protocol implementation, six page previews, touch decoding, version checks, continuous status on an exclusive bench UART | The panel needs its resident UI. There is no TFT image or independent on-panel OS. Touch events do not command the printer. |
+| [Box](box/README.md) | USB Klipper target, four polled lanes per Box, encoder and path inputs, climate telemetry, optional LEDs, reader identification and unloaded drive checks | Material transport, tool changes and runout recovery run in simulation. The native build cannot yet decode spool tags or control dryer heat. |
+| [Beacon](printer/README.md#beacon-host-integration) | Pinned Python extra, proximity profile, model checks and optional accelerometer mapping | The optional probe retains its own compatible firmware and requires NumPy and measured offsets. No updater is bundled. |
 
-The builder fetches pinned commits of [Klipper](https://github.com/Klipper3d/klipper),
-[Moonraker](https://github.com/Arksine/moonraker) and
-[Katapult](https://github.com/Arksine/katapult). The Debian package stages
-their sources and licenses, Klipper's compiled ARM64 helper, the four
-controller images and the matching [build configurations](configs/README.md)
-under `/usr/share/plus4-unofficial/`. The `recipe/` directory preserves the
-`unofficial/` source layout, so the same build commands work from the
-extracted recipe with network access.
+The printer and independent Box profiles share no vendor controller modules.
+The screen can be omitted. Keep Moonraker available independently of the panel.
+The separate [stock migration procedure](../docs/migration/MAINLINE-MIGRATION.md)
+retains QIDI's mainboard bootloader and has a different deployment plan.
 
-| Controller | Katapult start | Reserved space | Klipper start |
-| --- | --- | --- | --- |
-| Mainboard STM32F401 | `0x08000000` | 32 KiB | `0x08008000` |
-| Toolhead STM32F103 | `0x08000000` | 8 KiB | `0x08002000` |
+## Inspect an existing printer
 
-The [existing migration procedure](../docs/migration/MAINLINE-MIGRATION.md)
-retains QIDI's resident mainboard bootloader. This independent build
-provides Katapult for that region. The migration procedure does not
-validate replacing the resident bootloader.
+Run these commands from the repository root or an extracted package's
+`recipe/` directory using Python 3.10 or newer. The status client uses GET
+requests to the Moonraker object list and query endpoints. It neither opens
+the panel UART nor sends printer commands. Use only a trusted endpoint.
 
-The [smoke test configuration](configs/smoke-test-printer.cfg)
-describes the two UART connections with `kinematics: none` and no motion
-or heater pins. A host OS, printing profile, QIDI Box integration and stock
-touchscreen support are outside this alpha. The package does not install
-runtime dependencies, activate services, migrate existing configuration
-or flash controllers.
+```sh
+python -m unofficial status --url http://127.0.0.1:7125
+python -m unofficial status --snapshot /path/to/private-query-response.json
+```
 
-## Development
+The report contains printer telemetry, Box and lane status, and a count of
+fields that can be rendered for each panel page. A ready status describes the
+observed host, not whether the mechanics or thermal protections have passed
+commissioning. Screen previews do not detect the physical display. Keep
+snapshots, device IDs and rendered configurations out of Git.
 
-Maintain the builder, tests and documentation here. The `configs/` directory
-holds the board settings and inert smoke test shared with the migration CLI.
-Run `python -m pytest -q unofficial/tests` from the repository root after
-installing the [test dependencies](../requirements-test.txt).
+## Make an offline diagnostics directory
 
-## Build and verify
+```sh
+python -m unofficial prepare --out artifacts/diagnostics
+python -m unofficial.printer verify --out artifacts/diagnostics/printer
+```
 
-Use an x86-64 Ubuntu 24.04 build machine with network access to GitHub.
-Run the following commands from the repository root.
+For a Beacon-equipped build, use `--probe beacon` to omit the stock probe
+inputs. For each independent Box, add `--device` with its exact USB by-id
+path in physical order. `--environment` adds humidity and thermistors.
+`--reader-probe` registers an explicit reader identification command.
+These options leave motion, heating and automatic insertion disabled.
+
+The output combines `printer.cfg`, its verified `printer/` profile, optional
+`box.cfg` and a loopback-only `moonraker.conf`. The directory must be new.
+No files on a printer are installed or changed. For the earlier two-UART-only
+check, use the separate [smoke test](configs/smoke-test-printer.cfg).
+
+## Build and simulate
+
+The Docker build runs the unit tests, cross-compiles the firmware and ARM64
+helper, checks the Debian package, then runs the packaged Klippy in file-output
+mode with networking disabled. The final stage exports only three files.
+From a clean checkout at the repository root, choose a fresh output path.
+
+```sh
+docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.3 .
+```
+
+Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
+the following commands. Install [test dependencies](../requirements-test.txt)
+in a virtual environment for `python -m pytest -q unofficial/tests`.
 
 ```sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends \
-  git make gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
-  gcc-aarch64-linux-gnu libc6-dev-arm64-cross dpkg-dev python3
+  ca-certificates git make gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
+  gcc-aarch64-linux-gnu libc6-dev-arm64-cross dpkg-dev gcc libc6-dev python3 \
+  python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-```
-
-The default output directory is `artifacts/unofficial/0.1.0-alpha.2/`.
-For a separate build, pass the same `--out DIRECTORY` to both commands.
-The three release files are `plus4-unofficial-0.1.0-alpha.2-arm64.deb`,
-`manifest.json` and `SHA256SUMS`.
-
-The builder refuses to overwrite a previous build. Verification checks
-the resolved board configurations during compilation, then inspects the
-image sizes, stack pointers, reset vectors and ARM64 helper. It checks
-the source revisions recorded in the bundled Git archives and compares
-the staged host files with those archives. Unexpected files or Debian
-maintainer scripts fail verification. The manifest lists the source
-commits and SHA-256 hashes for each packaged file.
-
-To check the files and inspect package contents without installing anything,
-run these commands inside the output directory or the unpacked Actions artifact.
-
-```sh
+cd artifacts/unofficial/0.1.0-alpha.3
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.2-arm64.deb
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.3-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.3-arm64.deb stack
+cd stack/usr/share/plus4-unofficial/recipe
+/usr/bin/python3 -B -m unofficial.simulate ..
 ```
 
-## GitHub builds
+The builder refuses to replace an existing directory. For separate builds,
+pass the same `--out DIRECTORY` to `build` and `verify`. The three files are
+the Debian package, `manifest.json` and `SHA256SUMS`. The manifest records
+source commits and per-file hashes. Verify using the same checkout or the
+corresponding extracted recipe.
 
-The [firmware workflow](../.github/workflows/plus4-firmware.yml) builds
-and verifies the package on pull requests, pushes to `main` and manual runs.
-The workflow makes the verified files available as an Actions artifact.
-Only pushing a version tag matching the builder, such as
-`plus4-v0.1.0-alpha.2`, triggers publication as a GitHub prerelease.
-The release job rechecks the downloaded artifact's checksums and attaches
-the same three files. A successful build verifies package contents only.
+[The simulator](simulate.py) rebuilds the Klipper helper for the build host
+in a temporary directory and uses the three protocol dictionaries from the
+actual cross-build. It imports the Beacon host extension and exercises
+diagnostics, one and four Boxes with reader probes, the stock printer
+profile, and operations with the modified fan and guarded Box extras.
+No serial port is used. File-output tests cover configuration
+and command generation. They cannot establish sensor polarity, real clock
+timing, MCU recovery, probe compatibility or physical safety.
+
+## Package and publication
+
+Under `/usr/share/plus4-unofficial/` the package contains the following.
+
+- `firmware/` holds three Klipper applications, three Katapult bootloaders and
+  three Klipper protocol dictionaries. Mainboard and Box use different
+  transports despite sharing the same MCU family and flash offset.
+- `host/` holds Klippy with its ARM64 helper, Beacon and Box extras, and
+  Moonraker. Runtime dependencies are separate.
+- `sources/` holds the pinned [Klipper](https://github.com/Klipper3d/klipper),
+  [Moonraker](https://github.com/Arksine/moonraker) and
+  [Katapult](https://github.com/Arksine/katapult) source archives and only
+  the host module and license from [Beacon](https://github.com/beacon3d/beacon_klipper).
+- `recipe/` holds the independent builder, profiles, screen bridge and Box
+  modules in their repository layout along with the project license and notice.
+
+The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
+requests, pushes to `main` and manual runs. It uploads the three verified
+files as an Actions artifact. Only a matching version tag such as
+`plus4-v0.1.0-alpha.3` publishes a GitHub prerelease.

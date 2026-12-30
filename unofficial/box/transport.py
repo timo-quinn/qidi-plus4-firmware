@@ -1,0 +1,272 @@
+"""Replay independent Box and printer sensor snapshots. No hardware or command interface."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from dataclasses import dataclass
+
+from . import status_report
+
+TRANSIT = {"entering_path", "reaching_filament", "clearing_filament", "clearing_path"}
+LOCKED = {"fault", "runout"}
+
+
+def _time(value):
+    return type(value) in (int, float) and 0 <= value < math.inf
+
+
+@dataclass(frozen=True)
+class _Sample:
+    when: float
+    idle: bool
+    filament: bool
+    lanes: frozenset[str]
+    paths: frozenset[int]
+    edges: dict[int, int]
+
+
+def _sample(status, when):
+    def obj(name):
+        item = status.get(name) if isinstance(status, dict) else None
+        if not isinstance(item, dict):
+            raise TypeError(f"Missing {name}")
+        return item
+
+    if obj("webhooks").get("state") != "ready":
+        raise ValueError("Klipper unavailable")
+    state = obj("print_stats").get("state")
+    paused = obj("pause_resume").get("is_paused")
+    if (
+        state not in ("standby", "complete", "cancelled", "paused", "printing")
+        or type(paused) is not bool
+    ):
+        raise ValueError("Unknown print or pause state")
+    switch = obj("filament_switch_sensor filament")
+    filament = switch.get("filament_detected")
+    if switch.get("enabled") is not True or type(filament) is not bool:
+        raise ValueError("Missing or disabled printer filament switch")
+
+    view = status_report(status)
+    if view["backend"] != "independent" or not view["boxes"] or view["issues"]:
+        raise ValueError("Require complete, online independent Box data")
+    edges, paths = {}, set()
+    for box in view["boxes"]:
+        if box["motion_mode"] != "polling" or box["auto_insert"] is not False:
+            raise ValueError("Require polling and disabled automatic insertion")
+        if box["motion_edges"] is None or box["path_occupied"] is None:
+            raise ValueError("Missing encoder or path sample")
+        edges[box["box"]] = box["motion_edges"]
+        if box["path_occupied"]:
+            paths.add(box["box"])
+    if len(paths) > 1:
+        raise ValueError("Multiple Box paths occupied")
+    lanes = frozenset(lane["slot"] for lane in view["slots"] if lane["present"])
+    idle = not paused and state not in ("paused", "printing")
+    return _Sample(when, idle, filament, lanes, frozenset(paths), edges)
+
+
+class Transport:
+    """Dry-run state machine. Every decision uses a complete timestamped snapshot."""
+
+    def __init__(self, *, max_age: float, stall_timeout: float, operation_timeout: float):
+        if not all(_time(t) and t > 0 for t in (max_age, stall_timeout, operation_timeout)):
+            raise ValueError("Supply finite positive replay deadlines")
+        if stall_timeout > operation_timeout:
+            raise ValueError("Stall timeout must not exceed the operation timeout")
+        self.max_age, self.stall, self.limit = max_age, stall_timeout, operation_timeout
+        self.phase = "unverified"
+        self.selected = self.loaded = self.target = None
+        self.reason = None
+        self.previous = None
+        self.now = 0
+        self.started = self.progress = self.baseline = None
+
+    def _report(self, reason=None):
+        return {
+            "dry_run": True,
+            "phase": self.phase,
+            "selected_slot": self.selected,
+            "loaded_slot": self.loaded,
+            "target_slot": self.target,
+            "reason": self.reason or reason,
+        }
+
+    def _stop(self, reason, phase="fault"):
+        self.phase, self.reason = phase, reason
+        self.selected = self.loaded = self.target = None
+        return self._report()
+
+    def power_lost(self):
+        """A fresh planner also starts without ownership, even if the path is occupied."""
+        self.previous = None
+        return self._stop("Power or connection lost")
+
+    def _box(self):
+        return int(self.selected[4:]) // 4 + 1
+
+    def _begin(self, phase, sample):
+        self.phase = phase
+        self.started = self.progress = sample.when
+        self.baseline = sample.edges[self._box()]
+
+    def check(self, now):
+        """Advance the dry-run clock without pretending the sensors sent a new sample."""
+        if not _time(now) or now < self.now:
+            return self._stop("Invalid replay clock")
+        self.now = now
+        if self.previous is None or now - self.previous.when > self.max_age:
+            return self._stop("Missing fresh sensor snapshot")
+        if self.phase in TRANSIT:
+            self._check_deadlines()
+        return self._report()
+
+    def _check_deadlines(self):
+        if self.now - self.started >= self.limit:
+            return self._stop("Operation timed out")
+        if self.now - self.progress >= self.stall:
+            return self._stop("Encoder stalled")
+
+    def _advance(self, sample, moved):
+        if not sample.idle:
+            return self._stop("Print or pause interrupted transport")
+        expired = self._check_deadlines()
+        if expired:
+            return expired
+        if moved:
+            self.progress = sample.when
+        shared = bool(sample.paths)
+        # Require distinct observations in the proposed physical path order.
+        if self.phase == "entering_path":
+            if sample.filament:
+                return self._stop("Printer switch before confirmed Box path")
+            reached, next_phase = shared, "reaching_filament"
+        elif self.phase == "reaching_filament":
+            if not shared:
+                return self._stop("Lost Box path during load")
+            reached, next_phase = sample.filament, "loaded"
+        elif self.phase == "clearing_filament":
+            if not shared:
+                return self._stop("Box path cleared before printer switch")
+            reached, next_phase = not sample.filament, "clearing_path"
+        else:
+            if sample.filament:
+                return self._stop("Printer switch occupied again during unload")
+            reached, next_phase = not shared, "selected" if self.target else "empty"
+        if reached:
+            edges = sample.edges[self._box()]
+            if edges <= self.baseline:
+                return self._stop("Sensor transition without encoder evidence")
+            self.phase, self.baseline = next_phase, edges
+            if next_phase == "loaded":
+                self.loaded = self.selected
+            elif next_phase == "clearing_path":
+                self.loaded = None
+            elif next_phase in ("selected", "empty"):
+                # Never start another load implicitly, even during a change.
+                self.selected, self.target = self.target, None
+        return self._report()
+
+    def step(self, status, *, sampled_at, now, action="observe", slot=None):
+        """Observe or request one transition. Times must share a monotonic clock."""
+        if not _time(now) or not _time(sampled_at) or now < self.now or sampled_at > now:
+            return self._stop("Invalid replay clock")
+        self.now = now
+        previous = self.previous
+        if now - sampled_at > self.max_age or (previous and sampled_at <= previous.when):
+            return self._stop("Stale or replayed snapshot")
+        try:
+            sample = _sample(status, sampled_at)
+        except (TypeError, ValueError) as exc:
+            return self._stop(str(exc))
+        self.previous = sample
+        if action == "reset" and self.phase in LOCKED:
+            if not sample.idle or sample.paths or sample.filament:
+                return self._report()
+            self.phase, self.reason = "empty", None
+            return self._report()
+        if self.phase in LOCKED:
+            return self._report()
+
+        moved = set()
+        if previous:
+            if sampled_at - previous.when > self.max_age:
+                return self._stop("Gap in sensor observations")
+            if sample.edges.keys() != previous.edges.keys():
+                return self._stop("Box membership changed")
+            for number, edge in sample.edges.items():
+                if edge < previous.edges[number]:
+                    return self._stop("Encoder counter reset")
+                if edge > previous.edges[number]:
+                    moved.add(number)
+        owner = {self._box()} if self.selected else set()
+        if moved - owner or sample.paths - owner:
+            return self._stop("Uncommanded Box activity")
+        if (self.phase in TRANSIT or self.phase == "loaded") and self.selected not in sample.lanes:
+            return self._stop("Active lane depleted", "runout")
+        if self.phase in TRANSIT:
+            if action != "observe":
+                return self._stop("Request during pending operation")
+            if previous.lanes != sample.lanes:
+                return self._stop("Lane membership changed during transport")
+            return self._advance(sample, moved)
+        if self.phase == "loaded":
+            if not sample.filament:
+                return self._stop("Printer filament lost", "runout")
+            if not sample.paths:
+                return self._stop("Loaded printer without a Box path")
+        else:
+            if sample.paths or sample.filament or moved:
+                return self._stop("Uncommanded path or encoder activity")
+            if self.selected not in sample.lanes:
+                self.selected, self.phase = None, "empty"
+
+        if action == "observe":
+            return self._report()
+        if not sample.idle:
+            return self._report("Printer is paused or printing")
+        if action in ("select", "change"):
+            if not isinstance(slot, str) or slot not in sample.lanes:
+                return self._report("Target lane unavailable")
+        elif slot is not None:
+            return self._report("Unexpected slot argument")
+
+        if action == "select" and self.phase in ("empty", "selected"):
+            self.phase, self.selected = "selected", slot
+        elif action == "load" and self.phase == "selected":
+            self._begin("entering_path", sample)
+        elif action in ("unload", "change") and self.phase == "loaded":
+            if action == "change":
+                if slot == self.loaded:
+                    return self._report("Target already loaded")
+                self.target = slot
+            self._begin("clearing_filament", sample)
+        else:
+            return self._report("Request incompatible with current state")
+        return self._report()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("--max-age", "--stall-timeout", "--operation-timeout"):
+        parser.add_argument(option, type=float, required=True, metavar="SECONDS")
+    args = parser.parse_args()
+    try:
+        planner = Transport(**vars(args))
+        for line in sys.stdin:
+            row = json.loads(line)
+            if row == {"action": "power_lost"}:
+                report = planner.power_lost()
+            elif isinstance(row, dict) and row.keys() == {"now"}:
+                report = planner.check(row["now"])
+            else:
+                report = planner.step(**row)
+            print(json.dumps(report, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

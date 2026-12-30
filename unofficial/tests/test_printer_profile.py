@@ -1,0 +1,371 @@
+"""Exercise the X-7 renderer and actual macro templates without hardware."""
+
+import configparser
+import json
+from itertools import product
+
+import jinja2
+import pytest
+
+from unofficial.printer import OBJECTS, assess, render, verify
+
+STOCK = {
+    "stage": "commission",
+    "part_fan": "stock",
+    "x_offset": 25.0,
+    "y_offset": 1.3,
+    "z_offset": 1.7,
+}
+BEACON = {
+    "stage": "commission",
+    "probe": "beacon",
+    "part_fan": "pb4",
+    "beacon_serial": "/dev/serial/by-id/usb-Beacon_Test-if00",
+    "x_offset": 14,
+    "y_offset": -11,
+}
+
+
+def config(out, *, operations=False, **settings):
+    render(out, **settings)
+    verify(out)
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read(out / "printer.cfg", encoding="utf-8")
+    if operations:
+        cfg.read(out / "operations.cfg", encoding="utf-8")
+    return cfg
+
+
+def test_default_diagnostics_is_inputs_only(tmp_path):
+    out = tmp_path / "d"
+    cfg = config(out)
+    assert cfg["mcu"]["serial"] == "/dev/ttyS2"
+    assert cfg["mcu U_1"]["serial"] == "/dev/ttyS0"
+    assert cfg["printer"]["kinematics"] == "none"
+    assert cfg["gcode_button contact_input"]["pin"] == "U_1:PC1"
+    assert cfg["gcode_button primary_input"]["pin"] == "!PA10"
+    assert cfg["temperature_sensor hotend_probe"]["sensor_type"] == "MAX6675"
+    assert cfg["temperature_sensor chamber_guard"]["sensor_pin"] == "U_1:PC2"
+    assert not (out / "operations.cfg").exists()
+    assert not any(
+        s.startswith(("heater", "fan", "output_pin", "stepper", "extruder", "gcode_macro"))
+        for s in cfg.sections()
+    )
+    beacon = config(tmp_path / "beacon", probe="beacon")
+    assert "gcode_button contact_input" not in beacon
+    assert "gcode_button primary_input" not in beacon
+
+
+@pytest.mark.parametrize(
+    "probe,fan,chamber", list(product((STOCK, BEACON), ("stock", "pb4"), (False, True)))
+)
+def test_wiring_and_mutually_exclusive_options(tmp_path, probe, fan, chamber):
+    cfg = config(tmp_path / "x", **(probe | {"part_fan": fan}), chamber=chamber)
+    assert cfg["stepper_x"]["step_pin"] == "U_1:PB4"
+    assert cfg["stepper_z1"]["step_pin"] == "U_1:PC10"
+    assert cfg["extruder"]["control"] == cfg["heater_bed"]["control"] == "watermark"
+    assert cfg["fan"]["pin"] == ("PB4" if fan == "pb4" else "PA8")
+    assert ("tachometer_pin" in cfg["fan"]) == ("heater_fan hotend_fan2" in cfg) == (fan == "stock")
+    assert ("heater_generic chamber" in cfg) == ("heater_fan chamber_heater_fan" in cfg) == chamber
+    assert ("temperature_sensor chamber_probe" in cfg) != chamber
+    if chamber:
+        assert cfg["heater_generic chamber"].getfloat("max_power") == 0.4
+        assert not cfg["verify_heater chamber"]
+    assert not cfg["verify_heater heater_bed"] and not cfg["verify_heater extruder"]
+    assert "virtual_sdcard" not in cfg and "gcode_macro PRINT_START" not in cfg
+    assert not any(section.startswith(("force_move", "include")) for section in cfg)
+    assert [s for s in cfg if s.startswith("delayed_gcode")] == (
+        ["delayed_gcode _PLUS4_CHAMBER_GUARD"] if chamber else []
+    )
+    if probe == BEACON:
+        assert "probe" not in cfg and "safe_z_home" not in cfg
+        assert cfg["beacon"]["home_method"] == "proximity"
+        assert cfg["beacon"]["serial"] == BEACON["beacon_serial"]
+        assert cfg["beacon"]["home_xy_position"] == "152.5,152.5"
+        assert cfg["beacon"]["home_y_before_x"] == "true"
+        assert cfg["beacon"]["home_autocalibrate"] == "never"
+        assert cfg["screws_tilt_adjust"]["screw2"] == "271.00000,32.00000"
+        assert "36.00000,163.50000" in cfg["z_tilt"]["points"]
+    else:
+        assert cfg["probe"]["pin"] == "!PA10"
+        assert cfg["safe_z_home"]["home_xy_position"] == "127.50000,151.20000"
+        assert cfg["bed_mesh"]["mesh_min"].startswith("25.")
+        assert "beacon" not in cfg
+
+
+def test_optional_sensors_are_local_and_disabled_until_calibrated(tmp_path):
+    cfg = config(tmp_path / "commission", **STOCK, hall_raw=[11220, 15400], adxl345=True)
+    assert cfg["adxl345"]["cs_pin"] == "PA4"
+    hall = cfg["hall_filament_width_sensor"]
+    assert hall["raw_dia1"] == "11220" and hall["raw_dia2"] == "15400"
+    assert not hall.getboolean("enable_flow_compensation")
+    assert not hall.getboolean("enable")
+
+
+def test_beacon_accelerometer_and_homing_model_gate(tmp_path):
+    cfg = config(tmp_path / "rev-h", **BEACON, beacon_axes="-y,x,z")
+    assert cfg["beacon"]["accel_axes_map"] == "-y,x,z"
+    assert cfg["resonance_tester"]["accel_chip"] == "beacon"
+    assert "adxl345" not in cfg
+    template = jinja2.Environment("{%", "%}", "{", "}").from_string(
+        cfg["beacon"]["home_gcode_pre_z"]
+    )
+
+    def reject(msg):
+        raise ValueError(msg)
+
+    with pytest.raises(ValueError, match="Calibrate"):
+        template.render(printer={"beacon": {"model": None}}, action_raise_error=reject)
+    assert not template.render(
+        printer={"beacon": {"model": "local"}}, action_raise_error=reject
+    ).strip()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"chamber": True},
+        {"stage": "commission"},
+        {"probe": "unknown"},
+        STOCK | {"part_fan": "../fan"},
+        STOCK | {"beacon_serial": BEACON["beacon_serial"]},
+        STOCK | {"x_offset": float("nan")},
+        STOCK | {"z_offset": 0},
+        STOCK | {"z_offset": 5},
+        STOCK | {"x_offset": 26},
+        STOCK | {"y_offset": -26},
+        STOCK | {"hall_raw": [7, 7]},
+        STOCK | {"hall_raw": [1, 2, 3]},
+        BEACON | {"beacon_serial": "/dev/serial/by-id/usb-Beacon_ABC\n[force_move]"},
+        BEACON | {"beacon_serial": "/dev/ttyS1"},
+        BEACON | {"z_offset": 1.2},
+        BEACON | {"beacon_axes": "x,y,x"},
+        BEACON | {"beacon_axes": "x,y,z\n[force_move]"},
+        BEACON | {"beacon_axes": "-x,z,y", "adxl345": True},
+        STOCK | {"beacon_axes": "-x,z,y"},
+        {"probe": "beacon", "beacon_axes": "x,y,z"},
+    ],
+)
+def test_reject_invalid_layout_before_output(tmp_path, options):
+    out = tmp_path / "bad"
+    with pytest.raises(ValueError):
+        render(out, **options)
+    assert not out.exists()
+
+
+def test_verifier_detects_edits_and_never_overwrites(tmp_path):
+    out = tmp_path / "new"
+    render(out, **BEACON)
+    with pytest.raises(FileExistsError):
+        render(out)
+    extra = out / "extra.cfg"
+    extra.write_text("[force_move]")
+    with pytest.raises(ValueError):
+        verify(out)
+    extra.unlink()
+    printer = out / "printer.cfg"
+    printer.write_text(printer.read_text().replace("!U_1:PB5", "U_1:PB5"))
+    with pytest.raises(ValueError):
+        verify(out)
+
+
+@pytest.fixture
+def macros(tmp_path):
+    cfg = config(tmp_path / "commission", **BEACON, operations=True)
+    env = jinja2.Environment("{%", "%}", "{", "}", undefined=jinja2.StrictUndefined)
+    templates = {
+        name.split()[1]: env.from_string(cfg[name]["gcode"])
+        for name in cfg.sections()
+        if name.startswith("gcode_macro ")
+    }
+    settings = {
+        "extruder": {"control": "pid", "min_extrude_temp": 175, "max_temp": 370},
+        "heater_bed": {"control": "pid", "max_temp": 125},
+    }
+    printer = {
+        "configfile": {"settings": settings},
+        "pause_resume": {"is_paused": False},
+        "extruder": {"target": 220, "can_extrude": True},
+        "z_tilt": {"applied": True},
+        "toolhead": {"homed_axes": "xyz", "position": {"z": 100}},
+        "bed_mesh": {"mesh_matrix": [[0.1]]},
+        "filament_switch_sensor filament": {"enabled": True, "filament_detected": True},
+    }
+
+    def fail(msg):
+        raise ValueError(msg)
+
+    def execute(name, **params):
+        text = templates[name].render(printer=printer, params=params, action_raise_error=fail)
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
+    return execute, printer
+
+
+def test_print_start_validates_before_heating(macros):
+    execute, printer = macros
+    valid = {"BED": "60", "HOTEND": "220"}
+    assert execute("PRINT_START", **valid) == ["M141 S0.0", "M190 S60.0", "M109 S220.0", "G92 E0"]
+    for params in (
+        {},
+        {"HOTEND": "NaN"},
+        {"BED": "125", "HOTEND": "220"},
+        valid | {"CHAMBER": "70"},
+    ):
+        with pytest.raises(ValueError):
+            execute("PRINT_START", **params)
+    for obj, field, value in (
+        ("toolhead", "homed_axes", "xy"),
+        ("z_tilt", "applied", False),
+        ("pause_resume", "is_paused", True),
+        ("bed_mesh", "mesh_matrix", [[]]),
+        ("filament_switch_sensor filament", "filament_detected", False),
+    ):
+        original = printer[obj][field]
+        printer[obj][field] = value
+        with pytest.raises(ValueError):
+            execute("PRINT_START", **valid)
+        printer[obj][field] = original
+    printer["configfile"]["settings"]["extruder"]["control"] = "watermark"
+    with pytest.raises(ValueError):
+        execute("PRINT_START", **valid)
+
+
+def test_stop_is_first_on_cancel_no_blind_park_or_motor_release(macros):
+    execute, printer = macros
+    assert execute("CANCEL_PRINT") == ["PLUS4_STOP", "CANCEL_PRINT_BASE"]
+    assert execute("PLUS4_STOP") == [
+        "TURN_OFF_HEATERS",
+        "M107 P0",
+        "M107 P2",
+        "M107 P3",
+        "SET_PIN PIN=beeper VALUE=0",
+    ]
+    assert execute("PRINT_END")[:2] == ["M400", "PLUS4_STOP"]
+    with pytest.raises(ValueError):
+        execute("RESUME")
+    printer["pause_resume"]["is_paused"] = True
+    assert execute("RESUME") == ["RESUME_BASE"]
+    printer["filament_switch_sensor filament"]["filament_detected"] = False
+    with pytest.raises(ValueError, match="filament"):
+        execute("RESUME")
+    printer["filament_switch_sensor filament"]["filament_detected"] = True
+    printer["extruder"]["target"] = 0
+    with pytest.raises(ValueError):
+        execute("RESUME")
+
+
+def test_print_start_requires_current_beacon_model(macros):
+    execute, printer = macros
+    printer["configfile"]["settings"]["beacon"] = {}
+    printer["beacon"] = {"model": None}
+    with pytest.raises(ValueError, match="proximity"):
+        execute("PRINT_START", BED="55", HOTEND="200")
+    printer["beacon"]["model"] = "local"
+    assert "M190 S55.0" in execute("PRINT_START", BED="55", HOTEND="200")
+
+
+def test_fan_and_chamber_macros(macros):
+    execute, printer = macros
+    assert execute("M106", P="2", S="255") == ["SET_FAN_SPEED FAN=auxiliary_cooling_fan SPEED=1.0"]
+    assert execute("M107", P="3") == ["M106 P3 S0"]
+    for command, params in (("M107", {"P": "1"}), ("M106", {"S": "nan"}), ("M141", {"S": "45"})):
+        with pytest.raises(ValueError):
+            execute(command, **params)
+    printer["configfile"]["settings"]["heater_generic chamber"] = {"control": "pid"}
+    assert execute("M141", S="45") == ["SET_HEATER_TEMPERATURE HEATER=chamber TARGET=45.0"]
+
+
+@pytest.mark.parametrize("axes,z", [("xy", 0), ("xyz", 270), ("xyz", 285), ("xyz", float("nan"))])
+def test_chamber_clearance_blocks_heat_and_stops_existing_target(tmp_path, macros, axes, z):
+    execute, printer = macros
+    printer["configfile"]["settings"]["heater_generic chamber"] = {"control": "pid"}
+    printer["toolhead"] = {"homed_axes": axes, "position": {"z": z}}
+    with pytest.raises(ValueError, match="270"):
+        execute("M141", S="40")
+    assert execute("M141", S="0") == ["SET_HEATER_TEMPERATURE HEATER=chamber TARGET=0.0"]
+    cfg = config(tmp_path / "heated", **BEACON, chamber=True)
+    guard = cfg["delayed_gcode _PLUS4_CHAMBER_GUARD"]
+    assert guard.getint("initial_duration") == 2
+    template = jinja2.Environment("{%", "%}", "{", "}").from_string(guard["gcode"])
+    printer["heater_generic chamber"] = {"target": 40}
+    commands = template.render(printer=printer).strip().splitlines()
+    assert commands[0] == "SET_HEATER_TEMPERATURE HEATER=chamber TARGET=0"
+    reschedule = "UPDATE_DELAYED_GCODE ID=_PLUS4_CHAMBER_GUARD DURATION=2"
+    assert commands[-1].strip() == reschedule
+    printer["heater_generic chamber"]["target"] = 0
+    assert template.render(printer=printer).strip() == reschedule
+    printer["heater_generic chamber"]["target"] = 40
+    printer["toolhead"] = {"homed_axes": "xyz", "position": {"z": 269.9}}
+    assert template.render(printer=printer).strip() == reschedule
+
+
+def test_status_aliases_missing_channels_and_privacy():
+    assert not assess({})["ready"]
+    data = {
+        "webhooks": {"state": "ready", "state_message": "private message"},
+        "print_stats": {"state": "standby", "filename": "private file"},
+        "mcu": {"mcu_version": "private"},
+        "mcu U_1": {},
+        "toolhead": {"homed_axes": "xy"},
+        "extruder": {"temperature": 24, "target": 0},
+        "heater_bed": {"temperature": 23, "target": 0},
+        "heater_generic chamber": {"temperature": 20, "target": 0},
+        "temperature_sensor Chamber_Thermal_Protection_Sensor": {"temperature": 21},
+        "fan_generic cooling_fan": {"speed": 0.5},
+        "beacon": {},
+        "filament_switch_sensor fila": {"filament_detected": True},
+        "bed_mesh": {"mesh_matrix": [[]]},
+    }
+    assert data.keys() <= set(OBJECTS)
+    report = assess(data)
+    assert report["ready"] and report["probe"] == "beacon" and not report["mesh_loaded"]
+    assert report["fans"]["fan_generic cooling_fan"]["speed"] == 0.5
+    assert report["filament"]["filament_switch_sensor fila"]["filament_detected"]
+    assert "private" not in json.dumps(report)
+    data["heater_generic chamber"]["target"] = 40
+    assert "Chamber heat requested without confirmed Z clearance" in assess(data)["warnings"]
+    data["toolhead"] = {"homed_axes": "xyz", "position": [150, 150, 100, 0]}
+    assert assess(data)["ready"]
+    data["extruder"]["temperature"] = float("nan")
+    report = assess(data)
+    assert not report["ready"] and "hotend" in report["missing"]
+    json.dumps(report, allow_nan=False)
+
+
+def test_live_topology_checks_report_unknown_or_mismatch_without_raw_identity():
+    assert set(assess({})["controllers"]["mcu"].values()) == {None}
+    constants = {
+        "MCU": "stm32f103xE",
+        "CLOCK_FREQ": "72000000",
+        "SERIAL_BAUD": 500000,
+        "RESERVE_PINS_serial": "PB7,PB6",
+        "PRIVATE": "private",
+    }
+    data = {
+        "mcu": {"mcu_constants": constants},
+        "mcu U_1": {
+            "mcu_constants": {
+                "MCU": "stm32f401xc",
+                "CLOCK_FREQ": 84000000,
+                "SERIAL_BAUD": "500000",
+                "RESERVE_PINS_serial": "PA10,PA9",
+            }
+        },
+        "beacon": {"model": "private model"},
+        "temperature_sensor beacon_coil": {"temperature": 28.2},
+    }
+    result = assess(data)
+    assert result["beacon_model_loaded"] is True
+    assert result["sensors"]["temperature_sensor beacon_coil"] == 28.2
+    assert "private" not in json.dumps(result)
+    assert all(all(fields.values()) for fields in result["controllers"].values())
+    data["beacon"]["model"] = None
+    constants["MCU"] = "private-device-id"
+    constants["SERIAL_BAUD"] = 115200
+    result = assess(data)
+    assert result["beacon_model_loaded"] is False
+    assert result["controllers"]["mcu"]["MCU"] is False
+    assert result["controllers"]["mcu"]["SERIAL_BAUD"] is False
+    assert any("MCU differs" in item for item in result["warnings"])
+    assert "private" not in json.dumps(result)

@@ -68,7 +68,9 @@ python .\tools\migration\qidi_plus4.py build `
 
 **KlipperFleet needs Katapult on each MCU it manages.** The repo already ships a
 toolhead Katapult config (`unofficial/configs/katapult/plus4-toolhead.config`).
-There is **no mainboard Katapult config yet** — see the mainboard options below.
+The [independent package](../../unofficial/README.md) also has experimental
+mainboard and Box Katapult builds. Those images are outside this migration
+procedure. See the mainboard options below.
 
 ## 2. Prepare Armbian eMMC
 

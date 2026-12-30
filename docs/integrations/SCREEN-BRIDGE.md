@@ -1,8 +1,25 @@
 # Reusing the QIDI Plus4 stock touchscreen
 
-> **Status:** research scaffold. Nothing here should replace `xindi` on a
-> working printer yet. The code under [`../../screen-bridge/`](../../screen-bridge/)
-> cannot currently control the screen or printer.
+> The original [research scaffold](../../screen-bridge/) is for capture and
+> decoding. The [Plus4 Unofficial bridge](../../unofficial/screen/README.md)
+> adds an experimental status monitor for an isolated bench panel. Keep the
+> vendor UI on working stock printers.
+
+## Stock 2.1.3 screen recovery
+
+On a reference Plus4, a host-only upgrade to 2.1.3 left the disconnected
+panel on an earlier UI. Reconnecting it while the host was running produced
+**THE SYSTEM STARTS ABNORMALLY !** even though Klipper was ready and the
+serial port had traffic. Restarting the stock display service cleared that
+banner and exposed **UI version doesn't match firmware**. The host already
+reported V213 in its version file.
+
+With the printer idle and heater targets off, the display received the
+official 2.1.3 UI image. The uploader recorded an initial acknowledgement
+and all 5,015 data blocks. The operator then confirmed normal touchscreen
+operation. Klipper kept running and the protected settings were unchanged.
+This confirms the stock host and panel pairing. The independent bridge still
+needs its own hardware tests.
 
 ## Goal
 
