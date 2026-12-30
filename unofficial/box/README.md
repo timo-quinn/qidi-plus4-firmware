@@ -53,11 +53,12 @@ splits a name such as `PLUS4_BOX_STATUS` after the digit.
 | Generator option | Extra in `klippy/extras/` | Behavior |
 | --- | --- | --- |
 | `--environment` | Built-in upstream sensors | AHT2X on I²C3 at address 56 and two MGB18 thermistors on PC1 and PC2. Telemetry only. |
-| `--lights` | Built-in `output_pin` | Separate white and red lane indicators with low startup and shutdown values. |
+| `--lights` | Built-in `output_pin` | Manual white and red lane lights with low startup and shutdown values. |
+| `--indicators` | [plus4_box_indicators.py](plus4_box_indicators.py) | Automatic lane guidance with `--runout-guard`. Exclusive with `--lights`. |
 | `--reader-probe` | [plus4_box_rfid.py](plus4_box_rfid.py) | Read the FM17550 version register on standard upstream SPI. |
 | `--bench-drives` | [plus4_box_drive.py](plus4_box_drive.py) | Guarded, unloaded drive checks on an isolated bench. |
 | `--runout-guard` | [plus4_box_guard.py](plus4_box_guard.py) | Optional native pause for one operator-confirmed loaded lane. |
-| `--tools FILE` | [plus4_tools.py](plus4_tools.py) | Supervised slicer tool changes through the guard and M600. |
+| `--tools FILE` | [plus4_tools.py](plus4_tools.py), `plus4_job.py`, `plus4_job_check.py` | Virtual SD file checks and supervised slicer tool changes through the guard and M600. |
 | `--retained-rfid` | [plus4_box_rfid.py](plus4_box_rfid.py) | Optional compatibility with an existing Box MCU advertising the FM17550 tag command. Excluded from the native reader path. |
 
 Both reader modes and drive checks require known idle print and motion
@@ -99,8 +100,11 @@ cannot prove filament movement, and a stalled encoder does not trigger
 this guard. The detector cannot catch transitions missed by the sensors.
 
 An armed guard requests at most one [native Klipper pause](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/pause_resume.py#L47-L67)
-for the same active virtual SD print. It waits for the current G-code
-command and checks for an existing pause again. Long commands can delay
+for the same active virtual SD print. If the lane is lost during the
+initial file seek or a resume, the guard waits for that same SD worker
+to enter the printing state. It discards the pause request if the
+worker stops or changes. It waits for the current G-code command
+and checks for an existing pause again. Long commands can delay
 the request. The printer's own runout handling remains enabled. Direct
 commands can bypass macro checks. A pause leaves heater targets unchanged.
 The guard cannot stop a job if the host fails.
@@ -136,6 +140,11 @@ such as `t0: slot0` and `t1: slot15`. Keep the input map and staged profile
 private. Each tool needs a distinct lane on an installed independent Box.
 The extra requires the operations macros, including `M600`, plus the runout
 guard. The normal start and resume macros require a mapped lane to be armed.
+The generator appends `[plus4_job]` after `[plus4_tools]`. Load the Box
+include **after** [operations.cfg](../printer/operations.cfg). The packaged
+host includes [plus4_job.py](../printer/plus4_job.py) and its file checker
+[job.py](../printer/job.py) as `plus4_job_check.py` in `klippy/extras/`.
+Both are required for a mapped virtual SD job.
 
 The simulated sequence for a change from T0 to T1 is as follows.
 
@@ -171,6 +180,45 @@ and `pending_slot`. The active tool follows the confirmed guard lane.
 Presence cannot establish spool identity. Material, color, temperature
 and purge requirements remain operator checks. This extra never feeds,
 cuts, heats, parks or resumes automatically. It has only synthetic coverage.
+
+### Automatic lane indicators
+
+Add `--indicators` to either supervised profile. For example, this
+single-Box simulation uses runout supervision without a tool map.
+
+```sh
+python -m unofficial.box --runout-guard --indicators \
+  --device /dev/serial/by-id/usb-Klipper_stm32f401xc_DEMO1-if00
+```
+
+One `[plus4_box_indicators]` covers all independent Boxes. Every 200 ms
+the extra reads the guard and current inputs. White marks the confirmed
+lane. Red marks the lane that needs attention. During a tool change,
+red always points to the requested lane. Check the pause and verify the
+physical path before handling filament.
+
+| Moonraker `state` | `white_slot` | `red_slot` | Meaning |
+| --- | --- | --- | --- |
+| `off` | — | — | Disarmed, starting, stopped or missing trustworthy readings. |
+| `armed` | Confirmed | — | The guard still verifies the operator's selection. |
+| `runout` | — | Lost | The guard latched outside a pending tool change. |
+| `change` | Confirmed | Requested | A mapped tool change paused the job. The original lane is still armed. |
+| `verify` | — | Requested | The guard latched during the change. Verify release and replacement before re-arming. |
+| `ready` | Requested | — | The requested lane is armed. The job still awaits manual confirmation and resume. |
+
+The `plus4_box_indicators` object reports the last scheduled state.
+Slots use `slot0` through `slot15`, with `null` for an unlit color. A
+disabled switch, offline Box or uncertain tool pause turns guidance off.
+After a guard sampling gap or offline latch, re-arm to restore guidance.
+The lights cannot confirm identity, successful pausing or physical output.
+
+Each Box uses active-high white/red pairs A PA1/PA2, B PB4/PB5,
+C PA14/PA15 and D PC4/PC5. The extra reserves those pins directly with
+Klipper's output scheduler, with low startup and MCU shutdown values.
+It requests lights off before a normal restart. If communication fails,
+the host cannot guarantee delivery of an off command. Never rely on a
+light as a safety interlock. The extra exposes no `SET_PIN` aliases and
+issues no G-code, motion, heating, feeding or pause commands.
 
 ### Reader identity and stationary tags
 

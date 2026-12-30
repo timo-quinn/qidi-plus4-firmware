@@ -77,7 +77,9 @@ def compare(layout: dict, status: dict) -> dict:
     if layout["runout_guard"]:
         expected.add("plus4_box_guard")
     if layout["tool_mapping"]:
-        expected.add("plus4_tools")
+        expected.update(("plus4_tools", "plus4_job"))
+    if layout["indicators"]:
+        expected.add("plus4_box_indicators")
     objects = {key: value for key, value in status.items() if isinstance(value, dict)}
     mismatches = {
         name
@@ -130,9 +132,11 @@ def _files(
     operations: bool,
     runout_guard: bool,
     tools: dict | None,
+    indicators: bool,
 ):
     if any(
-        type(flag) is not bool for flag in (environment, reader_probe, operations, runout_guard)
+        type(flag) is not bool
+        for flag in (environment, reader_probe, operations, runout_guard, indicators)
     ):
         raise ValueError("Stack options must be booleans")
     if operations:
@@ -151,6 +155,8 @@ def _files(
         raise ValueError("The Box runout guard requires operations")
     if tools is not None and not runout_guard:
         raise ValueError("A tool map requires the Box runout guard")
+    if indicators and not runout_guard:
+        raise ValueError("Automatic Box indicators require the Box runout guard")
     if not isinstance(devices, list) or any(
         not isinstance(path, str)
         or not (match := DEVICE.fullmatch(path))
@@ -171,6 +177,8 @@ def _files(
         manifest.update(operations=True, runout_guard=runout_guard)
     if tools is not None:
         manifest["tools"] = tools
+    if indicators:
+        manifest["indicators"] = True
     files = {
         "stack.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
         "moonraker.conf": (
@@ -188,6 +196,7 @@ def _files(
             reader_probe=reader_probe,
             runout_guard=runout_guard,
             tools=tools,
+            indicators=indicators,
         ).encode()
         if reader_probe and not operations:
             # Reader idle checks need print_stats even without virtual_sdcard.
@@ -221,6 +230,7 @@ def verify(out: Path) -> dict:
         operations = metadata.get("operations", False)
         runout_guard = metadata.get("runout_guard", False)
         tools = metadata.get("tools")
+        indicators = metadata.get("indicators", False)
         expected = _files(
             profile,
             devices,
@@ -229,6 +239,7 @@ def verify(out: Path) -> dict:
             operations,
             runout_guard,
             tools,
+            indicators,
         )
     except (KeyError, TypeError) as exc:
         raise ValueError("Invalid stack metadata") from exc
@@ -246,6 +257,7 @@ def verify(out: Path) -> dict:
         "operations": operations,
         "runout_guard": runout_guard,
         "tool_mapping": mapping(tools, devices) if tools is not None else {},
+        "indicators": indicators,
     }
 
 
@@ -259,6 +271,7 @@ def prepare(
     operations=False,
     runout_guard=False,
     tools: dict | None = None,
+    indicators=False,
     commission_from: Path | None = None,
 ) -> None:
     """Stage a fresh offline directory. Operations require explicit opt-in."""
@@ -282,7 +295,14 @@ def prepare(
         printer.render(root / "printer", **settings)
         profile = (root / "printer/profile.json").read_bytes()
         for name, body in _files(
-            profile, list(devices), environment, reader_probe, operations, runout_guard, tools
+            profile,
+            list(devices),
+            environment,
+            reader_probe,
+            operations,
+            runout_guard,
+            tools,
+            indicators,
         ).items():
             (root / name).write_bytes(body)
         verify(root)

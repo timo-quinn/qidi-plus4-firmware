@@ -2,22 +2,17 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 
 from .inventory import Inventory
+from .plus4_box import DEVICE, INDICATOR_PINS
 
-DEVICE = re.compile(
-    r"/dev/serial/by-id/usb-Klipper_(stm32f401xc|QIDI_BOX_V1_1\.1\.1)_"
-    r"[A-Za-z0-9][A-Za-z0-9_.-]*-if00"
-)
-
-# Step, direction, active-low enable, white, red on the reference Box.
+# Step, direction, active-low enable on the reference Box.
 DRIVES = (
-    ("PC14", "PC13", "PC15", "PA1", "PA2"),
-    ("PB9", "PB8", "PC0", "PB4", "PB5"),
-    ("PC12", "PC11", "PD2", "PA14", "PA15"),
-    ("PC8", "PB2", "PC10", "PC4", "PC5"),
+    ("PC14", "PC13", "PC15"),
+    ("PB9", "PB8", "PC0"),
+    ("PC12", "PC11", "PD2"),
+    ("PC8", "PB2", "PC10"),
 )
 
 
@@ -43,6 +38,7 @@ def render_config(
     *,
     environment=False,
     lights=False,
+    indicators=False,
     bench_drives=False,
     reader_probe=False,
     retained_rfid=False,
@@ -54,6 +50,8 @@ def render_config(
         raise ValueError("Supply one to four distinct Box devices in physical order")
     if reader_probe and retained_rfid:
         raise ValueError("Choose either the SPI reader probe or the retained protocol")
+    if indicators and (lights or not runout_guard):
+        raise ValueError("--indicators requires --runout-guard and excludes --lights")
     sections = []
     for number, device in enumerate(devices, 1):
         match = DEVICE.fullmatch(device)
@@ -75,9 +73,10 @@ def render_config(
                     f"[temperature_sensor heater_temp_{name}_{box}]\n"
                     f"sensor_type: NTC 100K MGB18-104F39050L32\nsensor_pin: {mcu}:{pin}"
                 )
-        for lane, (step, direction, enable, white, red) in enumerate(DRIVES):
+        for lane, (step, direction, enable) in enumerate(DRIVES):
             idx = (number - 1) * 4 + lane
             if lights:
+                white, red = INDICATOR_PINS[lane]
                 for color, pin in (("white", white), ("red", red)):
                     sections.append(
                         f"[output_pin plus4_lane{idx}_{color}]\npin: {mcu}:{pin}\n"
@@ -108,4 +107,7 @@ def render_config(
         sections.append(
             "[plus4_tools]\n" + "\n".join(f"{k.lower()}: {v}" for k, v in entries.items())
         )
+        sections.append("[plus4_job]")
+    if indicators:
+        sections.append("[plus4_box_indicators]")
     return "\n\n".join(sections) + "\n"

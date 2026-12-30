@@ -7,7 +7,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from unofficial.box import OBJECTS, plus4_box, plus4_box_guard, plus4_tools, status_report
+from unofficial.box import (
+    OBJECTS,
+    plus4_box,
+    plus4_box_guard,
+    plus4_box_indicators,
+    plus4_tools,
+    status_report,
+)
 from unofficial.box.__main__ import main as cli
 from unofficial.box.config import render_config
 
@@ -84,7 +91,9 @@ def bench():
     pause.pause_command_sent = pause.sd_paused = False
     pause.cmd_PAUSE = Mock()
     sd = objects["virtual_sdcard"] = SimpleNamespace(
-        is_active=lambda: data["print_stats"]["state"] == "printing",
+        is_active=lambda: sd.work_timer is not None,
+        work_timer=None,
+        must_pause_work=False,
         is_cmd_from_sd=lambda: False,
     )
     boxes = []
@@ -115,6 +124,11 @@ def bench():
         data["pause_resume"]["is_paused"] = state == "paused"
         pause.pause_command_sent = pause.sd_paused = state == "paused"
         stats.print_start_time = 2 if state in ("paused", "printing") else None
+        if state == "printing":
+            if sd.work_timer is None:
+                sd.work_timer = object()
+        else:
+            sd.work_timer = None
 
     return SimpleNamespace(
         guard=guard,
@@ -134,6 +148,7 @@ def bench():
         objects=objects,
         commands=commands,
         printer=printer,
+        handlers=handlers,
     )
 
 
@@ -402,6 +417,7 @@ def tools_config(bench, options):
 def mapped(bench):
     b = bench
     b.macro = {"pending": False}
+    b.objects["plus4_job"] = object()
     b.objects["gcode_macro M600"] = SimpleNamespace(get_status=lambda now: b.macro)
     b.boxes[0].on_sample(0, 0x3E)  # 1A present
     b.box.on_sample(0, 0x26)  # 4A and 4D present. Shared path occupied.
@@ -447,6 +463,12 @@ def test_config_rejects_bad_pairs_before_dispatch(bench, settings):
         plus4_tools.load_config(tools_config(bench, settings))
 
 
+def test_old_tool_include_without_job_preflight_cannot_connect(mapped):
+    del mapped.objects["plus4_job"]
+    with pytest.raises(ValueError, match="plus4_job"):
+        mapped.tools.connect()
+
+
 def test_bare_slicer_tool_check_requires_active_sd_and_live_guard(mapped):
     b = mapped
     assert set(b.commands) >= {f"T{i}" for i in range(16)}
@@ -486,9 +508,192 @@ def begin_change(b, tool="T1"):
 
 def resume_before_sd_worker(b):
     # Native RESUME_BASE activates SD before its work timer updates print_stats.
-    b.sd.is_active = lambda: True
+    b.sd.work_timer = object()
     b.data["pause_resume"]["is_paused"] = False
     b.pause.pause_command_sent = b.pause.sd_paused = False
+
+
+def attach_indicators(b, device=DEVICE, guard=True):
+    values, writes = {}, []
+    cfg = SimpleNamespace(
+        get_printer=lambda: b.printer,
+        has_section=lambda name: guard and name == "plus4_box_guard",
+        get_prefix_sections=lambda prefix: [
+            SimpleNamespace(get_name=lambda key=key: key)
+            for key in b.objects
+            if key.startswith(prefix)
+        ],
+        getsection=lambda name: {"serial": device.replace("TEST", "TEST" + name[-1])},
+        error=ValueError,
+    )
+
+    def setup(kind, name):
+        assert kind == "digital_out" and name not in values
+
+        def start(initial, shutdown):
+            assert initial == shutdown == 0
+            values[name] = initial
+
+        def set_digital(when, value):
+            assert when > b.clock.now and value != values[name]
+            values[name] = value
+            writes.append((name, value))
+
+        return SimpleNamespace(
+            setup_start_value=start,
+            setup_max_duration=Mock(),
+            get_mcu=lambda: name.split(":")[0],
+            set_digital=set_digital,
+        )
+
+    def queue(config, mcu, write):
+        assert config is cfg and mcu in {f"mcu_box{i}" for i in range(1, 5)}
+        return SimpleNamespace(send_async_request=lambda value: write(b.clock.now + 0.1, value))
+
+    b.objects["pins"] = SimpleNamespace(setup_pin=setup)
+    commands = b.commands.copy()
+    lights = plus4_box_indicators.BoxIndicators(cfg, queue)
+    lights.connect()
+    lights.ready()
+    assert commands == b.commands
+    pairs = (("PA1", "PA2"), ("PB4", "PB5"), ("PA14", "PA15"), ("PC4", "PC5"))
+    assert values == {f"mcu_box{i}:{pin}": 0 for i in range(1, 5) for pair in pairs for pin in pair}
+
+    def expect(state, white=None, red=None):
+        lights.poll(b.clock.now)
+        assert lights.get_status(b.clock.now) == {
+            "state": state,
+            "white_slot": white,
+            "red_slot": red,
+        }
+        expected = set()
+        for color, slot in enumerate((white, red)):
+            if slot is not None:
+                index, lane = divmod(int(slot[4:]), 4)
+                expected.add(f"mcu_box{index + 1}:{pairs[lane][color]}")
+        assert {name for name, value in values.items() if value} == expected
+
+    return SimpleNamespace(lights=lights, expect=expect, writes=writes)
+
+
+def test_indicators_refuse_unguarded_or_retained_boxes(bench):
+    with pytest.raises(ValueError, match="guard"):
+        attach_indicators(bench, guard=False)
+    with pytest.raises(ValueError, match="independent"):
+        attach_indicators(bench, DEVICE.replace("stm32f401xc", "QIDI_BOX_V1_1.1.1"))
+
+
+def test_white_requires_continuous_evidence_and_runout_identifies_lost_lane(bench):
+    b = bench
+    led = attach_indicators(b)
+    b.wait()
+    led.expect("off")
+    b.arm()
+    led.expect("armed", white="slot15")
+    b.wait()
+    led.expect("armed", white="slot15")
+    assert led.writes == [("mcu_box4:PC4", 1)]
+    b.job("printing")
+    b.box.on_sample(b.clock.now, 0x2F)
+    led.expect("off")  # The indicator never latches or pauses on its own.
+    assert b.state()["state"] == "armed" and not b.pending
+    b.wait(1)
+    led.expect("runout", red="slot15")
+    b.box.on_sample(b.clock.now, 0x27)
+    b.wait()
+    led.expect("runout", red="slot15")
+    assert len(b.pending) == 1
+    b.job("cancelled")
+    b.command("DISARM")
+    led.expect("off")
+
+
+@pytest.mark.parametrize("tool,slot", [("T1", "slot0"), ("T10", "slot12")])
+def test_guidance_across_only_a_valid_paused_tool_change(mapped, tool, slot):
+    b = mapped
+    led = attach_indicators(b)
+    begin_change(b, tool)
+    led.expect("change", white="slot15", red=slot)
+    b.macro["pending"] = False
+    led.expect("off")
+    b.macro["pending"] = True
+    b.box.on_sample(b.clock.now, 0x36)
+    b.wait()
+    led.expect("verify", red=slot)
+    if slot == "slot0":
+        b.boxes[0].on_sample(b.clock.now, 0x2E)
+    else:
+        b.box.on_sample(b.clock.now, 0x26)
+    b.wait()
+    led.expect("verify", red=slot)
+    b.command("ARM", SLOT=slot, CONFIRM="LOADED")
+    led.expect("ready", white=slot)
+    assert [value for _, value in led.writes[-2:]] == [0, 1]
+    b.call("PLUS_FOUR_TOOL_CHECK")
+    resume_before_sd_worker(b)
+    b.call("PLUS_FOUR_TOOL_CLEAR")
+    b.macro["pending"] = False
+    led.expect("armed", white=slot)
+    b.script.assert_called_once_with("M600")
+
+
+def test_known_empty_printer_switch_marks_lost_lane_until_other_inputs_are_unknown(bench):
+    b = bench
+    led = attach_indicators(b)
+    b.wait()
+    b.arm()
+    b.data["filament_switch_sensor filament"]["filament_detected"] = False
+    b.wait(1)
+    led.expect("runout", red="slot15")
+    b.boxes[0].get_status = lambda when: {}
+    b.wait(1)
+    led.expect("off")
+
+
+@pytest.mark.parametrize("failure", ["offline", "unknown", "switch", "gap", "job"])
+def test_indicators_go_dark_on_uncertain_evidence(mapped, failure):
+    b = mapped
+    led = attach_indicators(b)
+    begin_change(b)
+    led.expect("change", white="slot15", red="slot0")
+    if failure == "offline":
+        b.boxes[1].on_stop()
+    elif failure == "unknown":
+        b.boxes[2].sample = None
+    elif failure == "switch":
+        b.data["filament_switch_sensor filament"]["enabled"] = False
+    elif failure == "gap":
+        b.clock.now += 2
+    else:
+        b.objects["print_stats"].print_start_time += 1
+    led.expect("off")
+    b.wait()
+    led.expect("off")
+    assert not b.pending
+
+
+@pytest.mark.parametrize("event", ["shutdown", "disconnect", "restart"])
+def test_indicators_end_with_no_stale_timer_or_lane(bench, event):
+    b = bench
+    led = attach_indicators(b)
+    b.wait()
+    b.arm()
+    led.expect("armed", white="slot15")
+    if event == "restart":
+        for callback in b.handlers["gcode:request_restart"]:
+            callback(10.0)
+        led.expect("off")
+        assert led.writes[-1] == ("mcu_box4:PC4", 0)
+    else:
+        b.event(event)
+        # Klipper applies configured MCU shutdown values. No extra queue writes.
+        assert len(led.writes) == 1
+    assert led.lights.poll(b.clock.now) == b.guard.reactor.NEVER
+    assert led.lights.get_status(b.clock.now) == {
+        "state": "off",
+        "white_slot": None,
+        "red_slot": None,
+    }
 
 
 def test_supervised_cross_box_change_and_native_resume_order(mapped):
@@ -528,8 +733,62 @@ def test_supervised_cross_box_change_and_native_resume_order(mapped):
     b.pause.cmd_PAUSE.assert_called_once_with(("PAUSE", "PAUSE", {}))
 
 
+def fault_during_initial_seek(b):
+    b.arm()
+    b.command("GUARD_CHECK")
+    # do_resume() registers the work timer before seek() and note_start().
+    b.sd.work_timer = object()
+    b.box.on_sample(3, 0x3E)
+    b.wait(3)
+    assert b.state()["latched"] and not b.pending
+
+
+@pytest.mark.parametrize("previous_cancel", [False, True])
+def test_runout_during_initial_seek_pauses_once_after_note_start(mapped, previous_cancel):
+    b = mapped
+    # Pinned CLEAR_PAUSE after a cancellation does not reset sd_paused.
+    b.pause.sd_paused = previous_cancel
+    fault_during_initial_seek(b)
+    b.job("printing")
+    b.wait()
+    assert len(b.pending) == 1
+    b.pending.pop()(b.clock.now)
+    b.wait()
+    assert not b.pending and b.state()["pause_requested"]
+    b.pause.cmd_PAUSE.assert_called_once_with(("PAUSE", "PAUSE", {}))
+
+
 @pytest.mark.parametrize(
-    "interruption", ["cancelled", "paused", "new_job", "disconnect", "shutdown"]
+    "race", ["failed_seek", "cancelled", "replaced", "after_queue", "stopping", "shutdown"]
+)
+def test_initial_seek_fault_cannot_pause_another_worker(mapped, race):
+    b = mapped
+    fault_during_initial_seek(b)
+    if race == "shutdown":
+        b.event("shutdown")
+        b.event("ready")
+    elif race == "after_queue":
+        b.job("printing")
+        b.wait()
+        b.sd.work_timer = object()
+        b.pending.pop()(b.clock.now)
+    elif race == "replaced":
+        b.sd.work_timer = object()
+    elif race == "stopping":
+        b.sd.must_pause_work = True
+        b.wait(1)
+        b.sd.must_pause_work = False
+    else:
+        b.job("cancelled" if race == "cancelled" else "standby")
+        b.wait(1)
+    b.job("printing")
+    b.wait()
+    assert not b.pending and not b.state()["pause_requested"]
+    b.pause.cmd_PAUSE.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "interruption", ["cancelled", "paused", "new_job", "new_worker", "disconnect", "shutdown"]
 )
 def test_fault_during_resume_cannot_follow_a_later_print(bench, interruption):
     b = bench
@@ -543,11 +802,11 @@ def test_fault_during_resume_cannot_follow_a_later_print(bench, interruption):
     if interruption in ("disconnect", "shutdown"):
         b.event(interruption)
         b.event("ready")
+    elif interruption == "new_worker":
+        b.sd.work_timer = object()
     elif interruption != "new_job":
         b.job(interruption)
-        b.sd.is_active = lambda: False
         b.wait(1)
-        b.sd.is_active = lambda: True
     b.job("printing")
     if interruption == "new_job":
         b.objects["print_stats"].print_start_time = 99

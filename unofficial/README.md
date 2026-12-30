@@ -1,4 +1,4 @@
-# Plus4 Unofficial 0.1.0-alpha.6
+# Plus4 Unofficial 0.1.0-alpha.7
 
 [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
@@ -15,13 +15,18 @@ Since alpha.5 the commands use `PLUS_FOUR_STOP` and `PLUS_FOUR_BOX_*`. Replace
 any matching calls in external macros and regenerate the profile and any
 Box includes together. Do not depend on the old commands.
 
+**Regenerate mapped profiles for alpha.7.** Keep the private JSON map
+and rebuild the combined stack from the same measurements. Mapped jobs
+now require `[plus4_job]` and its parser in the packaged Klipper host.
+Installations without a tool map do not use this file check.
+
 ## What works and what still needs hardware
 
 | Component | Implemented | Remaining limits |
 | --- | --- | --- |
-| [Printer](printer/README.md) | Sensor diagnostics, stock or Beacon profiles, dual Z and CoreXY, optional measured PID and input shaper settings, guarded print macros, manual filament changes and offline slicer checks | Calibration quality, probe switching, cutter, wipe and purge travel still require commissioning. Printing is disabled by default. |
-| [Screen](screen/README.md) | Session replay, status refresh after ready or wake events, bed and chamber readings, manual change prompts and Box climate selection on 2.1.3 | The panel needs its resident UI. There is no TFT image or independent on-panel OS. Touches cannot command the printer. |
-| [Box](box/README.md) | USB Klipper target, four polled lanes per Box, path and encoder inputs, climate telemetry, optional LEDs, reader identification, unloaded drive checks, supervised T0 through T15 changes and an optional runout pause | Automatic tool selection, loading and changes remain simulation-only. The native build cannot decode spool tags or control dryer heat. |
+| [Printer](printer/README.md) | Sensor diagnostics, stock or Beacon profiles, dual Z and CoreXY, optional measured PID and input shaper settings, guarded print macros, manual filament changes and checks before virtual SD playback | Calibration quality, probe switching, cutter, wipe and purge travel still require commissioning. Printing is disabled by default. |
+| [Screen](screen/README.md) | Session replay, status refresh after ready or wake events, bed and chamber readings, active tool labels, manual change prompts and Box climate selection on 2.1.3 | The panel needs its resident UI. There is no TFT image or independent on-panel OS. Touches cannot command the printer. |
+| [Box](box/README.md) | USB Klipper target, four polled lanes per Box, path and encoder inputs, climate telemetry, reader identification, unloaded drive checks, supervised T0 through T15 changes, optional lane lights and runout pause | Automatic tool selection, loading and changes remain simulation-only. The native build cannot decode spool tags or control dryer heat. |
 | [Beacon](printer/README.md#beacon-host-integration) | Pinned Python extra, proximity profile, model checks and optional accelerometer mapping | The optional probe retains its own compatible firmware and requires NumPy and measured offsets. No updater is bundled. |
 
 The printer and independent Box profiles share no vendor controller modules.
@@ -122,7 +127,7 @@ is enabled. Tab touches only select the data displayed.
 
 ### Check a slicer job and rehearse a tool change
 
-Alpha.6 can pause a virtual SD job for a manual change between mapped
+A virtual SD job can pause for a manual change between mapped
 Box lanes. To test a two-spool job with one independent Box, save the
 following [tool map](box/README.md#map-slicer-tools-to-spools) privately
 as `artifacts/tools.json`. Slot numbers start at zero, so these entries
@@ -137,7 +142,7 @@ refer to lanes A and D on the first Box.
 
 ```sh
 python -m unofficial prepare --commission-from "$CALIBRATED_PROFILE" \
-  --operations --device "$BOX_BY_ID" --runout-guard \
+  --operations --device "$BOX_BY_ID" --runout-guard --indicators \
   --tools artifacts/tools.json --out artifacts/manual-tools
 python -m unofficial verify --out artifacts/manual-tools
 python -m unofficial check-job --stack artifacts/manual-tools --gcode "$JOB_FILE"
@@ -165,6 +170,44 @@ previews this text in `screen_preview["17"].pause_prompt_2_1_3` and
 counts the profile's fields separately in `fields_2_1_3`. Always check
 host status after a communication interruption.
 
+### Check the spools before starting
+
+The basic `check-job` command is offline. To compare the job with Box
+inputs, use either a saved Moonraker object query or a trusted Moonraker
+origin. The optional live check uses GET requests for status only. The
+job, tool labels and local paths stay on the checking computer.
+
+```sh
+python -m unofficial check-job --stack artifacts/manual-tools \
+  --gcode "$JOB_FILE" --snapshot "$SNAPSHOT"
+python -m unofficial check-job --stack artifacts/manual-tools \
+  --gcode "$JOB_FILE" --url http://127.0.0.1:7125
+```
+
+Both forms require a verified mapped stack. The `supply` section lists
+the required tools, missing tools and reasons for refusal. Check the
+reported source. A saved sample describes only the moment of capture.
+The check expects an idle printer, an enabled and occupied filament
+switch, the configured Boxes online and exactly one occupied path on the
+armed Box. The first requested tool must match the confirmed lane.
+All other requested lanes must have a spool present. An unused mapped
+lane can be empty. The check cannot identify the actual material or color.
+
+The [native start check](printer/README.md#native-preflight-for-mapped-jobs)
+runs independently on the selected virtual SD file. Both `M23` followed
+by `M24` and `SDCARD_PRINT_FILE` scan the file before the first command.
+Klipper rewinds the same file, checks the guard and verifies the required
+lanes. Keep the file unchanged during scanning and playback.
+
+On a confirmed 2.1.3 panel, the active tool and lane precede the filename,
+for example `T0 Box 1A - job.gcode`. A printer with a passive chamber probe
+shows the reading with a blank chamber target. The combined status report
+shows just the label in `screen_preview["17"].active_tool_2_1_3`.
+The optional [Box indicators](box/README.md#automatic-lane-indicators)
+use white for the confirmed lane and red for a requested or lost lane.
+Omit `--indicators` to leave those outputs unconfigured. Neither a light
+nor a panel message establishes that the printer has stopped.
+
 ## Build and simulate
 
 The Docker build runs the unit tests, cross-compiles the firmware and ARM64
@@ -174,7 +217,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.6 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.7 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -189,10 +232,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.6
+cd artifacts/unofficial/0.1.0-alpha.7
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.6-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.6-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.7-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.7-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -217,8 +260,12 @@ jobs test the M600 pause and loss of a supervised lane. A four-Box job
 requests `T0`, `T1`, `T1` and `T0`. The simulator checks the exact file
 positions at both pauses, the 2.1.3 prompts during replacement, re-arming,
 confirmed resume and cancellation. It supplies synthetic homing and
-hotend state for the resume check. It treats unknown commands as failures
-and verifies the fan state before and after print end.
+hotend state for the resume check. A separate one-Box print exercises
+`M23` and `M24` with passive chamber telemetry. Two rejected jobs check
+that a missing spool or incorrect first tool stops playback at byte zero.
+The simulator decodes the Box output packets with the packaged protocol
+dictionary to check which lane lights received commands. It treats unknown
+commands as failures and verifies the fan state before and after print end.
 The test extra stays outside the packaged Klippy host.
 No serial port is used. File-output tests cover configuration
 and command generation. They cannot establish sensor polarity, real clock
@@ -246,4 +293,4 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
 requests, pushes to `main` and manual runs. It uploads the three verified
 files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.6` publishes a GitHub prerelease.
+`plus4-v0.1.0-alpha.7` publishes a GitHub prerelease.

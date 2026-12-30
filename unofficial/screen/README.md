@@ -17,6 +17,7 @@ No serial library or network is needed for these commands.
 python -m unofficial.screen startup --panel 2.1.1
 python -m unofficial.screen check --panel 2.1.1 --host-ui 2.1.1
 python -m unofficial.screen render snapshot.json --page 17
+python -m unofficial.screen render printing.json --page 17 --panel 2.1.3
 python -m unofficial.screen render paused.json --page 17 --panel 2.1.3
 python -m unofficial.screen render snapshot.json --page 135 --box 1
 python -m unofficial.screen replay panel.jsonl
@@ -36,7 +37,7 @@ complete JSON response. A minimal synthetic `snapshot.json` is shown below.
 ```
 
 Output lists one ASCII assignment and the corresponding framed hex per line.
-Missing or invalid values are omitted except for the 2.1.3 title reset
+Missing or invalid values are omitted except for the 2.1.3 title and target resets
 described below. A reported Klipper state other than
 `ready` prevents rendering. The dryer's one-based Box number must be explicit.
 Disconnected Box records take precedence over cached fallback telemetry.
@@ -44,7 +45,7 @@ Disconnected Box records take precedence over cached fallback telemetry.
 | Page | Fields supported in the simulator |
 | --- | --- |
 | 3, main | Extruder, bed and chamber temperatures in `n0` through `n2` |
-| 17, printing | Temperatures and targets, progress, elapsed time, flow and speed factors, speed in mm/s, sanitized basename or 2.1.3 pause guidance, and layer counts |
+| 17, printing | Temperatures and targets, progress, elapsed time, flow and speed factors, speed in mm/s, sanitized basename, 2.1.3 tool labels and pause guidance, and layer counts |
 | 35, control | Temperatures and targets, part cooling, auxiliary cooling and chamber circulation percentages |
 | 99 and 100 | Bed and chamber readings |
 | 135, Box drying | Relative humidity and temperature from a selected online Box through `plus4_box` and `aht10`, stock Box telemetry or older `aht20_f` data |
@@ -144,9 +145,10 @@ it with Ctrl+C or SIGTERM. Each batch requires all of the following.
 - A new `sendme` request at 115200 8N1 and exactly one current page reply.
   Both profiles support pages 3 and 17. Only 2.1.3 supports page 35.
 - All three temperatures. The printing page also needs an active or paused
-  job, progress and all three targets. The control page requires targets
-  and all three fan speeds. A field that disappears after an earlier batch
-  on the same page also stops the monitor.
+  job, progress and all configured heater targets. Only 2.1.3 page 17
+  supports the passive chamber profile described below. The control page
+  requires all three targets and fan speeds. A field that disappears after
+  an earlier batch on the same page also stops the monitor.
 
 Interrupted or unexpected serial traffic, including a touch, stops updates
 and releases the port. Errors end the session without retries. A screen
@@ -158,11 +160,27 @@ responses and simulated serial ports only.
 
 ## Manual changes on the 2.1.3 printing page
 
-On confirmed page 17 the bridge temporarily uses the filename field
-(`t5`) for a short prompt. It requires a ready host, `print_stats.state`
-equal to `paused`, `pause_resume.is_paused` true and
-`virtual_sdcard.is_active` false in the same query. The 2.1.1 profile
-and offline renders without `--panel 2.1.3` keep the filename.
+The [printer profile](../printer/README.md) supplies a passive
+`temperature_sensor chamber_probe` unless chamber heating is enabled.
+With a valid probe reading and no `heater_generic chamber`, page 17 shows
+the measured temperature in `n2` and clears the chamber target with
+`t10.txt=""`. A configured chamber heater still needs a valid target.
+The hotend and bed always need targets for bench printing updates.
+
+On confirmed page 17, a mapped SD print can show `T0 Box 1A - cube.gcode`
+in the filename field (`t5`). The complete title fits within 48 ASCII
+characters by truncating the sanitized basename. The label requires
+a ready host, `print_stats.state` equal to `printing`, an active
+`virtual_sdcard`, no pause or pending M600 or tool change, and a
+`plus4_tools.active_tool` mapped to the armed, unlatched Box guard slot.
+The label identifies the operator-confirmed lane. It does not measure
+the material in the nozzle. The 2.1.1 profile and offline renders without
+`--panel 2.1.3` keep the filename alone.
+
+During a manual intervention, a short prompt replaces the title.
+It requires a ready host, `print_stats.state` equal to `paused`,
+`pause_resume.is_paused` true and `virtual_sdcard.is_active` false
+in the same query.
 
 | Example prompt | What the host reported |
 | --- | --- |
@@ -180,10 +198,11 @@ or guard reasons. The prompt cannot arm a guard, move filament or resume
 printing. Use the [Box controls](../box/README.md) and
 [printer controls](../printer/README.md) for supervised intervention.
 
-When a prompt no longer applies, the next confirmed refresh restores
-the sanitized basename or clears the title if the name is unavailable.
+On every confirmed refresh the bridge recomputes the title. When neither
+label nor prompt applies it restores the sanitized basename, or clears
+the title if the name is unavailable.
 If the job ends, the paused job changes or required fields disappear,
-a running monitor or session clears its previous prompt before stopping
+a running monitor or session clears its previous label or prompt before stopping
 only when the status is fresh and the panel still confirms page 17.
 Loss of communication, a one-shot preview or an interrupted batch can
 leave old text visible. Check Moonraker for the current state.
@@ -266,7 +285,7 @@ the local export format. These line ranges refer to that USB host export.
 | Boot, UART and pending TFT handling | `main` lines 221–240 and 430–509, `mks_get_version` 44192–44237 |
 | Page routing | `refresh_page_show` dispatch at ELF `0x60fd50`, indexed from page 3, with table at `0x8b5e14` |
 | Main, print and control fields | `refresh_page_main` 39542–40011, `refresh_page_printing` 37607–38780 and `refresh_page_control` 35906–37584 |
-| Printing title | `refresh_page_printing` 38302–38313 sends the basename to `t5`. The manual change prompts are an independent use of that text field. |
+| Printing title | `refresh_page_printing` 38302–38313 sends the basename to `t5`. The tool labels and manual change prompts are independent uses of that text field. |
 | Bed and chamber | Pages 99 and 100 call `show_temperature` at ELF `0x610390` and `0x610398`. Lines 55320–55336 map `t11` and `t13`. Lines 77762–77771 and 73769–73777 tie the second field to the chamber. |
 | Box climate | Page 135 calls `RefreshBoxDrying` at ELF `0x610420`. Lines 85357–85360 and 96065–96088 map `t0` and `t1` to humidity and temperature. |
 | Box tabs | Lines 162028–162041 map widgets 0–3 to Box indexes 0–3. `SetSelectedBoxIndex` lines 94765–94774 checks the index against the count. |

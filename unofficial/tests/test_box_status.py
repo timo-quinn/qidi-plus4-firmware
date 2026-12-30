@@ -35,11 +35,41 @@ def test_tool_config_exports_only_validated_installed_lanes(monkeypatch, tmp_pat
     monkeypatch.setattr(sys, "argv", args)
     cli()
     text = capsys.readouterr().out
-    assert text.endswith("[plus4_tools]\nt2: slot15\nt15: slot0\n")
+    assert text.endswith("[plus4_tools]\nt2: slot15\nt15: slot0\n\n[plus4_job]\n")
     assert "PETG-CF" not in text and "#006644" not in text
     path.write_text('{"T0":{"slot":"slot0","material":"PLA","slot":"slot1"}}')
     with pytest.raises(ValueError, match="Duplicate"):
         read_tools(path)
+
+
+def test_indicators_cli_requires_exclusive_independent_guard(monkeypatch, capsys):
+    device = USB + "A-if00"
+    assert "indicators" not in render_config([device], runout_guard=True)
+    for args in ({}, {"runout_guard": True, "lights": True}):
+        with pytest.raises(ValueError, match="--indicators"):
+            render_config([device], indicators=True, **args)
+    with pytest.raises(ValueError, match="independent"):
+        render_config([RETAINED], indicators=True, runout_guard=True)
+    monkeypatch.setattr(sys, "argv", ["box", "--device", device, "--indicators", "--runout-guard"])
+    cli()
+    text = capsys.readouterr().out
+    assert text.endswith("[plus4_box_guard]\n\n[plus4_box_indicators]\n")
+    assert "output_pin" not in text and "plus4_job" not in text
+
+
+def test_indicator_status_rejects_conflicting_colors_and_unknown_slots():
+    name = "plus4_box_indicators"
+    assert name in OBJECTS
+    valid = {"state": "change", "white_slot": "slot1", "red_slot": "slot10"}
+    assert status_report({name: {**valid, "private": "secret"}})["indicators"] == valid
+    for update in (
+        {"state": "armed"},
+        {"state": "secret"},
+        {"red_slot": "slot16"},
+        {"red_slot": "slot1"},
+        {"white_slot": None},
+    ):
+        assert status_report({name: {**valid, **update}})["indicators"] is None
 
 
 def test_stock_preserves_operation_and_loaded_slot_and_only_counts_online_boxes():

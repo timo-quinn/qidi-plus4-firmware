@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 
-from .job import SLOT, TOOL
+from .job import JOB_REASONS, SLOT, TOOL
 
 HEATERS = ("extruder", "heater_bed", "heater_generic chamber")
 SENSORS = (
@@ -62,6 +62,7 @@ OBJECTS = (
     "pause_resume",
     "gcode_macro M600",
     "plus4_tools",
+    "plus4_job",
     *HEATERS,
     *SENSORS,
     *FANS,
@@ -80,6 +81,37 @@ def number(value):
 
 def flag(value):
     return value if type(value) is bool else None
+
+
+def _preflight(data):
+    if not data:
+        return None
+    status = {}
+    for key in ("required_tools", "missing_tools", "reasons"):
+        items = data.get(key)
+        if not isinstance(items, list) or len(items) > 16:
+            return None
+        for item in items:
+            if type(item) is not str or not (
+                item in JOB_REASONS if key == "reasons" else TOOL.fullmatch(item)
+            ):
+                return None
+        status[key] = list(items)
+    tool, slot, line = data.get("initial_tool"), data.get("initial_slot"), data.get("issue_line")
+    if tool is not None and (type(tool) is not str or not TOOL.fullmatch(tool)):
+        return None
+    if slot is not None and (type(slot) is not str or not SLOT.fullmatch(slot)):
+        return None
+    if line is not None and (type(line) is not int or line < 1):
+        return None
+    return {
+        **status,
+        "initial_tool": tool,
+        "initial_slot": slot,
+        "issue_line": line,
+        "checked": flag(data.get("checked")),
+        "ok": flag(data.get("ok")),
+    }
 
 
 def controller_checks(data: dict) -> dict:
@@ -194,6 +226,7 @@ def assess(status: dict) -> dict:
         "filament_change_pending": flag(data.get("gcode_macro M600", {}).get("pending")),
         "pending_tool": tool,
         "pending_slot": slot,
+        "job_preflight": _preflight(data.get("plus4_job")),
         "probe": "beacon" if "beacon" in data else "probe" if "probe" in data else "unknown",
         "beacon_model_loaded": (
             bool(isinstance(model, str) and model.strip()) if "model" in beacon else None

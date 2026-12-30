@@ -65,11 +65,15 @@ class BoxGuard:
         paused = self.pause.get_status(now).get("is_paused")
         active = self.sd.is_active()
         sent = self.pause.pause_command_sent
-        if active is True and paused is False and sent is False:
-            if job == "printing":
+        if active is True and paused is False and sent is False and not self.sd.must_pause_work:
+            started = self.stats.print_start_time is not None
+            if job == "printing" and started:
                 return "printing"
-            # RESUME_BASE activates the SD worker before it updates print_stats.
-            if job == "paused" and self.pause.sd_paused is False:
+            # do_resume() registers the worker before seek() and note_start().
+            # A previous cancellation can leave sd_paused set for the next file.
+            if job == "standby" and not started:
+                return "starting"
+            if job == "paused" and started and self.pause.sd_paused is False:
                 return "resuming"
         if active is False and self.idle.get_status(now).get("state") in ("Ready", "Idle"):
             if job in ("standby", "complete", "cancelled") and paused is False and sent is False:
@@ -78,19 +82,25 @@ class BoxGuard:
                 return "paused"
         return "busy"
 
-    def _read(self, now):
-        """Require one path and an enabled, occupied printer switch. Never infer the lane."""
+    def _observe(self, now, *, require_filament):
+        """Read known inputs without updating the guard or requesting a pause."""
         switch = self.switch.get_status(now)
-        if switch.get("enabled") is not True or switch.get("filament_detected") is not True:
+        if (
+            not isinstance(switch, dict)
+            or switch.get("enabled") is not True
+            or type(switch.get("filament_detected")) is not bool
+            or (require_filament and not switch["filament_detected"])
+        ):
             raise ValueError("filament")
         present, paths, changes, inputs = {}, [], [], []
         for i, box in enumerate(self.boxes):
             data = box.get_status(now)
-            path = data["path_occupied"]
+            if not isinstance(data, dict) or data.get("online") is not True:
+                raise ValueError("offline")
+            path = data.get("path_occupied")
             lanes, counters = data.get("present"), data.get("lane_changes")
             if (
-                data.get("online") is not True
-                or type(path) is not bool
+                type(path) is not bool
                 or data.get("motion_mode") != "polling"
                 or data.get("auto_insert") is not False
                 or not isinstance(lanes, list)
@@ -111,6 +121,12 @@ class BoxGuard:
             for lane in range(4):
                 if lanes[lane]:
                     present[f"slot{4 * i + lane}"] = counters[lane]
+        return present, paths, changes, inputs
+
+    def _read(self, now):
+        """Require one path and an enabled, occupied printer switch. Never infer the lane."""
+        sample = self._observe(now, require_filament=True)
+        present, paths, changes, _ = sample
         if len(paths) != 1:
             raise ValueError("path")
         # A path or lane released and reoccupied between polls changes its counter.
@@ -119,7 +135,7 @@ class BoxGuard:
             for slot, counter in present.items()
             if int(slot[4:]) // 4 == paths[0]
         }
-        return tokens, (present, paths, changes, inputs)
+        return tokens, sample
 
     def _refresh(self, now):
         mode = self._mode(now)
@@ -138,17 +154,24 @@ class BoxGuard:
             # Retain the recovery constraint without reporting an active spool.
             self.lost_slot = self.slot
             self.slot = self.token = None
-            if mode in ("printing", "resuming") and self.stats.print_start_time is not None:
-                self.deferred_pause = self.epoch, self.stats.print_start_time
+            if mode in ("starting", "resuming", "printing") and self.sd.work_timer is not None:
+                self.deferred_pause = self.epoch, self.sd.work_timer, self.stats.print_start_time
         if self.deferred_pause is not None:
-            epoch, job = self.deferred_pause
-            # Keep the request only during this job's uninterrupted resume.
-            if epoch is not self.epoch or job != self.stats.print_start_time:
+            epoch, worker, job = self.deferred_pause
+            # A first start acquires its timestamp only after seek succeeds.
+            # A resume must retain the original job's timestamp throughout.
+            current = self.stats.print_start_time
+            if (
+                epoch is not self.epoch
+                or worker is not self.sd.work_timer
+                or (job is not None and job != current)
+            ):
                 self.deferred_pause = None
-            elif mode != "resuming":
+            elif mode == "printing":
                 self.deferred_pause = None
-                if mode == "printing":
-                    self.reactor.register_callback(lambda _time: self._pause(epoch, job))
+                self.reactor.register_callback(lambda _time: self._pause(epoch, worker, current))
+            elif mode != ("starting" if job is None else "resuming"):
+                self.deferred_pause = None
         return mode, tokens
 
     def poll(self, eventtime):
@@ -159,12 +182,13 @@ class BoxGuard:
         self._refresh(self.reactor.monotonic())
         return eventtime + 0.2
 
-    def _pause(self, epoch, job):
+    def _pause(self, epoch, worker, job):
         # Wait for the current G-code to finish. Recheck the exact job, lifecycle
         # and Klipper's native pending-pause flag after acquiring the mutex.
         with self.gcode.get_mutex():
             if (
                 epoch is not self.epoch
+                or worker is not self.sd.work_timer
                 or self.printer.is_shutdown()
                 or self.stats.print_start_time != job
                 or self.pause_requested

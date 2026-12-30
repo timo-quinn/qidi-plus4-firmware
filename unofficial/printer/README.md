@@ -279,3 +279,50 @@ A clean tool report does not validate arbitrary G-code, evaluate macros,
 predict travel or heater behavior, verify filament identity, or certify
 that a job can print. Review the slicer's start, change and end sequences
 separately.
+
+For a mapped stack, append `--snapshot "$QUERY_JSON"` to compare the job
+with a saved Moonraker query. The optional `supply` report checks the idle
+printer, guard, configured paths and filament switches. A snapshot only
+describes the instant it was taken. The native check always runs again.
+
+## Native preflight for mapped jobs
+
+The generated Box configuration includes `[plus4_job]` after
+`[plus4_tools]`. A standalone simulator must load `operations.cfg` before
+this configuration and expose [plus4_job.py](plus4_job.py) and
+[job.py](job.py) as Klipper extras `plus4_job.py` and
+`plus4_job_check.py`, respectively. The combined package supplies both.
+Profiles without a tool map keep their existing SD behavior. A manually
+assembled mapped stack needs the current operations and Box files together.
+Klipper refuses to connect if the required preflight module or SD aliases
+are missing.
+
+Each `M24` after `M23` and each `SDCARD_PRINT_FILE` scans the open file
+selected by Klipper, with the same limits as the offline check. Loading
+a file alone never approves it. Initial starts require position zero.
+The scan yields to the reactor, rewinds the same file handle and checks
+the selection, size and modification metadata before starting. Keep the
+job unchanged throughout inspection and playback. These checks cannot
+prevent a later edit.
+
+After scanning, the guard must confirm the loaded path and the first
+requested tool must match the armed lane. Even a job without `T` commands
+needs an armed mapped lane. Every requested lane must report filament on
+an online Box. A failure leaves the job stopped. Correct the issue and
+start again to run the full check. Use the supervised `RESUME` procedure
+for a paused print. It checks the active path and pending change without
+rescanning the file.
+
+On a mapped stack, an external `M25` while printing calls Klipper's
+`PAUSE` so it saves the state needed by `RESUME` and `CANCEL_PRINT`.
+An inactive SD reader rejects `M25`. Keep this control out of slicer
+files and use `M600` for manual changes.
+
+Query `plus4_job` or inspect `job_preflight` in the printer status report
+for the last result. It includes `checked`, `ok`, the initial tool and
+slot, required and missing tools, the first offending line if known and
+reason codes. For `lane_unavailable`, check the listed tools and their
+Box connections. For `initial_tool_mismatch`, verify the loaded spool
+and arm the correct lane. For `job_invalid`, run the offline inspector
+for line details. Resetting the SD file clears the result. The report
+omits filenames, raw G-code and comments.

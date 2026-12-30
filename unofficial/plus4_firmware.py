@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.6"
+VERSION = "0.1.0-alpha.7"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -35,7 +35,14 @@ BEACON_INPUTS = {
     "LICENSE": "host/beacon/LICENSE",
 }
 HOST_MODULES = {"klipper": "klippy", "moonraker": "moonraker"}
-EXTRAS = ("plus4_box", "plus4_box_drive", "plus4_box_rfid", "plus4_box_guard", "plus4_tools")
+BOX_EXTRAS = (
+    "plus4_box",
+    "plus4_box_drive",
+    "plus4_box_rfid",
+    "plus4_box_guard",
+    "plus4_box_indicators",
+    "plus4_tools",
+)
 # An explicit input list keeps local profiles, captures and hardware IDs out of releases.
 MODULES = {
     "printer": (
@@ -43,6 +50,7 @@ MODULES = {
         "__main__.py",
         "profile.py",
         "job.py",
+        "plus4_job.py",
         "status.py",
         "README.md",
         "sensors.cfg",
@@ -62,7 +70,7 @@ MODULES = {
         "inventory.py",
         "transport.py",
         "README.md",
-        *(f"{name}.py" for name in EXTRAS),
+        *(f"{name}.py" for name in BOX_EXTRAS),
     ),
     "screen": (
         "__init__.py",
@@ -440,8 +448,12 @@ def local_inputs() -> dict[str, Path]:
 
 def package_inputs() -> dict[str, Path]:
     inputs = local_inputs()
-    for name in EXTRAS:
-        inputs[f"host/klipper/klippy/extras/{name}.py"] = ROOT / "box" / f"{name}.py"
+    extras = "host/klipper/klippy/extras"
+    for name in BOX_EXTRAS:
+        inputs[f"{extras}/{name}.py"] = ROOT / "box" / f"{name}.py"
+    inputs[f"{extras}/plus4_job.py"] = ROOT / "printer/plus4_job.py"
+    # Klippy loads extras as top-level modules. Use the CLI's exact parser.
+    inputs[f"{extras}/plus4_job_check.py"] = ROOT / "printer/job.py"
     return inputs
 
 

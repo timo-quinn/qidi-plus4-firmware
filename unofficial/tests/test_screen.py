@@ -14,6 +14,7 @@ from unofficial import moonraker
 from unofficial.screen import PanelDecoder, bench, render, startup_plan
 from unofficial.screen.__main__ import main, replay
 from unofficial.screen.protocol import END, PAGE_QUERY
+from unofficial.screen.status import active_tool_label
 
 
 @pytest.fixture
@@ -107,6 +108,169 @@ def title(status, panel="2.1.3"):
     assert "private" not in " ".join(result)
     [label] = [cmd for cmd in result if cmd.startswith("t5.")]
     return label
+
+
+@pytest.fixture
+def mapped(changing):
+    changing["print_stats"]["state"] = "printing"
+    changing["virtual_sdcard"]["is_active"] = True
+    changing["pause_resume"]["is_paused"] = False
+    changing["gcode_macro M600"]["pending"] = False
+    changing["plus4_tools"].update(active_tool="T0", pending_tool=None, pending_slot=None)
+    changing["plus4_box_guard"].update(reason=None, pause_requested=False)
+    return changing
+
+
+def test_active_tool_uses_only_confirmed_213_print_title_and_sanitized_basename(mapped):
+    mapped["print_stats"]["filename"] = 'private\\job"\r\nÿ.gcode'
+    assert active_tool_label(mapped) == "T0 Box 1A"
+    assert title(mapped) == 't5.txt="T0 Box 1A - job____.gcode"'
+    assert title(mapped, "2.1.1") == title(mapped, None) == 't5.txt="job____.gcode"'
+    mapped["plus4_tools"].update(active_tool="T15", mapping={"T15": "slot15"})
+    mapped["plus4_box_guard"]["slot"] = "slot15"
+    mapped["print_stats"]["filename"] = "private/" + "a" * 4096
+    assert active_tool_label(mapped) == "T15 Box 4D"
+    assert title(mapped) == 't5.txt="T15 Box 4D - ' + "a" * 35 + '"'
+    for filename in (None, "", "private/", []):
+        mapped["print_stats"]["filename"] = filename
+        assert title(mapped) == 't5.txt=""'
+
+
+@pytest.mark.parametrize(
+    "name,update",
+    [
+        ("webhooks", {}),
+        ("print_stats", {"state": "paused"}),
+        ("pause_resume", {"is_paused": True}),
+        ("pause_resume", {"is_paused": 0}),
+        ("virtual_sdcard", {"is_active": False}),
+        ("virtual_sdcard", {"is_active": 1}),
+        ("gcode_macro M600", {"pending": True}),
+        ("gcode_macro M600", {"pending": 0}),
+        ("plus4_box_guard", {"state": "runout"}),
+        ("plus4_box_guard", {"slot": "slot15"}),
+        ("plus4_box_guard", {"latched": 0}),
+        ("plus4_box_guard", {"reason": "private fault"}),
+        ("plus4_box_guard", {"pause_requested": True}),
+        ("plus4_tools", {"active_tool": "T1"}),
+        ("plus4_tools", {"active_tool": []}),
+        ("plus4_tools", {"pending_tool": "T1"}),
+        ("plus4_tools", {"pending_slot": "slot15"}),
+        ("plus4_tools", {"mapping": {"T0": "slot0", "T1": "slot0"}}),
+        ("plus4_tools", {"mapping": {"T0": "slot0", "T01": "slot1"}}),
+        ("plus4_tools", {"mapping": {"T0": "slot0", "T1": []}}),
+        ("plus4_tools", {"active_tool": "private", "mapping": {"private": "slot0"}}),
+    ],
+)
+def test_active_label_requires_a_consistent_snapshot(mapped, name, update):
+    if update:
+        mapped[name].update(update)
+    else:
+        del mapped[name]
+    assert active_tool_label(mapped) is None
+    assert title(mapped) == 't5.txt="cube.gcode"'
+
+
+@pytest.mark.parametrize("key", ["pending_slot", "pending_tool", "active_tool", "mapping"])
+def test_partial_tool_report_drops_active_label(mapped, key):
+    del mapped["plus4_tools"][key]
+    assert title(mapped) == 't5.txt="cube.gcode"'
+
+
+def test_active_tool_title_changes_after_manual_change_then_clears(mapped):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+
+    def refresh():
+        bench._refresh(port, "2.1.3", mapped, seen=seen)
+
+    refresh()
+    mapped["print_stats"]["state"] = "paused"
+    mapped["virtual_sdcard"]["is_active"] = False
+    mapped["pause_resume"]["is_paused"] = True
+    mapped["gcode_macro M600"]["pending"] = True
+    mapped["plus4_tools"].update(pending_tool="T1", pending_slot="slot15")
+    refresh()
+    mapped["plus4_tools"]["active_tool"] = "T1"
+    mapped["plus4_box_guard"]["slot"] = "slot15"
+    refresh()
+    mapped["pause_resume"]["is_paused"] = False
+    mapped["virtual_sdcard"]["is_active"] = True
+    mapped["gcode_macro M600"]["pending"] = False
+    mapped["plus4_tools"].update(pending_tool=None, pending_slot=None)
+    refresh()
+    mapped["print_stats"]["state"] = "printing"
+    refresh()
+    mapped["print_stats"]["state"] = "complete"
+    with pytest.raises(ValueError, match="active job"):
+        refresh()
+    assert [f for f in port.written if f.startswith(b"t5.")] == [
+        b't5.txt="T0 Box 1A - cube.gcode"' + END,
+        b't5.txt="Load T1 - Box 4D"' + END,
+        b't5.txt="T1 - Check resume"' + END,
+        b't5.txt="cube.gcode"' + END,
+        b't5.txt="T1 Box 4D - cube.gcode"' + END,
+        b't5.txt=""' + END,
+    ]
+
+
+@pytest.mark.parametrize("missing", ["filename", "mapping"])
+def test_monitor_forgets_a_tool_label_after_a_partial_report(mapped, missing):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", mapped, seen=seen)
+    if missing == "filename":
+        del mapped["print_stats"]["filename"]
+        expected = b't5.txt=""'
+    else:
+        del mapped["plus4_tools"]["mapping"]
+        expected = b't5.txt="cube.gcode"'
+    bench._refresh(port, "2.1.3", mapped, seen=seen)
+    assert expected + END in port.written
+    port.written.clear()
+    mapped["print_stats"]["state"] = "cancelled"
+    with pytest.raises(ValueError, match="active job"):
+        bench._refresh(port, "2.1.3", mapped, seen=seen)
+    assert port.written == [PAGE_QUERY]
+
+
+def test_213_printing_uses_passive_chamber_and_clears_target(mapped):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", mapped, seen=seen)
+    del mapped["heater_generic chamber"]
+    mapped["temperature_sensor chamber_probe"] = {"temperature": 22.6}
+    bench._refresh(port, "2.1.3", mapped, seen=seen)
+    assert [f for f in port.written if f.startswith(b"t10.")] == [
+        b't10.txt="/0"' + END,
+        b't10.txt=""' + END,
+    ]
+    assert b"n2.val=23" + END in port.written
+    for panel in ("2.1.1", None):
+        assert not any(f.startswith(b"t10.") for f in render(mapped, 17, panel=panel))
+    with pytest.raises(ValueError, match="Incomplete"):
+        bench._refresh(port, "2.1.1", mapped)
+
+
+@pytest.mark.parametrize("invalid", ["sensor", "heater", "hotend", "bed"])
+def test_passive_chamber_never_masks_missing_data_or_damaged_heater(mapped, invalid):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    del mapped["heater_generic chamber"]
+    mapped["temperature_sensor chamber_probe"] = {"temperature": 22}
+    bench._refresh(port, "2.1.3", mapped, seen=seen)
+    port.written.clear()
+    if invalid == "sensor":
+        mapped["temperature_sensor chamber_probe"]["temperature"] = None
+    elif invalid == "heater":
+        mapped["heater_generic chamber"] = {"temperature": 23}
+    elif invalid == "hotend":
+        del mapped["extruder"]["target"]
+    else:
+        del mapped["heater_bed"]["target"]
+    with pytest.raises(ValueError, match="Incomplete"):
+        bench._refresh(port, "2.1.3", mapped, seen=seen)
+    assert port.written == [PAGE_QUERY, b't5.txt=""' + END]
 
 
 def test_confirmed_tool_change_prompt_tracks_the_guard(changing):

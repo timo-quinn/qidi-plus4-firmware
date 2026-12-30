@@ -14,7 +14,7 @@ from time import monotonic
 from unofficial import moonraker
 
 from .protocol import END, PAGE_QUERY, check_versions
-from .status import PANEL_213_OBJECTS, PANEL_OBJECTS, pause_prompt, render
+from .status import PANEL_213_OBJECTS, PANEL_OBJECTS, active_tool_label, pause_prompt, render
 
 # Preview and monitor stop on any incoming event. Extra status pages require
 # the session's page tracking and the independently identified 2.1.3 layout.
@@ -29,6 +29,7 @@ _REQUIRED = {
     135: {b"t0", b"t1"},
 }
 _MAX_AGE = 2.0
+_CLEAR_TITLE = b't5.txt=""' + END
 _TTY = "/dev/ttyS1"
 _PROC = Path("/proc")
 
@@ -132,31 +133,32 @@ def _refresh(
     check()
     if page == 135 and box is None:
         return page, 0
-    previous, previous_prompt = seen[page] if seen is not None and page in seen else (set(), None)
+    previous, previous_job = seen[page] if seen is not None and page in seen else (set(), None)
 
     def refuse(reason):
-        # Only erase a prompt this monitor displayed, after page re-confirmation.
-        if previous_prompt is not None:
+        # Only erase a prompt or tool label we displayed, after page re-confirmation.
+        if previous_job is not None:
             check()
-            clear = b't5.txt=""' + END
-            if port.write(clear) != len(clear):
+            if port.write(_CLEAR_TITLE) != len(_CLEAR_TITLE):
                 raise OSError("Short title reset")
         raise ValueError(reason)
 
     job = status.get("print_stats")
     if page == 17 and (not isinstance(job, dict) or job.get("state") not in ("printing", "paused")):
         refuse("Printing page without an active job")
-    prompt_job = None
-    if page == 17 and panel == "2.1.3" and pause_prompt(status):
-        prompt_job = job.get("filename") if isinstance(job.get("filename"), str) else ""
-        if previous_prompt is not None and prompt_job != previous_prompt:
+    annotated_job = None
+    if page == 17 and panel == "2.1.3":
+        prompt = pause_prompt(status)
+        if prompt or active_tool_label(status):
+            annotated_job = job.get("filename") if isinstance(job.get("filename"), str) else ""
+        if prompt and previous_job is not None and annotated_job != previous_job:
             refuse("Job changed during a manual pause")
     frames = render(status, page, box=box, panel=panel)
     fields = {frame.split(b".", 1)[0] for frame in frames}
     if not _REQUIRED[page] <= fields or not previous <= fields:
         refuse("Incomplete status for this page")
     if seen is not None:
-        seen[page] = fields, previous_prompt
+        seen[page] = fields, previous_job
     # Each property is page-local. Stop on event traffic, including startup,
     # instead of assuming a touch's originating page is still in view.
     for frame in frames:
@@ -164,7 +166,7 @@ def _refresh(
         if port.write(frame) != len(frame):
             raise OSError("Short status write")
         if seen is not None and frame.startswith(b"t5."):
-            seen[page] = fields, prompt_job
+            seen[page] = fields, None if frame == _CLEAR_TITLE else annotated_job
     return page, len(frames)
 
 

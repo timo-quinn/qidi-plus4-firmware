@@ -4,17 +4,95 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 from . import box, moonraker, printer, screen
-from .box.inventory import read_tools
-from .screen.status import pause_prompt
+from .box.inventory import read_tools, unique_keys
+from .screen.status import active_tool_label, pause_prompt
 from .stack import BOX_CONTROLLERS, compare, prepare, verify
 
 OBJECTS = tuple(dict.fromkeys((*printer.OBJECTS, *box.OBJECTS, *screen.OBJECTS, *BOX_CONTROLLERS)))
+SUPPLY_OBJECTS = (
+    "webhooks",
+    "print_stats",
+    "virtual_sdcard",
+    "pause_resume",
+    "gcode_macro M600",
+    "filament_switch_sensor filament",
+    "plus4_tools",
+    "plus4_box_guard",
+    *(f"plus4_box box{i}" for i in range(1, 5)),
+)
 
 
-def check_job(stack: Path, gcode: Path) -> dict:
+def read_snapshot(path: Path) -> dict:
+    raw = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
+    if not isinstance(raw, dict) or "error" in raw:
+        raise ValueError("Invalid snapshot")
+    result = raw.get("result", raw)
+    if not isinstance(result, dict):
+        raise TypeError("Invalid query result")
+    status = result.get("status", result)
+    if not isinstance(status, dict):
+        raise TypeError("Invalid status")
+    return status
+
+
+def _supply_status(report: dict, layout: dict, status: dict) -> dict:
+    # A saved query cannot perform Klipper's synchronous guard refresh. Require
+    # the actual path and downstream switch as well as the reported assignment.
+    result = printer.check_supply(report, layout["tool_mapping"], status)
+    reasons = result["reasons"]
+
+    def obj(name):
+        value = status.get(name)
+        return value if isinstance(value, dict) else {}
+
+    if (
+        obj("webhooks").get("state") != "ready"
+        or obj("print_stats").get("state") not in ("standby", "complete", "cancelled")
+        or obj("virtual_sdcard").get("is_active") is not False
+        or obj("pause_resume").get("is_paused") is not False
+        or obj("gcode_macro M600").get("pending") is not False
+    ):
+        reasons.append("printer_not_idle")
+    switch = obj("filament_switch_sensor filament")
+    if switch.get("enabled") is not True or switch.get("filament_detected") is not True:
+        reasons.append("filament_unconfirmed")
+    known = [f"plus4_box box{i}" for i in range(1, 5)]
+    configured = known[: layout["boxes"]]
+    if [name for name in known if name in status] != configured:
+        reasons.append("box_layout_mismatch")
+    guard = obj("plus4_box_guard")
+    if guard.get("pause_requested", False) is not False or guard.get("reason") is not None:
+        reasons.append("guard_conflict")
+    if not {"pending_tool", "pending_slot"} <= obj("plus4_tools").keys():
+        reasons.append("tool_state_unknown")
+    slot = guard.get("slot")
+    if slot in layout["tool_mapping"].values():
+        source = int(slot[4:]) // 4
+        for i, name in enumerate(configured):
+            data = obj(name)
+            lanes = data.get("present")
+            if (
+                data.get("online") is not True
+                or not isinstance(lanes, list)
+                or len(lanes) != 4
+                or any(type(bit) is not bool for bit in lanes)
+                or data.get("motion_mode") != "polling"
+                or data.get("auto_insert") is not False
+                or data.get("path_occupied") is not (i == source)
+            ):
+                reasons.append("path_unconfirmed")
+                break
+    result["ok"] = not reasons
+    return result
+
+
+def check_job(
+    stack: Path, gcode: Path, *, snapshot: Path | None = None, url: str | None = None
+) -> dict:
     """Check slicer requests against the exact staged mappings, without executing G-code."""
     layout = verify(stack)
     if not layout["operations"]:
@@ -22,19 +100,32 @@ def check_job(stack: Path, gcode: Path) -> dict:
     if not gcode.is_file():
         raise ValueError("Expected a local G-code file")
 
-    def lines(stream):
-        # Preserve LF, CRLF and an incomplete final line just as Klipper reads them.
-        limit = 64 * 1024
-        while raw := stream.readline(limit + 1):
-            if len(raw) > limit:
-                raise ValueError("G-code line exceeds the 64 KiB inspection limit")
-            try:
-                yield raw.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError("Expected UTF-8 text G-code") from exc
-
+    mapping = layout["tool_mapping"]
+    if snapshot is not None and url is not None:
+        raise ValueError("Choose a snapshot or a Moonraker origin")
     with gcode.open("rb") as stream:
-        return printer.inspect_job(lines(stream), layout["tool_mapping"])
+        before = os.fstat(stream.fileno())
+        report = printer.inspect_job(
+            printer.job_lines(stream, expected_bytes=before.st_size), mapping
+        )
+        after = os.fstat(stream.fileno())
+        if before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
+            raise ValueError("G-code file changed during inspection")
+    if snapshot is None and url is None:
+        return report
+    if not mapping:
+        raise ValueError("Supply checks require a stack prepared with --tools")
+    # Obtain the sample after scanning, even for long jobs. Never upload job data.
+    status = (
+        read_snapshot(snapshot)
+        if snapshot is not None
+        else moonraker.query(SUPPLY_OBJECTS, url=url)
+    )
+    supply = _supply_status(report, layout, status)
+    supply["source"] = "snapshot" if snapshot is not None else "moonraker"
+    report["supply"] = supply
+    report["ok"] = report["ok"] and supply["ok"]
+    return report
 
 
 def summary(status: dict, *, layout=None) -> dict:
@@ -53,6 +144,7 @@ def summary(status: dict, *, layout=None) -> dict:
     }
     result = {"printer": printer.assess(status), "box": boxes, "screen_preview": previews}
     prompt = pause_prompt(status)
+    active = active_tool_label(status)
     if layout is not None:
         result["stack"] = compare(layout, status)
         # Avoid suggesting a lane based on a map that differs from the staged one.
@@ -61,7 +153,9 @@ def summary(status: dict, *, layout=None) -> dict:
             or "plus4_tools" in result["stack"]["unexpected"]
         ):
             prompt = None
+            active = None
     previews["17"]["pause_prompt_2_1_3"] = prompt
+    previews["17"]["active_tool_2_1_3"] = active
     previews["17"]["fields_2_1_3"] = len(screen.render(status, 17, panel="2.1.3"))
     return result
 
@@ -99,11 +193,23 @@ def main():
     render.add_argument(
         "--tools", type=Path, help="Private JSON map for supervised slicer tool changes"
     )
+    render.add_argument(
+        "--indicators", action="store_true", help="Enable supervised Box lane lights"
+    )
     check = actions.add_parser("verify", help="Check a previously staged stack offline")
     check.add_argument("--out", type=Path, required=True)
-    job = actions.add_parser("check-job", help="Check slicer tool commands offline")
+    job = actions.add_parser(
+        "check-job", help="Check a local slicer job and optionally compare Box supplies"
+    )
     job.add_argument("--stack", type=Path, required=True)
     job.add_argument("--gcode", type=Path, required=True)
+    supplies = job.add_mutually_exclusive_group()
+    supplies.add_argument(
+        "--snapshot", type=Path, help="Also check spool availability in a saved query"
+    )
+    supplies.add_argument(
+        "--url", help="Also check spool availability with read-only Moonraker queries"
+    )
     args = parser.parse_args()
     try:
         if args.action == "prepare":
@@ -117,25 +223,20 @@ def main():
                 operations=args.operations,
                 runout_guard=args.runout_guard,
                 tools=read_tools(args.tools) if args.tools is not None else None,
+                indicators=args.indicators,
             )
             print(f"Staged configuration in {args.out}. No services or devices changed.")
         elif args.action == "verify":
             print(json.dumps(verify(args.out), indent=2))
         elif args.action == "check-job":
-            report = check_job(args.stack, args.gcode)
+            report = check_job(args.stack, args.gcode, snapshot=args.snapshot, url=args.url)
             print(json.dumps(report, indent=2, allow_nan=False))
             if not report["ok"]:
                 raise SystemExit(1)
         else:
             layout = verify(args.stack) if args.stack else None
             if args.snapshot:
-                raw = json.loads(args.snapshot.read_bytes())
-                if not isinstance(raw, dict):
-                    raise ValueError("Invalid snapshot")
-                result = raw.get("result", raw)
-                if not isinstance(result, dict):
-                    raise ValueError("Invalid query result")
-                status = result.get("status", result)
+                status = read_snapshot(args.snapshot)
             else:
                 status = moonraker.query(OBJECTS, url=args.url)
             print(json.dumps(summary(status, layout=layout), indent=2, allow_nan=False))

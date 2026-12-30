@@ -9,6 +9,7 @@ OBJECTS = (
     "box_extras",
     "multi_color_controller",
     "plus4_box_guard",
+    "plus4_box_indicators",
     "plus4_tools",
     *(f"box_stepper slot{i}" for i in range(16)),
     *(f"plus4_box box{i}" for i in range(1, 5)),
@@ -107,6 +108,22 @@ def _tools(data):
         "pending_tool": pending,
         "pending_slot": mapping.get(pending),
     }
+
+
+def _indicators(data):
+    data = _obj(data)
+    state = data.get("state")
+    white, red = data.get("white_slot"), data.get("red_slot")
+    if (
+        state not in ("off", "armed", "runout", "change", "verify", "ready")
+        or ("white_slot" not in data or "red_slot" not in data)
+        or (white is not None) != (state in ("armed", "change", "ready"))
+        or (red is not None) != (state in ("runout", "change", "verify"))
+        or (white is not None and white == red)
+        or any(_slot(slot) in (None, "slot16") for slot in (white, red) if slot is not None)
+    ):
+        return None
+    return {"state": state, "white_slot": white, "red_slot": red}
 
 
 def status_report(status: dict) -> dict:
@@ -226,6 +243,7 @@ def status_report(status: dict) -> dict:
         "slots": slots,
         "adapter": adapter,
         "guard": _guard(status.get("plus4_box_guard")),
+        "indicators": _indicators(status.get("plus4_box_indicators")),
         "tools": _tools(status.get("plus4_tools")),
         "issues": issues,
     }

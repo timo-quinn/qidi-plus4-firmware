@@ -16,6 +16,15 @@ def load_config(config):
         # A skipped command can be an informational response and a zero exit.
         if message.startswith(("// Unknown command:", "!! ")):
             errors.append(message)
+        if message.startswith("!! Plus4 job refused:"):
+            # Klipper exits on any command error in file mode. Record the
+            # refusal immediately, before teardown resets SD and job state.
+            now = printer.get_reactor().monotonic()
+            status = {
+                name: printer.lookup_object(name).get_status(now)
+                for name in ("plus4_job", "print_stats", "virtual_sdcard")
+            }
+            Path("refused.json").write_text(json.dumps(status, allow_nan=False))
 
     gcode.register_output_handler(check_response)
 
@@ -23,7 +32,8 @@ def load_config(config):
         # In Klipper file-output mode M400 returns without waiting for the
         # reactor's PWM queue. Give pending output callbacks a chance to run.
         reactor = printer.get_reactor()
-        now = reactor.pause(reactor.monotonic() + 0.05)
+        wait = 0.35 if printer.lookup_object("plus4_box_indicators", None) else 0.05
+        now = reactor.pause(reactor.monotonic() + wait)
         status = {}
         for name in json.loads(Path("objects.json").read_bytes()):
             obj = printer.lookup_object(name, None)
@@ -44,7 +54,10 @@ def load_config(config):
             # Cancel the reverse change without re-arming the original lane.
             gcode.run_script("CANCEL_PRINT")
             snapshot("cancelled.json")
-        elif printer.lookup_object("plus4_tools", None) is not None:
+        elif (
+            printer.lookup_object("plus4_tools", None) is not None
+            and printer.lookup_object("pause_resume").is_paused
+        ):
             # Rehearse a manual transfer after the native SD worker has stopped.
             # Switch callbacks and the guard timer must establish the new path.
             reactor = printer.get_reactor()
@@ -96,6 +109,10 @@ def load_config(config):
 
     gcode.register_command("CHECK_STACK", capture)
     gcode.register_command("CHECK_FANS", lambda gcmd: snapshot("fans.json"))
+    gcode.register_command("SIM_ARMED", lambda gcmd: snapshot("loaded.json"))
+    gcode.register_command(
+        "SIM_PROGRESS", lambda gcmd: snapshot("continued.json" if resumed else "active.json")
+    )
 
     def inject(gcmd):
         # Use the real button callbacks, guard timer and G-code mutex. No
@@ -103,8 +120,9 @@ def load_config(config):
         reactor = printer.get_reactor()
         now = reactor.monotonic()
         box = printer.lookup_object("plus4_box box1")
-        if gcmd.get_command() == "SIM_LOADED":
-            box.on_sample(now, 0x2E)  # lane A and shared path occupied
+        if gcmd.get_command() in ("SIM_LOADED", "SIM_TWO_SPOOLS"):
+            # A and shared path occupied. Optionally park a second spool in D.
+            box.on_sample(now, 0x26 if gcmd.get_command() == "SIM_TWO_SPOOLS" else 0x2E)
             switch = printer.lookup_object("filament_switch_sensor filament")
             switch._button_handler(now, True)
             reactor.pause(now + 2.6)  # wait for stable observations
@@ -113,5 +131,6 @@ def load_config(config):
             reactor.pause(now + 0.5)  # let the monitor schedule a native pause
 
     gcode.register_command("SIM_LOADED", inject)
+    gcode.register_command("SIM_TWO_SPOOLS", inject)
     gcode.register_command("SIM_RUNOUT", inject)
     return capture

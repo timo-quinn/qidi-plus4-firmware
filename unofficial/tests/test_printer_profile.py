@@ -531,6 +531,20 @@ def test_guard_rechecks_immediately_before_heating_or_native_resume(macros, stat
     ]
 
 
+def test_mapped_sd_starts_require_native_preflight_and_forward_filename(macros):
+    execute, printer = macros
+    printer["plus4_tools"] = {"pending_tool": None, "pending_slot": None}
+    printer["plus4_box_guard"] = {"latched": False, "state": "armed"}
+    for command in ("M24", "SDCARD_PRINT_FILE"):
+        with pytest.raises(ValueError, match="preflight"):
+            execute(command)
+    printer["plus4_job"] = {"checked": False}
+    assert execute("M24") == ["M99024"]
+    assert execute("SDCARD_PRINT_FILE", rawparams='FILENAME="a b.gcode"') == [
+        'SDCARD_PRINT_FILE_BASE FILENAME="a b.gcode"'
+    ]
+
+
 def test_guarded_tool_change_requires_m600_and_ordered_native_restore(macros):
     execute, printer = macros
     tools = printer["plus4_tools"] = {"pending_tool": None, "pending_slot": None}

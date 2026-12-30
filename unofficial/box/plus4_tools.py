@@ -34,6 +34,10 @@ class SupervisedTools:
         self.gcode.register_command("PLUS_FOUR_TOOL_CLEAR", self.clear, desc=self.clear.__doc__)
 
     def connect(self):
+        if self.printer.lookup_object("plus4_job", None) is None:
+            raise self.printer.config_error(
+                "Mapped tools require [plus4_job] and current operations.cfg"
+            )
         self.guard = self.printer.lookup_object("plus4_box_guard")
         self.m600 = self.printer.lookup_object("gcode_macro M600")
         for slot in self.mapping.values():

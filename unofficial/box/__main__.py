@@ -25,7 +25,11 @@ def main():
         help="USB by-id path. Repeat once per Box in physical order",
     )
     parser.add_argument("--environment", action="store_true", help="AHT20 and both NTC sensors")
-    parser.add_argument("--lights", action="store_true", help="Lane lights, initially off")
+    lights = parser.add_mutually_exclusive_group()
+    lights.add_argument("--lights", action="store_true", help="Manual lane lights, initially off")
+    lights.add_argument(
+        "--indicators", action="store_true", help="Automatic lane lights. Requires --runout-guard"
+    )
     parser.add_argument("--bench-drives", action="store_true", help="Empty bench drive checks only")
     parser.add_argument("--reader-probe", action="store_true", help="Read-only SPI reader identity")
     parser.add_argument(

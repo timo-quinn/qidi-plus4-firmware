@@ -1,0 +1,172 @@
+"""Klipper preflight for the independent Plus4 mapped virtual SD profile."""
+
+import os
+import stat
+
+if __package__ == "unofficial.printer":
+    from .job import check_supply, inspect_job, job_lines
+else:
+    from .plus4_job_check import check_supply, inspect_job, job_lines
+
+
+def _stamp(selected):
+    """Inspect the open file, never resolve or reopen its path."""
+    info = os.fstat(selected.fileno())
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Expected a regular file")
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
+
+class JobPreflight:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object("gcode")
+        self.reset()
+        self.printer.register_event_handler("klippy:connect", self.connect)
+        for event in ("virtual_sdcard:reset_file", "klippy:shutdown", "klippy:disconnect"):
+            self.printer.register_event_handler(event, self.reset)
+
+    def connect(self):
+        lookup = self.printer.lookup_object
+        self.sd = lookup("virtual_sdcard")
+        self.guard = lookup("plus4_box_guard")
+        self.tools = lookup("plus4_tools")
+        self.change = lookup("gcode_macro M600")
+        self.pause = lookup("pause_resume")
+        # operations.cfg registers these aliases at connect. Replace both starts
+        # so invoking either alias directly still scans the native selection.
+        # Native pause_resume uses do_resume() directly and remains unchanged.
+        for alias in ("M99024", "SDCARD_PRINT_FILE_BASE"):
+            if self.gcode.register_command(alias, None) is None:
+                raise self.printer.config_error("Load [plus4_job] after Plus4 operations.cfg")
+            self.gcode.register_command(alias, self.start)
+        # Upstream M25 stops the SD reader without telling pause_resume.
+        # Without sd_paused, a later CANCEL_PRINT could leave the job open.
+        self.gcode.register_command("M25", None)
+        self.gcode.register_command("M25", self.pause_sd)
+
+    def pause_sd(self, gcmd):
+        if not self.sd.is_active():
+            raise gcmd.error("M25 requires an active virtual SD print")
+        self.gcode.run_script_from_command("PAUSE")
+
+    def reset(self):
+        self.result = {
+            "checked": False,
+            "ok": None,
+            "initial_tool": None,
+            "initial_slot": None,
+            "required_tools": [],
+            "missing_tools": [],
+            "issue_line": None,
+            "reasons": [],
+        }
+
+    def get_status(self, eventtime):
+        return self.result.copy()
+
+    def _reject(self, gcmd, reason=None):
+        self.result.update(checked=True, ok=False)
+        if reason:
+            self.result["reasons"] = [reason]
+        details = ", ".join(self.result["reasons"])
+        if self.result["issue_line"]:
+            details += f" at line {self.result['issue_line']}"
+        if self.result["missing_tools"]:
+            details += " (" + ", ".join(self.result["missing_tools"]) + ")"
+        raise gcmd.error("Plus4 job refused: " + details)
+
+    def _idle(self, gcmd):
+        now = self.reactor.monotonic()
+        if (
+            self.printer.is_shutdown()
+            or self.sd.is_active()
+            or self.sd.is_cmd_from_sd()
+            or self.pause.get_status(now).get("is_paused") is not False
+            or self.pause.pause_command_sent is not False
+            or self.change.get_status(now).get("pending") is not False
+            or self.tools.pending is not None
+            or self.sd.print_stats.print_start_time is not None
+        ):
+            self._reject(gcmd, "busy")
+
+    def _lines(self, selected, size):
+        # Klipper opens a TextIOWrapper on an executor-backed buffered reader.
+        # Bound lines by bytes and keep the reactor responsive even on cached data.
+        for number, line in enumerate(job_lines(selected.buffer, expected_bytes=size), 1):
+            if number % 128 == 0:
+                self.reactor.pause(self.reactor.NOW)
+                if self.printer.is_shutdown() or self.sd.current_file is not selected:
+                    raise ValueError("Selection interrupted")
+            yield line
+
+    def start(self, gcmd):
+        self.reset()
+        self._idle(gcmd)
+        if gcmd.get_command() == "SDCARD_PRINT_FILE_BASE":
+            name = gcmd.get("FILENAME", "").removeprefix("/")
+            if not name:
+                self._reject(gcmd, "no_file")
+            # Match the pinned virtual_sdcard.cmd_SDCARD_PRINT_FILE selection,
+            # retaining its case handling, subdirectories and file descriptor.
+            self.sd._reset_file()
+            try:
+                self.sd._load_file(gcmd, name, check_subdirs=True)
+            except (self.gcode.error, OSError, ValueError):
+                self._reject(gcmd, "no_file")
+        selected = self.sd.current_file
+        if selected is None:
+            self._reject(gcmd, "no_file")
+        if self.sd.file_position != 0:
+            self._reject(gcmd, "invalid_selection")
+        mapping = self.tools.mapping.copy()
+        try:
+            before = _stamp(selected)
+            selected.seek(0)
+            try:
+                report = inspect_job(self._lines(selected, before[-1]), mapping)
+            finally:
+                selected.seek(0)
+            after = _stamp(selected)
+        except (OSError, ValueError):
+            self._reject(gcmd, "read_failed")
+        self._idle(gcmd)
+        if (
+            self.sd.current_file is not selected
+            or self.sd.file_position != 0
+            or before != after
+            or after[-1] != self.sd.file_size
+        ):
+            self._reject(gcmd, "file_changed")
+        self.result.update(
+            initial_tool=report["initial_tool"],
+            initial_slot=report["initial_slot"],
+            required_tools=list(report["tool_counts"]),
+        )
+        if not report["ok"]:
+            self.result["issue_line"] = report["issues"][0]["line"]
+            self._reject(gcmd, "job_invalid")
+        try:
+            self.guard.check(gcmd)
+        except self.gcode.error:
+            self._reject(gcmd, "guard_not_armed")
+        now = self.reactor.monotonic()
+        status = {
+            "plus4_box_guard": self.guard.get_status(now),
+            "plus4_tools": self.tools.get_status(now),
+        }
+        for name, box in self.printer.lookup_objects("plus4_box"):
+            status[name] = box.get_status(now)
+        self.result.update(check_supply(report, mapping, status))
+        if not self.result["ok"]:
+            self._reject(gcmd)
+        try:
+            self.sd.do_resume()
+        except self.gcode.error:
+            self._reject(gcmd, "start_failed")
+        self.result["checked"] = True
+
+
+def load_config(config):
+    return JobPreflight(config)

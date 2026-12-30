@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import re
 
+DEVICE = re.compile(
+    r"/dev/serial/by-id/usb-Klipper_(stm32f401xc|QIDI_BOX_V1_1\.1\.1)_"
+    r"[A-Za-z0-9][A-Za-z0-9_.-]*-if00"
+)
+
 # One standard Klipper button group. A callback includes all six bits.
 LANE_PINS = ("PA0", "PB3", "PA13", "PA7")
+# Active-high white and red, in physical order A through D.
+INDICATOR_PINS = (("PA1", "PA2"), ("PB4", "PB5"), ("PA14", "PA15"), ("PC4", "PC5"))
 
 
 class Plus4Box:

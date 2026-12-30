@@ -156,6 +156,201 @@ def test_tool_maps_must_be_explicit_and_valid_before_staging(calibrated, tmp_pat
         assert not out.exists()
 
 
+@pytest.fixture
+def mapped_stack(tmp_path, calibrated):
+    stack, job = tmp_path / "mapped", tmp_path / "private.gcode"
+    prepare(
+        stack,
+        commission_from=calibrated,
+        devices=[DEVICE],
+        operations=True,
+        runout_guard=True,
+        indicators=True,
+        tools={"T0": TOOLS["T0"], "T1": {"slot": "slot3", "material": "PETG"}},
+    )
+    job.write_bytes(b"T0\nT1\nT0\n; Private comment\n")
+    status = {
+        "webhooks": {"state": "ready"},
+        "print_stats": {"state": "standby", "filename": "private.gcode"},
+        "virtual_sdcard": {"is_active": False},
+        "pause_resume": {"is_paused": False},
+        "gcode_macro M600": {"pending": False},
+        "filament_switch_sensor filament": {"enabled": True, "filament_detected": True},
+        "plus4_box box1": {
+            "online": True,
+            "path_occupied": True,
+            "motion_mode": "polling",
+            "auto_insert": False,
+            "present": [True, False, False, True],
+        },
+        "plus4_box_guard": {"state": "armed", "slot": "slot0", "latched": False},
+        "plus4_tools": {
+            "mapping": {"T0": "slot0", "T1": "slot3"},
+            "active_tool": "T0",
+            "pending_tool": None,
+            "pending_slot": None,
+        },
+    }
+    return stack, job, status
+
+
+def test_stack_requires_installed_gate_and_explicit_indicators(mapped_stack, tmp_path, calibrated):
+    stack, _, status = mapped_stack
+    config = (stack / "box.cfg").read_text()
+    layout = verify(stack)
+    assert layout["indicators"] is True
+    assert config.count("[plus4_box_indicators]") == config.count("[plus4_job]") == 1
+    assert "[output_pin " not in config and "plus4_box_drive" not in config
+    expected = {"plus4_box_indicators", "plus4_job"}
+    assert expected <= set(OBJECTS)
+    assert expected <= set(summary(status, layout=layout)["stack"]["missing"])
+    status.update(plus4_job={}, plus4_box_indicators={})
+    assert not expected.intersection(summary(status, layout=layout)["stack"]["missing"])
+    manifest = stack / "stack.json"
+    manifest.write_bytes(
+        manifest.read_bytes().replace(b'"indicators": true', b'"indicators": false')
+    )
+    with pytest.raises(ValueError):
+        verify(stack)
+    for indicators in (True, 1, "false"):
+        with pytest.raises(ValueError):
+            prepare(
+                tmp_path / "bad",
+                commission_from=calibrated,
+                devices=[DEVICE],
+                operations=True,
+                indicators=indicators,
+            )
+    prepare(
+        tmp_path / "dark",
+        commission_from=calibrated,
+        devices=[DEVICE],
+        operations=True,
+        runout_guard=True,
+    )
+    dark = verify(tmp_path / "dark")
+    assert dark["indicators"] is False
+    assert expected <= set(summary(status, layout=dark)["stack"]["unexpected"])
+
+
+def test_check_job_supply_cli_is_offline_by_default_and_redacts_file_data(
+    mapped_stack, tmp_path, monkeypatch, capsys
+):
+    stack, job, status = mapped_stack
+    path = tmp_path / "sample.json"
+    args = ["plus4", "check-job", "--stack", str(stack), "--gcode", str(job)]
+    monkeypatch.setattr(moonraker, "query", lambda *a, **kw: pytest.fail("network"))
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    assert "supply" not in json.loads(capsys.readouterr().out)
+    path.write_text(json.dumps({"result": {"status": status}}))
+    monkeypatch.setattr(sys, "argv", [*args, "--snapshot", str(path)])
+    main()
+    raw = capsys.readouterr().out
+    assert "private" not in raw.lower() and "SYNTHETIC" not in raw
+    report = json.loads(raw)
+    assert report["ok"] and report["supply"]["ok"]
+    assert report["supply"]["source"] == "snapshot"
+    assert report["supply"]["required_tools"] == ["T0", "T1"]
+    status["plus4_box box1"]["present"][3] = False
+    path.write_text(json.dumps(status))
+    with pytest.raises(SystemExit) as exc:
+        main()
+    report = json.loads(capsys.readouterr().out)
+    assert exc.value.code == 1 and not report["ok"]
+    assert report["supply"]["missing_tools"] == ["T1"]
+    assert report["supply"]["reasons"] == ["lane_unavailable"]
+
+
+@pytest.mark.parametrize(
+    "name,delta,reason",
+    [
+        ("print_stats", {"state": "printing"}, "printer_not_idle"),
+        ("pause_resume", {"is_paused": 1}, "printer_not_idle"),
+        ("virtual_sdcard", {"is_active": True}, "printer_not_idle"),
+        ("gcode_macro M600", {"pending": True}, "printer_not_idle"),
+        ("filament_switch_sensor filament", {"enabled": False}, "filament_unconfirmed"),
+        ("plus4_box box1", {"auto_insert": True}, "path_unconfirmed"),
+        ("plus4_box box1", {"path_occupied": False}, "path_unconfirmed"),
+        ("plus4_box box1", {"present": [True, None, None, True]}, "path_unconfirmed"),
+        ("plus4_box box2", {}, "box_layout_mismatch"),
+        ("plus4_tools", {"mapping": {"T0": "slot1"}}, "mapping_mismatch"),
+        ("plus4_box_guard", {"slot": []}, "guard_not_armed"),
+        ("plus4_box_guard", {"pause_requested": True}, "guard_conflict"),
+        ("plus4_box_guard", {"reason": "changed"}, "guard_conflict"),
+    ],
+)
+def test_supply_check_rejects_inconsistent_snapshots(mapped_stack, name, delta, reason, tmp_path):
+    stack, job, status = mapped_stack
+    path = tmp_path / "sample.json"
+    status.setdefault(name, {}).update(delta)
+    path.write_text(json.dumps(status))
+    report = check_job(stack, job, snapshot=path)
+    assert not report["ok"] and reason in report["supply"]["reasons"]
+
+
+@pytest.mark.parametrize("key", ["pending_slot", "pending_tool"])
+def test_missing_tool_change_state_never_passes_a_supply_check(mapped_stack, tmp_path, key):
+    stack, job, status = mapped_stack
+    del status["plus4_tools"][key]
+    path = tmp_path / "sample.json"
+    path.write_text(json.dumps(status))
+    report = check_job(stack, job, snapshot=path)
+    assert not report["ok"] and "tool_state_unknown" in report["supply"]["reasons"]
+
+
+def test_live_supply_check_uses_one_filtered_query_and_only_after_verification(
+    mapped_stack, monkeypatch
+):
+    stack, job, status = mapped_stack
+    calls = []
+
+    def get(url, route, timeout):
+        calls.append((url, route))
+        if route == "list":
+            return {"objects": [*status, "configfile", "mcu"]}
+        return {"eventtime": 42, "status": status}
+
+    monkeypatch.setattr(moonraker, "_get", get)
+    url = "http://printer.invalid"
+    report = check_job(stack, job, url=url)
+    assert report["ok"] and report["supply"]["source"] == "moonraker"
+    assert len(calls) == 2 and calls[0] == (url, "list")
+    assert calls[1][1].startswith("query?") and "plus4_tools" in calls[1][1]
+    assert all(key not in calls[1][1] for key in ("configfile", "mcu", "private", "T0", "slot0"))
+    (stack / "box.cfg").write_text("edited")
+    with pytest.raises(ValueError):
+        check_job(stack, job, url=url)
+    assert len(calls) == 2
+
+
+def test_combined_preview_hides_active_tool_on_mapping_drift(mapped_stack):
+    stack, _, status = mapped_stack
+    status["print_stats"]["state"] = "printing"
+    status["virtual_sdcard"]["is_active"] = True
+    result = summary(status, layout=verify(stack))
+    assert "private" not in json.dumps(result)
+    assert result["screen_preview"]["17"]["active_tool_2_1_3"] == "T0 Box 1A"
+    status["plus4_tools"]["mapping"]["T1"] = "slot2"
+    result = summary(status, layout=verify(stack))
+    assert result["screen_preview"]["17"]["active_tool_2_1_3"] is None
+
+
+def test_growing_job_fails_before_any_supply_query(mapped_stack, monkeypatch):
+    stack, job, _ = mapped_stack
+    original = printer.inspect_job
+
+    def inspect_while_writing(lines, mapping):
+        with job.open("ab") as stream:
+            stream.write(b"T2\n")
+        return original(lines, mapping)
+
+    monkeypatch.setattr(printer, "inspect_job", inspect_while_writing)
+    monkeypatch.setattr(moonraker, "query", lambda *a, **kw: pytest.fail("network"))
+    with pytest.raises(ValueError, match="grew"):
+        check_job(stack, job, url="http://printer.invalid")
+
+
 def test_job_check_requires_operations_and_declared_tools(calibrated, tmp_path):
     stack, job = tmp_path / "combined", tmp_path / "manual.gcode"
     prepare(stack)

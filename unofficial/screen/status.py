@@ -87,6 +87,48 @@ def _drying(status: Mapping, box: int | None) -> dict:
 
 _TOOLS = tuple(f"T{i}" for i in range(16))
 _SLOTS = tuple(f"slot{i}" for i in range(16))
+_TITLE_LIMIT = 48
+
+
+def _tool_mapping(tools: Mapping) -> Mapping:
+    mapping = _object(tools, "mapping")
+    if (
+        not 1 <= len(mapping) <= 16
+        or any(k not in _TOOLS or v not in _SLOTS for k, v in mapping.items())
+        or len(set(mapping.values())) != len(mapping)
+    ):
+        return {}
+    return mapping
+
+
+def _lane_label(slot: str) -> str:
+    box, lane = divmod(_SLOTS.index(slot), 4)
+    return f"Box {box + 1}{'ABCD'[lane]}"
+
+
+def active_tool_label(status: Mapping) -> str | None:
+    """Identify the armed tool only during a confirmed, uninterrupted SD print."""
+    guard = _object(status, "plus4_box_guard")
+    tools = _object(status, "plus4_tools")
+    tool, slot = tools.get("active_tool"), guard.get("slot")
+    if (
+        _object(status, "webhooks").get("state") != "ready"
+        or _object(status, "print_stats").get("state") != "printing"
+        or _object(status, "virtual_sdcard").get("is_active") is not True
+        or _object(status, "pause_resume").get("is_paused") is not False
+        or _object(status, "gcode_macro M600").get("pending") is not False
+        or guard.get("state") != "armed"
+        or guard.get("latched") is not False
+        or guard.get("pause_requested", False) is not False
+        or guard.get("reason") is not None
+        or tools.get("pending_tool", False) is not None
+        or tools.get("pending_slot", False) is not None
+        or tool not in _TOOLS
+        or slot not in _SLOTS
+        or _tool_mapping(tools).get(tool) != slot
+    ):
+        return None
+    return f"T{_TOOLS.index(tool)} {_lane_label(slot)}"
 
 
 def pause_prompt(status: Mapping) -> str | None:
@@ -115,13 +157,8 @@ def pause_prompt(status: Mapping) -> str | None:
         return warning or "M600 - Change filament"
 
     tools = _object(status, "plus4_tools")
-    mapping = _object(tools, "mapping")
-    if (
-        state not in ("armed", "runout")
-        or not 1 <= len(mapping) <= 16
-        or any(k not in _TOOLS or v not in _SLOTS for k, v in mapping.items())
-        or len(set(mapping.values())) != len(mapping)
-    ):
+    mapping = _tool_mapping(tools)
+    if state not in ("armed", "runout") or not mapping:
         return warning
     active = next((name for name, lane in mapping.items() if lane == armed), None)
     if (armed is not None and active is None) or tools.get("active_tool", active) != active:
@@ -135,9 +172,8 @@ def pause_prompt(status: Mapping) -> str | None:
     label = f"T{_TOOLS.index(tool)}"
     if armed == slot:
         return f"{label} - Check resume"
-    box, lane = divmod(_SLOTS.index(slot), 4)
     verb = "Check" if runout else "Load"
-    return f"{verb} {label} - Box {box + 1}{'ABCD'[lane]}"
+    return f"{verb} {label} - {_lane_label(slot)}"
 
 
 def _printing(status: Mapping, panel: str | None) -> dict:
@@ -173,7 +209,10 @@ def _printing(status: Mapping, panel: str | None) -> dict:
         widgets["t5"] = ""
     elif isinstance(filename, str):
         base = filename.replace("\\", "/").rsplit("/", 1)[-1]
-        widgets["t5"] = re.sub(r"[^A-Za-z0-9_. +()-]", "_", base[:48])
+        label = active_tool_label(status) if panel == "2.1.3" and base else None
+        prefix = f"{label} - " if label else ""
+        name = re.sub(r"[^A-Za-z0-9_. +()-]", "_", base[: _TITLE_LIMIT - len(prefix)])
+        widgets["t5"] = prefix + name
     current = _number(info.get("current_layer"), 100000)
     total = _number(info.get("total_layer"), 100000)
     if type(current) is int:
@@ -214,6 +253,15 @@ def render(
                 widgets[f"n{index + 3}"] = int(target + 0.5)
             if target is not None and page == 17:
                 widgets[f"t{index + 8}"] = f"/{int(target + 0.5)}"
+            elif (
+                panel == "2.1.3"
+                and page == 17
+                and index == 2
+                and name not in status
+                and current is not None
+            ):
+                # The passive chamber profile has a probe but no heater target.
+                widgets["t10"] = ""
         if page == 35:
             for index, names in enumerate(FANS, 6):
                 name = next((n for n in names if n in status), None)

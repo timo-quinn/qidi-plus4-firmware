@@ -119,6 +119,7 @@ def test_simulator_helpers_are_kept_out_of_klippy_extras():
         "sim_snapshot.py",
         "box/inventory.py",
         "printer/job.py",
+        "printer/plus4_job.py",
         "screen/session.py",
     ):
         assert f"recipe/unofficial/{module}" in inputs
@@ -126,9 +127,16 @@ def test_simulator_helpers_are_kept_out_of_klippy_extras():
         "plus4_box.py",
         "plus4_box_drive.py",
         "plus4_box_guard.py",
+        "plus4_box_indicators.py",
         "plus4_box_rfid.py",
         "plus4_tools.py",
+        "plus4_job.py",
+        "plus4_job_check.py",
     }
+    assert (
+        inputs["host/klipper/klippy/extras/plus4_job_check.py"]
+        == inputs["recipe/unofficial/printer/job.py"]
+    )
     config = Mock(error=ValueError)
     host = config.get_printer.return_value
     for args in ({}, {"debuginput": "file"}, {"debugoutput": "file"}):

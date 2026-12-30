@@ -1,0 +1,293 @@
+"""Check initial virtual SD dispatch against synthetic spools and local files."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from unofficial import printer
+from unofficial.printer import plus4_job
+
+MAP = {"T0": "slot0", "T1": "slot15"}
+
+
+@pytest.fixture
+def status():
+    return {
+        "plus4_tools": {"mapping": MAP.copy(), "active_tool": "T0"},
+        "plus4_box_guard": {"slot": "slot0", "state": "armed", "latched": False},
+        "plus4_box box1": {"online": True, "present": [True, False, False, False]},
+        "plus4_box box4": {"online": True, "present": [False, False, False, True]},
+    }
+
+
+def test_full_stream_defines_required_tools_even_beyond_preview(status):
+    report = printer.inspect_job(["T0\n"] * 100 + ["T1\n"], MAP)
+    status["plus4_box box4"]["present"][3] = False
+    assert printer.check_supply(report, MAP, status) == {
+        "ok": False,
+        "required_tools": ["T0", "T1"],
+        "missing_tools": ["T1"],
+        "reasons": ["lane_unavailable"],
+    }
+
+
+@pytest.mark.parametrize(
+    "name,update,reason",
+    [
+        ("plus4_tools", {"mapping": {}}, "mapping_mismatch"),
+        ("plus4_tools", {"active_tool": []}, "guard_not_armed"),
+        ("plus4_tools", {"pending_tool": "T1"}, "tool_pending"),
+        ("plus4_box_guard", {"latched": True}, "guard_not_armed"),
+        ("plus4_box_guard", {"latched": 0}, "guard_not_armed"),
+        ("plus4_box_guard", {"slot": "slot15"}, "guard_not_armed"),
+        ("plus4_box box4", {"online": False}, "lane_unavailable"),
+        ("plus4_box box4", {"present": [False, False, False, 1]}, "lane_unavailable"),
+        ("plus4_box box4", {"present": None}, "lane_unavailable"),
+    ],
+)
+def test_unknown_or_conflicting_observations(status, name, update, reason):
+    report = printer.inspect_job(["T0\n", "T1\n"], MAP)
+    status[name].update(update)
+    result = printer.check_supply(report, MAP, status)
+    assert not result["ok"] and reason in result["reasons"]
+
+
+@pytest.fixture
+def bench(tmp_path, status):
+    path = tmp_path / "private.gcode"
+    path.write_bytes(b"T0\nT1\n")
+    readers = []
+    events = {}
+    commands = {"M99024": Mock(), "SDCARD_PRINT_FILE_BASE": Mock(), "M25": Mock()}
+
+    def register(name, cb):
+        if cb is None:
+            return commands.pop(name, None)
+        commands[name] = cb
+
+    class Error(Exception):
+        pass
+
+    gcode = SimpleNamespace(error=Error, register_command=register, run_script_from_command=Mock())
+    reactor = SimpleNamespace(pause=Mock(), NOW=0, monotonic=lambda: 1.0)
+    sd = SimpleNamespace(
+        current_file=None,
+        file_size=0,
+        file_position=0,
+        is_active=Mock(return_value=False),
+        is_cmd_from_sd=Mock(return_value=False),
+        print_stats=SimpleNamespace(print_start_time=None),
+        do_resume=Mock(),
+    )
+
+    def select():
+        sd.current_file = path.open("r", encoding="utf-8", newline="")
+        readers.append(sd.current_file)
+        sd.file_size = path.stat().st_size
+        sd.file_position = 0
+
+    sd._reset_file = lambda: events["virtual_sdcard:reset_file"]()
+    sd._load_file = Mock(side_effect=lambda *_args, **_kwargs: select())
+    objects = {
+        key: SimpleNamespace(get_status=lambda _now, obj=obj: obj) for key, obj in status.items()
+    }
+    guard = objects["plus4_box_guard"]
+    guard.check = Mock()
+    tools = objects["plus4_tools"]
+    tools.mapping = MAP.copy()
+    tools.pending = None
+    pause = SimpleNamespace(get_status=lambda _: {"is_paused": False}, pause_command_sent=False)
+    objects.update(
+        {
+            "pause_resume": pause,
+            "gcode": gcode,
+            "virtual_sdcard": sd,
+            "gcode_macro M600": SimpleNamespace(get_status=lambda _: {"pending": False}),
+        }
+    )
+    host = SimpleNamespace(
+        lookup_object=objects.__getitem__,
+        get_reactor=lambda: reactor,
+        lookup_objects=lambda name: [
+            (key, val) for key, val in objects.items() if key.startswith(name + " ")
+        ],
+        is_shutdown=Mock(return_value=False),
+        config_error=Error,
+        register_event_handler=events.__setitem__,
+    )
+    job = plus4_job.load_config(SimpleNamespace(get_printer=lambda: host))
+    events["klippy:connect"]()
+
+    def run(name="M99024"):
+        gcmd = SimpleNamespace(
+            get_command=lambda: name, get=lambda *_: "/folder/private.gcode", error=Error
+        )
+        commands[name](gcmd)
+
+    try:
+        yield SimpleNamespace(
+            run=run,
+            error=Error,
+            path=path,
+            select=select,
+            sd=sd,
+            gcode=gcode,
+            guard=guard,
+            pause=pause,
+            tools=tools,
+            host=host,
+            reactor=reactor,
+            events=events,
+            result=lambda: job.get_status(0),
+        )
+    finally:
+        for stream in readers:
+            stream.close()
+
+
+def test_start_uses_native_selection_and_rewinds_same_file(bench):
+    b = bench
+    assert not b.result()["checked"] and b.result()["ok"] is None
+    b.run("SDCARD_PRINT_FILE_BASE")
+    assert b.sd._load_file.call_args.args[1] == "folder/private.gcode"
+    assert b.sd._load_file.call_args.kwargs == {"check_subdirs": True}
+    assert b.sd.current_file.tell() == 0
+    b.sd.do_resume.assert_called_once_with()
+    result = b.result()
+    assert result["checked"] and result["ok"] and result["initial_slot"] == "slot0"
+    assert result["required_tools"] == ["T0", "T1"] and not result["missing_tools"]
+    assert "private" not in json.dumps(result)
+    assert "plus4_job" in printer.OBJECTS
+    assert printer.assess({"plus4_job": result | {"private": "private"}})["job_preflight"] == result
+    for key in ("reasons", "required_tools", "missing_tools"):
+        invalid = result | {key: ["private"]}
+        assert printer.assess({"plus4_job": invalid})["job_preflight"] is None
+    b.events["virtual_sdcard:reset_file"]()
+    assert not b.result()["checked"]
+
+
+@pytest.mark.parametrize(
+    "body,reason",
+    [
+        (b"T1\nT0\n", "initial_tool_mismatch"),
+        (b"T0\nT3\n", "job_invalid"),
+        (b"T0\nBOX_LOAD PRIVATE\n", "job_invalid"),
+        (b"T0", "job_invalid"),
+        (b"M600\xff\n", "read_failed"),
+        (b";" + b"x" * 65536 + b"\n", "read_failed"),
+    ],
+)
+def test_rejected_selection_cannot_start_via_either_alias(bench, body, reason):
+    b = bench
+    b.path.write_bytes(body)
+    b.select()
+    for alias in ("M99024", "SDCARD_PRINT_FILE_BASE", "M99024"):
+        with pytest.raises(b.error, match=reason) as exc:
+            b.run(alias)
+        assert (
+            "private" not in str(exc.value).lower()
+            and "private" not in json.dumps(b.result()).lower()
+        )
+        assert b.result()["checked"] and not b.result()["ok"]
+        if body.startswith(b"T0\n"):
+            assert b.result()["issue_line"] == 2
+        assert b.sd.current_file.tell() == 0
+    b.sd.do_resume.assert_not_called()
+
+
+def test_nonzero_seek_paused_or_busy_selection_is_rejected(bench):
+    b = bench
+    with pytest.raises(b.error, match="no_file"):
+        b.run()
+    b.select()
+    b.sd.file_position = 1
+    with pytest.raises(b.error, match="invalid_selection"):
+        b.run()
+    b.sd.file_position = 0
+    for obj, attr, value in [
+        (b.pause, "pause_command_sent", True),
+        (b.tools, "pending", "T1"),
+        (b.sd.print_stats, "print_start_time", 5.0),
+        (b.host, "is_shutdown", lambda: True),
+    ]:
+        before = getattr(obj, attr)
+        setattr(obj, attr, value)
+        with pytest.raises(b.error, match="busy"):
+            b.run()
+        setattr(obj, attr, before)
+    b.sd.do_resume.assert_not_called()
+
+
+def test_mapped_m25_uses_pause_resume_instead_of_stranding_the_sd_reader(bench):
+    b = bench
+    b.select()
+    with pytest.raises(b.error, match="active"):
+        b.run("M25")
+    b.gcode.run_script_from_command.assert_not_called()
+    b.sd.is_active.return_value = True
+    b.run("M25")
+    b.gcode.run_script_from_command.assert_called_once_with("PAUSE")
+    b.sd.do_resume.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["file", "handle", "seek", "spool", "guard", "pause"])
+def test_recheck_after_cooperative_yield(bench, status, change):
+    b = bench
+    b.path.write_bytes(b"T0\n" * 130 + b"T1\n")
+    b.select()
+
+    def interrupt(_when):
+        if change == "file":
+            with b.path.open("ab") as target:
+                target.write(b"; changed\n")
+        elif change == "handle":
+            b.select()
+        elif change == "seek":
+            b.sd.file_position = 1
+        elif change == "spool":
+            status["plus4_box box4"]["present"][3] = False
+        elif change == "guard":
+            b.guard.check.side_effect = b.error("private")
+        else:
+            b.pause.pause_command_sent = True
+
+    b.reactor.pause.side_effect = interrupt
+    with pytest.raises(b.error, match="Plus4 job refused") as exc:
+        b.run()
+    assert "private" not in str(exc.value)
+    b.reactor.pause.assert_called()
+    assert not b.result()["ok"]
+    b.sd.do_resume.assert_not_called()
+
+
+def test_repeat_start_rescans_disk_and_supply_instead_of_using_old_approval(bench, status):
+    b = bench
+    b.select()
+    b.run()
+    status["plus4_box box4"]["online"] = False
+    with pytest.raises(b.error, match="lane_unavailable"):
+        b.run()
+    status["plus4_box box4"]["online"] = True
+    b.path.write_bytes(b"T0\nT2\n")
+    with pytest.raises(b.error, match="job_invalid"):
+        b.run()
+    b.sd.do_resume.assert_called_once_with()
+
+
+def test_scan_stops_at_original_file_size_if_a_writer_keeps_appending(bench):
+    b = bench
+    b.path.write_bytes(b"T0\n" * 128)
+    b.select()
+
+    def append_more(_when):
+        if b.reactor.pause.call_count <= 3:
+            with b.path.open("ab") as target:
+                target.write(b"T1\n" * 128)
+
+    b.reactor.pause.side_effect = append_more
+    with pytest.raises(b.error, match="Plus4 job refused"):
+        b.run()
+    b.reactor.pause.assert_called_once()
+    b.sd.do_resume.assert_not_called()
