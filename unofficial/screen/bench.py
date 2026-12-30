@@ -14,7 +14,7 @@ from time import monotonic
 from unofficial import moonraker
 
 from .protocol import END, PAGE_QUERY, check_versions
-from .status import PANEL_OBJECTS, render
+from .status import PANEL_213_OBJECTS, PANEL_OBJECTS, pause_prompt, render
 
 # Preview and monitor stop on any incoming event. Extra status pages require
 # the session's page tracking and the independently identified 2.1.3 layout.
@@ -132,21 +132,39 @@ def _refresh(
     check()
     if page == 135 and box is None:
         return page, 0
+    previous, previous_prompt = seen[page] if seen is not None and page in seen else (set(), None)
+
+    def refuse(reason):
+        # Only erase a prompt this monitor displayed, after page re-confirmation.
+        if previous_prompt is not None:
+            check()
+            clear = b't5.txt=""' + END
+            if port.write(clear) != len(clear):
+                raise OSError("Short title reset")
+        raise ValueError(reason)
+
     job = status.get("print_stats")
     if page == 17 and (not isinstance(job, dict) or job.get("state") not in ("printing", "paused")):
-        raise ValueError("Printing page without an active job")
-    frames = render(status, page, box=box)
+        refuse("Printing page without an active job")
+    prompt_job = None
+    if page == 17 and panel == "2.1.3" and pause_prompt(status):
+        prompt_job = job.get("filename") if isinstance(job.get("filename"), str) else ""
+        if previous_prompt is not None and prompt_job != previous_prompt:
+            refuse("Job changed during a manual pause")
+    frames = render(status, page, box=box, panel=panel)
     fields = {frame.split(b".", 1)[0] for frame in frames}
-    if not _REQUIRED[page] <= fields or (seen is not None and not seen.get(page, set()) <= fields):
-        raise ValueError("Incomplete status for this page")
+    if not _REQUIRED[page] <= fields or not previous <= fields:
+        refuse("Incomplete status for this page")
     if seen is not None:
-        seen[page] = fields
+        seen[page] = fields, previous_prompt
     # Each property is page-local. Stop on event traffic, including startup,
     # instead of assuming a touch's originating page is still in view.
     for frame in frames:
         check()
         if port.write(frame) != len(frame):
             raise OSError("Short status write")
+        if seen is not None and frame.startswith(b"t5."):
+            seen[page] = fields, prompt_job
     return page, len(frames)
 
 
@@ -190,7 +208,9 @@ def _sample(port, previous: float = -1, objects=PANEL_OBJECTS) -> tuple[float, d
 def preview(panel: str, *, host_ui: str, write_status: bool = False) -> tuple[int, int]:
     """Query local status and refresh the current page once."""
     with _exclusive_port(panel, host_ui, write_status) as port:
-        stamp, status = _sample(port)
+        stamp, status = _sample(
+            port, objects=PANEL_213_OBJECTS if panel == "2.1.3" else PANEL_OBJECTS
+        )
         return _refresh(port, panel, status, deadline=stamp + _MAX_AGE)
 
 
@@ -205,10 +225,11 @@ def monitor(
     """Keep a dedicated connection until cancelled or a status/transport check fails."""
     seen = {}
     stamp = -1
+    objects = PANEL_213_OBJECTS if panel == "2.1.3" else PANEL_OBJECTS
 
     def update(port, stop):
         nonlocal stamp
-        stamp, status = _sample(port, stamp)
+        stamp, status = _sample(port, stamp, objects)
         _refresh(port, panel, status, deadline=stamp + _MAX_AGE, stop=stop, seen=seen)
         return True
 

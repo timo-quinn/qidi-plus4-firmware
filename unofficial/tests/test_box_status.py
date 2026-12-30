@@ -2,14 +2,44 @@
 
 import configparser
 import json
+import sys
 
 import pytest
 
 from unofficial.box import OBJECTS, status_report
-from unofficial.box.config import render_config
+from unofficial.box.__main__ import main as cli
+from unofficial.box.config import mapping, render_config
+from unofficial.box.inventory import read_tools
 
 USB = "/dev/serial/by-id/usb-Klipper_stm32f401xc_"
 RETAINED = "/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_FAKE-if00"
+
+
+def test_tool_config_exports_only_validated_installed_lanes(monkeypatch, tmp_path, capsys):
+    devices = [USB + i + "-if00" for i in "ABCD"]
+    tools = {
+        "T15": {"slot": "slot0", "material": "PETG-CF"},
+        "T2": {"slot": "slot15", "material": "PLA", "color": "#006644"},
+    }
+    path = tmp_path / "map.json"
+    path.write_text(json.dumps(tools))
+    assert mapping(read_tools(path), devices) == {"T2": "slot15", "T15": "slot0"}
+    with pytest.raises(ValueError):
+        render_config(devices, tools=tools)
+    for invalid in ([], devices[:3], devices * 2, [RETAINED], [devices[0]] * 4):
+        with pytest.raises(ValueError):
+            mapping(tools, invalid)
+    args = ["box", "--runout-guard", "--tools", str(path)]
+    for device in devices:
+        args.extend(["--device", device])
+    monkeypatch.setattr(sys, "argv", args)
+    cli()
+    text = capsys.readouterr().out
+    assert text.endswith("[plus4_tools]\nt2: slot15\nt15: slot0\n")
+    assert "PETG-CF" not in text and "#006644" not in text
+    path.write_text('{"T0":{"slot":"slot0","material":"PLA","slot":"slot1"}}')
+    with pytest.raises(ValueError, match="Duplicate"):
+        read_tools(path)
 
 
 def test_stock_preserves_operation_and_loaded_slot_and_only_counts_online_boxes():

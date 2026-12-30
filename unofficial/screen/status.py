@@ -30,8 +30,15 @@ PANEL_OBJECTS = (
     "virtual_sdcard",
     "gcode_move",
 )
-OBJECTS = (
+PANEL_213_OBJECTS = (
     *PANEL_OBJECTS,
+    "pause_resume",
+    "gcode_macro M600",
+    "plus4_box_guard",
+    "plus4_tools",
+)
+OBJECTS = (
+    *PANEL_213_OBJECTS,
     "box_extras",
     "multi_color_controller",
     *(f"plus4_box box{i}" for i in range(1, 5)),
@@ -78,7 +85,62 @@ def _drying(status: Mapping, box: int | None) -> dict:
     return {"t0": int(humidity), "t1": int(temperature)}
 
 
-def _printing(status: Mapping) -> dict:
+_TOOLS = tuple(f"T{i}" for i in range(16))
+_SLOTS = tuple(f"slot{i}" for i in range(16))
+
+
+def pause_prompt(status: Mapping) -> str | None:
+    """Describe a confirmed manual intervention without passing through messages or labels."""
+    if (
+        _object(status, "webhooks").get("state") != "ready"
+        or _object(status, "print_stats").get("state") != "paused"
+        or _object(status, "pause_resume").get("is_paused") is not True
+        or _object(status, "virtual_sdcard").get("is_active") is not False
+    ):
+        return None
+
+    guard = _object(status, "plus4_box_guard")
+    state, latch, armed = guard.get("state"), guard.get("latched"), guard.get("slot")
+    runout = state == "runout" and latch is True and armed is None
+    if "plus4_box_guard" in status and not (
+        runout
+        or (state == "armed" and latch is False and armed in _SLOTS)
+        or (state == "disarmed" and latch is False and armed is None)
+    ):
+        return None
+    warning = "Check Box runout" if runout else None
+    if _object(status, "gcode_macro M600").get("pending") is not True:
+        return warning
+    if "plus4_tools" not in status:
+        return warning or "M600 - Change filament"
+
+    tools = _object(status, "plus4_tools")
+    mapping = _object(tools, "mapping")
+    if (
+        state not in ("armed", "runout")
+        or not 1 <= len(mapping) <= 16
+        or any(k not in _TOOLS or v not in _SLOTS for k, v in mapping.items())
+        or len(set(mapping.values())) != len(mapping)
+    ):
+        return warning
+    active = next((name for name, lane in mapping.items() if lane == armed), None)
+    if (armed is not None and active is None) or tools.get("active_tool", active) != active:
+        return warning
+    tool, slot = tools.get("pending_tool", False), tools.get("pending_slot", False)
+    if tool is None and slot is None:
+        return warning or "M600 - Change filament"
+    if tool not in _TOOLS or slot not in _SLOTS or mapping.get(tool) != slot:
+        return warning
+    # A supervised manual change can trip the guard as the old spool is removed.
+    label = f"T{_TOOLS.index(tool)}"
+    if armed == slot:
+        return f"{label} - Check resume"
+    box, lane = divmod(_SLOTS.index(slot), 4)
+    verb = "Check" if runout else "Load"
+    return f"{verb} {label} - Box {box + 1}{'ABCD'[lane]}"
+
+
+def _printing(status: Mapping, panel: str | None) -> dict:
     widgets = {}
     stats = _object(status, "print_stats")
     info = _object(stats, "info")
@@ -101,8 +163,15 @@ def _printing(status: Mapping) -> dict:
         widgets["t3"] = int(factor * 100 + 0.5)
         if speed is not None:
             widgets["n3"] = int(speed) * widgets["t3"] // 6000
+    prompt = pause_prompt(status) if panel == "2.1.3" else None
     filename = stats.get("filename")
-    if isinstance(filename, str):
+    if prompt:
+        widgets["t5"] = prompt
+    elif panel == "2.1.3" and (
+        stats.get("state") not in ("printing", "paused") or not isinstance(filename, str)
+    ):
+        widgets["t5"] = ""
+    elif isinstance(filename, str):
         base = filename.replace("\\", "/").rsplit("/", 1)[-1]
         widgets["t5"] = re.sub(r"[^A-Za-z0-9_. +()-]", "_", base[:48])
     current = _number(info.get("current_layer"), 100000)
@@ -114,8 +183,10 @@ def _printing(status: Mapping) -> dict:
     return widgets
 
 
-def render(status: Mapping, page: int = 3, *, box: int | None = None) -> tuple[bytes, ...]:
-    """Return framed assignments only. Unknown pages and missing values produce no writes."""
+def render(
+    status: Mapping, page: int = 3, *, box: int | None = None, panel: str | None = None
+) -> tuple[bytes, ...]:
+    """Return page-local assignments. The 2.1.3 print title is explicitly reset if absent."""
     if not isinstance(status, Mapping):
         raise TypeError("Expected Moonraker's status object")
     if type(page) is not int or page not in PAGES:
@@ -153,7 +224,7 @@ def render(status: Mapping, page: int = 3, *, box: int | None = None) -> tuple[b
                 if speed is not None:
                     widgets[f"n{index}"] = int(speed * 100 + 0.5)
         if page == 17:
-            widgets.update(_printing(status))
+            widgets.update(_printing(status, panel))
 
     frames = []
     for field, value in widgets.items():

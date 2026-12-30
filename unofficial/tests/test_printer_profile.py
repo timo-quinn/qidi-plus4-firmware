@@ -356,7 +356,8 @@ def test_print_start_validates_before_heating(macros):
 
 def test_stop_is_first_on_cancel_no_blind_park_or_motor_release(macros):
     execute, printer = macros
-    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP", "CANCEL_PRINT_BASE"]
+    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP CANCEL=1"]
+    assert execute("PLUS_FOUR_STOP", CANCEL="1")[-1] == "CANCEL_PRINT_BASE"
     assert execute("PLUS_FOUR_STOP") == [
         "TURN_OFF_HEATERS",
         "M107 P0",
@@ -476,7 +477,7 @@ def test_only_active_jobs_can_enter_manual_change(macros):
 def test_end_cancel_and_timeout_abort_pending_change(macros):
     execute, printer = macros
     pause_for_change(execute, printer)
-    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP"]
+    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP CANCEL=1"]
     assert execute("PRINT_END")[:2] == ["M400", "PLUS_FOUR_STOP"]
     assert execute("PLUS_FOUR_STOP") == [
         "TURN_OFF_HEATERS",
@@ -489,7 +490,7 @@ def test_end_cancel_and_timeout_abort_pending_change(macros):
     ]
     # Controls without the operations include have no change state.
     del printer["gcode_macro M600"]
-    assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP", "CANCEL_PRINT_BASE"]
+    assert execute("PLUS_FOUR_STOP", CANCEL="1")[-1] == "CANCEL_PRINT_BASE"
     assert execute("PLUS_FOUR_STOP")[-1] == "SET_PIN PIN=beeper VALUE=0"
 
 
@@ -528,6 +529,85 @@ def test_guard_rechecks_immediately_before_heating_or_native_resume(macros, stat
         "PLUS_FOUR_BOX_GUARD_CHECK",
         "RESUME_BASE",
     ]
+
+
+def test_guarded_tool_change_requires_m600_and_ordered_native_restore(macros):
+    execute, printer = macros
+    tools = printer["plus4_tools"] = {"pending_tool": None, "pending_slot": None}
+    with pytest.raises(ValueError, match="guard"):
+        execute("PRINT_START", BED=60, HOTEND=220)
+    guard = printer["plus4_box_guard"] = {"latched": False, "state": "disarmed"}
+    with pytest.raises(ValueError, match="guard"):
+        execute("PRINT_START", BED=60, HOTEND=220)
+    guard.update(state="armed")
+    assert execute("PRINT_START", BED=60, HOTEND=220)[0] == "PLUS_FOUR_BOX_GUARD_CHECK"
+    tools.update(pending_tool="T15", pending_slot="slot0")
+    for command in ("M23", "M26", "SDCARD_RESET_FILE"):
+        assert execute(command)[0] == "_PLUS_FOUR_SD_EDIT_CHECK"
+    with pytest.raises(ValueError):
+        execute("_PLUS_FOUR_SD_EDIT_CHECK")
+    for command in ("M24", "CLEAR_PAUSE", "SDCARD_PRINT_FILE"):
+        with pytest.raises(ValueError):
+            execute(command)
+    with pytest.raises(ValueError):
+        execute("PRINT_START", BED=60, HOTEND=220)
+    pause_for_change(execute, printer)
+    with pytest.raises(ValueError):
+        execute("RESUME")
+    guard.update(state="runout", latched=True)
+    with pytest.raises(ValueError):
+        execute("RESUME", CONFIRM="FILAMENT_CHANGED")
+    guard.update(state="armed", latched=False)
+    assert execute("RESUME", CONFIRM="FILAMENT_CHANGED") == [
+        "PLUS_FOUR_BOX_GUARD_CHECK",
+        "PLUS_FOUR_TOOL_CHECK",
+        "RESUME_BASE",
+        "PLUS_FOUR_TOOL_CLEAR",
+        "SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=False",
+    ]
+    printer["gcode_macro M600"]["pending"] = False
+    with pytest.raises(ValueError):
+        execute("RESUME")
+    with pytest.raises(ValueError):
+        execute("RESUME", CONFIRM="FILAMENT_CHANGED")
+
+
+@pytest.mark.parametrize(
+    "m600,tool,cancel",
+    [(True, True, False), (False, True, False), (True, False, True), (False, False, True)],
+)
+def test_stop_only_clears_after_native_cancel(macros, m600, tool, cancel):
+    execute, printer = macros
+    printer["gcode_macro M600"]["pending"] = m600
+    printer["plus4_tools"] = {
+        "pending_tool": "T1" if tool else None,
+        "pending_slot": "slot3" if tool else None,
+    }
+    result = execute("PLUS_FOUR_STOP", **({"CANCEL": "1"} if cancel else {}))
+    assert result.count("CANCEL_PRINT_BASE") == 1 and result.count("PLUS_FOUR_TOOL_CLEAR") == 1
+    assert (
+        result.index("TURN_OFF_HEATERS")
+        < result.index("CANCEL_PRINT_BASE")
+        < result.index("PLUS_FOUR_TOOL_CLEAR")
+    )
+    assert ("SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=False" in result) is m600
+
+
+def test_status_returns_only_canonical_pending_pair():
+    assert "plus4_tools" in OBJECTS
+    status = {"plus4_tools": {"pending_tool": "T10", "pending_slot": "slot15", "serial": "private"}}
+    report = assess(status)
+    assert (report["pending_tool"], report["pending_slot"]) == ("T10", "slot15")
+    assert "private" not in json.dumps(report)
+    for tool, slot in [
+        ("T01", "slot0"),
+        ("T0", "slot16"),
+        (None, "slot0"),
+        ("private", "slot0"),
+        ("T0", []),
+    ]:
+        report = assess({"plus4_tools": {"pending_tool": tool, "pending_slot": slot}})
+        assert report["pending_tool"] is report["pending_slot"] is None
 
 
 def test_print_start_requires_current_beacon_model(macros):

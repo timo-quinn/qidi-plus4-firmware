@@ -81,6 +81,176 @@ def test_printing_values_keep_page_specific_units(status):
     assert 't7.txt="25%"' in commands(status, 17)
 
 
+@pytest.fixture
+def changing(status):
+    status["print_stats"].update(state="paused", message="private status")
+    status["pause_resume"] = {"is_paused": True}
+    status["virtual_sdcard"]["is_active"] = False
+    status["gcode_macro M600"] = {"pending": True}
+    status["plus4_box_guard"] = {
+        "state": "armed",
+        "latched": False,
+        "slot": "slot0",
+        "reason": "private fault",
+    }
+    status["plus4_tools"] = {
+        "pending_tool": "T1",
+        "pending_slot": "slot15",
+        "mapping": {"T0": "slot0", "T1": "slot15"},
+        "material": "private material",
+    }
+    return status
+
+
+def title(status, panel="2.1.3"):
+    result = commands(status, 17, panel=panel)
+    assert "private" not in " ".join(result)
+    [label] = [cmd for cmd in result if cmd.startswith("t5.")]
+    return label
+
+
+def test_confirmed_tool_change_prompt_tracks_the_guard(changing):
+    assert title(changing) == 't5.txt="Load T1 - Box 4D"'
+    assert title(changing, "2.1.1") == title(changing, None) == 't5.txt="cube.gcode"'
+    changing["plus4_box_guard"].update(state="runout", latched=True, slot=None)
+    assert title(changing) == 't5.txt="Check T1 - Box 4D"'
+    changing["plus4_box_guard"].update(state="armed", latched=False, slot="slot15")
+    assert title(changing) == 't5.txt="T1 - Check resume"'
+    changing["print_stats"]["state"] = "printing"
+    assert title(changing) == 't5.txt="cube.gcode"'
+    del changing["print_stats"]["filename"]
+    assert title(changing) == 't5.txt=""'
+
+
+def test_manual_change_and_runout_need_distinct_prompts(changing):
+    changing["plus4_tools"].update(pending_tool=None, pending_slot=None)
+    assert title(changing) == 't5.txt="M600 - Change filament"'
+    changing["plus4_box_guard"].update(state="runout", latched=True, slot=None)
+    assert title(changing) == 't5.txt="Check Box runout"'
+    changing["gcode_macro M600"]["pending"] = False
+    assert title(changing) == 't5.txt="Check Box runout"'
+    del changing["plus4_tools"], changing["plus4_box_guard"]
+    assert title(changing) == 't5.txt="cube.gcode"'
+    changing["gcode_macro M600"]["pending"] = True
+    assert title(changing) == 't5.txt="M600 - Change filament"'
+
+
+@pytest.mark.parametrize("invalid", ["empty", "disarmed", "missing", "active", "unmapped"])
+def test_mapped_m600_needs_a_consistent_guard_even_without_a_pending_tool(changing, invalid):
+    tools = changing["plus4_tools"]
+    tools.update(pending_tool=None, pending_slot=None)
+    if invalid == "empty":
+        tools["mapping"] = {}
+    elif invalid == "disarmed":
+        changing["plus4_box_guard"].update(state="disarmed", slot=None)
+    elif invalid == "missing":
+        del changing["plus4_box_guard"]
+    elif invalid == "active":
+        tools["active_tool"] = "T1"
+    else:
+        tools["mapping"] = {"T1": "slot15"}
+    assert title(changing) == 't5.txt="cube.gcode"'
+    changing["plus4_box_guard"] = {"state": "runout", "slot": None, "latched": True}
+    assert title(changing) == 't5.txt="Check Box runout"'
+
+
+@pytest.mark.parametrize(
+    "name,update",
+    [
+        ("plus4_tools", {"pending_tool": "T01"}),
+        ("plus4_tools", {"pending_tool": 'T1"\r\npage 46'}),
+        ("plus4_tools", {"pending_slot": "slot16"}),
+        ("plus4_tools", {"pending_slot": None}),
+        ("plus4_tools", {"pending_tool": []}),
+        ("plus4_tools", {"pending_slot": "private"}),
+        ("plus4_tools", {"mapping": {"T1": "slot14"}}),
+        ("plus4_tools", {"mapping": {"T1": "slot15", "T2": "slot15"}}),
+        ("plus4_tools", {"mapping": {"T1": []}}),
+        ("plus4_tools", {"active_tool": "T1"}),
+        ("plus4_box_guard", {"latched": True}),
+        ("plus4_box_guard", {"state": "disarmed", "slot": None}),
+        ("plus4_box_guard", {"state": "private"}),
+        ("plus4_box_guard", {"slot": "slot16"}),
+        ("pause_resume", {"is_paused": False}),
+        ("pause_resume", {"is_paused": 1}),
+        ("print_stats", {"state": "printing"}),
+        ("virtual_sdcard", {"is_active": True}),
+        ("virtual_sdcard", {"is_active": None}),
+        ("gcode_macro M600", {"pending": 1}),
+        ("gcode_macro M600", {"pending": False}),
+    ],
+)
+def test_no_actionable_tool_instruction_for_ambiguous_snapshot(changing, name, update):
+    changing[name].update(update)
+    assert title(changing) == 't5.txt="cube.gcode"'
+
+
+def test_print_prompt_only_uses_a_fresh_query_on_confirmed_213_page(monkeypatch, changing):
+    port = Port(b"\x66\x11" + END)
+
+    def query(objects, timeout):
+        assert {"pause_resume", "plus4_tools", "plus4_box_guard", "gcode_macro M600"} <= set(
+            objects
+        )
+        return bench.monotonic(), changing
+
+    monkeypatch.setattr(bench, "_exclusive_port", lambda *a: nullcontext(port))
+    monkeypatch.setattr(bench, "_check_owner", lambda *a: None)
+    monkeypatch.setattr(moonraker, "query_timed", query)
+    bench.preview("2.1.3", host_ui="2.1.3", write_status=True)
+    assert port.written == [PAGE_QUERY, *render(changing, 17, panel="2.1.3")]
+    assert b't5.txt="Load T1 - Box 4D"' + END in port.written
+
+
+def test_missing_request_or_filename_restores_page_title_in_place(changing):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", changing, seen=seen)
+    del changing["plus4_tools"]["pending_slot"]
+    bench._refresh(port, "2.1.3", changing, seen=seen)
+    changing["print_stats"]["state"] = "printing"
+    del changing["print_stats"]["filename"]
+    bench._refresh(port, "2.1.3", changing, seen=seen)
+    assert [frame for frame in port.written if frame.startswith(b"t5.")] == [
+        b't5.txt="Load T1 - Box 4D"' + END,
+        b't5.txt="cube.gcode"' + END,
+        b't5.txt=""' + END,
+    ]
+
+
+def test_intervention_text_never_uses_snapshot_messages_or_user_labels(changing, tmp_path, capsys):
+    changing["print_stats"]["filename"] = "private job name"
+    changing["display_status"]["message"] = "private notes"
+    changing["plus4_tools"]["attributes"] = {"label": "private tool label"}
+    data = tmp_path / "snapshot.json"
+    data.write_text(json.dumps({"result": {"status": changing}}))
+    main(["render", str(data), "--page", "17", "--panel", "2.1.3"])
+    frames = [
+        bytes.fromhex(json.loads(line)["frame_hex"])
+        for line in capsys.readouterr().out.splitlines()
+    ]
+    assert b't5.txt="Load T1 - Box 4D"' + END in frames
+    assert all(b"private" not in frame for frame in frames)
+    assert all(b"Load T1" not in frame for frame in render(changing, 3, panel="2.1.3"))
+
+
+@pytest.mark.parametrize("cause", ["finished", "partial", "replaced"])
+def test_end_or_incomplete_snapshot_erases_prior_prompt_before_stopping(changing, cause):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", changing, seen=seen)
+    port.written.clear()
+    if cause == "finished":
+        changing["print_stats"]["state"] = "complete"
+    elif cause == "replaced":
+        changing["print_stats"]["filename"] = "other.gcode"
+    else:
+        del changing["heater_bed"]
+    with pytest.raises(ValueError):
+        bench._refresh(port, "2.1.3", changing, seen=seen)
+    assert port.written == [PAGE_QUERY, b't5.txt=""' + END]
+
+
 @pytest.mark.parametrize("cooling", ["fan_generic cooling_fan", "fan"])
 def test_live_and_independent_fan_names_take_precedence(status, cooling):
     status[cooling] = {"speed": 0.32}

@@ -11,14 +11,92 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import printer
-from .__main__ import OBJECTS, summary
+from . import printer, screen
+from .__main__ import OBJECTS, check_job, summary
 from .box.config import render_config
 from .box.transport import Transport
 from .screen.session import replay
 from .stack import prepare, verify
 
 BOX = "/dev/serial/by-id/usb-Klipper_stm32f401xc_SYNTHETIC-if00"
+TOOLS = {
+    "T0": {"slot": "slot0", "material": "PLA"},
+    "T1": {"slot": "slot15", "material": "PLA"},
+}
+# Each job must pause exactly here, before the next SD command.
+SD_JOBS = {"calibrated": b"M600\n", "runout": b"SIM_RUNOUT\n", "tools": b"T0\nT1\n"}
+AFTER_RESUME = b"T1\nT0\n"
+
+
+def check_prompt(status, message):
+    frames = screen.render(status, 17, panel="2.1.3")
+    expected = f't5.txt="{message}"'.encode("ascii") + b"\xff\xff\xff"
+    if [frame for frame in frames if frame.startswith(b"t5.")] != [expected]:
+        raise RuntimeError(f"Missing page 17 prompt: {message}")
+    sample = {
+        "now": 1,
+        "reply_hex": "66 11 ff ff ff",
+        "result": {"eventtime": 1, "status": status},
+    }
+    refresh = next(replay([sample], "2.1.3", host_ui="2.1.3"))
+    if refresh["properties"] != len(frames):
+        raise RuntimeError("Incomplete panel update for paused print")
+
+
+def check_pause(base, scenario):
+    final = json.loads((base / "final.json").read_bytes())
+    sd = final["virtual_sdcard"]
+    runout = scenario == "runout"
+    if (
+        final["gcode_macro M600"]["pending"] is not (not runout)
+        or not final["pause_resume"]["is_paused"]
+        or final["print_stats"]["state"] != "paused"
+        or sd["is_active"]
+        or sd["file_position"] != len(SD_JOBS[scenario])
+    ):
+        raise RuntimeError(f"{scenario} did not pause the simulated print: {sd}")
+    guard = final["plus4_box_guard"]
+    if guard["latched"] is not runout or guard["pause_requested"] is not runout:
+        raise RuntimeError(f"Unexpected Box guard status after {scenario}: {guard}")
+    if scenario == "tools":
+        tool = final["plus4_tools"]
+        if (guard["slot"], tool["pending_tool"], tool["pending_slot"]) != ("slot0", "T1", "slot15"):
+            raise RuntimeError("Expected T0 to continue and T1 to request slot15")
+        check_prompt(final, "Load T1 - Box 4D")
+        changed = json.loads((base / "changed.json").read_bytes())
+        if changed["plus4_box_guard"]["state"] != "runout":
+            raise RuntimeError("Path change failed to latch the Box guard")
+        check_prompt(changed, "Check T1 - Box 4D")
+        armed = json.loads((base / "armed.json").read_bytes())
+        if armed["plus4_box_guard"]["slot"] != "slot15" or armed["virtual_sdcard"] != sd:
+            raise RuntimeError("Manual re-arm must not advance the paused SD print")
+        check_prompt(armed, "T1 - Check resume")
+        second = json.loads((base / "second.json").read_bytes())
+        if (
+            second["virtual_sdcard"]["file_position"] != len(SD_JOBS["tools"] + AFTER_RESUME)
+            or second["plus4_tools"]["active_tool"] != "T1"
+            or second["plus4_tools"]["pending_tool"] != "T0"
+            or second["plus4_tools"]["pending_slot"] != "slot0"
+        ):
+            raise RuntimeError("Expected T1 to continue and T0 to pause after confirmed resume")
+        check_prompt(second, "Load T0 - Box 1A")
+        cancelled = json.loads((base / "cancelled.json").read_bytes())
+        if (
+            cancelled["print_stats"]["state"] != "cancelled"
+            or cancelled["extruder"]["target"] != 0
+            or cancelled["pause_resume"]["is_paused"] is not False
+            or cancelled["gcode_macro M600"]["pending"] is not False
+            or cancelled["plus4_tools"]["pending_tool"] is not None
+            or cancelled["plus4_tools"]["pending_slot"] is not None
+        ):
+            raise RuntimeError("Cancelled tool change left a pending pause")
+        print(
+            "Passed T0, T1, Box 4D re-arm, resume, T0, page 17 prompts and cancellation", flush=True
+        )
+    else:
+        check_prompt(final, "Check Box runout" if runout else "M600 - Change filament")
+        cause = "Box runout" if runout else "M600"
+        print(f"Passed native {cause} pause and panel prompt before next SD command", flush=True)
 
 
 def check_snapshot(base, layout, scenario):
@@ -28,6 +106,8 @@ def check_snapshot(base, layout, scenario):
     status = json.loads((base / "snapshot.json").read_bytes())
     report = summary(status, layout=layout)
     if layout:
+        if report["stack"]["tool_mapping_matches"] is False:
+            raise RuntimeError("The packaged host disagrees with the staged tool map")
         for key in ("missing", "unexpected", "controller_mismatch"):
             if report["stack"][key]:
                 raise RuntimeError(f"{scenario} {key}: {report['stack'][key]}")
@@ -73,23 +153,8 @@ def check_snapshot(base, layout, scenario):
         if result["selected_slot"] != "slot15" or result["loaded_slot"] is not None:
             raise RuntimeError(f"Failed selection in fourth Box: {result['reason']}")
         print("Passed panel reconnect, climate and T1 selection on Box 4 lane D", flush=True)
-    if calibrated or scenario == "runout":
-        final = json.loads((base / "final.json").read_bytes())
-        sd = final["virtual_sdcard"]
-        if (
-            final["gcode_macro M600"]["pending"] is not calibrated
-            or not final["pause_resume"]["is_paused"]
-            or final["print_stats"]["state"] != "paused"
-            or sd["is_active"]
-            or sd["file_position"] != len(b"M600\n" if calibrated else b"SIM_RUNOUT\n")
-        ):
-            raise RuntimeError(f"{scenario} did not pause the simulated print: {sd}")
-        guard = final["plus4_box_guard"]
-        runout = scenario == "runout"
-        if guard["latched"] is not runout or guard["pause_requested"] is not runout:
-            raise RuntimeError(f"Unexpected Box guard status after {scenario}: {guard}")
-        cause = "M600" if calibrated else "Box runout"
-        print(f"Passed native {cause} pause before the next virtual SD command", flush=True)
+    if scenario in SD_JOBS:
+        check_pause(base, scenario)
     if scenario == "operations":
         before = json.loads((base / "fans.json").read_bytes())
         for fan in (
@@ -106,12 +171,17 @@ def check_snapshot(base, layout, scenario):
 
 def exercise(payload: Path, work: Path, scenario: str) -> None:
     base = work / scenario
-    box_count = {"box": 1, "operations": 1, "four_boxes": 4, "calibrated": 4, "runout": 1}.get(
-        scenario, 0
-    )
+    box_count = {
+        "box": 1,
+        "operations": 1,
+        "four_boxes": 4,
+        "calibrated": 4,
+        "runout": 1,
+        "tools": 4,
+    }.get(scenario, 0)
     devices = [BOX.replace("SYNTHETIC", f"SYNTHETIC{i}") for i in range(box_count)]
     profile = None
-    if scenario in ("calibrated", "runout"):
+    if scenario in SD_JOBS:
         profile = work / f"{scenario}-measurements"
         # Parser fixtures only. No heating commands are sent.
         printer.render(
@@ -140,7 +210,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
     if scenario == "diagnostics":
         prepare(base)
         layout = verify(base)
-    elif scenario in ("box", "four_boxes", "calibrated", "runout"):
+    elif scenario in ("box", "four_boxes") or scenario in SD_JOBS:
         prepare(
             base,
             devices=devices,
@@ -149,8 +219,17 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
             commission_from=profile,
             operations=profile is not None,
             runout_guard=profile is not None,
+            tools=TOOLS if scenario == "tools" else None,
         )
         layout = verify(base)
+        if scenario in SD_JOBS:
+            job = work / f"printer_data/gcodes/{scenario}.gcode"
+            followup = AFTER_RESUME if scenario == "tools" else b""
+            job.write_bytes(SD_JOBS[scenario] + followup + b"PRINT_END\n")
+            if scenario == "tools":
+                report = check_job(base, job)
+                if not report["ok"] or report["initial_slot"] != "slot0":
+                    raise RuntimeError("Staged mapping did not match simulated tool requests")
         # Exercise the same host-state prerequisites as the reader without issuing SPI requests.
         with (base / "printer.cfg").open("a") as f:
             f.write("""
@@ -185,7 +264,7 @@ gcode:
                     )
                 )
     commands = ["M115", "STATUS"]
-    if scenario in ("box", "four_boxes", "calibrated", "runout"):
+    if scenario in ("box", "four_boxes") or scenario in SD_JOBS:
         commands.append("CHECK_READER_STATE")
     commands.extend(f"PLUS_FOUR_BOX_STATUS BOX=box{i + 1}" for i in range(box_count))
     if scenario == "operations":
@@ -209,18 +288,10 @@ gcode:
         f.write("\n[plus4_snapshot]\n")
     (base / "objects.json").write_text(json.dumps(OBJECTS))
     commands.append("CHECK_STACK")
-    if scenario == "calibrated":
-        (work / "printer_data/gcodes/change.gcode").write_bytes(b"M600\nPRINT_END\n")
-        commands.append("SDCARD_PRINT_FILE FILENAME=change.gcode")
-    if scenario == "runout":
-        (work / "printer_data/gcodes/runout.gcode").write_bytes(b"SIM_RUNOUT\nPRINT_END\n")
-        commands.extend(
-            (
-                "SIM_LOADED",
-                "PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED",
-                "SDCARD_PRINT_FILE FILENAME=runout.gcode",
-            )
-        )
+    if scenario in ("runout", "tools"):
+        commands.extend(("SIM_LOADED", "PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED"))
+    if scenario in SD_JOBS:
+        commands.append(f"SDCARD_PRINT_FILE FILENAME={scenario}.gcode")
     (base / "input.gcode").write_text("\n".join(commands) + "\n")
     dictionaries = payload / "firmware"
     args = [
@@ -288,6 +359,7 @@ def simulate(payload: Path) -> None:
             "operations",
             "calibrated",
             "runout",
+            "tools",
         ):
             exercise(payload, work, name)
 

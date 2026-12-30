@@ -2,8 +2,10 @@
 
 import argparse
 import sys
+from pathlib import Path
 
 from .config import render_config
+from .inventory import read_tools
 
 
 def main():
@@ -32,9 +34,15 @@ def main():
         help="Optional supervised pause for a manually verified lane",
     )
     parser.add_argument("--retained-rfid", action="store_true", help="Retained FM17550 MCU only")
+    parser.add_argument(
+        "--tools", type=Path, help="Manual T0–T15 lane map. Requires --runout-guard"
+    )
+    args = parser.parse_args()
     try:
-        print(render_config(**vars(parser.parse_args())), end="")
-    except ValueError as exc:
+        if args.tools is not None:
+            args.tools = read_tools(args.tools)
+        print(render_config(**vars(args)), end="")
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
 

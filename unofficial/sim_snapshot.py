@@ -31,12 +31,40 @@ def load_config(config):
                 status[name] = obj.get_status(now)
         Path(filename).write_text(json.dumps(status, allow_nan=False))
 
+    resumed = False
+
     def finish():
+        nonlocal resumed
         # Klipper repeats this event until virtual SD work has stopped.
         sd = printer.lookup_object("virtual_sdcard", None)
         if sd and sd.is_active():
             return False
-        snapshot("final.json")
+        snapshot("second.json" if resumed else "final.json")
+        if resumed:
+            # Cancel the reverse change without re-arming the original lane.
+            gcode.run_script("CANCEL_PRINT")
+            snapshot("cancelled.json")
+        elif printer.lookup_object("plus4_tools", None) is not None:
+            # Rehearse a manual transfer after the native SD worker has stopped.
+            # Switch callbacks and the guard timer must establish the new path.
+            reactor = printer.get_reactor()
+            now = reactor.monotonic()
+            printer.lookup_object("plus4_box box1").on_sample(now, 0x3E)  # A parked
+            printer.lookup_object("plus4_box box4").on_sample(now, 0x27)  # D loaded
+            reactor.pause(now + 2.6)
+            snapshot("changed.json")
+            gcode.run_script("PLUS_FOUR_BOX_ARM SLOT=slot15 CONFIRM=LOADED")
+            snapshot("armed.json")
+            # File-output Klipper supplies can_extrude. Model a homed printer
+            # at the saved coordinates and a target without issuing any move,
+            # homing or heating G-code. No temperature callback or PWM is sent.
+            toolhead = printer.lookup_object("toolhead")
+            toolhead.set_position(toolhead.get_position(), homing_axes="xyz")
+            heater = printer.lookup_object("extruder").get_heater()
+            heater.set_temp(heater.min_extrude_temp)
+            gcode.run_script("RESUME CONFIRM=FILAMENT_CHANGED")
+            resumed = True
+            return False  # wait for the next native pause
         Path("errors.json").write_text(json.dumps(errors))
         return True
 

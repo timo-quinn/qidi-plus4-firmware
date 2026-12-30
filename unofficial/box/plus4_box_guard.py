@@ -44,7 +44,8 @@ class BoxGuard:
         self.boxes = [boxes[name] for name in names]
 
     def _clear(self):
-        self.slot = self.token = self.reason = None
+        self.slot = self.lost_slot = self.token = self.reason = None
+        self.deferred_pause = None
         self.pause_requested = False
         self.signature = self.last = self.stable_since = None
         self.epoch = object()
@@ -64,8 +65,12 @@ class BoxGuard:
         paused = self.pause.get_status(now).get("is_paused")
         active = self.sd.is_active()
         sent = self.pause.pause_command_sent
-        if job == "printing" and active is True and paused is False and sent is False:
-            return "printing"
+        if active is True and paused is False and sent is False:
+            if job == "printing":
+                return "printing"
+            # RESUME_BASE activates the SD worker before it updates print_stats.
+            if job == "paused" and self.pause.sd_paused is False:
+                return "resuming"
         if active is False and self.idle.get_status(now).get("state") in ("Ready", "Idle"):
             if job in ("standby", "complete", "cancelled") and paused is False and sent is False:
                 return "idle"
@@ -130,10 +135,19 @@ class BoxGuard:
             self.signature, self.stable_since = signature, now
         if self.slot and (gap or tokens.get(self.slot) != self.token):
             self.reason = "gap" if gap else fault or "changed"
+            # Retain the recovery constraint without reporting an active spool.
+            self.lost_slot = self.slot
             self.slot = self.token = None
-            if mode == "printing":
-                epoch, job = self.epoch, self.stats.print_start_time
-                if job is not None:
+            if mode in ("printing", "resuming") and self.stats.print_start_time is not None:
+                self.deferred_pause = self.epoch, self.stats.print_start_time
+        if self.deferred_pause is not None:
+            epoch, job = self.deferred_pause
+            # Keep the request only during this job's uninterrupted resume.
+            if epoch is not self.epoch or job != self.stats.print_start_time:
+                self.deferred_pause = None
+            elif mode != "resuming":
+                self.deferred_pause = None
+                if mode == "printing":
                     self.reactor.register_callback(lambda _time: self._pause(epoch, job))
         return mode, tokens
 
@@ -182,6 +196,9 @@ class BoxGuard:
             raise gcmd.error("Arm manually while idle or after a latched pause")
         if slot not in tokens or now - self.stable_since < 2:
             raise gcmd.error("Verify the lane, path and printer switch for two stable seconds")
+        tools = self.printer.lookup_object("plus4_tools", None)
+        if tools is not None:
+            tools.validate_arm(gcmd, slot, tokens[slot][1], replacement=replacement)
         self._clear()
         self.slot, self.token = slot, tokens[slot]
         self.last = now
@@ -204,6 +221,9 @@ class BoxGuard:
             self._refresh(self.reactor.monotonic())
         if self.reason:
             raise gcmd.error("Box runout guard latched. Check and re-arm before resuming.")
+        tools = self.printer.lookup_object("plus4_tools", None)
+        if tools is not None and self.slot not in tools.mapping.values():
+            raise gcmd.error("Arm a mapped lane before starting or resuming a supervised job")
 
     def status(self, gcmd):
         """Report Box supervision without changing the latch."""

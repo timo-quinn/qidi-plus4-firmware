@@ -57,6 +57,7 @@ splits a name such as `PLUS4_BOX_STATUS` after the digit.
 | `--reader-probe` | [plus4_box_rfid.py](plus4_box_rfid.py) | Read the FM17550 version register on standard upstream SPI. |
 | `--bench-drives` | [plus4_box_drive.py](plus4_box_drive.py) | Guarded, unloaded drive checks on an isolated bench. |
 | `--runout-guard` | [plus4_box_guard.py](plus4_box_guard.py) | Optional native pause for one operator-confirmed loaded lane. |
+| `--tools FILE` | [plus4_tools.py](plus4_tools.py) | Supervised slicer tool changes through the guard and M600. |
 | `--retained-rfid` | [plus4_box_rfid.py](plus4_box_rfid.py) | Optional compatibility with an existing Box MCU advertising the FM17550 tag command. Excluded from the native reader path. |
 
 Both reader modes and drive checks require known idle print and motion
@@ -116,6 +117,61 @@ Moonraker exposes `plus4_box_guard` with `state` (`disarmed`, `armed` or
 guard reports a slot. A request does not confirm that pausing succeeded.
 Check `pause_resume` and `print_stats` separately. Coverage is synthetic.
 
+### Supervised slicer tool changes
+
+The optional `[plus4_tools]` extra uses the [same JSON map as the
+replay](#map-slicer-tools-to-spools). The following command renders a
+synthetic four-Box include for the example map.
+
+```sh
+python -m unofficial.box --runout-guard --tools tools.json \
+  --device /dev/serial/by-id/usb-Klipper_stm32f401xc_DEMO1-if00 \
+  --device /dev/serial/by-id/usb-Klipper_stm32f401xc_DEMO2-if00 \
+  --device /dev/serial/by-id/usb-Klipper_stm32f401xc_DEMO3-if00 \
+  --device /dev/serial/by-id/usb-Klipper_stm32f401xc_DEMO4-if00
+```
+
+The include contains only the configured tool numbers and lane assignments,
+such as `t0: slot0` and `t1: slot15`. Keep the input map and staged profile
+private. Each tool needs a distinct lane on an installed independent Box.
+The extra requires the operations macros, including `M600`, plus the runout
+guard. The normal start and resume macros require a mapped lane to be armed.
+
+The simulated sequence for a change from T0 to T1 is as follows.
+
+1. The operator verifies the complete loaded path and confirms `slot0`
+   with the guard while idle. An active virtual SD job's bare `T0`
+   validates the current assignment and continues without a pause.
+2. The job's bare `T1` requires a present spool in `slot15`. The extra
+   records the request and calls `M600` once. The print must pause before
+   the next SD command. The operator is responsible for the filament change.
+3. The previous Box's shared path must register a release. A switch
+   transition latches the guard. Once the new path is verified and stable,
+   `PLUS_FOUR_BOX_ARM SLOT=slot15 CONFIRM=LOADED` re-arms supervision.
+   A different lane or an unchanged old path fails the check.
+4. The print remains paused. The `RESUME CONFIRM=FILAMENT_CHANGED` macro
+   checks the job, pending M600, guard and target again before invoking
+   native resume. Native resume can restore position. The pending request
+   clears after resume or cancellation, and on shutdown or disconnect.
+
+For a runout or standalone `M600` without a pending tool request, the
+guard remembers the original lane while reporting no active tool.
+Re-arm that same lane to recover the paused job. To choose a different
+lane without a slicer tool request, cancel the job and reconfigure while idle.
+
+The host registers T0 through T15, including unmapped numbers so that
+a missing assignment in that range raises an error. A request must be
+a bare command from the running virtual SD job. A trailing semicolon
+comment is allowed. Use the packaged job check before simulation.
+The parser may ignore unsupported commands outside the registered range.
+Direct Klipper commands can bypass the macros.
+
+Moonraker's `plus4_tools` reports `mapping`, `active_tool`, `pending_tool`
+and `pending_slot`. The active tool follows the confirmed guard lane.
+Presence cannot establish spool identity. Material, color, temperature
+and purge requirements remain operator checks. This extra never feeds,
+cuts, heats, parks or resumes automatically. It has only synthetic coverage.
+
 ### Reader identity and stationary tags
 
 Each Box has two chip selects on PC6 and PC7 sharing SPI2. The first
@@ -158,8 +214,8 @@ disconnected.
 The host leaves PA9 and PA10 unassigned. They were output mirrors in
 the older implementation and must not be treated as physical inputs.
 The dryer heater PA3 and fan outputs PA4–PA6 are outside this profile.
-No live drying, filament transport, cutting, runout recovery or multicolour
-print changes have been validated or enabled.
+No physical drying, filament transport, cutting, runout recovery or
+multicolour printing has been validated.
 
 ## Replay a material change offline
 

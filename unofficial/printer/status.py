@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from .job import SLOT, TOOL
+
 HEATERS = ("extruder", "heater_bed", "heater_generic chamber")
 SENSORS = (
     "temperature_sensor hotend_probe",
@@ -59,6 +61,7 @@ OBJECTS = (
     "mcu U_1",
     "pause_resume",
     "gcode_macro M600",
+    "plus4_tools",
     *HEATERS,
     *SENSORS,
     *FANS,
@@ -138,6 +141,12 @@ def assess(status: dict) -> dict:
     controllers = controller_checks(data)
     beacon = data.get("beacon", {})
     model = beacon.get("model")
+    tools = data.get("plus4_tools", {})
+    tool, slot = tools.get("pending_tool"), tools.get("pending_slot")
+    if not (
+        type(tool) is str and TOOL.fullmatch(tool) and type(slot) is str and SLOT.fullmatch(slot)
+    ):
+        tool = slot = None
     missing, warnings = [], []
     for name, checks in controllers.items():
         for field, matches in checks.items():
@@ -183,6 +192,8 @@ def assess(status: dict) -> dict:
         "homed_axes": "".join(c for c in "xyz" if isinstance(axes, str) and c in axes),
         "paused": flag(data.get("pause_resume", {}).get("is_paused")),
         "filament_change_pending": flag(data.get("gcode_macro M600", {}).get("pending")),
+        "pending_tool": tool,
+        "pending_slot": slot,
         "probe": "beacon" if "beacon" in data else "probe" if "probe" in data else "unknown",
         "beacon_model_loaded": (
             bool(isinstance(model, str) and model.strip()) if "model" in beacon else None

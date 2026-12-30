@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from unofficial.box import OBJECTS, plus4_box, plus4_box_guard, status_report
+from unofficial.box import OBJECTS, plus4_box, plus4_box_guard, plus4_tools, status_report
 from unofficial.box.__main__ import main as cli
 from unofficial.box.config import render_config
 
@@ -98,6 +98,7 @@ def bench():
         box.on_sample(0, 0x27 if i == 4 else 0x3F)
     cfg = SimpleNamespace(get_printer=lambda: printer, error=ValueError)
     guard = plus4_box_guard.load_config(cfg)
+    objects["plus4_box_guard"] = guard
     event("connect")
     event("ready")
 
@@ -131,6 +132,8 @@ def bench():
         sd=sd,
         pending=pending,
         objects=objects,
+        commands=commands,
+        printer=printer,
     )
 
 
@@ -384,3 +387,286 @@ def test_arming_uses_all_sixteen_lanes_without_guessing(bench):
         b.command("ARM", SLOT=slot, CONFIRM="LOADED")
         assert b.state()["slot"] == slot
         b.command("DISARM")
+
+
+def tools_config(bench, options):
+    return SimpleNamespace(
+        get_printer=lambda: bench.printer,
+        error=ValueError,
+        get=options.get,
+        get_prefix_options=lambda prefix: [key for key in options if key.startswith(prefix)],
+    )
+
+
+@pytest.fixture
+def mapped(bench):
+    b = bench
+    b.macro = {"pending": False}
+    b.objects["gcode_macro M600"] = SimpleNamespace(get_status=lambda now: b.macro)
+    b.boxes[0].on_sample(0, 0x3E)  # 1A present
+    b.box.on_sample(0, 0x26)  # 4A and 4D present. Shared path occupied.
+    settings = {"t0": "slot15", "t1": "slot0", "t10": "slot12"}
+    b.tools = b.objects["plus4_tools"] = plus4_tools.load_config(tools_config(b, settings))
+    b.tools.connect()
+    b.tool_state = lambda: b.tools.get_status(b.clock.now)
+    b.sd.from_file = False
+    b.sd.is_cmd_from_sd = lambda: b.sd.from_file
+
+    def script(line):
+        assert line == "M600"
+        b.macro["pending"] = True
+        b.job("paused")
+
+    b.script = b.objects["gcode"].run_script_from_command = Mock(side_effect=script)
+
+    def call(name, line=None, from_file=False):
+        gcmd = SimpleNamespace(
+            get_command=lambda: name,
+            get_commandline=lambda: line or name,
+            get_command_parameters=lambda: {"T": name[1:]} if name.startswith("T") else {},
+            error=ValueError,
+            respond_info=Mock(),
+        )
+        b.sd.from_file = from_file
+        try:
+            b.commands[name](gcmd)
+        finally:
+            b.sd.from_file = False
+
+    b.call = call
+    b.wait()
+    return b
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"t16": "slot1"}, {"t0": "slot16"}, {"t01": "slot0"}, {"t0": "slot1", "t1": "slot1"}],
+)
+def test_config_rejects_bad_pairs_before_dispatch(bench, settings):
+    with pytest.raises(ValueError):
+        plus4_tools.load_config(tools_config(bench, settings))
+
+
+def test_bare_slicer_tool_check_requires_active_sd_and_live_guard(mapped):
+    b = mapped
+    assert set(b.commands) >= {f"T{i}" for i in range(16)}
+    assert b.tool_state()["mapping"] == {"T0": "slot15", "T1": "slot0", "T10": "slot12"}
+    assert b.tool_state()["active_tool"] is None
+    with pytest.raises(ValueError):
+        b.command("GUARD_CHECK")
+    b.arm()
+    with pytest.raises(ValueError):
+        b.call("T0", from_file=True)
+    b.job("printing")
+    b.call("T0", "t0 ; already loaded", from_file=True)
+    for line in ("T0 X5", "T0X1", "N2 T0*1", "T0 P1", "T0 T1", "T0*212"):
+        with pytest.raises(ValueError):
+            b.call("T0", line, from_file=True)
+    with pytest.raises(ValueError):
+        b.call("T2", from_file=True)
+    with pytest.raises(ValueError):
+        b.call("T1")
+    b.boxes[0].on_sample(2, 0x3F)
+    with pytest.raises(ValueError):
+        b.call("T1", from_file=True)
+    b.box.on_sample(2, 0x2F)
+    with pytest.raises(ValueError):
+        b.call("T0", from_file=True)
+    b.script.assert_not_called()
+
+
+def begin_change(b, tool="T1"):
+    b.arm()
+    b.job("printing")
+    b.call(tool, from_file=True)
+    b.script.assert_called_once_with("M600")
+    assert b.tool_state()["pending_tool"] == tool
+    assert b.tool_state()["active_tool"] == "T0"
+
+
+def resume_before_sd_worker(b):
+    # Native RESUME_BASE activates SD before its work timer updates print_stats.
+    b.sd.is_active = lambda: True
+    b.data["pause_resume"]["is_paused"] = False
+    b.pause.pause_command_sent = b.pause.sd_paused = False
+
+
+def test_supervised_cross_box_change_and_native_resume_order(mapped):
+    b = mapped
+    begin_change(b)
+    assert b.tool_state()["pending_slot"] == "slot0"
+    for command in ("T0", "T10", "PLUS_FOUR_TOOL_CLEAR", "PLUS_FOUR_TOOL_CHECK"):
+        with pytest.raises(ValueError):
+            b.call(command, from_file=command.startswith("T"))
+    b.box.on_sample(3, 0x36)
+    b.wait()
+    assert b.state()["latched"]
+    b.boxes[0].on_sample(6, 0x2E)
+    b.wait()
+    b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    b.macro["pending"] = False
+    with pytest.raises(ValueError):
+        b.call("PLUS_FOUR_TOOL_CHECK")
+    b.macro["pending"] = True
+    b.call("PLUS_FOUR_TOOL_CHECK")
+    with pytest.raises(ValueError):
+        b.call("PLUS_FOUR_TOOL_CLEAR")
+    resume_before_sd_worker(b)
+    b.call("PLUS_FOUR_TOOL_CLEAR")
+    assert b.tool_state()["active_tool"] == "T1" and b.tool_state()["pending_tool"] is None
+    b.script.assert_called_once_with("M600")
+    b.macro["pending"] = False
+    b.boxes[0].on_sample(9, 0x3E)
+    b.wait(3)
+    assert b.state()["latched"] and not b.pending
+    b.job("printing")
+    b.wait()
+    assert len(b.pending) == 1
+    b.pending.pop()(b.clock.now)
+    b.wait()
+    assert not b.pending and b.state()["pause_requested"]
+    b.pause.cmd_PAUSE.assert_called_once_with(("PAUSE", "PAUSE", {}))
+
+
+@pytest.mark.parametrize(
+    "interruption", ["cancelled", "paused", "new_job", "disconnect", "shutdown"]
+)
+def test_fault_during_resume_cannot_follow_a_later_print(bench, interruption):
+    b = bench
+    b.wait()
+    b.arm()
+    b.job("paused")
+    resume_before_sd_worker(b)
+    b.box.on_sample(3, 0x37)
+    b.wait(1)
+    assert b.state()["latched"] and not b.pending
+    if interruption in ("disconnect", "shutdown"):
+        b.event(interruption)
+        b.event("ready")
+    elif interruption != "new_job":
+        b.job(interruption)
+        b.sd.is_active = lambda: False
+        b.wait(1)
+        b.sd.is_active = lambda: True
+    b.job("printing")
+    if interruption == "new_job":
+        b.objects["print_stats"].print_start_time = 99
+    b.wait()
+    assert not b.pending and not b.state()["pause_requested"]
+    b.pause.cmd_PAUSE.assert_not_called()
+
+
+def test_same_box_requires_evidence_of_path_release_and_correct_rearm(mapped):
+    b = mapped
+    begin_change(b, "T10")
+    b.box.on_sample(3, 0x2E)  # old lane absent, shared path stayed occupied
+    b.wait()
+    with pytest.raises(ValueError):
+        b.command("ARM", SLOT="slot12", CONFIRM="LOADED")
+    b.box.on_sample(5, 0x36)
+    b.box.on_sample(6, 0x26)
+    b.wait()
+    with pytest.raises(ValueError):
+        b.arm()
+    b.command("ARM", SLOT="slot12", CONFIRM="LOADED")
+    b.call("PLUS_FOUR_TOOL_CHECK")
+    b.box.on_sample(9, 0x27)
+    with pytest.raises(ValueError):
+        b.call("PLUS_FOUR_TOOL_CHECK")
+
+
+@pytest.mark.parametrize("event", ["cancelled", "shutdown", "disconnect"])
+def test_aborted_change_cannot_leak_across_jobs(mapped, event):
+    b = mapped
+    begin_change(b)
+    if event == "cancelled":
+        b.job("cancelled")
+        b.call("PLUS_FOUR_TOOL_CLEAR")
+    else:
+        b.event(event)
+    assert b.tool_state()["pending_tool"] is None and b.tool_state()["pending_slot"] is None
+
+
+def test_tool_summary_strips_unknown_data_and_rejects_unmapped_targets(mapped):
+    b = mapped
+    begin_change(b)
+    assert "plus4_tools" in OBJECTS
+    record = b.tool_state()
+    status = {"plus4_tools": {**record, "message": "private"}}
+    assert status_report(status)["tools"] == record
+    status["plus4_tools"]["pending_slot"] = "slot7"
+    assert status_report(status)["tools"] is None
+
+
+def test_failed_pause_and_wrong_job_cannot_erase_request(mapped):
+    b = mapped
+    b.arm()
+    b.job("printing")
+    b.script.side_effect = None
+    with pytest.raises(ValueError, match="M600"):
+        b.call("T1", from_file=True)
+    assert b.tool_state()["pending_tool"] == "T1"
+    b.macro["pending"] = True
+    b.job("paused")
+    b.objects["print_stats"].print_start_time = 987
+    b.box.on_sample(3, 0x36)
+    b.boxes[0].on_sample(3, 0x2E)
+    b.wait()
+    with pytest.raises(ValueError):
+        b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    with pytest.raises(ValueError):
+        b.call("PLUS_FOUR_TOOL_CLEAR")
+
+
+def test_no_resume_or_clear_without_rearm_and_check(mapped):
+    b = mapped
+    begin_change(b)
+    b.box.on_sample(3, 0x36)
+    b.boxes[0].on_sample(3, 0x2E)
+    b.wait()
+    b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    b.job("printing")
+    with pytest.raises(ValueError):
+        b.call("PLUS_FOUR_TOOL_CLEAR")
+
+
+@pytest.mark.parametrize("manual_m600", [False, True])
+def test_non_tool_pause_requires_the_original_lane_even_when_another_is_mapped(mapped, manual_m600):
+    b = mapped
+    b.arm()
+    b.job("printing")
+    b.call("T0", from_file=True)
+    b.box.on_sample(3, 0x36)
+    b.wait(1)
+    b.pending.pop()(b.clock.now)
+    b.job("paused")
+    b.macro["pending"] = manual_m600
+    b.boxes[0].on_sample(4, 0x2E)
+    b.wait()
+    with pytest.raises(ValueError, match="original"):
+        b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    assert b.state()["latched"] and b.tool_state()["active_tool"] is None
+    with pytest.raises(ValueError):
+        b.command("GUARD_CHECK")
+    with pytest.raises(ValueError):
+        b.call("PLUS_FOUR_TOOL_CHECK")
+    b.boxes[0].on_sample(7, 0x3E)
+    b.box.on_sample(7, 0x26)
+    b.wait()
+    b.arm()
+    b.command("GUARD_CHECK")
+    b.call("PLUS_FOUR_TOOL_CHECK")
+    assert b.tool_state()["active_tool"] == "T0"
+
+
+def test_cancelled_runout_can_reconfigure_an_idle_mapped_lane(mapped):
+    b = mapped
+    b.arm()
+    b.job("printing")
+    b.box.on_sample(3, 0x36)
+    b.wait(1)
+    b.job("cancelled")
+    b.boxes[0].on_sample(4, 0x2E)
+    b.wait()
+    b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    assert b.tool_state()["active_tool"] == "T1"

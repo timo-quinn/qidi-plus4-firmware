@@ -8,7 +8,8 @@ import tempfile
 from pathlib import Path
 
 from . import box, printer
-from .box.config import DEVICE, render_config
+from .box.config import DEVICE, mapping, render_config
+from .box.inventory import unique_keys
 from .printer.profile import linked
 from .printer.status import DRIVERS, controller_checks
 
@@ -75,6 +76,8 @@ def compare(layout: dict, status: dict) -> dict:
         expected.add("print_stats")
     if layout["runout_guard"]:
         expected.add("plus4_box_guard")
+    if layout["tool_mapping"]:
+        expected.add("plus4_tools")
     objects = {key: value for key, value in status.items() if isinstance(value, dict)}
     mismatches = {
         name
@@ -108,6 +111,11 @@ def compare(layout: dict, status: dict) -> dict:
                 mismatches.add(controller)
     return {
         **layout,
+        "tool_mapping_matches": (
+            objects.get("plus4_tools", {}).get("mapping") == layout["tool_mapping"]
+            if layout["tool_mapping"]
+            else None
+        ),
         "missing": sorted(expected - objects.keys()),
         "unexpected": sorted((known - expected) & objects.keys()),
         "controller_mismatch": sorted(mismatches),
@@ -121,6 +129,7 @@ def _files(
     reader_probe: bool,
     operations: bool,
     runout_guard: bool,
+    tools: dict | None,
 ):
     if any(
         type(flag) is not bool for flag in (environment, reader_probe, operations, runout_guard)
@@ -140,6 +149,8 @@ def _files(
             )
     if runout_guard and not operations:
         raise ValueError("The Box runout guard requires operations")
+    if tools is not None and not runout_guard:
+        raise ValueError("A tool map requires the Box runout guard")
     if not isinstance(devices, list) or any(
         not isinstance(path, str)
         or not (match := DEVICE.fullmatch(path))
@@ -158,6 +169,8 @@ def _files(
     # Preserve the format of existing observation-only stacks.
     if operations:
         manifest.update(operations=True, runout_guard=runout_guard)
+    if tools is not None:
+        manifest["tools"] = tools
     files = {
         "stack.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
         "moonraker.conf": (
@@ -170,7 +183,11 @@ def _files(
         includes.append("[include printer/operations.cfg]")
     if devices:
         files["box.cfg"] = render_config(
-            devices, environment=environment, reader_probe=reader_probe, runout_guard=runout_guard
+            devices,
+            environment=environment,
+            reader_probe=reader_probe,
+            runout_guard=runout_guard,
+            tools=tools,
         ).encode()
         if reader_probe and not operations:
             # Reader idle checks need print_stats even without virtual_sdcard.
@@ -199,10 +216,11 @@ def verify(out: Path) -> dict:
             raise ValueError("Unexpected stack entry")
         actual[path.name] = path.read_bytes()
     try:
-        metadata = json.loads(actual["stack.json"])
+        metadata = json.loads(actual["stack.json"], object_pairs_hook=unique_keys)
         devices = metadata["devices"]
         operations = metadata.get("operations", False)
         runout_guard = metadata.get("runout_guard", False)
+        tools = metadata.get("tools")
         expected = _files(
             profile,
             devices,
@@ -210,6 +228,7 @@ def verify(out: Path) -> dict:
             metadata["reader_probe"],
             operations,
             runout_guard,
+            tools,
         )
     except (KeyError, TypeError) as exc:
         raise ValueError("Invalid stack metadata") from exc
@@ -226,6 +245,7 @@ def verify(out: Path) -> dict:
         "reader_probe": metadata["reader_probe"],
         "operations": operations,
         "runout_guard": runout_guard,
+        "tool_mapping": mapping(tools, devices) if tools is not None else {},
     }
 
 
@@ -238,6 +258,7 @@ def prepare(
     reader_probe=False,
     operations=False,
     runout_guard=False,
+    tools: dict | None = None,
     commission_from: Path | None = None,
 ) -> None:
     """Stage a fresh offline directory. Operations require explicit opt-in."""
@@ -261,7 +282,7 @@ def prepare(
         printer.render(root / "printer", **settings)
         profile = (root / "printer/profile.json").read_bytes()
         for name, body in _files(
-            profile, list(devices), environment, reader_probe, operations, runout_guard
+            profile, list(devices), environment, reader_probe, operations, runout_guard, tools
         ).items():
             (root / name).write_bytes(body)
         verify(root)

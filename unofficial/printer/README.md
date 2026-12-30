@@ -212,8 +212,9 @@ raise a command error and can cancel the virtual SD job.
 The confirmation applies to one request. A failed check retains the
 pending change and requires a new confirmation. Plain `RESUME` remains
 available for ordinary virtual SD pauses. While a change is pending,
-`M24`, `CLEAR_PAUSE`, `SDCARD_PRINT_FILE` and a new `PRINT_START` are
-refused. Cancellation, print end, `PLUS_FOUR_STOP` or the idle timeout
+the macros refuse `M23`, `M24`, `M26`, `CLEAR_PAUSE`, `SDCARD_RESET_FILE`,
+`SDCARD_PRINT_FILE` and a new `PRINT_START`. Cancellation, print end,
+`PLUS_FOUR_STOP` or the idle timeout
 cancel a pending change and its job. The 1,800-second idle timeout
 depends on Klipper's idle detection and is not a separate pause timer.
 
@@ -225,3 +226,56 @@ using the guard's recovery procedure or cancel the job. A filament change
 never arms, selects or feeds a Box lane. These checks are macro-level
 controls. Direct access to renamed commands or macro variables bypasses
 them.
+
+## Supervised slicer tools
+
+For a [combined stack](../README.md) with `--operations`, `--runout-guard`
+and `--tools`, the [Box tool handler](../box/plus4_tools.py) accepts bare
+`T0` through `T15` in virtual SD jobs. Each tool must map to a distinct
+configured lane. Arm the manually loaded lane before starting. A request
+for that lane continues immediately. A request for another available
+lane enters the same manual `M600` pause described above.
+
+The status report includes `pending_tool` and `pending_slot` as a pair,
+for example `T1` and `slot15`. Missing or invalid pairs appear as two
+`null` values. Check the requested spool, release the previous filament
+path and manually load the requested lane. Follow the [Box recovery
+procedure](../box/README.md) to re-arm the guard before confirming the
+change. The resume macro checks the guard and the tool request immediately
+before restoring the native pause state. The request clears after that
+restore or after job cancellation. No macro moves filament between lanes.
+
+## Inspect a job offline
+
+Use the same stack directory used for the intended configuration. This
+command reads the local files without submitting or executing the job.
+
+```sh
+python -m unofficial check-job --stack "$STACK_DIR" --gcode "$JOB_FILE"
+```
+
+The [inspector](job.py) checks tool syntax and coverage against the
+verified stack. An operations profile without a tool map accepts manual
+`M600` changes but cannot resolve any `T` command. Supply plain UTF-8 text
+without a byte order mark, numbered lines or checksums. End every command
+with LF or CRLF. The CLI limits each line to 64 KiB. The pinned
+[virtual SD reader](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/virtual_sdcard.py#L254-L273)
+dispatches complete lines only.
+
+- `initial_tool` and `initial_slot` describe the first syntactically valid
+  tool command. They cannot establish which spool is loaded.
+- `tool_counts` includes repeated and unmapped requests. `m600_count`
+  counts explicit `M600` lines only. The actual number of pauses depends
+  on the currently armed lane.
+- `sequence` and `issues` show up to 64 entries each with one-based line
+  numbers. Counts cover the full file. Truncation flags indicate omitted
+  details. The report excludes filenames, raw commands and comments.
+- Exit code 1 indicates detected issues, including unsupported
+  [stock Box commands](../../docs/integrations/AMS-COMPATIBILITY.md#registered-g-code-api),
+  common automatic filament commands and manual-only controls. Exit
+  code 2 indicates a file, stack or invocation error.
+
+A clean tool report does not validate arbitrary G-code, evaluate macros,
+predict travel or heater behavior, verify filament identity, or certify
+that a job can print. Review the slicer's start, change and end sequences
+separately.

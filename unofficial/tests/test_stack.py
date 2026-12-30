@@ -9,11 +9,172 @@ from types import SimpleNamespace
 import pytest
 
 from unofficial import moonraker, printer
-from unofficial.__main__ import OBJECTS, main, prepare, summary
+from unofficial.__main__ import OBJECTS, check_job, main, prepare, summary
 from unofficial.stack import verify
 
 DEVICE = "/dev/serial/by-id/usb-Klipper_stm32f401xc_SYNTHETIC-if00"
 PID = {"pid_kp": 10, "pid_ki": 1, "pid_kd": 20}
+TOOLS = {
+    "T0": {"slot": "slot0", "material": "Private PLA"},
+    "T1": {"slot": "slot15", "material": "PETG", "color": "#112233"},
+}
+
+
+@pytest.fixture
+def calibrated(tmp_path):
+    source = tmp_path / "measured"
+    printer.render(
+        source,
+        stage="commission",
+        part_fan="stock",
+        x_offset=0,
+        y_offset=0,
+        z_offset=1,
+        calibration={"extruder": PID, "heater_bed": PID},
+    )
+    return source
+
+
+def test_slicer_preflight_uses_the_verified_box_order_offline(
+    calibrated, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(moonraker, "query", lambda *a, **kw: pytest.fail("network"))
+    tools, stack = tmp_path / "tools.json", tmp_path / "combined"
+    tools.write_text(json.dumps(TOOLS))
+    devices = [DEVICE.replace("SYNTHETIC", f"SYNTHETIC{i}") for i in range(4)]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plus4",
+            "prepare",
+            "--commission-from",
+            str(calibrated),
+            "--out",
+            str(stack),
+            "--operations",
+            "--runout-guard",
+            "--tools",
+            str(tools),
+            *(arg for device in devices for arg in ("--device", device)),
+        ],
+    )
+    main()
+    capsys.readouterr()
+    tools.write_text("{}")  # independent of later edits to the slicer's inventory
+    config = (stack / "box.cfg").read_text()
+    assert "t1: slot15" in config and "[plus4_tools]" in config
+    assert "Private" not in config and "112233" not in config and "plus4_box_drive" not in config
+    layout = verify(stack)
+    assert layout["tool_mapping"] == {"T0": "slot0", "T1": "slot15"}
+    assert "plus4_tools" in OBJECTS
+    assert "plus4_tools" in summary({}, layout=layout)["stack"]["missing"]
+    for actual, matches in (
+        (layout["tool_mapping"], True),
+        ({"T0": "slot0", "T1": "slot1"}, False),
+        ({"T0": "Private filament"}, False),
+        (None, False),
+    ):
+        comparison = summary({"plus4_tools": {"mapping": actual}}, layout=layout)["stack"]
+        assert comparison["tool_mapping_matches"] is matches
+        assert not any(
+            word in json.dumps(comparison) for word in ("Private", "SYNTHETIC", "112233")
+        )
+
+    job = tmp_path / "private.gcode"
+    job.write_bytes(b";Private filename\r\nT0\r\nM600\r\nT1 ; Private\r\n")
+    monkeypatch.setattr(
+        sys, "argv", ["plus4", "check-job", "--stack", str(stack), "--gcode", str(job)]
+    )
+    main()
+    raw = capsys.readouterr().out
+    report = json.loads(raw)
+    assert report["ok"] and report["initial_slot"] == "slot0" and report["m600_count"] == 1
+    assert report["sequence"][-1] == {"line": 4, "command": "T1", "slot": "slot15"}
+    assert not any(word in raw for word in ("Private", "SYNTHETIC", "112233", "private.gcode"))
+
+    job.write_bytes(b"T0\nT2 ; Private\n")
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    raw = capsys.readouterr().out
+    assert "Private" not in raw
+    assert json.loads(raw)["issues"][0]["code"] == "unmapped_tool"
+    (stack / "box.cfg").write_text(config.replace("slot15", "slot14"))
+    with pytest.raises(ValueError, match="differ"):
+        check_job(stack, job)
+
+
+def test_pause_preview_does_not_suggest_a_lane_from_a_conflicting_map(tmp_path, calibrated):
+    stack = tmp_path / "stack"
+    prepare(
+        stack,
+        commission_from=calibrated,
+        devices=[DEVICE],
+        operations=True,
+        runout_guard=True,
+        tools={"T0": TOOLS["T0"], "T1": {"slot": "slot3", "material": "PETG"}},
+    )
+    layout = verify(stack)
+    status = {
+        "webhooks": {"state": "ready"},
+        "print_stats": {"state": "paused", "filename": "private.gcode"},
+        "virtual_sdcard": {"is_active": False},
+        "pause_resume": {"is_paused": True},
+        "gcode_macro M600": {"pending": True},
+        "plus4_box_guard": {"state": "armed", "slot": "slot0", "latched": False},
+        "plus4_tools": {
+            "mapping": {"T0": "slot0", "T1": "slot3"},
+            "pending_tool": "T1",
+            "pending_slot": "slot3",
+        },
+    }
+    report = summary(status, layout=layout)
+    assert report["screen_preview"]["17"]["pause_prompt_2_1_3"] == "Load T1 - Box 1D"
+    assert "private" not in json.dumps(report)
+    del status["print_stats"]["filename"]
+    page = summary(status, layout=layout)["screen_preview"]["17"]
+    assert page["fields"] == 0 and page["fields_2_1_3"] == 1
+    status["plus4_tools"].update(mapping={"T0": "slot0", "T1": "slot2"}, pending_slot="slot2")
+    report = summary(status, layout=layout)
+    assert report["stack"]["tool_mapping_matches"] is False
+    assert report["screen_preview"]["17"]["pause_prompt_2_1_3"] is None
+
+
+def test_tool_maps_must_be_explicit_and_valid_before_staging(calibrated, tmp_path):
+    out = tmp_path / "combined"
+    for guard, tools in ((False, {"T0": TOOLS["T0"]}), (True, {}), (True, TOOLS)):
+        with pytest.raises(ValueError):
+            prepare(
+                out,
+                commission_from=calibrated,
+                devices=[DEVICE],
+                operations=True,
+                runout_guard=guard,
+                tools=tools,
+            )
+        assert not out.exists()
+
+
+def test_job_check_requires_operations_and_declared_tools(calibrated, tmp_path):
+    stack, job = tmp_path / "combined", tmp_path / "manual.gcode"
+    prepare(stack)
+    with pytest.raises(ValueError, match="operations"):
+        check_job(stack, job)
+    stack = tmp_path / "operations"
+    prepare(stack, commission_from=calibrated, operations=True)
+    assert (
+        "plus4_tools" in summary({"plus4_tools": {}}, layout=verify(stack))["stack"]["unexpected"]
+    )
+    job.write_bytes(b"M600\n")
+    assert check_job(stack, job)["ok"]
+    for raw in (b"T0\n", b"M600", b"M600\rT0\n"):
+        job.write_bytes(raw)
+        assert not check_job(stack, job)["ok"]
+    for raw in (b"\xff\n", b";" + b"x" * 65536 + b"\n"):
+        job.write_bytes(raw)
+        with pytest.raises(ValueError):
+            check_job(stack, job)
 
 
 def commission(folder, fan="pb4"):

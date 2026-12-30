@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import status_report
-from .inventory import Inventory
+from .inventory import Inventory, read_tools, unique_keys
 
 TRANSIT = {"entering_path", "reaching_filament", "clearing_filament", "clearing_path"}
 LOCKED = {"fault", "runout"}
@@ -299,15 +299,6 @@ class Transport:
         return self._report()
 
 
-def _unique_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON key")
-        result[key] = value
-    return result
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("--max-age", "--stall-timeout", "--operation-timeout"):
@@ -316,12 +307,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.tools is not None:
-            args.tools = json.loads(args.tools.read_bytes(), object_pairs_hook=_unique_keys)
-            if not isinstance(args.tools, dict):
-                raise ValueError("Expected a tool map")
+            args.tools = read_tools(args.tools)
         planner = Transport(**vars(args))
         for line in sys.stdin:
-            row = json.loads(line, object_pairs_hook=_unique_keys)
+            row = json.loads(line, object_pairs_hook=unique_keys)
             if row == {"action": "power_lost"}:
                 report = planner.power_lost()
             elif isinstance(row, dict) and row.keys() == {"now"}:

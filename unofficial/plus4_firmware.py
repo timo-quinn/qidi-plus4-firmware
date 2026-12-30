@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.5"
+VERSION = "0.1.0-alpha.6"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -35,13 +35,14 @@ BEACON_INPUTS = {
     "LICENSE": "host/beacon/LICENSE",
 }
 HOST_MODULES = {"klipper": "klippy", "moonraker": "moonraker"}
-EXTRAS = ("plus4_box", "plus4_box_drive", "plus4_box_rfid", "plus4_box_guard")
+EXTRAS = ("plus4_box", "plus4_box_drive", "plus4_box_rfid", "plus4_box_guard", "plus4_tools")
 # An explicit input list keeps local profiles, captures and hardware IDs out of releases.
 MODULES = {
     "printer": (
         "__init__.py",
         "__main__.py",
         "profile.py",
+        "job.py",
         "status.py",
         "README.md",
         "sensors.cfg",

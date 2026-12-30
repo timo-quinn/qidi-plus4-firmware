@@ -9,6 +9,7 @@ OBJECTS = (
     "box_extras",
     "multi_color_controller",
     "plus4_box_guard",
+    "plus4_tools",
     *(f"box_stepper slot{i}" for i in range(16)),
     *(f"plus4_box box{i}" for i in range(1, 5)),
     *(f"plus4_box_rfid reader{i}" for i in range(1, 9)),
@@ -78,6 +79,33 @@ def _guard(data):
         else None,
         "latched": _bit(data.get("latched")),
         "pause_requested": _bit(data.get("pause_requested")),
+    }
+
+
+def _tools(data):
+    if not isinstance(data, dict):
+        return None
+    mapping = _obj(data.get("mapping"))
+    if not mapping or any(
+        not isinstance(tool, str)
+        or not re.fullmatch("T(?:[0-9]|1[0-5])", tool)
+        or _slot(slot) in (None, "slot16")
+        for tool, slot in mapping.items()
+    ):
+        return None
+    if len(set(mapping.values())) != len(mapping):
+        return None
+    active, pending = data.get("active_tool"), data.get("pending_tool")
+    for name in (active, pending):
+        if name is not None and (not isinstance(name, str) or name not in mapping):
+            return None
+    if data.get("pending_slot") != mapping.get(pending):
+        return None
+    return {
+        "mapping": mapping.copy(),
+        "active_tool": active,
+        "pending_tool": pending,
+        "pending_slot": mapping.get(pending),
     }
 
 
@@ -198,5 +226,6 @@ def status_report(status: dict) -> dict:
         "slots": slots,
         "adapter": adapter,
         "guard": _guard(status.get("plus4_box_guard")),
+        "tools": _tools(status.get("plus4_tools")),
         "issues": issues,
     }

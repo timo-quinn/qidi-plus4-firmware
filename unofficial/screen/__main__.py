@@ -53,6 +53,7 @@ def main(argv=None):
     simulate.add_argument("snapshot", type=Path)
     simulate.add_argument("--page", type=int, choices=PAGES, default=3)
     simulate.add_argument("--box", type=int, choices=range(1, 5))
+    simulate.add_argument("--panel", choices=VERSIONS, help="Include profile-specific status")
     sub.add_parser("replay", help="Decode panel JSONL offline").add_argument("trace", type=Path)
     boot = sub.add_parser("startup", help="List the normal boot sequence offline")
     boot.add_argument("--panel", choices=VERSIONS, required=True)
@@ -108,7 +109,7 @@ def main(argv=None):
             if args.action == "startup":
                 frames = startup_plan(args.panel, host_ui=args.host_ui)
             else:
-                frames = render(_status(args.snapshot), args.page, box=args.box)
+                frames = render(_status(args.snapshot), args.page, box=args.box, panel=args.panel)
             for frame in frames:
                 print(json.dumps({"command": frame[:-3].decode("ascii"), "frame_hex": frame.hex()}))
     except KeyboardInterrupt:

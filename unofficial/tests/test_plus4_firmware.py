@@ -114,13 +114,20 @@ def test_no_stock_inputs():
 
 def test_simulator_helpers_are_kept_out_of_klippy_extras():
     inputs = fw.package_inputs()
-    for module in ("stack.py", "sim_snapshot.py", "box/inventory.py", "screen/session.py"):
+    for module in (
+        "stack.py",
+        "sim_snapshot.py",
+        "box/inventory.py",
+        "printer/job.py",
+        "screen/session.py",
+    ):
         assert f"recipe/unofficial/{module}" in inputs
     assert {name.split("/")[-1] for name in inputs if name.startswith("host/")} == {
         "plus4_box.py",
         "plus4_box_drive.py",
         "plus4_box_guard.py",
         "plus4_box_rfid.py",
+        "plus4_tools.py",
     }
     config = Mock(error=ValueError)
     host = config.get_printer.return_value

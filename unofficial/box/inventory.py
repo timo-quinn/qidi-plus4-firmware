@@ -1,12 +1,28 @@
-"""Manual slicer tool labels for a single offline Box replay."""
+"""Manual slicer tool labels for Box configuration and offline replay."""
 
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 
 def _matches(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value)
+
+
+def unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def read_tools(path: Path) -> dict:
+    """Validate the complete operator map before using any lane or material."""
+    return Inventory(json.loads(path.read_bytes(), object_pairs_hook=unique_keys)).tools
 
 
 class Inventory:

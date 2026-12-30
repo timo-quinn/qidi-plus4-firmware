@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
+from .inventory import Inventory
+
 DEVICE = re.compile(
     r"/dev/serial/by-id/usb-Klipper_(stm32f401xc|QIDI_BOX_V1_1\.1\.1)_"
     r"[A-Za-z0-9][A-Za-z0-9_.-]*-if00"
@@ -19,6 +21,23 @@ DRIVES = (
 )
 
 
+def mapping(tools, devices: Sequence[str]) -> dict[str, str]:
+    """Return only the public T number and lane for each installed, independent Box."""
+    if not 1 <= len(devices) <= 4 or len(set(devices)) != len(devices):
+        raise ValueError("Supply one to four distinct Box devices in physical order")
+    for device in devices:
+        match = DEVICE.fullmatch(device)
+        if not match or match[1] != "stm32f401xc":
+            raise ValueError("Tool maps require independent Box firmware")
+    inventory = Inventory(tools)
+    if any(int(slot[4:]) >= 4 * len(devices) for slot in inventory.by_slot):
+        raise ValueError("Tool map refers to a lane outside the installed Boxes")
+    return {
+        name: inventory.tools[name]["slot"]
+        for name in sorted(inventory.tools, key=lambda tool: int(tool[1:]))
+    }
+
+
 def render_config(
     devices: Sequence[str],
     *,
@@ -28,6 +47,7 @@ def render_config(
     reader_probe=False,
     retained_rfid=False,
     runout_guard=False,
+    tools=None,
 ) -> str:
     """Render Klipper sections in operator-supplied Box order, one to four devices."""
     if not 1 <= len(devices) <= 4 or len(set(devices)) != len(devices):
@@ -81,4 +101,11 @@ def render_config(
                 )
     if runout_guard:
         sections.append("[plus4_box_guard]")
+    if tools is not None:
+        if not runout_guard:
+            raise ValueError("Supervised tool changes require --runout-guard")
+        entries = mapping(tools, devices)
+        sections.append(
+            "[plus4_tools]\n" + "\n".join(f"{k.lower()}: {v}" for k, v in entries.items())
+        )
     return "\n\n".join(sections) + "\n"
