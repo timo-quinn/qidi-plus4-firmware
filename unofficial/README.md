@@ -50,7 +50,8 @@ python -m unofficial.printer verify --out artifacts/diagnostics/printer
 For a Beacon-equipped build, use `--probe beacon` to omit the stock probe
 inputs. For each independent Box, add `--device` with its exact USB by-id
 path in physical order. `--environment` adds humidity and thermistors.
-`--reader-probe` registers an explicit reader identification command.
+`--reader-probe` registers an explicit reader identification command and
+loads `print_stats` for the idle check without enabling virtual SD printing.
 These options leave motion, heating and automatic insertion disabled.
 
 The output combines `printer.cfg`, its verified `printer/` profile, optional
@@ -111,7 +112,10 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 
 - `firmware/` holds three Klipper applications, three Katapult bootloaders and
   three Klipper protocol dictionaries. Mainboard and Box use different
-  transports despite sharing the same MCU family and flash offset.
+  transports despite sharing the same MCU family and flash offset. The builder
+  compares each Klipper image's embedded protocol data with the dictionary
+  used in simulation. It also checks the MCU identifier and presence or
+  absence of Katapult's USB descriptor before accepting each bootloader.
 - `host/` holds Klippy with its ARM64 helper, Beacon and Box extras, and
   Moonraker. Runtime dependencies are separate.
 - `sources/` holds the pinned [Klipper](https://github.com/Klipper3d/klipper),

@@ -17,7 +17,11 @@ on 2026-07-13, one with a Box on firmware 1.8.2 and one without on 1.7.3.
 The independent layout reserves 32 KiB each for mainboard and Box Katapult
 and 8 KiB for toolhead Katapult. The two STM32F401s use different transports.
 The builder checks those routes both in Kconfig and in the compiled protocol
-dictionaries. Never interchange their images. The Box fragment keeps the
+dictionaries. It expects the pinned Klipper build's compressed protocol
+dictionary in each application and checks Katapult's MCU string and USB
+descriptor against the selected target. These checks catch board mix-ups.
+They cannot establish that the right physical board is connected.
+Never interchange the images. The Box fragment keeps the
 eight indicator outputs low on startup, matching the
 [reference MCU inventory](../../docs/firmware/LIVE-HARDWARE-INVENTORY.md).
 See the [flash layout evidence](../../docs/firmware/FIRMWARE-FLASHING.md).

@@ -151,7 +151,7 @@ def render(status: Mapping, page: int = 3, *, box: int | None = None) -> tuple[b
                 prop = "value" if name.startswith("output_pin ") else "speed"
                 speed = _number(_object(status, name).get(prop), 1)
                 if speed is not None:
-                    widgets[f"n{index}"] = int(speed * 100)
+                    widgets[f"n{index}"] = int(speed * 100 + 0.5)
         if page == 17:
             widgets.update(_printing(status))
 

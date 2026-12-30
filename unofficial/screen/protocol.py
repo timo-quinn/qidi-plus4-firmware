@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 END = b"\xff\xff\xff"
+_MAX_FRAME = 4096
 PAGE_QUERY = b"sendme" + END
 VERSIONS = {"2.1.1": b"0020101", "2.1.3": b"0020103"}
 
@@ -114,6 +115,8 @@ _FIXED = {0x65: 4, 0x66: 2, 0x71: 5}
 
 def decode(body: bytes) -> dict:
     """Decode one packet body. Omit keyboard text and other private payloads."""
+    if len(body) + len(END) > _MAX_FRAME:
+        raise ValueError(f"Panel frame exceeds {_MAX_FRAME} bytes")
     if not body:
         return {"kind": "empty"}
     code = body[0]
@@ -153,14 +156,24 @@ class PanelDecoder:
         events = []
         for byte in chunk:
             self._buffer.append(byte)
-            # FF may be data in fixed-width numeric fields, including 0xffff.
-            size = _FIXED.get(self._buffer[0], 0)
-            if len(self._buffer) >= size + len(END) and self._buffer.endswith(END):
-                events.append(decode(bytes(self._buffer[: -len(END)])))
+            if len(self._buffer) > _MAX_FRAME:
                 self._buffer.clear()
-            elif len(self._buffer) > 4096:
-                self._buffer.clear()
-                raise ValueError("Panel frame exceeds 4096 bytes")
+                raise ValueError(f"Panel frame exceeds {_MAX_FRAME} bytes")
+            expected = _FIXED.get(self._buffer[0], 0) + len(END)
+            if len(self._buffer) < expected:
+                continue
+            if self._buffer.endswith(END):
+                end = len(self._buffer) - len(END)
+            elif len(self._buffer) == expected:
+                # Only now can we distinguish an early terminator from binary
+                # FF fields. Keep any bytes already read from the next packet.
+                end = self._buffer.rfind(END)
+                if end < 0:
+                    continue
+            else:
+                continue
+            events.append(decode(bytes(self._buffer[:end])))
+            del self._buffer[: end + len(END)]
         return events
 
     def finish(self) -> None:

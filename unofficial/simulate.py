@@ -25,6 +25,15 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
         prepare(base)
     elif scenario in ("box", "four_boxes"):
         prepare(base, devices=devices, environment=True, reader_probe=True)
+        # Exercise the same host-state prerequisites as the reader without issuing SPI requests.
+        with (base / "printer.cfg").open("a") as f:
+            f.write("""
+[gcode_macro CHECK_READER_STATE]
+gcode:
+    {% if printer.print_stats.state != 'standby' or printer.idle_timeout.state not in ['Ready', 'Idle'] %}
+        { action_raise_error('Reader idle prerequisites missing') }
+    {% endif %}
+""")
     else:
         printer.render(
             base,
@@ -46,6 +55,8 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
                     )
                 )
     commands = ["M115", "STATUS"]
+    if scenario in ("box", "four_boxes"):
+        commands.append("CHECK_READER_STATE")
     commands.extend(f"PLUS4_BOX_STATUS BOX=box{i + 1}" for i in range(box_count))
     if scenario == "operations":
         commands.extend(("M107 P0", "M107 P2", "M107 P3", "M141 S0", "PRINT_END"))

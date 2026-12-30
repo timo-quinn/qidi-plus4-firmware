@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import check_versions, startup_plan
 from .bench import monitor, preview
-from .protocol import END, VERSIONS, PanelDecoder
+from .protocol import VERSIONS, PanelDecoder, decode
 from .status import PAGES, render
 
 
@@ -39,10 +39,10 @@ def replay(path: Path):
             if len(keys) != 1 or not isinstance(record[next(iter(keys))], str):
                 raise ValueError(f"Line {number} needs raw_hex or chunk_hex")
             if "raw_hex" in record:
-                data = bytes.fromhex(record["raw_hex"]) + END
+                decoder.finish()
+                yield decode(bytes.fromhex(record["raw_hex"]))
             else:
-                data = bytes.fromhex(record["chunk_hex"])
-            yield from decoder.feed(data)
+                yield from decoder.feed(bytes.fromhex(record["chunk_hex"]))
     decoder.finish()
 
 

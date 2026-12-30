@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -23,10 +25,53 @@ _REQUIRED = {
     35: {f"n{i}".encode("ascii") for i in range(9)},
 }
 _MAX_AGE = 2.0
+_TTY = "/dev/ttyS1"
+_PROC = Path("/proc")
 
 
-def _check_owner() -> None:
-    """Check the service and the process. flock by itself cannot detect xindi."""
+def _check_descriptors(own_fd: int | None) -> None:
+    # hidepid can silently omit other users' processes from directory listings.
+    mounts = (_PROC / "self" / "mounts").read_bytes().splitlines()
+    for line in mounts:
+        _, path, kind, options, *_ = line.split()
+        if path == b"/proc" and kind == b"proc":
+            if any(
+                opt.startswith(b"hidepid=") and opt not in (b"hidepid=0", b"hidepid=off")
+                for opt in options.split(b",")
+            ):
+                raise ValueError("Cannot verify UART ownership with /proc hidepid enabled")
+            break
+    else:
+        raise ValueError("Cannot verify the /proc mount")
+
+    uart = os.stat(_TTY)
+    if not stat.S_ISCHR(uart.st_mode):
+        raise ValueError(f"{_TTY} is not a character device")
+    own_pid = str(os.getpid())
+    found_own = False
+    for proc in _PROC.iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if (proc / "comm").read_bytes().strip() in {b"xindi", b"uart"}:
+                raise ValueError("The stock UI or panel updater is running")
+            for fd in (proc / "fd").iterdir():
+                try:
+                    device = os.stat(fd)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # Descriptor closed during enumeration.
+                if stat.S_ISCHR(device.st_mode) and device.st_rdev == uart.st_rdev:
+                    if proc.name != own_pid or int(fd.name) != own_fd:
+                        raise ValueError(f"{_TTY} is already open by process {proc.name}")
+                    found_own = True
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # Process exited during enumeration.
+    if own_fd is not None and not found_own:
+        raise ValueError(f"Cannot confirm the open descriptor for {_TTY}")
+
+
+def _check_owner(own_fd: int | None = None) -> None:
+    """Check the service and existing users. TIOCEXCL only blocks later opens."""
     service = subprocess.run(
         ["systemctl", "show", "--property=ActiveState", "--value", "makerbase-client.service"],
         capture_output=True,
@@ -36,13 +81,12 @@ def _check_owner() -> None:
     )
     if service.returncode or service.stdout.strip() != "inactive":
         raise ValueError("Cannot confirm makerbase-client is inactive")
-    for proc in Path("/proc").glob("[0-9]*/comm"):
-        try:
-            if proc.read_bytes().strip() in {b"xindi", b"uart"}:
-                raise ValueError("The stock UI or panel updater is running")
-        except FileNotFoundError:
-            # Processes can disappear while enumerating /proc.
-            continue
+    try:
+        _check_descriptors(own_fd)
+    except PermissionError as exc:
+        raise ValueError(
+            f"Checking {_TTY} requires access to every process's /proc descriptors"
+        ) from exc
 
 
 def _refresh(
@@ -103,9 +147,7 @@ def _exclusive_port(panel: str, host_ui: str, write_status: bool):
         raise ValueError("The optional bench command needs pyserial") from exc
 
     _check_owner()
-    with serial.Serial(
-        "/dev/ttyS1", 115200, timeout=0.35, write_timeout=0.35, exclusive=True
-    ) as port:
+    with serial.Serial(_TTY, 115200, timeout=0.35, write_timeout=0.35, exclusive=True) as port:
         fcntl.ioctl(port.fileno(), termios.TIOCEXCL)
         try:
             yield port
@@ -113,10 +155,10 @@ def _exclusive_port(panel: str, host_ui: str, write_status: bool):
             fcntl.ioctl(port.fileno(), termios.TIOCNXCL)
 
 
-def _sample(previous: float = -1) -> tuple[float, dict]:
+def _sample(port, previous: float = -1) -> tuple[float, dict]:
     # This is strictly localhost. Klipper's eventtime shares the host's
     # monotonic clock. Do not compare a remote printer's uptime to this one.
-    _check_owner()
+    _check_owner(port.fileno())
     started = monotonic()
     stamp, status = moonraker.query_timed(PANEL_OBJECTS, timeout=0.75)
     now = monotonic()
@@ -128,7 +170,7 @@ def _sample(previous: float = -1) -> tuple[float, dict]:
 def preview(panel: str, *, host_ui: str, write_status: bool = False) -> tuple[int, int]:
     """Query local status and refresh the current page once."""
     with _exclusive_port(panel, host_ui, write_status) as port:
-        stamp, status = _sample()
+        stamp, status = _sample(port)
         return _refresh(port, panel, status, deadline=stamp + _MAX_AGE)
 
 
@@ -150,7 +192,7 @@ def monitor(
     stamp = -1
     with _exclusive_port(panel, host_ui, write_status) as port:
         while not stop.is_set():
-            stamp, status = _sample(stamp)
+            stamp, status = _sample(port, stamp)
             try:
                 _refresh(port, panel, status, deadline=stamp + _MAX_AGE, stop=stop, seen=seen)
             except InterruptedError:

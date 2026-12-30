@@ -51,6 +51,7 @@ The sensor-only printer profile supplies hotend, bed and chamber measurements
 without heater targets. Part cooling uses `fan_generic cooling_fan` or the
 mainline `fan` object. Auxiliary and circulation use the matching `fan_generic`
 objects. Older hosts can supply `output_pin fan0`, `fan2` and `fan3`.
+Fan speeds round to the nearest whole percent.
 
 For `replay`, supply one JSON object per line. `raw_hex` contains a complete
 body **without** the three `ff` terminators, matching the repository's passive
@@ -63,6 +64,13 @@ example decodes a startup, a page report, a click and a numeric setting.
 {"chunk_hex":"ff ff 65 11 01 01 ff ff ff"}
 {"raw_hex":"71 23 00 cd 00"}
 ```
+
+Each `raw_hex` record stands alone. Finish any partial `chunk_hex` frame
+before switching to `raw_hex`. Stream replay prefers a full-width page,
+touch or setting packet when `ff` bytes could be either data or a terminator.
+If the expected terminator is missing, an earlier one can mark a short
+packet and preserve the next event. A partial frame at the end of a stream
+is an error. Each frame may contain up to 4096 bytes including its terminator.
 
 A click's `intent` is a diagnostic label. For example, page 17 widget 1 maps
 to the pause/resume button and page 115 widget 3 to Box load. The decoder
@@ -107,9 +115,15 @@ Use only on a Linux bench host with an independently identified 2.1.1 or
 2.1.3 panel, a dedicated `/dev/ttyS1`, pyserial and local Moonraker. No other
 process may be using the UART. Leave the panel on a supported page.
 The bridge does not stop services. It checks that `makerbase-client` is
-inactive, checks for the stock UI and updater, requests an exclusive serial
-lock and sets Linux `TIOCEXCL`. These locks cannot evict another process
-that already owns an open descriptor.
+inactive and checks for the stock UI and updater. Before opening the port
+and before each refresh, it checks for other open descriptors using the
+UART's device number. It also requests an exclusive serial lock and sets
+Linux `TIOCEXCL`. These checks cannot prevent all races with other processes.
+
+Run in the bench host's PID namespace with an unfiltered `/proc` and access
+to all processes' file descriptors. A restricted account may lack this
+access even if it can open the serial port. The bridge refuses to proceed
+when `hidepid` is enabled or descriptor access is denied.
 
 ```sh
 python -m unofficial.screen preview --panel 2.1.3 --host-ui 2.1.3 --write-status

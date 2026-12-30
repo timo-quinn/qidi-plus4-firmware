@@ -16,18 +16,30 @@ def test_prepare_is_observation_only_and_reuses_the_printer_profile(tmp_path):
     printer.verify(out / "printer")
     assert (out / "printer.cfg").read_text().splitlines() == [
         "[include printer/printer.cfg]",
+        "[print_stats]",
         "[include box.cfg]",
     ]
     assert "host: 127.0.0.1" in (out / "moonraker.conf").read_text()
     box = (out / "box.cfg").read_text()
     assert "[plus4_box box1]" in box and "[plus4_box_rfid reader2]" in box
     assert "i2c_bus: i2c3" in box and DEVICE in box
-    all_cfg = box + (out / "printer/printer.cfg").read_text()
+    all_cfg = box + (out / "printer/printer.cfg").read_text() + (out / "printer.cfg").read_text()
     for unsupported in ("[stepper_", "[heater_", "[output_pin", "[extruder]", "[plus4_box_drive"):
         assert unsupported not in all_cfg
     with pytest.raises(FileExistsError):
         prepare(out)
     assert (out / "box.cfg").read_text() == box
+
+
+@pytest.mark.parametrize("reader_probe", [False, True])
+def test_reader_diagnostics_supply_one_idle_state_without_printing(tmp_path, reader_probe):
+    out = tmp_path / "config"
+    devices = [DEVICE.replace("SYNTHETIC", f"SYNTHETIC{i}") for i in range(4)]
+    prepare(out, devices=devices, reader_probe=reader_probe)
+    config = "".join(path.read_text() for path in out.rglob("*.cfg"))
+    assert config.count("[plus4_box_rfid ") == (8 if reader_probe else 0)
+    assert config.count("[print_stats]") == (1 if reader_probe else 0)
+    assert "[virtual_sdcard]" not in config
 
 
 def test_combined_configuration_rejects_mixed_or_unassigned_hardware(tmp_path):

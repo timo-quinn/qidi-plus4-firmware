@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -64,6 +65,9 @@ MODULES = {
     "screen": ("__init__.py", "__main__.py", "bench.py", "protocol.py", "status.py", "README.md"),
 }
 FLASH = 0x08000000
+# The pinned Katapult src/generic/usb_cdc.c device descriptor and default VID/PID.
+KATAPULT_USB = bytes.fromhex("12 01 00 02 02 00 00 10 50 1d 77 61 00 01 01 02 03 01")
+CHIPS = {"F401": "stm32f401xc", "F103": "stm32f103xe"}
 # Application address, end of flash used by the build, top of SRAM, MCU, transport.
 BOARDS = {
     "mainboard": (0x08008000, 0x08040000, 0x20010000, "F401", "USART1"),
@@ -132,7 +136,7 @@ def check_config(board: str, project: str, config: str) -> None:
 
 
 def check_image(board: str, project: str, data: bytes) -> None:
-    app, end, top, _, _ = BOARDS[board]
+    app, end, top, mcu, route = BOARDS[board]
     base, limit = (FLASH, app) if project == "katapult" else (app, end)
     if not 32 <= len(data) <= limit - base:
         raise ValueError(f"Invalid {board} {project} image size")
@@ -141,6 +145,11 @@ def check_image(board: str, project: str, data: bytes) -> None:
         raise ValueError(f"Invalid {board} {project} stack pointer")
     if not reset & 1 or not base <= (reset & ~1) < base + len(data):
         raise ValueError(f"Invalid {board} {project} reset vector")
+    if project == "katapult":
+        if b"CanBoot!" not in data or CHIPS[mcu].encode("ascii") + b"\0" not in data:
+            raise ValueError(f"Unexpected {board} Katapult target")
+        if (KATAPULT_USB in data) != (route == "USB_PA11_PA12"):
+            raise ValueError(f"Unexpected {board} Katapult transport")
 
 
 def check_helper(data: bytes) -> None:
@@ -153,20 +162,38 @@ def check_helper(data: bytes) -> None:
         raise ValueError("Expected an ARM64 Klipper shared library")
 
 
-def check_dictionary(board: str, data: bytes) -> None:
-    """Validate the protocol metadata which Klippy will use for file-output tests."""
+def check_dictionary(board: str, data: bytes, image: bytes) -> None:
+    """Match Klippy's simulation dictionary with the protocol actually built into the MCU."""
+    if len(data) > 65536:
+        raise ValueError(f"Oversized {board} dictionary")
     cfg = json.loads(data)["config"]
-    if board == "toolhead":
-        model, pins = "stm32f103", "PB7,PB6"
-    else:
-        model, pins = "stm32f401", "PA10,PA9"
-    if not cfg["MCU"].startswith(model):
+    pins = "PB7,PB6" if board == "toolhead" else "PA10,PA9"
+    if cfg["MCU"] != CHIPS[BOARDS[board][3]]:
         raise ValueError(f"Unexpected MCU in {board} dictionary")
     if board == "box":
         if cfg.get("RESERVE_PINS_USB") != "PA11,PA12" or "SERIAL_BAUD" in cfg:
             raise ValueError("Box dictionary does not describe USB")
     elif cfg.get("RESERVE_PINS_serial") != pins or int(cfg.get("SERIAL_BAUD", 0)) != 500000:
         raise ValueError(f"Unexpected UART in {board} dictionary")
+
+    # Klipper's scripts/buildcommands.py embeds command_identify_data with zlib level 9.
+    # Compare decompressed bytes since zlib encoders can differ across build machines.
+    if image.count(b"\x78\xda") > 64:
+        raise ValueError(f"Too many candidate streams in {board} dictionary check")
+    matches = 0
+    offset = image.find(b"\x78\xda")
+    while offset >= 0:
+        stream = zlib.decompressobj()
+        try:
+            decoded = stream.decompress(memoryview(image)[offset:], len(data) + 1)
+        except zlib.error:
+            pass  # An instruction can have the same bytes as the zlib header.
+        else:
+            if stream.eof and decoded == data:
+                matches += 1
+        offset = image.find(b"\x78\xda", offset + 2)
+    if matches != 1:
+        raise ValueError(f"Expected one matching Klipper dictionary in {board} firmware")
 
 
 def stage_sources(work: Path, payload: Path) -> None:
@@ -298,7 +325,7 @@ def build_controllers(work: Path, payload: Path) -> None:
         (payload / path).write_bytes(image)
         if project == "klipper":
             dictionary = (repo / "out/klipper.dict").read_bytes()
-            check_dictionary(board, dictionary)
+            check_dictionary(board, dictionary, image)
             (payload / path).with_suffix(".dict").write_bytes(dictionary)
 
 
@@ -326,6 +353,7 @@ def inspect_package(package: Path) -> dict:
             raise ValueError("Unexpected Debian control metadata or maintainer scripts")
     data_tar = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", package])
     files = {}
+    firmware = {}
     archives = {f"sources/{name}.tar.gz": name for name in SOURCES}
     expected = {k: digest(v.read_bytes()) for k, v in package_inputs().items()}
     with tarfile.open(fileobj=io.BytesIO(data_tar)) as archive:
@@ -345,8 +373,9 @@ def inspect_package(package: Path) -> dict:
             body = archive.extractfile(member).read()
             if path in IMAGES:
                 check_image(*IMAGES[path], body)
+                firmware[path] = body
             elif path in DICTIONARIES:
-                check_dictionary(DICTIONARIES[path], body)
+                firmware[path] = body
             elif path == HELPER:
                 check_helper(body)
             elif path in archives:
@@ -367,6 +396,9 @@ def inspect_package(package: Path) -> dict:
         raise ValueError(f"Missing package files: {sorted(required - files.keys())}")
     if files.keys() - required:
         raise ValueError(f"Unexpected package files: {sorted(files.keys() - required)}")
+    for path, board in DICTIONARIES.items():
+        image = firmware[f"firmware/plus4-{board}-klipper.bin"]
+        check_dictionary(board, firmware[path], image)
     for name, sha in expected.items():
         if files[name] != sha:
             raise ValueError(f"Build input mismatch: {name}")

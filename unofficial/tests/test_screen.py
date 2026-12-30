@@ -2,6 +2,7 @@
 
 import io
 import json
+import stat
 import sys
 from contextlib import nullcontext
 from threading import Event
@@ -11,7 +12,7 @@ import pytest
 
 from unofficial import moonraker
 from unofficial.screen import PanelDecoder, bench, render, startup_plan
-from unofficial.screen.__main__ import main
+from unofficial.screen.__main__ import main, replay
 from unofficial.screen.protocol import END, PAGE_QUERY
 
 
@@ -88,6 +89,13 @@ def test_live_and_independent_fan_names_take_precedence(status, cooling):
     assert commands(status, 35)[-3:] == ["n6.val=32", "n7.val=50", "n8.val=25"]
 
 
+def test_fans_round_to_nearest_percent(status):
+    status["fan"] = {"speed": 0.29}
+    status["fan_generic auxiliary_cooling_fan"] = {"speed": 0.586}
+    status["output_pin fan3"] = {"value": 0.125}
+    assert commands(status, 35)[-3:] == ["n6.val=29", "n7.val=59", "n8.val=13"]
+
+
 def test_independent_sensor_only_profile_does_not_invent_targets():
     status = {
         "temperature_sensor hotend_probe": {"temperature": 21.5},
@@ -162,6 +170,38 @@ def test_incremental_decoder_preserves_ff_in_numeric_payload(split):
 
 
 @pytest.mark.parametrize(
+    ("short", "following", "event"),
+    [
+        (b"\x66", b"\x66\x03", {"kind": "page", "page": 3}),
+        (b"\x65\x03", b"\x88", {"kind": "ready"}),
+        (b"\x71\x23\x01\xff", b"\x87", {"kind": "wake"}),
+        (b"\x71", b"\x66\x11", {"kind": "page", "page": 17}),
+    ],
+)
+def test_short_frame_keeps_the_next_packet_at_every_split(short, following, event):
+    stream = short + END + following + END
+    for split in range(len(stream) + 1):
+        decoder = PanelDecoder()
+        assert decoder.feed(stream[:split]) + decoder.feed(stream[split:]) == [
+            {"kind": "malformed", "code": short[0], "size": len(short)},
+            event,
+        ]
+        decoder.finish()
+
+
+def test_ambiguous_stream_prefers_complete_binary_fields():
+    # The last setting could also look like a short 71 followed by a boot notice.
+    stream = b"\x66\xff" + END + b"\x65\xff\xff\xff" + END + b"\x71\xff\xff\xff\x88" + END
+    decoder = PanelDecoder()
+    assert [event for byte in stream for event in decoder.feed(bytes([byte]))] == [
+        {"kind": "page", "page": 255},
+        {"kind": "touch", "page": 255, "widget": 255, "type_id": 255, "intent": None},
+        {"kind": "setting", "page": 255, "widget": 255, "value": 0x88FF, "intent": None},
+    ]
+    decoder.finish()
+
+
+@pytest.mark.parametrize(
     ("page", "widget", "intent"),
     [
         (3, 0, "light.toggle"),
@@ -190,6 +230,9 @@ def test_bounded_private_and_malformed_input():
         {"kind": "screen.update_page"},
     ]
     assert decoder.feed(b"\x66\x01\x02" + END)[0]["kind"] == "malformed"
+    assert decoder.feed(b"\x70" + b"x" * 4092 + END) == [{"kind": "keyboard", "size": 4092}]
+    with pytest.raises(ValueError, match="exceeds"):
+        decoder.feed(b"\x70" + b"x" * 4093 + END)
     with pytest.raises(ValueError, match="exceeds"):
         decoder.feed(b"x" * 4097)
     decoder.feed(b"\x65\x03")
@@ -211,6 +254,22 @@ def test_status_cli_and_capture_replay(tmp_path, capsys, status):
         {"kind": "ready"},
         {"kind": "page", "page": 17},
     ]
+
+
+def test_replay_honours_raw_boundaries_and_keeps_keyboard_payload_private(tmp_path):
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text('{"raw_hex":"71"}\n{"raw_hex":"88"}\n{"raw_hex":"70 ff ff ff 66 03"}\n')
+    assert list(replay(trace)) == [
+        {"kind": "malformed", "code": 0x71, "size": 1},
+        {"kind": "ready"},
+        {"kind": "keyboard", "size": 5},
+    ]
+    trace.write_text('{"chunk_hex":"66"}\n{"raw_hex":"88"}\n')
+    with pytest.raises(ValueError, match="Incomplete"):
+        list(replay(trace))
+    trace.write_text(json.dumps({"raw_hex": "70" * 4094}))
+    with pytest.raises(ValueError, match="exceeds"):
+        list(replay(trace))
 
 
 def test_normal_startup_is_an_offline_plan_only(capsys):
@@ -249,6 +308,9 @@ class Port:
         self.reply = reply
         self.written = []
 
+    def fileno(self):
+        return 9
+
     def write(self, frame):
         self.written.append(frame)
         return len(frame)
@@ -286,6 +348,68 @@ def test_active_vendor_service_refused(monkeypatch):
         bench._check_owner()
 
 
+@pytest.mark.parametrize("case", ["busy", "denied", "hidden", "vendor", "raced", "missing", "free"])
+def test_bench_checks_serial_device_owners_before_open_and_after_lock(
+    case, monkeypatch, tmp_path, status
+):
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    options = "rw,hidepid=2" if case == "hidden" else "rw"
+    (proc / "self" / "mounts").write_text(f"proc /proc proc {options} 0 0\n")
+    for pid in ("1", "23", "42"):
+        (proc / pid / "fd").mkdir(parents=True)
+        (proc / pid / "comm").write_bytes(b"unrelated\n")
+    if case == "vendor":
+        (proc / "23" / "comm").write_bytes(b"xindi\n")
+    other = proc / "23" / "fd" / "9"
+    mine = proc / "42" / "fd" / "9"
+    other.touch()
+    (proc / "1" / "fd" / "0").touch()
+    port = Port(b"\x66\x03" + END)
+    opened, locks = [], []
+
+    def device_stat(path):
+        if path == other:
+            if case == "denied":
+                raise PermissionError
+            if case != "busy" and not (case == "raced" and opened):
+                return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=1)
+        if path == proc / "1" / "fd" / "0":
+            raise FileNotFoundError  # A descriptor closed during enumeration.
+        return SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=65)
+
+    def open_port(*args, **kwargs):
+        opened.append(args)
+        if case != "missing":
+            mine.touch()
+        return nullcontext(port)
+
+    monkeypatch.setattr(bench, "_PROC", proc)
+    monkeypatch.setattr(bench, "os", SimpleNamespace(getpid=lambda: 42, stat=device_stat))
+    monkeypatch.setattr(
+        bench.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="inactive\n")
+    )
+    monkeypatch.setattr(bench, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(moonraker, "query_timed", lambda *a, **kw: (bench.monotonic(), status))
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=open_port))
+    monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(TIOCEXCL=1, TIOCNXCL=2))
+    monkeypatch.setitem(
+        sys.modules, "fcntl", SimpleNamespace(ioctl=lambda fd, op: locks.append(op))
+    )
+    if case == "free":
+        assert bench.preview("2.1.3", host_ui="2.1.3", write_status=True) == (3, 3)
+        assert port.written == [PAGE_QUERY, *render(status)]
+    else:
+        with pytest.raises(ValueError, match="ttyS1|/proc|stock UI"):
+            bench.preview("2.1.3", host_ui="2.1.3", write_status=True)
+        assert not port.written
+    if case in ("raced", "missing", "free"):
+        assert opened == [("/dev/ttyS1", 115200)]
+        assert locks == [1, 2]
+    else:
+        assert not opened and not locks
+
+
 def test_disappearing_widget_aborts_before_writing_incomplete_batch(status):
     port = Port(b"\x66\x11" + END)
     seen = {}
@@ -301,7 +425,6 @@ def test_disappearing_widget_aborts_before_writing_incomplete_batch(status):
 def test_preview_holds_and_releases_uart_on_success_or_refusal(monkeypatch, status, page):
     port = Port(bytes([0x66, page]) + END)
     locks = []
-    port.fileno = lambda: 9
 
     def open_port(*args, **kwargs):
         assert args == ("/dev/ttyS1", 115200)
@@ -309,7 +432,7 @@ def test_preview_holds_and_releases_uart_on_success_or_refusal(monkeypatch, stat
         return nullcontext(port)
 
     monkeypatch.setattr(bench, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(bench, "_check_owner", lambda: None)
+    monkeypatch.setattr(bench, "_check_owner", lambda *args: None)
     monkeypatch.setattr(moonraker, "query_timed", lambda *a, **kw: (bench.monotonic(), status))
     monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=open_port))
     monkeypatch.setitem(sys.modules, "termios", SimpleNamespace(TIOCEXCL=1, TIOCNXCL=2))
@@ -362,7 +485,7 @@ def mock_monitor(monkeypatch, port, clock):
 
     monkeypatch.setattr(bench, "_exclusive_port", acquire)
     monkeypatch.setattr(bench, "monotonic", lambda: clock.now)
-    monkeypatch.setattr(bench, "_check_owner", lambda: None)
+    monkeypatch.setattr(bench, "_check_owner", lambda *args: None)
     return opened
 
 

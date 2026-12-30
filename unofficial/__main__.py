@@ -46,6 +46,9 @@ def prepare(out: Path, *, probe="stock", devices=(), environment=False, reader_p
         includes = ["[include printer/printer.cfg]"]
         if box_config:
             (root / "box.cfg").write_text(box_config, encoding="utf-8", newline="\n")
+            if reader_probe:
+                # The reader's idle guard needs print_stats even without virtual_sdcard.
+                includes.append("[print_stats]")
             includes.append("[include box.cfg]")
         (root / "printer.cfg").write_text(
             "\n".join(includes) + "\n", encoding="utf-8", newline="\n"

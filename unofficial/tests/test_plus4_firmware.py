@@ -5,6 +5,7 @@ import json
 import runpy
 import struct
 import tarfile
+import zlib
 
 import pytest
 
@@ -14,7 +15,12 @@ from unofficial import plus4_firmware as fw
 def vector(board: str, project: str) -> bytes:
     app, _, top, _, _ = fw.BOARDS[board]
     base = fw.FLASH if project == "katapult" else app
-    return struct.pack("<II", top, base + 17) + bytes(32)
+    data = struct.pack("<II", top, base + 17) + bytes(32)
+    if project == "katapult":
+        data += b"CanBoot!" + (b"stm32f103xe\0" if board == "toolhead" else b"stm32f401xc\0")
+        if board == "box":
+            data += bytes.fromhex("1201000202000010501d7761000101020301")
+    return data
 
 
 @pytest.mark.parametrize("board,project", fw.IMAGES.values())
@@ -137,6 +143,10 @@ def package(monkeypatch, tmp_path):
             config["SERIAL_BAUD"] = 500000
             config["RESERVE_PINS_serial"] = "PB7,PB6" if board == "toolhead" else "PA10,PA9"
         files[base + path] = json.dumps({"config": config}).encode()
+        # One spurious zlib prefix and a suffix exercise the search within a binary.
+        files[base + path.replace(".dict", ".bin")] += (
+            b"\x78\xda\xff" + zlib.compress(files[base + path], 9) + b"\0\0"
+        )
     for name, (_, pin) in fw.SOURCES.items():
         upstream = {f"{name}/Makefile": b"build"}
         if name == "beacon":
@@ -167,6 +177,40 @@ def package(monkeypatch, tmp_path):
     deb = tmp_path / fw.DEB
     deb.write_bytes(b"fixture")
     return deb, control, files
+
+
+@pytest.mark.parametrize("project", ["klipper", "katapult"])
+def test_reject_cross_wired_f401_images_before_generating_manifest(package, project):
+    deb, _, files = package
+    main = f"./{fw.PREFIX}/firmware/plus4-mainboard-{project}.bin"
+    box = f"./{fw.PREFIX}/firmware/plus4-box-{project}.bin"
+    files[main], files[box] = files[box], files[main]
+    with pytest.raises(ValueError, match="dictionary|Katapult"):
+        fw.manifest(deb)
+
+
+@pytest.mark.parametrize("mode", ["absent", "truncated", "duplicate", "excess", "different"])
+def test_klipper_requires_one_matching_protocol_stream(package, mode):
+    deb, _, files = package
+    base = f"./{fw.PREFIX}/firmware/plus4-box-klipper"
+    protocol = files[base + ".dict"]
+    stream = zlib.compress(protocol, 9)
+    payload = {
+        "absent": b"",
+        "truncated": stream[:-2],
+        "duplicate": stream * 2,
+        "excess": zlib.compress(protocol + bytes(65536), 9),
+        "different": zlib.compress(protocol + b" ", 9),
+    }[mode]
+    files[base + ".bin"] = vector("box", "klipper") + payload
+    with pytest.raises(ValueError, match="dictionary"):
+        fw.inspect_package(deb)
+
+
+def test_reject_wrong_katapult_chip_even_when_vectors_fit():
+    data = vector("mainboard", "katapult").replace(b"stm32f401xc", b"stm32f103xe")
+    with pytest.raises(ValueError, match="Katapult"):
+        fw.check_image("mainboard", "katapult", data)
 
 
 def test_reject_beacon_updater_or_mixed_controller_transport(package):

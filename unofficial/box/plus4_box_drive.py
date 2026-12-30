@@ -27,6 +27,18 @@ def bench_move(drive, gcmd):
         drive.do_enable(False)
 
 
+def restrict_lane(mux, name, error):
+    # Klipper registers these by full section name independently of MANUAL_STEPPER.
+    # The pinned GCodeDispatch has no public API for removing a single mux entry.
+    for command in ("SET_STEPPER_ENABLE", "STEPPER_BUZZ", "FORCE_MOVE"):
+        if command == "FORCE_MOVE" and command not in mux:
+            continue
+        key, handlers = mux.get(command, (None, {}))
+        if key != "STEPPER" or name not in handlers:
+            raise error(f"Unexpected {command} registration for {name}")
+        del handlers[name]
+
+
 def load_config_prefix(config):
     from . import manual_stepper
 
@@ -41,4 +53,9 @@ def load_config_prefix(config):
         cmd_MANUAL_STEPPER_help = "Test a disconnected, empty Box drive"
         box = f"box{int(name.removeprefix('plus4_lane')) // 4 + 1}"
 
-    return BenchDrive(config)
+    drive = BenchDrive(config)
+    if len(drive.steppers) != 1 or drive.steppers[0].get_name() != config.get_name():
+        raise config.error("Expected exactly one Box lane stepper")
+    gcode = drive.printer.lookup_object("gcode")
+    restrict_lane(gcode.mux_commands, config.get_name(), config.error)
+    return drive

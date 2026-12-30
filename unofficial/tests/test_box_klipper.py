@@ -129,23 +129,29 @@ def reader(bench):
     return driver
 
 
+def make_spi_reader(bench, reader_id, cs):
+    cfg = SimpleNamespace(
+        get_name=lambda: f"plus4_box_rfid reader{reader_id}",
+        get_printer=lambda: bench.printer,
+        error=ValueError,
+        get={"cs_pin": f"mcu_box1:{cs}", "spi_bus": "spi2"}.get,
+        getboolean=lambda key, default: default,
+    )
+    spi, bus = Mock(), Mock()
+    spi.get_oid.return_value = reader_id
+    bus.MCU_SPI_from_config.return_value = spi
+    reader = plus4_box_rfid.BoxReader(cfg, bus)
+    bus.MCU_SPI_from_config.assert_called_once_with(cfg, 0, default_speed=1_000_000)
+    assert not spi.mock_calls
+    return reader
+
+
 def test_two_independent_spi_readers_fixed_version_reads_only(bench):
     bench.events["klippy:ready"]()
     bench.sample(0, 63)
     for reader_id, cs in ((1, "PC6"), (2, "PC7")):
-        cfg = SimpleNamespace(
-            get_name=lambda num=reader_id: f"plus4_box_rfid reader{num}",
-            get_printer=lambda: bench.printer,
-            error=ValueError,
-            get={"cs_pin": f"mcu_box1:{cs}", "spi_bus": "spi2"}.get,
-            getboolean=lambda key, default: default,
-        )
-        spi, bus = Mock(), Mock()
-        spi.get_oid.return_value = reader_id
-        bus.MCU_SPI_from_config.return_value = spi
-        reader = plus4_box_rfid.BoxReader(cfg, bus)
-        bus.MCU_SPI_from_config.assert_called_once_with(cfg, 0, default_speed=1_000_000)
-        assert not spi.mock_calls
+        reader = make_spi_reader(bench, reader_id, cs)
+        spi = reader.spi
         scan = bench.commands["PLUS4_BOX_READER_ID", "READER", f"reader{reader_id}"]
         spi.spi_transfer.return_value = {"oid": reader_id, "response": b"\x00\xa1"}
         scan(Command())
@@ -157,6 +163,40 @@ def test_two_independent_spi_readers_fixed_version_reads_only(bench):
         assert reader.get_status(10) == {"state": "failed", "version": None}
         spi.get_mcu.assert_not_called()
         spi.spi_send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status",
+    [None, {}, {"is_paused": True}, {"is_paused": None}, {"is_paused": 0}, {"is_paused": "False"}],
+)
+def test_pause_or_unknown_pause_state_blocks_spi_and_drive_while_standby(bench, status):
+    bench.events["klippy:ready"]()
+    bench.sample(0, 63)
+    bench.objects["pause_resume"] = SimpleNamespace(get_status=lambda _: status)
+    reader = make_spi_reader(bench, 1, "PC6")
+    with pytest.raises(ValueError, match="pause"):
+        reader.scan(Command())
+    assert not reader.spi.mock_calls
+    drive = Mock(printer=bench.printer, box="box1", commanded_pos=0)
+    with pytest.raises(ValueError, match="pause"):
+        plus4_box_drive.bench_move(
+            drive, Command(STEPPER="plus4_lane0", CONFIRM="EMPTY_BOX", MOVE=1)
+        )
+    assert not drive.mock_calls
+
+
+def test_pause_after_first_spi_sample_prevents_second_read(bench):
+    bench.events["klippy:ready"]()
+    bench.sample(0, 63)
+    bench.objects["pause_resume"] = SimpleNamespace(
+        get_status=Mock(side_effect=[{"is_paused": False}, {"is_paused": True}])
+    )
+    reader = make_spi_reader(bench, 1, "PC6")
+    reader.spi.spi_transfer.return_value = {"oid": 1, "response": b"\x00\xa1"}
+    with pytest.raises(ValueError, match="pause"):
+        reader.scan(Command())
+    reader.spi.spi_transfer.assert_called_once_with([0xEE, 0])
+    assert reader.get_status(10) == {"state": "failed", "version": None}
 
 
 @pytest.mark.parametrize(
@@ -240,6 +280,32 @@ def test_guard_blocks_before_query_or_movement(bench, reader, state, idle, bits,
             drive, Command(STEPPER="plus4_lane0", CONFIRM="EMPTY_BOX", MOVE=1)
         )
     assert not drive.mock_calls
+
+
+@pytest.mark.parametrize("force_move", [False, True])
+def test_only_guarded_drive_command_remains_for_box_lanes(force_move):
+    names = [f"plus4_box_drive plus4_lane{i}" for i in range(16)]
+    commands = ["SET_STEPPER_ENABLE", "STEPPER_BUZZ"]
+    if force_move:
+        commands.append("FORCE_MOVE")
+    other = {"stepper_x": object(), "manual_stepper spare": object()}
+    mux = {cmd: ("STEPPER", {**other, **dict.fromkeys(names, object())}) for cmd in commands}
+    guarded = {name.split()[1]: plus4_box_drive.bench_move for name in names}
+    mux["MANUAL_STEPPER"] = ("STEPPER", guarded.copy())
+    for name in names:
+        plus4_box_drive.restrict_lane(mux, name, ValueError)
+    for cmd in commands:
+        assert mux[cmd] == ("STEPPER", other)
+    assert mux["MANUAL_STEPPER"] == ("STEPPER", guarded)
+
+
+@pytest.mark.parametrize("unexpected", [None, ("STEPPER", {}), ("AXIS", {"lane": object()})])
+def test_drive_rejects_unknown_klipper_registration(unexpected):
+    mux = {"SET_STEPPER_ENABLE": ("STEPPER", {"lane": object()})}
+    if unexpected:
+        mux["STEPPER_BUZZ"] = unexpected
+    with pytest.raises(ValueError, match="STEPPER_BUZZ"):
+        plus4_box_drive.restrict_lane(mux, "lane", ValueError)
 
 
 def test_drive_accepts_only_one_empty_bench_step_and_disables_after_fault(bench):

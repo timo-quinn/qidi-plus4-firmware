@@ -82,6 +82,12 @@ def require_idle(printer, box_name, gcmd):
     box = printer.lookup_object("plus4_box " + box_name, None)
     if not stats or stats.get_status(now).get("state") not in ("standby", "complete", "cancelled"):
         raise gcmd.error("A known idle print state is required")
+    # A host pause can leave print_stats in standby. Diagnostics omit pause_resume.
+    pause = printer.lookup_object("pause_resume", None)
+    if pause is not None:
+        status = pause.get_status(now)
+        if not isinstance(status, dict) or status.get("is_paused") is not False:
+            raise gcmd.error("Printer is paused or pause state is unknown")
     if not timeout or timeout.get_status(now).get("state") not in ("Ready", "Idle"):
         raise gcmd.error("Printer motion or idle state is unknown")
     if not box or not box.ready or box.sample is None:

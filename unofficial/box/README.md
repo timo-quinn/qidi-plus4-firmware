@@ -53,7 +53,8 @@ automatic runout action. Validate polarity and missed edges on a bench.
 | `--retained-rfid` | [plus4_box_rfid.py](plus4_box_rfid.py) | Optional compatibility with an existing Box MCU advertising the FM17550 tag command. Excluded from the native reader path. |
 
 Both reader modes and drive checks require known idle print and motion
-states, an observed empty path and two seconds of stable inputs.
+states, an observed empty path and two seconds of stable inputs. If
+`pause_resume` is loaded it must also report `is_paused` as false.
 A simulator without `print_stats` or `idle_timeout` cannot invoke them.
 The modes are independent of the stock `box_extras` and
 `multi_color_controller` modules. Never assign the same pins to multiple
@@ -91,8 +92,12 @@ to an explicit `CONFIRM=EMPTY_BOX`, one of the `plus4_lane0` through
 All four lanes must indicate empty. Each command changes position by
 exactly 1 mm within −1 to +1 mm, at 1 mm/s and 5 mm/s².
 The driver requests motor disable even when a move fails. It rejects
-speed overrides, axis registration and position resets. Sensor states
-alone cannot establish that the drive is mechanically disconnected.
+speed overrides, axis registration and position resets. It removes the
+lane's separate `STEPPER_BUZZ`, `SET_STEPPER_ENABLE` and optional
+`FORCE_MOVE` command entries in the pinned Klipper dispatcher. Other
+steppers and the global motor-off path retain their usual behavior.
+Sensor states alone cannot establish that the drive is mechanically
+disconnected.
 
 The host leaves PA9 and PA10 unassigned. They were output mirrors in
 the older implementation and must not be treated as physical inputs.
