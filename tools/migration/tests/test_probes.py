@@ -10,7 +10,7 @@ import probes
 import pytest
 
 REMOTE_HELPER = pathlib.Path(__file__).resolve().parents[1] / "qidi-plus4-remote.sh"
-SMOKE_TEST_CONFIG = pathlib.Path(__file__).resolve().parents[1] / "smoke-test-printer.cfg"
+SMOKE_TEST_CONFIG = probes.DEFAULT_SMOKE_TEST_CONFIG
 SMOKE_SHA = hashlib.sha256(SMOKE_TEST_CONFIG.read_bytes()).hexdigest()
 CONTEXT = probes.Context(smoke_test_sha256=SMOKE_SHA)
 

@@ -211,8 +211,9 @@ does not complete startup unless the post-start UART affinity check succeeds.
 The installer does not change Klipper's baud rate, timer thresholds, MCU
 firmware, or `printer.cfg`.
 
-`smoke-test` installs the inert two-MCU `smoke-test-printer.cfg` (backing up any
-existing `printer.cfg`), restarts mainline Klipper, waits for both MCU objects
+`smoke-test` backs up any existing `printer.cfg` and installs the
+[inert two-MCU configuration](../../unofficial/configs/smoke-test-printer.cfg).
+It restarts mainline Klipper, waits for both MCU objects
 to reach `Ready`, and requires the full runtime tuning audit to pass. Failed
 checks return a nonzero exit status and leave the inert config installed:
 

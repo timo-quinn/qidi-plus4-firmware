@@ -25,10 +25,8 @@ backups; MCU flash readbacks use the procedures in the
 
 ## Independent Plus4 firmware
 
-[`plus4_firmware.py`](plus4_firmware.py) builds an ARM64 package from
-pinned upstream Klipper, Moonraker and Katapult sources. It requires no
-QIDI binaries. See [Plus4 Unofficial](../docs/firmware/UNOFFICIAL-PLUS4.md)
-for build instructions, verification and the experimental bootloader layout.
+[Plus4 Unofficial](../unofficial/README.md) contains the independent
+ARM64 package builder, board settings, tests and verification guide.
 
 ## Firmware analysis
 

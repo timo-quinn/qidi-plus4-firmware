@@ -16,7 +16,7 @@ contains the backup, audit, recovery, and commissioning gates.
 ## Tools and configuration
 
 - [Migration CLI and helpers](../../tools/migration/README.md).
-- [MCU build fragments](../../firmware-configs/README.md).
+- [MCU build fragments](../../unofficial/configs/README.md).
 - [Bundled runtime profiles](../../mainline-configs/README.md).
 - [Optional macros and integrations](../../mainline-addons/README.md).
 - [Firmware and recovery file locations](../../data/README.md).

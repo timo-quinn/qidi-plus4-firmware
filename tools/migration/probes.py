@@ -30,7 +30,8 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
-DEFAULT_SMOKE_TEST_CONFIG = SCRIPT_DIR / "smoke-test-printer.cfg"
+FIRMWARE_CONFIGS = SCRIPT_DIR.parents[1] / "unofficial" / "configs"
+DEFAULT_SMOKE_TEST_CONFIG = FIRMWARE_CONFIGS / "smoke-test-printer.cfg"
 
 SCHEMA_VERSION = 1
 

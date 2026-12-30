@@ -9,7 +9,7 @@
 | [docs/](docs/README.md) | Maintained findings and guides. Put new guides in the relevant topic directory and link them from that directory's README. |
 | [docs/history/](docs/history/README.md) | Dated printer reviews and implementation records. Keep the date and scope explicit. |
 | [tools/](tools/README.md) | Maintained utilities; migration CLI compatibility is part of the printerlab contract. |
-| [firmware-configs/](firmware-configs/README.md) | Authoritative MCU Kconfig fragments, distinct from runtime printer configurations. |
+| [unofficial/](unofficial/README.md) | Plus4 Unofficial builder, tests and guides. Keep the shared MCU fragments and smoke test in [unofficial/configs/](unofficial/configs/README.md). |
 | [mainline-configs/](mainline-configs/README.md) | Transitional bundled runtime profiles. New live/profile work belongs in `qidi-plus4-configs`; use `render-config --profile-dir` to consume it. |
 | [mainline-addons/](mainline-addons/README.md) | Optional runtime templates, never per-printer saved state. |
 | [qidibox-modules/](qidibox-modules/README.md) | Maintained compatibility overlays, recipes, and provenance; compiled `.so` files are derived artifacts. |
@@ -44,7 +44,7 @@ python -m pytest
 python -m ruff check .
 ```
 
-`pytest.ini` collects tests from the root tests, screen bridge, Box modules,
+`pytest.ini` collects the root tests, independent firmware tests, screen bridge, Box modules,
 mainline add-ons, and migration tools. Some host-specific checks require a
 Linux/WSL environment; follow the component's README for its build and runtime
 requirements. Printer-side code must retain the Python compatibility documented

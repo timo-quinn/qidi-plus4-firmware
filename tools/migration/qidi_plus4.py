@@ -81,7 +81,7 @@ KLIPPER_START_STABILITY_CHECKS = 5
 KLIPPER_START_STABILITY_INTERVAL_SECONDS = 1.0
 BACKUP_HELPER = SCRIPT_DIR / "backup-remote.sh"
 LAYOUTS_FILE = SCRIPT_DIR / "mcu-layouts.json"
-SMOKE_TEST_CONFIG = SCRIPT_DIR / "smoke-test-printer.cfg"
+SMOKE_TEST_CONFIG = probes.DEFAULT_SMOKE_TEST_CONFIG
 DEFAULT_ARTIFACTS = REPO_ROOT / "artifacts"
 MAINLINE_CONFIGS = REPO_ROOT / "mainline-configs"
 DEFAULT_CONFIG_PROFILE = "plus4-x7-v1.0-beacon"
@@ -348,7 +348,7 @@ def build_firmware(args: argparse.Namespace) -> None:
 
     output_dir = args.output.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    configs = REPO_ROOT / "firmware-configs"
+    configs = probes.FIRMWARE_CONFIGS
     saved: dict[pathlib.Path, bytes | None] = {}
     for directory in (klipper, katapult):
         config = directory / ".config"

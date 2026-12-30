@@ -14,12 +14,13 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parent
+CONFIGS = ROOT / "configs"
 VERSION = "0.1.0-alpha.2"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
-OUTPUT = ROOT / "artifacts" / "unofficial" / VERSION
+OUTPUT = ROOT.parent / "artifacts" / "unofficial" / VERSION
 PREFIX = "usr/share/plus4-unofficial"
 HELPER = "host/klipper/klippy/chelper/c_helper.so"
 SOURCES = {
@@ -205,8 +206,8 @@ def build_controllers(work: Path, payload: Path) -> None:
     (payload / "firmware").mkdir()
     for path, (board, project) in IMAGES.items():
         repo = work / project
-        fragment = Path("firmware-configs") / project / f"plus4-{board}.config"
-        shutil.copyfile(ROOT / fragment, repo / ".config")
+        fragment = CONFIGS / project / f"plus4-{board}.config"
+        shutil.copyfile(fragment, repo / ".config")
         for target in ("olddefconfig", "clean", "-j2"):
             subprocess.run(["make", target], cwd=repo, check=True)
             if target == "olddefconfig":
@@ -285,17 +286,17 @@ def inspect_package(package: Path) -> dict:
 
 
 def local_inputs() -> dict[str, Path]:
-    paths = {
-        "config/smoke-test-printer.cfg": ROOT / "tools/migration/smoke-test-printer.cfg",
-        "recipe/tools/plus4_firmware.py": Path(__file__),
-        "recipe/LICENSE": ROOT / "LICENSE",
-        "recipe/NOTICE": ROOT / "NOTICE",
-        "README.md": ROOT / "docs/firmware/UNOFFICIAL-PLUS4.md",
-    }
-    for board, project in IMAGES.values():
-        fragment = f"firmware-configs/{project}/plus4-{board}.config"
-        paths[fragment] = ROOT / fragment
-    return paths
+    # Preserve the source layout so the same CLI works from the extracted recipe.
+    inputs = [
+        ROOT.parent / "LICENSE",
+        ROOT.parent / "NOTICE",
+        ROOT / "plus4_firmware.py",
+        ROOT / "README.md",
+        CONFIGS / "README.md",
+        CONFIGS / "smoke-test-printer.cfg",
+        *(CONFIGS / project / f"plus4-{board}.config" for board, project in IMAGES.values()),
+    ]
+    return {f"recipe/{path.relative_to(ROOT.parent).as_posix()}": path for path in inputs}
 
 
 def manifest(package: Path) -> bytes:

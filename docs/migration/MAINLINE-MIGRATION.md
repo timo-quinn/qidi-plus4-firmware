@@ -502,7 +502,7 @@ python .\tools\migration\qidi_plus4.py smoke-test --printer $Printer
 The equivalent manual steps, if you prefer them, are:
 
 ```powershell
-scp .\tools\migration\smoke-test-printer.cfg `
+scp .\unofficial\configs\smoke-test-printer.cfg `
   "mks@${Printer}:/home/mks/printer_data/config/printer.cfg"
 ssh "mks@$Printer" 'sudo systemctl restart klipper'
 ```

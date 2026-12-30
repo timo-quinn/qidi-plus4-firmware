@@ -2,12 +2,13 @@
 
 import io
 import json
+import runpy
 import struct
 import tarfile
 
 import pytest
 
-from tools import plus4_firmware as fw
+from unofficial import plus4_firmware as fw
 
 
 def vector(board: str, project: str) -> bytes:
@@ -35,7 +36,7 @@ def test_image_vectors_and_flash_boundaries(board, project):
 
 @pytest.mark.parametrize("board,project", fw.IMAGES.values())
 def test_resolved_configuration_must_match_the_two_bootloaders(board, project):
-    fragment = fw.ROOT / "firmware-configs" / project / f"plus4-{board}.config"
+    fragment = fw.CONFIGS / project / f"plus4-{board}.config"
     app = {"toolhead": 0x08002000, "mainboard": 0x08008000}[board]
     config = fragment.read_text()
     if project == "katapult":
@@ -68,22 +69,29 @@ def test_no_stock_inputs():
     }
     for _, sha in fw.SOURCES.values():
         assert len(sha) == 40 and int(sha, 16)
-    for path in fw.local_inputs().values():
+    for dest, path in fw.local_inputs().items():
         assert path.is_file() and not path.is_symlink()
         assert path.suffix in {"", ".md", ".cfg", ".py", ".config"}
-        assert path.resolve().relative_to(fw.ROOT).parts[0] not in {
-            "data",
-            "analysis",
-            "artifacts",
-            "qidibox-modules",
-        }
-    smoke = fw.local_inputs()["config/smoke-test-printer.cfg"].read_text()
+        relative = path.resolve().relative_to(fw.ROOT.parent).as_posix()
+        assert relative.startswith("unofficial/") or relative in {"LICENSE", "NOTICE"}
+        assert dest == "recipe/" + relative
+    smoke = fw.local_inputs()["recipe/unofficial/configs/smoke-test-printer.cfg"].read_text()
     assert "kinematics: none" in smoke
     assert [line for line in smoke.splitlines() if line.startswith("[")] == [
         "[mcu]",
         "[mcu toolhead]",
         "[printer]",
     ]
+
+
+def test_extracted_recipe_resolves_all_its_inputs(tmp_path):
+    inputs = fw.local_inputs()
+    for relative, source in inputs.items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
+    recipe = runpy.run_path(str(tmp_path / "recipe/unofficial/plus4_firmware.py"))
+    assert recipe["local_inputs"]() == {name: tmp_path / name for name in inputs}
 
 
 def synthetic_tar(files, pin=None):

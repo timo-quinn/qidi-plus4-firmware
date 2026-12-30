@@ -21,12 +21,12 @@ Original work (covered by the MIT LICENSE)
 The following are original to this repository and are released under the MIT
 license in LICENSE:
 
-  - tools/            firmware builder, migration, backup, analysis, and export utilities
+  - tools/            migration, backup, analysis, and export utilities
   - docs/             written findings and migration guides
   - mainline-addons/  original Klipper macro scaffolds and integration templates
   - mainline-configs/ original commissioning/operating profiles (placeholders,
                       not calibration copied from any printer)
-  - firmware-configs/ original Klipper/Katapult build-config fragments
+  - unofficial/       firmware builder, tests, guides and board configurations
   - screen-bridge/    original touchscreen-bridge scaffold
 
 The macro and integration templates are original work that is designed to be

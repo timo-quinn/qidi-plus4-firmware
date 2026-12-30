@@ -10,7 +10,7 @@ the 2.1.1 OTA overlay, and published source tags from 1.3.2 to 1.7.1.
 | I want to… | Start here |
 | --- | --- |
 | Find firmware files or backups, including v1.8.2 | [Firmware and backup locations](data/README.md) |
-| Build the independent Plus4 firmware package from source | [Plus4 Unofficial for X-7 V1.0](docs/firmware/UNOFFICIAL-PLUS4.md) |
+| Build the independent Plus4 firmware package from source | [Plus4 Unofficial for X-7 V1.0](unofficial/README.md) |
 | Understand firmware versions and changes | [Firmware research](docs/firmware/README.md) |
 | See stock firmware changes by version | [Firmware release notes](docs/firmware/FIRMWARE-RELEASE-NOTES.md) |
 | Compare 2.1.3 with 2.1.1 | [2.1.3 firmware comparison](docs/firmware/FIRMWARE-2.1.3.md) |
@@ -31,9 +31,9 @@ reviews and implementation notes are kept separately in [history](docs/history/R
 | Directory | Contents |
 | --- | --- |
 | [docs/](docs/README.md) | Guides and findings, grouped by topic |
-| [tools/](tools/README.md) | Independent firmware builder, backup, analysis and migration utilities |
+| [tools/](tools/README.md) | Backup, analysis and migration utilities |
 | [analysis/](analysis/README.md) | Generated evidence and preserved vendor source |
-| [firmware-configs/](firmware-configs/README.md) | MCU build fragments for Klipper and Katapult |
+| [unofficial/](unofficial/README.md) | Independent Plus4 builder, tests, documentation and shared board settings |
 | [mainline-configs/](mainline-configs/README.md) | Transitional runtime configuration profiles |
 | [mainline-addons/](mainline-addons/README.md) | Optional macros and integration templates |
 | [qidibox-modules/](qidibox-modules/README.md) | Rebuildable Box modules and compatibility overlays |
