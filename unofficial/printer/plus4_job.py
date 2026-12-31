@@ -1,4 +1,4 @@
-"""Klipper preflight for the independent Plus4 mapped virtual SD profile."""
+"""Klipper preflight for all independent Plus4 virtual SD profiles."""
 
 import os
 import stat
@@ -30,8 +30,10 @@ class JobPreflight:
     def connect(self):
         lookup = self.printer.lookup_object
         self.sd = lookup("virtual_sdcard")
-        self.guard = lookup("plus4_box_guard")
-        self.tools = lookup("plus4_tools")
+        self.guard = lookup("plus4_box_guard", None)
+        self.tools = lookup("plus4_tools", None)
+        if self.tools is not None and self.guard is None:
+            raise self.printer.config_error("Mapped Plus4 jobs require a Box guard")
         self.change = lookup("gcode_macro M600")
         self.pause = lookup("pause_resume")
         self.chamber = lookup("heater_generic chamber", None) is not None
@@ -87,7 +89,7 @@ class JobPreflight:
             or self.pause.get_status(now).get("is_paused") is not False
             or self.pause.pause_command_sent is not False
             or self.change.get_status(now).get("pending") is not False
-            or self.tools.pending is not None
+            or (self.tools is not None and self.tools.pending is not None)
             or self.sd.print_stats.print_start_time is not None
         ):
             self._reject(gcmd, "busy")
@@ -121,7 +123,7 @@ class JobPreflight:
             self._reject(gcmd, "no_file")
         if self.sd.file_position != 0:
             self._reject(gcmd, "invalid_selection")
-        mapping = self.tools.mapping.copy()
+        mapping = self.tools.mapping.copy() if self.tools is not None else {}
         try:
             before = _stamp(selected)
             selected.seek(0)
@@ -150,10 +152,20 @@ class JobPreflight:
         if not report["ok"]:
             self.result["issue_line"] = report["issues"][0]["line"]
             self._reject(gcmd, "job_invalid")
+        if self.guard is not None:
+            try:
+                self.guard.check(gcmd)
+            except self.gcode.error:
+                self._reject(gcmd, "guard_not_armed")
+        if self.tools is not None:
+            self._check_tools(gcmd, report, mapping)
         try:
-            self.guard.check(gcmd)
+            self.sd.do_resume()
         except self.gcode.error:
-            self._reject(gcmd, "guard_not_armed")
+            self._reject(gcmd, "start_failed")
+        self.result.update(checked=True, ok=True)
+
+    def _check_tools(self, gcmd, report, mapping):
         now = self.reactor.monotonic()
         status = {
             "plus4_box_guard": self.guard.get_status(now),
@@ -164,11 +176,6 @@ class JobPreflight:
         self.result.update(check_supply(report, mapping, status))
         if not self.result["ok"]:
             self._reject(gcmd)
-        try:
-            self.sd.do_resume()
-        except self.gcode.error:
-            self._reject(gcmd, "start_failed")
-        self.result["checked"] = True
 
 
 def load_config(config):

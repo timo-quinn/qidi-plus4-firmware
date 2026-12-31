@@ -354,7 +354,8 @@ def test_stack_requires_installed_gate_and_explicit_indicators(mapped_stack, tmp
     config = (stack / "box.cfg").read_text()
     layout = verify(stack)
     assert layout["indicators"] is True
-    assert config.count("[plus4_box_indicators]") == config.count("[plus4_job]") == 1
+    assert config.count("[plus4_box_indicators]") == 1 and "[plus4_job]" not in config
+    assert (stack / "printer/operations.cfg").read_text().count("[plus4_job]") == 1
     assert "[output_pin " not in config and "plus4_box_drive" not in config
     expected = {"plus4_box_indicators", "plus4_job"}
     assert expected <= set(OBJECTS)
@@ -385,7 +386,44 @@ def test_stack_requires_installed_gate_and_explicit_indicators(mapped_stack, tmp
     )
     dark = verify(tmp_path / "dark")
     assert dark["indicators"] is False
-    assert expected <= set(summary(status, layout=dark)["stack"]["unexpected"])
+    unexpected = summary(status, layout=dark)["stack"]["unexpected"]
+    assert "plus4_box_indicators" in unexpected and "plus4_job" not in unexpected
+
+
+def test_observation_is_explicit_and_distinct_from_an_enforced_limit(tmp_path, calibrated):
+    settings = {
+        "commission_from": calibrated,
+        "devices": [DEVICE],
+        "operations": True,
+        "observe_motion": True,
+    }
+    out = tmp_path / "observed"
+    for extra in (
+        {},
+        {"runout_guard": True, "motion_distance": 3},
+        {"runout_guard": True, "observe_motion": 1},
+    ):
+        with pytest.raises(ValueError):
+            prepare(out, **(settings | extra))
+        assert not out.exists()
+    prepare(out, runout_guard=True, **settings)
+    layout = verify(out)
+    assert layout["observe_motion"] and layout["motion_distance"] is None
+    assert "observe_motion: True" in (out / "box.cfg").read_text()
+    sample = {"samples": 3, "edges": 2, "multiple_edge_samples": 0, "max_advance": 1.0}
+    valid = {"motion_distance": None, "motion_observation": sample}
+    for observed, expected in (
+        ({}, False),
+        (valid, True),
+        ({"motion_observation": {}}, False),
+        (valid | {"motion_distance": 3}, False),
+        (valid | {"motion_observation": sample | {"edges": True}}, False),
+        (valid | {"motion_observation": sample | {"edges": 8}}, False),
+        (valid | {"motion_observation": sample | {"max_advance": float("nan")}}, False),
+        ({"motion_distance": 3}, False),
+    ):
+        report = summary({"plus4_box_guard": observed}, layout=layout)
+        assert report["stack"]["motion_distance_matches"] is expected
 
 
 def test_check_job_supply_cli_is_offline_by_default_and_redacts_file_data(
@@ -591,7 +629,13 @@ def test_operations_and_runout_guard_are_explicit_and_checked(tmp_path, monkeypa
     boxes = (out / "box.cfg").read_text()
     assert boxes.count("[plus4_box_guard]") == 1 and "plus4_box_drive" not in boxes
     missing = summary({}, layout=layout)["stack"]["missing"]
-    assert {"virtual_sdcard", "print_stats", "gcode_macro M600", "plus4_box_guard"} <= set(missing)
+    assert {
+        "virtual_sdcard",
+        "print_stats",
+        "gcode_macro M600",
+        "plus4_box_guard",
+        "plus4_job",
+    } <= set(missing)
     assert "plus4_box_guard" in OBJECTS and "gcode_macro M600" in OBJECTS
     manifest = out / "stack.json"
     manifest.write_bytes(

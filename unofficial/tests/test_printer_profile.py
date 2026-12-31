@@ -537,9 +537,9 @@ def test_guard_fault_blocks_start_and_both_resume_paths(macros, state, latched):
 def test_guard_rechecks_immediately_before_heating_or_native_resume(macros, state):
     execute, printer = macros
     printer["plus4_box_guard"] = {"latched": False, "state": state}
-    assert execute("M24") == ["PLUS_FOUR_BOX_GUARD_CHECK", "M99024"]
+    printer["plus4_job"] = {"checked": False}
+    assert execute("M24") == ["M99024"]
     assert execute("SDCARD_PRINT_FILE", rawparams='FILENAME="a b.gcode"') == [
-        "PLUS_FOUR_BOX_GUARD_CHECK",
         'SDCARD_PRINT_FILE_BASE FILENAME="a b.gcode"',
     ]
     assert execute("PRINT_START", BED=60, HOTEND=220)[:2] == [
@@ -553,10 +553,12 @@ def test_guard_rechecks_immediately_before_heating_or_native_resume(macros, stat
     ]
 
 
-def test_mapped_sd_starts_require_native_preflight_and_forward_filename(macros):
+@pytest.mark.parametrize("mapped", [True, False])
+def test_sd_starts_require_native_preflight_and_forward_filename(macros, mapped):
     execute, printer = macros
-    printer["plus4_tools"] = {"pending_tool": None, "pending_slot": None}
-    printer["plus4_box_guard"] = {"latched": False, "state": "armed"}
+    if mapped:
+        printer["plus4_tools"] = {"pending_tool": None, "pending_slot": None}
+        printer["plus4_box_guard"] = {"latched": False, "state": "armed"}
     for command in ("M24", "SDCARD_PRINT_FILE"):
         with pytest.raises(ValueError, match="preflight"):
             execute(command)

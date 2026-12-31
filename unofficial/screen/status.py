@@ -70,6 +70,13 @@ def _number(value, upper: int = 999):
     return None
 
 
+def passive_chamber(status: Mapping) -> bool:
+    return (
+        HEATERS[2] not in status
+        and _number(_object(status, PROBES[2]).get("temperature")) is not None
+    )
+
+
 def _drying(status: Mapping, box: int | None) -> dict:
     # The page's selected Box is local UI state. Never infer it from the
     # array length or assume the first Box is selected.
@@ -304,15 +311,12 @@ def render(
                 widgets[f"n{index + 3}"] = int(target + 0.5)
             if target is not None and page == 17:
                 widgets[f"t{index + 8}"] = f"/{int(target + 0.5)}"
-            elif (
-                panel == "2.1.3"
-                and page == 17
-                and index == 2
-                and name not in status
-                and current is not None
-            ):
-                # The passive chamber profile has a probe but no heater target.
-                widgets["t10"] = ""
+            elif panel == "2.1.3" and index == 2 and passive_chamber(status):
+                # Clear stale targets. The control page has a numeric field only.
+                if page == 17:
+                    widgets["t10"] = ""
+                elif page == 35:
+                    widgets["n5"] = 0
         if page == 35:
             for index, names in enumerate(FANS, 6):
                 name = next((n for n in names if n in status), None)

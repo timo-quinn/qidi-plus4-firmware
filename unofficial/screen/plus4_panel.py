@@ -81,7 +81,13 @@ class Panel:
             chamber = lookup("heater_generic chamber", None)
             if chamber is not None:
                 heaters.append(chamber)
-            if any(h.get_status(now)["target"] != 0 for h in heaters):
+            else:
+                probe = lookup("temperature_sensor chamber_probe", None)
+                reading = probe.get_status(now).get("temperature") if probe is not None else None
+                if type(reading) not in (int, float) or not 0 <= reading <= 999:
+                    raise error("Fan test requires chamber telemetry")
+            targets = [h.get_status(now).get("target") for h in heaters]
+            if any(type(target) not in (int, float) or target != 0 for target in targets):
                 raise error("Fan test requires heaters off")
             self.gcode.run_script_from_command(f"M106 P{FANS[action]} S{round(value * 255 / 100)}")
             return

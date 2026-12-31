@@ -42,7 +42,16 @@ class EncoderWatch:
         self.edges = edges
         self.stalled = self.invalid = False
         self.recovery_edges = None
+        self._reset_observation()
         self.stop()
+
+    def _reset_observation(self):
+        self.observation = {
+            "samples": 0,
+            "edges": 0,
+            "multiple_edge_samples": 0,
+            "max_advance": 0.0,
+        }
 
     def stop(self):
         self.worker = self.job = self.print_time = None
@@ -84,6 +93,9 @@ class EncoderWatch:
         if self.worker is not worker or self.job != job:
             self.worker, self.job = worker, job
             self.anchor = self.peak = position
+            # Ignore encoder changes before the first position in this interval.
+            previous = edges
+            self._reset_observation()
         elif print_time < self.print_time:
             return "offline"
         self.print_time = print_time
@@ -95,7 +107,13 @@ class EncoderWatch:
         if not math.isfinite(distance):
             return "offline"
         self.advance = max(0.0, distance)
-        if self.advance >= self.distance:
+        if self.distance is None:
+            counts = self.observation
+            counts["samples"] += 1
+            counts["edges"] += edges - previous
+            counts["multiple_edge_samples"] += int(edges - previous > 1)
+            counts["max_advance"] = max(counts["max_advance"], self.advance)
+        elif self.advance >= self.distance:
             self.stalled = True
             return "motion_stall"
         return None

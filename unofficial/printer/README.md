@@ -327,7 +327,7 @@ describes the instant it was taken. The native check always runs again.
 
 ### Heater and fan requests
 
-Both the offline inspector and the mapped SD gate apply the following
+Both the offline inspector and the virtual SD start commands apply the following
 checks to explicit lines in a job. Temperature values are in °C. Limits
 come from [hardware.cfg](hardware.cfg), [operations.cfg](operations.cfg)
 and [controls.cfg](controls.cfg).
@@ -361,15 +361,13 @@ can print. These target checks cannot evaluate calibration, homing, mesh
 state or chamber clearance at playback time. Review the slicer's start,
 change and end sequences separately.
 
-## Native preflight for mapped jobs
+## Native virtual SD preflight
 
-The generated Box configuration includes `[plus4_job]` after
-`[plus4_tools]`. A standalone simulator must load `operations.cfg` before
-this configuration and expose [plus4_job.py](plus4_job.py) and
+Since alpha.10, `operations.cfg` loads `[plus4_job]` after registering
+the SD macros. Regenerate the printer and any Box include together.
+A standalone simulator must expose [plus4_job.py](plus4_job.py) and
 [job.py](job.py) as Klipper extras `plus4_job.py` and
 `plus4_job_check.py`, respectively. The combined package supplies both.
-Profiles without a tool map keep their existing SD behavior. A manually
-assembled mapped stack needs the current operations and Box files together.
 Klipper refuses to connect if the required preflight module or SD aliases
 are missing.
 
@@ -381,7 +379,11 @@ the selection, size and modification metadata before starting. Keep the
 job unchanged throughout inspection and playback. These checks cannot
 prevent a later edit.
 
-After scanning, the guard must confirm the loaded path and the first
+With no tool map, omit all `T` commands, including `T0`. You can still
+use `M600` for a manual change. Any configured guard rechecks its state
+after scanning. Motion monitoring requires an armed lane.
+
+With a map, the guard must confirm the loaded path and the first
 requested tool must match the armed lane. Even a job without `T` commands
 needs an armed mapped lane. Every requested lane must report filament on
 an online Box. A failure leaves the job stopped. Correct the issue and
@@ -389,7 +391,7 @@ start again to run the full check. Use the supervised `RESUME` procedure
 for a paused print. It checks the active path and pending change without
 rescanning the file.
 
-On a mapped stack, an external `M25` while printing calls Klipper's
+On every operations stack, an external `M25` while printing calls Klipper's
 `PAUSE` so it saves the state needed by `RESUME` and `CANCEL_PRINT`.
 An inactive SD reader rejects `M25`. Keep this control out of slicer
 files and use `M600` for manual changes.

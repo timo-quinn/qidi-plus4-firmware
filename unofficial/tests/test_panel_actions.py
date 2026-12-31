@@ -91,6 +91,39 @@ def test_settings_can_only_adjust_idle_cooling(widget, value, expected):
     assert replay(frame(1, page=35), second) == [None, None]
 
 
+def test_passive_control_page_clears_old_target_and_only_allows_cold_fans():
+    from unofficial.screen import render
+
+    event = bytes([113, 35, 23, 50, 0]) + END
+    first, second = frame(1, page=35), frame(2, event, page=35)
+    for f in (first, second):
+        status = f["result"]["status"]
+        del status["heater_generic chamber"]
+        status["temperature_sensor chamber_probe"] = {"temperature": 23.8}
+        fields = render(status, 35, panel="2.1.3")
+        assert b"n2.val=24" + END in fields and b"n5.val=0" + END in fields
+    assert replay(first, second) == [None, "fan2.percent"]
+    status["heater_bed"]["target"] = 1
+    assert replay(first, second) == [None, None]
+    status["heater_bed"]["target"] = 0
+    for broken in ({}, {"target": None}, {"target": 10}):
+        status["heater_generic chamber"] = broken
+        assert (
+            actions.proposal(
+                [{"kind": "setting", "page": 35, "intent": "fan2.percent", "value": 50}],
+                35,
+                status["plus4_panel"],
+                status,
+                2,
+            )
+            is None
+        )
+        assert b"n5.val=0" + END not in render(status, 35, panel="2.1.3")
+    del status["heater_generic chamber"]
+    status["temperature_sensor chamber_probe"]["temperature"] = None
+    assert b"n5.val=0" + END not in render(status, 35, panel="2.1.3")
+
+
 @pytest.fixture
 def host():
     objects = {
@@ -180,6 +213,22 @@ def test_endpoint_refuses_raw_or_stale_input(host, changes):
         send(**changes)
     objects["gcode"].run_script_from_command.assert_not_called()
     objects["pause_resume"].cmd_PAUSE.assert_not_called()
+
+
+@pytest.mark.parametrize("reading", [None, False, float("nan"), 24.0])
+def test_endpoint_rechecks_passive_chamber_before_fan_action(host, reading):
+    objects, send = host
+    del objects["heater_generic chamber"]
+    if reading is not None:
+        probe = objects["temperature_sensor chamber_probe"] = Mock()
+        probe.get_status.return_value = {"temperature": reading}
+    if reading == 24.0:
+        send(action="fan2.percent", value=50)
+        objects["gcode"].run_script_from_command.assert_called_once_with("M106 P2 S128")
+    else:
+        with pytest.raises(ValueError, match="telemetry"):
+            send(action="fan2.percent", value=50)
+        objects["gcode"].run_script_from_command.assert_not_called()
 
 
 def test_check_heaters_again_after_refresh(host):

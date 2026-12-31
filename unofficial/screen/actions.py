@@ -6,6 +6,7 @@ import socket
 from time import monotonic
 
 from .plus4_panel import FANS
+from .status import HEATERS, passive_chamber
 
 
 def proposal(events, page, previous, status, stamp):
@@ -61,7 +62,8 @@ def proposal(events, page, previous, status, stamp):
         and obj("pause_resume").get("is_paused") is False
         and obj("virtual_sdcard").get("is_active") is False
         and all(
-            obj(k).get("target") == 0 for k in ("extruder", "heater_bed", "heater_generic chamber")
+            type(obj(k).get("target")) in (int, float) and obj(k)["target"] == 0
+            for k in (HEATERS[:2] if passive_chamber(status) else HEATERS)
         )
     ):
         action, value = intent, event["value"]

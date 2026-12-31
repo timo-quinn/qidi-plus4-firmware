@@ -69,6 +69,27 @@ def _reader(status, number):
     }
 
 
+def motion_observation(guard):
+    """Return only coherent observation counters from an unthresholded guard."""
+    sample = guard.get("motion_observation")
+    if not isinstance(sample, dict) or guard.get("motion_distance", False) is not None:
+        return None
+    counts = {key: _uint(sample.get(key)) for key in ("samples", "edges", "multiple_edge_samples")}
+    peak = sample.get("max_advance")
+    if None in counts.values() or type(peak) not in (int, float) or not 0 <= peak < math.inf:
+        return None
+    intervals = max(0, counts["samples"] - 1)
+    multiple = counts["multiple_edge_samples"]
+    if (
+        multiple > intervals
+        or 2 * multiple > counts["edges"]
+        or (not multiple and counts["edges"] > intervals)
+        or (not intervals and peak != 0)
+    ):
+        return None
+    return {**counts, "max_advance": peak}
+
+
 def _guard(data):
     if not isinstance(data, dict):
         return None
@@ -100,6 +121,8 @@ def _guard(data):
             motion_advance=advance,
             motion_active=_bit(data.get("motion_active")),
         )
+        if "motion_observation" in data:
+            result["motion_observation"] = motion_observation(data)
     return result
 
 

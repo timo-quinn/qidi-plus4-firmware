@@ -67,7 +67,7 @@ def _supply_status(report: dict, layout: dict, status: dict) -> dict:
     guard = obj("plus4_box_guard")
     if motion_matches(layout, guard) is False:
         reasons.append("motion_distance_mismatch")
-    monitored = layout["motion_distance"] is not None
+    monitored = layout["motion_distance"] is not None or layout["observe_motion"]
     advance = guard.get("motion_advance")
     if (
         guard.get("pause_requested", False) is not False
@@ -223,6 +223,11 @@ def main():
         "--indicators", action="store_true", help="Enable supervised Box lane lights"
     )
     render.add_argument(
+        "--observe-motion",
+        action="store_true",
+        help="Measure armed Box encoder gaps without a stall threshold",
+    )
+    render.add_argument(
         "--motion-distance",
         type=float,
         metavar="MM",
@@ -259,6 +264,7 @@ def main():
                 tools=read_tools(args.tools) if args.tools is not None else None,
                 indicators=args.indicators,
                 motion_distance=args.motion_distance,
+                observe_motion=args.observe_motion,
             )
             print(f"Staged configuration in {args.out}. No services or devices changed.")
         elif args.action == "verify":

@@ -59,6 +59,7 @@ splits a name such as `PLUS4_BOX_STATUS` after the digit.
 | `--air-test` | [plus4_box_air.py](plus4_box_air.py) | Single cold fan pulse in isolated diagnostics with `--environment`. |
 | `--bench-drives` | [plus4_box_drive.py](plus4_box_drive.py) | Guarded, unloaded drive checks on an isolated bench. |
 | `--runout-guard` | [plus4_box_guard.py](plus4_box_guard.py) | Optional native pause for one operator-confirmed loaded lane. |
+| `--observe-motion` | [plus4_box_motion.py](plus4_box_motion.py) | With `--runout-guard`, measure encoder gaps on the armed Box. |
 | `--motion-distance MM` | [plus4_box_motion.py](plus4_box_motion.py) | With `--runout-guard`, pause if enough scheduled extrusion passes without a fresh edge on the armed Box. |
 | `--tools FILE` | [plus4_tools.py](plus4_tools.py), `plus4_job.py`, `plus4_job_check.py` | Virtual SD file checks and supervised slicer tool changes through the guard and M600. |
 | `--retained-rfid` | [plus4_box_rfid.py](plus4_box_rfid.py) | Optional compatibility with an existing Box MCU advertising the FM17550 tag command. Excluded from the native reader path. |
@@ -125,6 +126,30 @@ Moonraker exposes `plus4_box_guard` with `state` (`disarmed`, `armed` or
 guard reports a slot. A request does not confirm that pausing succeeded.
 Check `pause_resume` and `print_stats` separately. Coverage is synthetic.
 
+### Observe encoder gaps
+
+Use `--observe-motion` with `--runout-guard` in either the combined
+stack or the Box generator. Leave out `--motion-distance`. Arm the lane
+manually. Runout, invalid history and lost inputs still latch the guard.
+Distance alone cannot trigger a pause in this mode.
+
+Read `plus4_box_guard.motion_observation` or use
+`PLUS_FOUR_BOX_GUARD_STATUS` to inspect one uninterrupted printing interval.
+
+| Field | Meaning |
+| --- | --- |
+| `samples` | Position samples including the initial baseline. |
+| `edges` | Changes on the armed Box encoder after the baseline. |
+| `multiple_edge_samples` | Polls with more than one edge. Their individual positions are unknown. |
+| `max_advance` | Largest sampled `motion_advance` in mm since the interval began. A poll with a new edge resets the current advance before measurement. |
+
+Pause or completion preserves the last interval. Read it before resuming,
+re-arming or disarming. A new SD worker starts a fresh interval. Compare
+several controlled feed, retract and re-prime observations with physical
+measurements. A zero maximum can mean every poll saw an edge. These
+samples cannot establish the exact spacing between pulses or select a
+stall threshold automatically.
+
 ### Calibrated encoder stall check
 
 This option has **no default distance**. Use a positive finite threshold
@@ -138,9 +163,9 @@ python -m unofficial.box --runout-guard --motion-distance 5 --indicators \
 ```
 
 The generator adds `motion_distance` to `[plus4_box_guard]`. With a
-distance or a tool map, print start and resume checks require an armed
-lane. An external spool can use the disarmed guard only when both options
-are omitted.
+distance, motion observation or a tool map, print start and resume checks
+require an armed lane. An external spool can use the disarmed guard when
+all three options are omitted.
 
 During a virtual SD print, the guard reads the [pinned extruder's past
 position](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/kinematics/extruder.py#L256-L259)
@@ -195,11 +220,12 @@ such as `t0: slot0` and `t1: slot15`. Keep the input map and staged profile
 private. Each tool needs a distinct lane on an installed independent Box.
 The extra requires the operations macros, including `M600`, plus the runout
 guard. The normal start and resume macros require a mapped lane to be armed.
-The generator appends `[plus4_job]` after `[plus4_tools]`. Load the Box
-include **after** [operations.cfg](../printer/operations.cfg). The packaged
+Load the Box include **after** [operations.cfg](../printer/operations.cfg).
+Since alpha.10 the operations file owns `[plus4_job]`. Regenerate both
+includes together so the section appears exactly once. The packaged
 host includes [plus4_job.py](../printer/plus4_job.py) and its file checker
 [job.py](../printer/job.py) as `plus4_job_check.py` in `klippy/extras/`.
-Both are required for a mapped virtual SD job.
+Both are required for every virtual SD job.
 
 The simulated sequence for a change from T0 to T1 is as follows.
 

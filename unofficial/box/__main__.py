@@ -41,6 +41,11 @@ def main():
         help="Optional supervised pause for a manually verified lane",
     )
     parser.add_argument(
+        "--observe-motion",
+        action="store_true",
+        help="Measure armed Box encoder gaps without a stall threshold",
+    )
+    parser.add_argument(
         "--motion-distance",
         type=float,
         metavar="MM",

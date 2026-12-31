@@ -35,7 +35,7 @@ def test_tool_config_exports_only_validated_installed_lanes(monkeypatch, tmp_pat
     monkeypatch.setattr(sys, "argv", args)
     cli()
     text = capsys.readouterr().out
-    assert text.endswith("[plus4_tools]\nt2: slot15\nt15: slot0\n\n[plus4_job]\n")
+    assert text.endswith("[plus4_tools]\nt2: slot15\nt15: slot0\n")
     assert "PETG-CF" not in text and "#006644" not in text
     path.write_text('{"T0":{"slot":"slot0","material":"PLA","slot":"slot1"}}')
     with pytest.raises(ValueError, match="Duplicate"):

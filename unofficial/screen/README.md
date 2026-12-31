@@ -147,9 +147,9 @@ it with Ctrl+C or SIGTERM. Each batch requires all of the following.
 - A new `sendme` request at 115200 8N1 and exactly one current page reply.
   Both profiles support pages 3 and 17. Only 2.1.3 supports page 35.
 - All three temperatures. The printing page also needs an active or paused
-  job, progress and all configured heater targets. Only 2.1.3 page 17
-  supports the passive chamber profile described below. The control page
-  requires all three targets and fan speeds. A field that disappears after
+  job, progress and all configured heater targets. Both 2.1.3 pages 17
+  and 35 support a passive chamber. The control page requires all
+  installed heater targets and three fan speeds. A field that disappears after
   an earlier batch on the same page also stops the monitor, except for the
   specific printing page resets below.
 
@@ -167,7 +167,10 @@ The [printer profile](../printer/README.md) supplies a passive
 `temperature_sensor chamber_probe` unless chamber heating is enabled.
 With a valid probe reading and no `heater_generic chamber`, page 17 shows
 the measured temperature in `n2` and clears the chamber target with
-`t10.txt=""`. A configured chamber heater still needs a valid target.
+`t10.txt=""`. Page 35 has a numeric target, so the same profile writes
+`n5.val=0` to clear any previous setting. A configured chamber heater
+still needs a valid target. Missing or malformed heater data cannot
+stand in for a passive probe.
 The hotend and bed always need targets for bench printing updates.
 
 Klipper resets both `print_stats.info.current_layer` and `total_layer`
@@ -308,7 +311,8 @@ The endpoint checks the process, job, state and sample age under the
 G-code mutex. Expired requests, a rejected action or lost acknowledgement
 stop the client without retrying. Check the resulting state separately.
 There is no panel request for heating, homing, extrusion, resume, cutting
-or any Box motor. Page 35 still needs all three heater targets.
+or any Box motor. Page 35 fan controls also work with a passive chamber
+when the probe has a valid reading and both other targets are zero.
 
 ### Temperature and Box pages on 2.1.3
 

@@ -107,7 +107,12 @@ def bench(tmp_path, status, request):
             "gcode_macro M600": SimpleNamespace(get_status=lambda _: {"pending": False}),
         }
     )
-    if getattr(request, "param", False):
+    profile = getattr(request, "param", False)
+    if profile in ("single", "guarded"):
+        del objects["plus4_tools"]
+        if profile == "single":
+            del objects["plus4_box_guard"]
+    if profile is True:
         objects["heater_generic chamber"] = object()
     host = SimpleNamespace(
         lookup_object=objects.get,
@@ -147,6 +152,32 @@ def bench(tmp_path, status, request):
     finally:
         for stream in readers:
             stream.close()
+
+
+@pytest.mark.parametrize("bench", ["single", "guarded"], indirect=True)
+@pytest.mark.parametrize("alias", ["M99024", "SDCARD_PRINT_FILE_BASE"])
+def test_single_spool_starts_scan_before_playback(bench, alias):
+    b = bench
+    for line in (b"M106 P1", b"T0", b"M141 S10", b"BOX_LOAD", b"M104 S400"):
+        b.path.write_bytes(b"G28\n" + line + b"\n")
+        b.select()
+        with pytest.raises(b.error, match="job_invalid"):
+            b.run(alias)
+        assert b.result()["issue_line"] == 2 and b.sd.current_file.tell() == 0
+    b.sd.do_resume.assert_not_called()
+    b.guard.check.assert_not_called()
+    b.path.write_bytes(b"M106 P0 S0\nM600\n")
+    b.select()
+    if b.host.lookup_object("plus4_box_guard"):
+        b.guard.check.side_effect = b.error("latch")
+        with pytest.raises(b.error, match="guard_not_armed"):
+            b.run(alias)
+        b.sd.do_resume.assert_not_called()
+        b.guard.check.side_effect = None
+    b.run(alias)
+    b.sd.do_resume.assert_called_once_with()
+    assert b.result()["checked"] and b.result()["ok"]
+    assert not b.result()["required_tools"] and b.result()["initial_slot"] is None
 
 
 def test_start_uses_native_selection_and_rewinds_same_file(bench):

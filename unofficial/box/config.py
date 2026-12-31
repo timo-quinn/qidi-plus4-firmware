@@ -46,6 +46,7 @@ def render_config(
     retained_rfid=False,
     runout_guard=False,
     motion_distance=None,
+    observe_motion=False,
     tools=None,
 ) -> str:
     """Render Klipper sections in operator-supplied Box order, one to four devices."""
@@ -58,6 +59,10 @@ def render_config(
     if indicators and (lights or not runout_guard):
         raise ValueError("--indicators requires --runout-guard and excludes --lights")
     distance = validate_motion_distance(motion_distance)
+    if type(observe_motion) is not bool or (
+        observe_motion and (distance is not None or not runout_guard)
+    ):
+        raise ValueError("--observe-motion requires --runout-guard and excludes --motion-distance")
     if distance is not None and not runout_guard:
         raise ValueError("--motion-distance requires --runout-guard")
     sections = []
@@ -112,6 +117,8 @@ def render_config(
                 )
     if runout_guard:
         setting = "" if distance is None else f"\nmotion_distance: {distance}"
+        if observe_motion:
+            setting = "\nobserve_motion: True"
         sections.append("[plus4_box_guard]" + setting)
     if tools is not None:
         if not runout_guard:
@@ -120,7 +127,6 @@ def render_config(
         sections.append(
             "[plus4_tools]\n" + "\n".join(f"{k.lower()}: {v}" for k, v in entries.items())
         )
-        sections.append("[plus4_job]")
     if indicators:
         sections.append("[plus4_box_indicators]")
     return "\n\n".join(sections) + "\n"

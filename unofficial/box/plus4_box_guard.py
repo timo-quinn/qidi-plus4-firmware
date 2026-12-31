@@ -19,7 +19,10 @@ class BoxGuard:
             distance = validate_motion_distance(config.getfloat("motion_distance", None))
         except ValueError as exc:
             raise config.error(str(exc)) from exc
-        self.motion = EncoderWatch(distance) if distance is not None else None
+        observe = config.getboolean("observe_motion", False)
+        if observe and distance is not None:
+            raise config.error("Choose motion observation or a calibrated motion distance")
+        self.motion = EncoderWatch(distance) if observe or distance is not None else None
         self.timer = None
         self._clear()
         self.printer.register_event_handler("klippy:connect", self.connect)
@@ -304,6 +307,8 @@ class BoxGuard:
                 f" lost_slot={self.lost_slot} motion_active={data['motion_active']}"
                 f" motion_advance={self.motion.advance} motion_distance={self.motion.distance}"
             )
+            if self.motion.distance is None:
+                info += f" motion_observation={self.motion.observation}"
         gcmd.respond_info(info)
 
     def get_status(self, eventtime):
@@ -321,6 +326,8 @@ class BoxGuard:
                 motion_advance=self.motion.advance,
                 motion_active=self.motion.worker is not None,
             )
+            if self.motion.distance is None:
+                data["motion_observation"] = self.motion.observation.copy()
         return data
 
 

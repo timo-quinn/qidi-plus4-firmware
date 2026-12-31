@@ -17,9 +17,13 @@ BOX_CONTROLLERS = tuple(f"mcu mcu_box{i}" for i in range(1, 5))
 
 
 def motion_matches(layout: dict, guard: dict) -> bool | None:
-    """Compare only the threshold. A matching value cannot establish calibration."""
+    """Compare the monitoring mode and limit. Neither establishes calibration."""
     expected = layout["motion_distance"]
     observed = guard.get("motion_distance")
+    if layout["observe_motion"]:
+        return box.motion_observation(guard) is not None
+    if "motion_observation" in guard:
+        return False
     if expected is None and observed is None:
         return None
     return type(observed) in (int, float) and observed == expected
@@ -80,7 +84,7 @@ def compare(layout: dict, status: dict) -> dict:
         if layout["part_fan"] == "stock":
             expected.add("heater_fan hotend_fan2")
     if layout["operations"]:
-        expected.update(("virtual_sdcard", "print_stats", "gcode_macro M600"))
+        expected.update(("virtual_sdcard", "print_stats", "gcode_macro M600", "plus4_job"))
     elif layout["reader_probe"] or layout["air_test"]:
         expected.add("print_stats")
     if layout["runout_guard"]:
@@ -88,7 +92,7 @@ def compare(layout: dict, status: dict) -> dict:
     if layout["panel_controls"]:
         expected.add("plus4_panel")
     if layout["tool_mapping"]:
-        expected.update(("plus4_tools", "plus4_job"))
+        expected.add("plus4_tools")
     if layout["indicators"]:
         expected.add("plus4_box_indicators")
     objects = {key: value for key, value in status.items() if isinstance(value, dict)}
@@ -150,6 +154,7 @@ def _files(
     runout_guard: bool,
     tools: dict | None,
     indicators: bool,
+    observe_motion: bool,
     motion_distance: float | None,
 ):
     if any(
@@ -162,6 +167,7 @@ def _files(
             operations,
             runout_guard,
             indicators,
+            observe_motion,
         )
     ):
         raise ValueError("Stack options must be booleans")
@@ -188,6 +194,8 @@ def _files(
     if indicators and not runout_guard:
         raise ValueError("Automatic Box indicators require the Box runout guard")
     motion_distance = validate_motion_distance(motion_distance)
+    if observe_motion and (motion_distance is not None or not runout_guard):
+        raise ValueError("Motion observation requires a Box guard without a motion limit")
     if motion_distance is not None and not runout_guard:
         raise ValueError("A motion distance requires the Box runout guard")
     if not isinstance(devices, list) or any(
@@ -218,6 +226,8 @@ def _files(
         manifest["indicators"] = True
     if motion_distance is not None:
         manifest["motion_distance"] = motion_distance
+    if observe_motion:
+        manifest["observe_motion"] = True
     files = {
         "stack.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
         "moonraker.conf": (
@@ -240,6 +250,7 @@ def _files(
             tools=tools,
             indicators=indicators,
             motion_distance=motion_distance,
+            observe_motion=observe_motion,
         ).encode()
         if (reader_probe or air_test) and not operations:
             # Reader idle checks need print_stats even without virtual_sdcard.
@@ -275,6 +286,7 @@ def verify(out: Path) -> dict:
         tools = metadata.get("tools")
         indicators = metadata.get("indicators", False)
         motion_distance = metadata.get("motion_distance")
+        observe_motion = metadata.get("observe_motion", False)
         expected = _files(
             profile,
             devices,
@@ -287,6 +299,7 @@ def verify(out: Path) -> dict:
             tools=tools,
             indicators=indicators,
             motion_distance=motion_distance,
+            observe_motion=observe_motion,
         )
     except (KeyError, TypeError) as exc:
         raise ValueError("Invalid stack metadata") from exc
@@ -308,6 +321,7 @@ def verify(out: Path) -> dict:
         "tool_mapping": mapping(tools, devices) if tools is not None else {},
         "indicators": indicators,
         "motion_distance": motion_distance,
+        "observe_motion": observe_motion,
     }
 
 
@@ -325,6 +339,7 @@ def prepare(
     tools: dict | None = None,
     indicators=False,
     motion_distance: float | None = None,
+    observe_motion=False,
     commission_from: Path | None = None,
 ) -> None:
     """Stage a fresh offline directory. Operations require explicit opt-in."""
@@ -359,6 +374,7 @@ def prepare(
             tools=tools,
             indicators=indicators,
             motion_distance=motion_distance,
+            observe_motion=observe_motion,
         ).items():
             (root / name).write_bytes(body)
         verify(root)

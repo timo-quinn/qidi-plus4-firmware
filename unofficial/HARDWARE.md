@@ -1,6 +1,6 @@
 # Plus4 hardware verification
 
-This is a source checkout checklist for alpha.9. Keep the completed copy,
+This is a source checkout checklist for alpha.10. Keep the completed copy,
 device identities, captures, profiles and measurements outside Git. The
 package is for development. It has no OS, automatic flasher or rollback
 service. Keep the working stock installation intact.
@@ -13,14 +13,15 @@ the only build context.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-  --output type=cacheonly artifacts/unofficial/0.1.0-alpha.9
+  --output type=cacheonly artifacts/unofficial/0.1.0-alpha.10
 ```
 
 The [test image](arm64.Dockerfile) fetches Ubuntu 24.04 packages and
 uses QEMU in the container. The test runs offline with an ARM64 Python
 interpreter, CFFI and the package's original shared library. It checks
-both CoreXY directions, Z and extruder allocation, then generates a
-Box profile and renders the screen. The regular simulator separately
+both CoreXY directions, Z and extruder allocation. It generates cold
+fan and encoder observation profiles, rejects a chamber heat request
+on a passive profile and checks the main and control pages. The regular simulator separately
 rebuilds the helper for its own CPU and exercises virtual SD playback.
 Neither check measures real-time behavior.
 

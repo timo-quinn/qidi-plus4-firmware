@@ -106,10 +106,12 @@ def bench(request):
         boxes.append(box)
         box.on_sample(0, 0x27 if i == 4 else 0x3F)
     distance = getattr(request, "param", None)
+    observe = distance == "observe"
     cfg = SimpleNamespace(
         get_printer=lambda: printer,
         error=ValueError,
-        getfloat={"motion_distance": distance}.get,
+        getfloat={"motion_distance": None if observe else distance}.get,
+        getboolean={"observe_motion": observe}.get,
     )
     if distance is not None:
         clock.position = 0.0
@@ -951,6 +953,50 @@ def start_watched_job(b):
     b.job("printing")
     b.wait(1)
     assert b.state()["motion_active"] and b.state()["motion_advance"] == 0.0
+
+
+@pytest.mark.parametrize("bench", ["observe"], indirect=True)
+def test_observe_motion_records_only_armed_worker_without_a_stall_threshold(bench):
+    b = bench
+    start_watched_job(b)
+    b.boxes[0].on_sample(b.clock.now, 0x1F)
+    for position in (7, 3, 7, 9):
+        b.clock.position = position
+        b.wait(1)
+    b.box.on_sample(b.clock.now, 0x07)
+    b.wait(1)
+    b.clock.position = 11
+    b.wait(1)
+    b.box.on_sample(b.clock.now, 0x27)
+    b.box.on_sample(b.clock.now, 0x07)
+    b.wait(1)
+    data = b.state()
+    assert data["motion_distance"] is None and not b.pending
+    assert data["motion_observation"] == {
+        "samples": 8,
+        "edges": 3,
+        "multiple_edge_samples": 1,
+        "max_advance": 9.0,
+    }
+    assert status_report({"plus4_box_guard": data})["guard"] == data
+    b.job("paused")
+    b.wait(1)
+    assert (
+        not b.state()["motion_active"]
+        and b.state()["motion_observation"] == data["motion_observation"]
+    )
+    b.clock.position = 100
+    b.job("printing")
+    b.wait(1)
+    assert b.state()["motion_observation"] == {
+        "samples": 1,
+        "edges": 0,
+        "multiple_edge_samples": 0,
+        "max_advance": 0.0,
+    }
+    b.box.on_sample(b.clock.now, 0x17)
+    b.wait(1)
+    assert b.state()["latched"] and len(b.pending) == 1
 
 
 @pytest.mark.parametrize("bench", [5.0], indirect=True)

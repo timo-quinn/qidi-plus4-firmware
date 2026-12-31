@@ -42,16 +42,19 @@ REFUSALS = {
     "missing": "lane_unavailable",
     "wrong_first": "initial_tool_mismatch",
     "passive_heat": "job_invalid",
+    "single_fan": "job_invalid",
 }
 SD_JOBS = {
     **PAUSE_JOBS,
+    "observe": PAUSE_JOBS["stall"] + b"SIM_PROGRESS\n",
     "selected": b"T0\nSIM_PROGRESS\n",
     # A marker before the first tool proves there was no partial playback.
     "missing": b"SIM_PROGRESS\nT0\nT1\n",
     "wrong_first": b"SIM_PROGRESS\nT1\n",
     "passive_heat": b"SIM_PROGRESS\nT0\nM141 S25\n",
+    "single_fan": b"SIM_PROGRESS\nM106 P1 S255\n",
 }
-MAPPED = {"tools", "selected", *REFUSALS}
+MAPPED = {"tools", "selected", "missing", "wrong_first", "passive_heat"}
 
 
 def check_prompt(status, message):
@@ -130,6 +133,7 @@ def check_indicator_packets(base, dictionaries, count, scenario):
     expected = {
         "runout": {(1, "PA1"), (1, "PA2")},
         "stall": {(1, "PA1"), (1, "PA2")},
+        "observe": {(1, "PA1")},
         "selected": {(1, "PA1")},
         "tools": {(1, "PA1"), (1, "PA2"), (4, "PC4"), (4, "PC5")},
     }[scenario]
@@ -189,6 +193,7 @@ def check_refusal(base, scenario, run):
         or result["ok"] is not False
         or result["reasons"] != [REFUSALS[scenario]]
         or (scenario == "passive_heat" and result["issue_line"] != 3)
+        or (scenario == "single_fan" and result["issue_line"] != 2)
         or result["missing_tools"] != (["T1"] if scenario == "missing" else [])
         or status["print_stats"]["state"] != "standby"
         or status["virtual_sdcard"]["is_active"] is not False
@@ -234,6 +239,9 @@ def check_stall(base, final):
 
 def check_pause(base, scenario):
     final = json.loads((base / "final.json").read_bytes())
+    result = final["plus4_job"]
+    if not result["checked"] or not result["ok"]:
+        raise RuntimeError(f"{scenario} did not pass native preflight: {result}")
     sd = final["virtual_sdcard"]
     runout = scenario in ("runout", "stall")
     if (
@@ -364,10 +372,10 @@ def check_snapshot(base, layout, scenario):
     records = [
         cycle(1, "88", 3),
         {"events_hex": "86 ff ff ff"},
-        cycle(3, "87", 35 if calibrated else 3),
+        cycle(3, "87", 35 if calibrated or scenario == "panel" else 3),
     ]
     counts = [item["properties"] for item in replay(records, "2.1.3", host_ui="2.1.3")]
-    if counts != [3, 0, 9 if calibrated else 3]:
+    if counts != [3, 0, 9 if calibrated or scenario == "panel" else 3]:
         raise RuntimeError(f"Unexpected panel updates for {scenario}: {counts}")
     if calibrated:
         climate = [
@@ -393,6 +401,22 @@ def check_snapshot(base, layout, scenario):
         print("Passed panel reconnect, climate and T1 selection on Box 4 lane D", flush=True)
     if scenario in MAPPED:
         check_active(base, scenario)
+    if scenario == "observe":
+        active = json.loads((base / "active.json").read_bytes())
+        guard = active["plus4_box_guard"]
+        sample = guard["motion_observation"]
+        if (
+            not active["plus4_job"]["ok"]
+            or not guard["motion_active"]
+            or guard["state"] != "armed"
+            or guard["motion_distance"] is not None
+            or sample["edges"] != 1
+            or sample["multiple_edge_samples"] != 0
+            or sample["samples"] < 6
+            or abs(sample["max_advance"] - 4) > 0.01
+        ):
+            raise RuntimeError(f"Unexpected Box observation: {guard}")
+        print("Passed encoder observation without enforcing a stall limit", flush=True)
     if scenario in PAUSE_JOBS:
         check_pause(base, scenario)
     if scenario == "operations":
@@ -419,6 +443,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
         "calibrated": 4,
         "runout": 1,
         "stall": 1,
+        "observe": 1,
         "tools": 4,
     }.get(scenario, 1 if scenario in MAPPED else 0)
     devices = [BOX.replace("SYNTHETIC", f"SYNTHETIC{i}") for i in range(box_count)]
@@ -426,7 +451,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
     if scenario in SD_JOBS:
         profile = work / f"{scenario}-measurements"
         # Parser fixtures only. No heating commands are sent.
-        chamber = scenario not in ("selected", "passive_heat")
+        chamber = scenario not in ("selected", "passive_heat", "single_fan", "panel")
         printer.render(
             profile,
             stage="commission",
@@ -478,7 +503,8 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
             panel_controls=scenario == "panel",
             runout_guard=profile is not None and bool(devices),
             tools=tools,
-            indicators=scenario in MAPPED or scenario in ("runout", "stall"),
+            indicators=scenario in MAPPED or scenario in ("runout", "stall", "observe"),
+            observe_motion=scenario == "observe",
             motion_distance=3.0 if scenario == "stall" else None,
         )
         layout = verify(base)
@@ -563,11 +589,11 @@ gcode:
         )
     if scenario in ("filament", "calibrated"):
         commands.append("SIM_FILAMENT")
-    if scenario in MAPPED or scenario in ("runout", "stall"):
+    if scenario in MAPPED or scenario in ("runout", "stall", "observe"):
         load = "SIM_TWO_SPOOLS" if scenario == "wrong_first" else "SIM_LOADED"
         # Let the indicator timer observe an armed lane before injecting loss.
         commands.extend((load, "PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED", "SIM_ARMED"))
-    if scenario in ("selected", "missing"):
+    if scenario in ("selected", "missing", "single_fan"):
         commands.extend((f"M23 {scenario}.gcode", "M24"))
     elif scenario in SD_JOBS:
         commands.append(f"SDCARD_PRINT_FILE FILENAME={scenario}.gcode")
