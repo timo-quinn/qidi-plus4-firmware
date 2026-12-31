@@ -1,4 +1,4 @@
-# Plus4 Unofficial 0.1.0-alpha.11
+# Plus4 Unofficial 0.1.0-alpha.12
 
 [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
@@ -21,12 +21,17 @@ includes together. The virtual SD file check now lives in `operations.cfg`
 and runs even without a Box. Mixing generations can duplicate or omit
 `[plus4_job]`. Use the matching host extras from this package.
 
+**Regenerate operations profiles for alpha.12.** Use the new host extras,
+panel client and macros together. Older stacks lack the resume file check
+or cancellation cleanup. The paired controls can now cancel a print
+after two separate touches. Keep controls off during initial panel tests.
+
 ## What works and what still needs hardware
 
 | Component | Implemented | Remaining limits |
 | --- | --- | --- |
 | [Printer](printer/README.md) | Sensor diagnostics, stock or Beacon profiles, private measurement capture, dual Z and CoreXY, optional measured PID and input shaper settings, guarded print macros, manual filament changes and checks for incompatible tool, heater and fan commands | Calibration quality, probe switching, cutter, wipe and purge travel still require commissioning. Printing is disabled by default. |
-| [Screen](screen/README.md) | Session replay, status refresh after ready or wake events, bed and chamber readings, active tool labels, prompts for manual changes, runout and stalls, and Box climate selection on 2.1.3 | The panel needs its resident UI. There is no TFT image or independent on-panel OS. The paired 2.1.3 session supports the case light, idle cooling, speed and flow reductions and pause. GLOBAL startup on ready requires a separate opt-in. |
+| [Screen](screen/README.md) | Session replay, status refresh after ready or wake events, bed and chamber readings, active tool labels, prompts for manual changes, runout and stalls, and Box climate selection on 2.1.3 | The panel needs its resident UI. There is no TFT image or independent on-panel OS. The paired 2.1.3 session supports the case light, idle heater shutdown and cooling, speed and flow reductions, pause and two-touch cancellation. GLOBAL startup on ready requires a separate opt-in. |
 | [Box](box/README.md) | USB Klipper target, four polled lanes per Box, path and encoder inputs, climate telemetry, reader identification, stationary spool reads, cold fan pulses, unloaded drive checks, supervised T0 through T15 changes, optional lane lights, runout pause and encoder stall detection | Loaded transport and dryer heat run in file-output simulation only. The independent reader needs physical validation. |
 | [Beacon](printer/README.md#beacon-host-integration) | Pinned Python extra, proximity profile, model checks and optional accelerometer mapping | The optional probe retains its own compatible firmware and requires NumPy and measured offsets. No updater is bundled. |
 
@@ -199,9 +204,10 @@ macros, physical temperatures, motion or the actual spool.
 
 With the [supervised tool handler](box/README.md#supervised-slicer-tool-changes)
 enabled, a job requires an operator-confirmed, mapped lane. A matching
-request continues. A different available tool requests an `M600` pause.
+request continues. A different mapped tool requests an `M600` pause.
 The previous path must clear and the operator must re-arm the requested
-lane before a separately confirmed resume. Ordinary runout recovery
+lane before a separately confirmed resume. If the destination spool
+disappears after preflight the print pauses for a refill. Ordinary runout recovery
 keeps the same mapped lane. The handler never drives a Box motor.
 
 In `status --stack`, `tool_mapping_matches` compares the host assignments
@@ -252,7 +258,9 @@ runs independently on the selected virtual SD file. Both `M23` followed
 by `M24` and `SDCARD_PRINT_FILE` scan the file before the first command.
 Klipper rewinds the same file, checks any configured guard and verifies
 mapped lanes. Omit tool selections such as `T0` from unmapped jobs.
-Keep the file unchanged during scanning and playback.
+Keep the file unchanged during scanning and playback. The resume handler
+checks the original open file again before restoring positions. A changed
+file leaves the job paused for cancellation.
 
 On a confirmed 2.1.3 panel, the active tool and lane precede the filename,
 for example `T0 Box 1A - job.gcode`. A printer with a passive chamber probe
@@ -273,7 +281,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.11 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.12 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -288,10 +296,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.11
+cd artifacts/unofficial/0.1.0-alpha.12
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.11-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.11-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.12-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.12-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -332,7 +340,9 @@ resuming. Replaying the same motion in observation mode checks the
 recorded gap while the file continues. A four-Box job
 requests `T0`, `T1`, `T1` and `T0`. The simulator checks the exact file
 positions at both pauses, the 2.1.3 prompts during replacement, re-arming,
-confirmed resume and cancellation. It supplies synthetic homing and
+confirmed resume, removal of the first spool, the refill prompt and
+two-touch cancellation through the panel socket. A separate paused
+job checks refusal after a file edit. The simulator supplies synthetic homing and
 hotend state for the resume check. A separate one-Box print exercises
 `M23` and `M24` with passive chamber telemetry. Four rejected jobs check
 that a missing spool, incorrect first tool, incompatible chamber target
@@ -367,4 +377,4 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
 requests, pushes to `main` and manual runs. It uploads the three verified
 files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.11` publishes a GitHub prerelease.
+`plus4-v0.1.0-alpha.12` publishes a GitHub prerelease.

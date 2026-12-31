@@ -319,3 +319,172 @@ def test_endpoint_revalidates_print_adjustments(host, action, value, command):
         with pytest.raises(ValueError):
             send(action=action, value=value, job=1000000)
         objects["gcode"].run_script_from_command.assert_not_called()
+
+
+OPEN_CANCEL = b"\x65\x11\x00\x01" + END
+CONFIRM_CANCEL = b"\x65\x35\x00\x01" + END
+
+
+def dialog(t, event=b"", *, page=53, job=42, paused=True):
+    sample = frame(t, event, page=page, job=job)
+    sample["result"]["status"].update(
+        {
+            "print_stats": {"state": "paused" if paused else "printing", "filename": "job.gcode"},
+            "virtual_sdcard": {"is_active": not paused, "progress": 0.5},
+            "pause_resume": {"is_paused": paused},
+        }
+    )
+    return sample
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_cancel_needs_print_page_then_confirmed_dialog_for_same_job(paused):
+    start = dialog(1, page=17, paused=paused)
+    opened = dialog(2, OPEN_CANCEL, paused=paused)
+    confirm = dialog(4, CONFIRM_CANCEL, paused=paused)
+    assert replay(start, opened, dialog(3, paused=paused), confirm) == [None, None, None, "cancel"]
+    assert replay(start, opened, confirm, dialog(5, CONFIRM_CANCEL))[-1] is None
+    for frames in (
+        [dialog(3), confirm],
+        [start, opened, dialog(4, CONFIRM_CANCEL, job=43)],
+        [start, opened, dialog(4, CONFIRM_CANCEL + CONFIRM_CANCEL)],
+        [start, opened, dialog(3, b"\x65\x35\x01\x01" + END, page=17), dialog(3.5), confirm],
+        [start, opened, dialog(3, page=17), dialog(3.5), confirm],
+        [start, opened, dialog(5, CONFIRM_CANCEL)],
+        [start, opened, *(dialog(t) for t in range(3, 14)), dialog(14, CONFIRM_CANCEL)],
+    ):
+        assert not any(replay(*frames))
+    normal = list(session.replay([start, opened, confirm], "2.1.3", host_ui="2.1.3"))
+    assert normal[-1]["properties"] == 0 and "action" not in normal[-1]
+
+
+@pytest.mark.parametrize("paused", [True, False])
+@pytest.mark.parametrize("fault", [None, "other_job", "transition", "sd", "wrong_value", "ended"])
+def test_cancel_uses_existing_cleanup_only_for_exact_sd_job(host, paused, fault):
+    objects, send = host
+    stats = objects["print_stats"]
+    stats.print_start_time = 1.0
+    stats.get_status.return_value = {"state": "paused" if paused else "printing"}
+    sd = objects["virtual_sdcard"]
+    sd.is_active.return_value = not paused
+    pause = objects["pause_resume"]
+    pause.is_paused = pause.pause_command_sent = pause.sd_paused = paused
+    fields = {"action": "cancel", "value": 1, "job": 1000000}
+    if fault == "other_job":
+        fields["job"] += 1
+    if fault == "transition":
+        pause.pause_command_sent = not paused
+    if fault == "sd":
+        sd.is_active.return_value = paused
+    if fault == "wrong_value":
+        fields["value"] = 0
+    if fault == "ended":
+        stats.get_status.return_value = {"state": "complete"}
+    command = objects["gcode"].run_script_from_command
+    if fault:
+        with pytest.raises(ValueError):
+            send(**fields)
+        command.assert_not_called()
+    else:
+        send(**fields)
+        with pytest.raises(ValueError):
+            send(**fields)
+        command.assert_called_once_with("CANCEL_PRINT")
+
+
+def test_paired_host_opens_dialog_and_waits_for_the_destination_page():
+    start = dialog(1, page=17)
+    opened = dialog(2, OPEN_CANCEL, page=17)
+    opened["navigation_hex"] = "66 35 ff ff ff"
+    confirm = dialog(3, CONFIRM_CANCEL)
+    assert replay(start, opened, confirm) == [None, None, "cancel"]
+    for reply in ("", "66 11 ff ff ff", "66 03 ff ff ff"):
+        with pytest.raises(ValueError):
+            replay(start, opened | {"navigation_hex": reply}, confirm)
+
+
+def test_dialog_back_returns_to_print_without_cancellation_and_forgets_confirmation():
+    back = dialog(3, b"\x65\x35\x01\x01" + END)
+    back["navigation_hex"] = "66 11 ff ff ff"
+    records = [
+        dialog(1, page=17),
+        dialog(2, OPEN_CANCEL),
+        back,
+        dialog(4),
+        dialog(5, CONFIRM_CANCEL),
+    ]
+    reports = list(session.replay(records, "2.1.3", host_ui="2.1.3", controls=True))
+    assert reports[2]["page"] == 17 and reports[2]["properties"] > 0
+    assert not any(r["action"] for r in reports)
+
+
+def test_paired_idle_control_navigation_only_writes_the_confirmed_destination():
+    samples = [
+        frame(1),
+        frame(2, b"\x65\x03\x22\x01" + END) | {"navigation_hex": "66 23 ff ff ff"},
+        frame(3, b"\x65\x23\x21\x01" + END, page=35) | {"navigation_hex": "66 03 ff ff ff"},
+    ]
+    reports = list(session.replay(samples, "2.1.3", host_ui="2.1.3", controls=True))
+    assert [(r["page"], r["properties"]) for r in reports] == [(3, 3), (35, 9), (3, 3)]
+    assert not any(r["action"] for r in reports)
+    samples[1]["navigation_hex"] = "66 03 ff ff ff"
+    with pytest.raises(ValueError, match="destination"):
+        replay(*samples)
+
+
+@pytest.mark.parametrize(
+    "widget,heater,action",
+    [
+        (0, "extruder", "extruder.target"),
+        (1, "heater_bed", "bed.target"),
+        (2, "heater_generic chamber", "chamber.target"),
+    ],
+)
+def test_idle_control_can_turn_off_only_an_installed_active_heater(widget, heater, action):
+    first = frame(1, page=35)
+    off = frame(2, bytes([113, 35, widget, 0, 0]) + END, page=35)
+    sample = off["result"]["status"]
+    assert replay(first, off) == [None, None]
+    sample[heater]["target"] = 40
+    assert replay(first, off) == [None, action]
+    for bad in (1, 39, 40, 255):
+        more = off | {"events_hex": (bytes([113, 35, widget, bad, 0]) + END).hex()}
+        assert replay(first, more) == [None, None]
+    sample["pause_resume"]["is_paused"] = True
+    assert replay(first, off) == [None, None]
+    sample["pause_resume"]["is_paused"] = False
+    sample["virtual_sdcard"]["is_active"] = True
+    assert replay(first, off) == [None, None]
+    if widget == 2:
+        sample["virtual_sdcard"]["is_active"] = False
+        del sample[heater]
+        sample["temperature_sensor chamber_probe"] = {"temperature": 21}
+        assert replay(first, off) == [None, None]
+
+
+@pytest.mark.parametrize(
+    "heater,action,command",
+    [
+        ("extruder", "extruder.target", "M104 S0"),
+        ("heater_bed", "bed.target", "M140 S0"),
+        ("heater_generic chamber", "chamber.target", "M141 S0"),
+    ],
+)
+@pytest.mark.parametrize("fault", [None, "active", "pause", "positive", "missing", "cold", "busy"])
+def test_endpoint_limits_heater_events_to_idle_shutdown(host, heater, action, command, fault):
+    objects, send = host
+    objects[heater].get_status.return_value = {"target": 0 if fault == "cold" else 40}
+    if fault == "missing":
+        del objects[heater]
+    objects["pause_resume"].is_paused = fault == "pause"
+    objects["virtual_sdcard"].is_active.return_value = fault == "active"
+    if fault == "busy":
+        objects["idle_timeout"].get_status.return_value = {"state": "Printing"}
+    run = objects["gcode"].run_script_from_command
+    if fault:
+        with pytest.raises(ValueError):
+            send(action=action, value=int(fault == "positive"))
+        run.assert_not_called()
+    else:
+        send(action=action, value=0)
+        run.assert_called_once_with(command)

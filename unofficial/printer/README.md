@@ -389,7 +389,21 @@ needs an armed mapped lane. Every requested lane must report filament on
 an online Box. A failure leaves the job stopped. Correct the issue and
 start again to run the full check. Use the supervised `RESUME` procedure
 for a paused print. It checks the active path and pending change without
-rescanning the file.
+rescanning the file. Before native position restoration, the host checks
+the original open handle, file identity, size, modification and status
+change timestamps, and the current SD position against the file bounds.
+A closed, reset, replaced or changed selection reports `file_changed`.
+The job stays paused. Cancel it and inspect the file before starting
+over. This is a metadata check. It cannot detect every edit or prevent
+one after the check.
+
+`CLEAR_PAUSE` refuses an active or paused SD job. Use `RESUME` with any
+required confirmation or `CANCEL_PRINT`. Cancellation stops heating and
+the three controllable fans, cancels the SD job and restores speed and
+flow overrides to 100% on operations profiles. It clears pending manual
+changes without disarming the Box. The file inspector rejects embedded
+`CANCEL_PRINT` and `PLUS_FOUR_STOP` commands. Use `PRINT_END` for normal
+completion.
 
 On every operations stack, an external `M25` while printing calls Klipper's
 `PAUSE` so it saves the state needed by `RESUME` and `CANCEL_PRINT`.

@@ -62,8 +62,34 @@ def load_config(config):
         guard = printer.lookup_object("plus4_box_guard", None)
         if resumed:
             # Cancel the reverse change without re-arming the original lane.
-            gcode.run_script("CANCEL_PRINT")
+            cancel_from_panel(reactor)
             snapshot("cancelled.json")
+        elif guard and guard.slot is None and not guard.reason and sd and sd.current_file:
+            # Only the calibrated synthetic M600 fixture has a disarmed
+            # guard and a paused open file. Modify that private fixture.
+            fixture = Path("../printer_data/gcodes/calibrated.gcode")
+            if (
+                not printer.lookup_object("pause_resume").sd_paused
+                or not fixture.samefile(sd.current_file.name)
+                or fixture.read_bytes() != b"M600\nPRINT_END\n"
+            ):
+                raise RuntimeError("Unexpected paused file fixture")
+            with fixture.open("ab") as stream:
+                stream.write(b"; changed during pause\n")
+            # File-mode dispatch exits on a command error. Use the registered
+            # handler under the same mutex to inspect the state after refusal.
+            with gcode.get_mutex():
+                try:
+                    gcode.ready_gcode_handlers["RESUME_BASE"](
+                        gcode.create_gcode_command("RESUME_BASE", "RESUME_BASE", {})
+                    )
+                except gcode.error as exc:
+                    if str(exc) != "Plus4 job refused: file_changed":
+                        raise
+                else:
+                    raise RuntimeError("Unexpected resume after paused file edit")
+            snapshot("edited.json")
+            gcode.run_script("CANCEL_PRINT")
         elif guard and guard.reason == "motion_stall":
             # A fresh edge on the same lane must follow the settled pause.
             deadline = reactor.monotonic() + 5.0
@@ -84,7 +110,7 @@ def load_config(config):
             # Rehearse a manual transfer after the native SD worker has stopped.
             # Switch callbacks and the guard timer must establish the new path.
             now = reactor.monotonic()
-            printer.lookup_object("plus4_box box1").on_sample(now, 0x3E)  # A parked
+            printer.lookup_object("plus4_box box1").on_sample(now, 0x3F)  # A removed
             printer.lookup_object("plus4_box box4").on_sample(now, 0x27)  # D loaded
             reactor.pause(now + 2.6)
             snapshot("changed.json")
@@ -144,12 +170,6 @@ def load_config(config):
     # Klippy disables its API server for debug input. Attach one connection
     # inside the private simulator directory and close the listener immediately.
     def panel_event(gcmd):
-        nonlocal panel_thread
-        import socket
-        import threading
-
-        import webhooks
-
         from unofficial.screen import actions
         from unofficial.screen.protocol import decode
 
@@ -172,7 +192,47 @@ def load_config(config):
         event = actions.proposal([decode(frame)], 17, previous, status, now)
         if not event or event["action"] != ("speed.percent" if adjust else "pause"):
             raise gcmd.error("Unexpected simulated panel action")
-        name = "speed" if adjust else "panel"
+        exchange("speed" if adjust else "panel", event)
+
+    def cancel_from_panel(reactor):
+        from unofficial.screen.session import _Session, _Transcript
+
+        bridge = _Session("2.1.3", "2.1.3", controls=True)
+        status = json.loads(Path("second.json").read_bytes())
+        now = reactor.monotonic()
+        proposals = []
+        for delay, page, event in (
+            (2, 17, ""),
+            (1, 17, "65 11 00 01 ff ff ff"),
+            (0, 53, "65 35 00 01 ff ff ff"),
+        ):
+            port = _Transcript(
+                {
+                    "events_hex": event,
+                    "navigation_hex": "66 35 ff ff ff" if delay == 1 else "",
+                    "reply_hex": f"66 {page:02x} ff ff ff",
+                    "now": now - delay,
+                    "result": {"eventtime": now - delay, "status": status},
+                }
+            )
+            bridge.cycle(port, port.sample, dispatch=proposals.append)
+        if [e["action"] for e in proposals] != ["cancel"]:
+            raise RuntimeError("Expected exactly one panel cancellation")
+        exchange("cancel", proposals[0])
+        while panel_thread.is_alive() and reactor.monotonic() < now + 2:
+            reactor.pause(reactor.monotonic() + 0.05)
+
+    def exchange(name, event):
+        nonlocal panel_thread
+        import socket
+        import threading
+
+        import webhooks
+
+        from unofficial.screen import actions
+
+        reactor = printer.get_reactor()
+        now = reactor.monotonic()
 
         def submit():
             actions.send(name + ".sock", event)

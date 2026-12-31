@@ -21,6 +21,7 @@ class _Session:
         self.awaiting_home = False
         self.confirmed = None
         self.last_action = -10.0
+        self.cancel_until = None
         self.panel = panel
         self.page = None
         self.box = self.box_count = None
@@ -146,6 +147,7 @@ class _Session:
         events = []
         self._events(port, events)
         previous, self.confirmed = self.confirmed, None
+        cancel_until, self.cancel_until = self.cancel_until, None
         old_stamp = self.stamp
         action = None
         page, count = None, 0
@@ -168,13 +170,43 @@ class _Session:
                     seen=self.seen,
                     session=self,
                 )
-                if self.controls and count:
+                if self.controls and (count or page == 53):
                     self.confirmed = status.get("plus4_panel")
-                    event = actions.proposal(events, page, previous, status, self.stamp)
-                    if (
+                    fresh = self.stamp - old_stamp <= 2
+                    dialog = (
+                        page == 53
+                        and fresh
+                        and cancel_until is not None
+                        and self.stamp <= cancel_until
+                        and previous == self.confirmed
+                    )
+                    event = actions.proposal(
+                        events, page, previous, status, self.stamp, dialog=dialog
+                    )
+                    if dialog and not events:
+                        self.cancel_until = cancel_until
+                    if event and fresh and event["action"] in ("cancel.dialog", "navigate"):
+                        destination = 53 if event["action"] == "cancel.dialog" else event["value"]
+                        if page != destination:
+                            page, count = bench._refresh(
+                                port,
+                                self.panel,
+                                status,
+                                deadline=deadline,
+                                stop=stop,
+                                seen=self.seen,
+                                session=self,
+                                navigate=destination,
+                            )
+                        if destination == 53:
+                            self.cancel_until = self.stamp + 10
+                    elif (
                         event
-                        and self.stamp - old_stamp <= 2
-                        and (event["action"] == "pause" or self.stamp - self.last_action >= 2)
+                        and fresh
+                        and (
+                            event["action"] in ("pause", "cancel")
+                            or self.stamp - self.last_action >= 2
+                        )
                     ):
                         if (
                             port.in_waiting
@@ -187,6 +219,7 @@ class _Session:
                         if dispatch:
                             dispatch(event)
             except bench._Traffic as exc:
+                self.confirmed = None
                 if initialized:
                     raise ValueError("Interrupted panel initialization") from exc
                 self._events(port, events, exc.prefix)
@@ -248,6 +281,7 @@ class _Transcript:
         if not isinstance(record, dict) or record.keys() - {
             "events_hex",
             "reply_hex",
+            "navigation_hex",
             "now",
             "result",
         }:
@@ -255,6 +289,7 @@ class _Transcript:
         self.record = record
         self.pending = bytes.fromhex(record.get("events_hex", ""))
         self.reply = bytes.fromhex(record.get("reply_hex", ""))
+        self.navigation = bytes.fromhex(record.get("navigation_hex", ""))
 
     @property
     def in_waiting(self):
@@ -266,7 +301,7 @@ class _Transcript:
 
     def write(self, frame):
         if frame == PAGE_QUERY:
-            self.pending, self.reply = self.reply, b""
+            self.pending, self.reply, self.navigation = self.reply, self.navigation, b""
         return len(frame)
 
     def sample(self, previous):
@@ -286,6 +321,6 @@ def replay(records, panel, *, host_ui, controls=False, initialize=False):
     for record in records:
         port = _Transcript(record)
         report = session.cycle(port, port.sample)
-        if port.reply or port.in_waiting:
+        if port.reply or port.navigation or port.in_waiting:
             raise ValueError("Unexpected bytes in session cycle")
         yield report

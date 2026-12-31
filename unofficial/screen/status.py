@@ -219,6 +219,22 @@ def pause_prompt(status: Mapping) -> str | None:
     # A supervised manual change can trip the guard as the old spool is removed.
     label = f"T{_TOOLS.index(tool)}"
     verify = runout or (_SWITCH in status and filament is not True)
+    number, lane = divmod(_SLOTS.index(slot), 4)
+    name = f"plus4_box box{number + 1}"
+    if name in status:
+        box = _object(status, name)
+        bits = box.get("present")
+        if (
+            box.get("online") is not True
+            or not isinstance(bits, list)
+            or len(bits) != 4
+            or any(type(bit) is not bool for bit in bits)
+        ):
+            verify = True
+        elif not bits[lane]:
+            if not verify and armed != slot:
+                return f"Refill {label} - {_lane_label(slot)}"
+            verify = True
     if armed == slot and not verify:
         return f"{label} - Check resume"
     verb = "Check" if verify else "Load"
@@ -235,6 +251,19 @@ def _printing(status: Mapping, panel: str | None) -> dict:
         minutes = int(elapsed) // 60
         widgets["t0"] = f"{minutes // 60}h{minutes % 60}m"
     progress = _number(_object(status, "display_status").get("progress"), 1)
+    if panel == "2.1.3" and stats.get("state") in ("printing", "paused"):
+        # Mark the linear estimate explicitly. Avoid extrapolating from
+        # early startup or using byte position when progress is unavailable.
+        widgets["t1"] = widgets["t4"] = ""
+        if elapsed and progress is not None and progress >= 0.01:
+            remaining = int(elapsed * (1 - progress) / progress) // 60
+            if remaining < 10000 * 60:
+                widgets["t1"] = f"~{remaining // 60}h{remaining % 60}m"
+        origin = move.get("homing_origin")
+        if isinstance(origin, (list, tuple)) and len(origin) == 4:
+            z = origin[2]
+            if type(z) in (int, float) and -999 <= z <= 999:
+                widgets["t4"] = f"{z:.3f}"
     if progress is None:
         progress = _number(_object(status, "virtual_sdcard").get("progress"), 1)
     if progress is not None:

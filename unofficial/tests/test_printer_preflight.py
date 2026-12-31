@@ -62,6 +62,8 @@ def bench(tmp_path, status, request):
     events = {}
     commands = {"M99024": Mock(), "SDCARD_PRINT_FILE_BASE": Mock(), "M25": Mock()}
 
+    native_resume = commands["RESUME_BASE"] = Mock()
+
     def register(name, cb):
         if cb is None:
             return commands.pop(name, None)
@@ -136,6 +138,7 @@ def bench(tmp_path, status, request):
     try:
         yield SimpleNamespace(
             run=run,
+            native_resume=native_resume,
             error=Error,
             path=path,
             select=select,
@@ -346,3 +349,42 @@ def test_scan_stops_at_original_file_size_if_a_writer_keeps_appending(bench):
         b.run()
     b.reactor.pause.assert_called_once()
     b.sd.do_resume.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["write", "replace", "closed", "reset", "none"])
+def test_resume_checks_original_open_file_before_native_restore(bench, change):
+    b = bench
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.file_position = 3
+    b.pause.is_paused = b.pause.sd_paused = b.pause.pause_command_sent = True
+    if change == "none":
+        b.run("RESUME_BASE")
+        b.native_resume.assert_called_once()
+        return
+    if change == "write":
+        with b.path.open("ab") as target:
+            target.write(b"G28\n")
+    elif change == "replace":
+        b.select()
+    elif change == "closed":
+        b.sd.current_file.close()
+    else:
+        b.events["virtual_sdcard:reset_file"]()
+    with pytest.raises(b.error, match="file_changed"):
+        b.run("RESUME_BASE")
+    b.native_resume.assert_not_called()
+    assert b.result()["ok"] is False and b.pause.sd_paused
+
+
+def test_rejected_second_start_preserves_paused_file_approval(bench):
+    b = bench
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.file_position = 3
+    b.pause.is_paused = b.pause.sd_paused = b.pause.pause_command_sent = True
+    with pytest.raises(b.error, match="busy"):
+        b.run()
+    assert b.result()["ok"]
+    b.run("RESUME_BASE")
+    b.native_resume.assert_called_once()

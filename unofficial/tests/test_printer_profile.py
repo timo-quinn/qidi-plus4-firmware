@@ -379,7 +379,11 @@ def test_print_start_validates_before_heating(macros):
 def test_stop_is_first_on_cancel_no_blind_park_or_motor_release(macros):
     execute, printer = macros
     assert execute("CANCEL_PRINT") == ["PLUS_FOUR_STOP CANCEL=1"]
-    assert execute("PLUS_FOUR_STOP", CANCEL="1")[-1] == "CANCEL_PRINT_BASE"
+    assert execute("PLUS_FOUR_STOP", CANCEL="1")[-3:] == [
+        "CANCEL_PRINT_BASE",
+        "M220 S100",
+        "M221 S100",
+    ]
     assert execute("PLUS_FOUR_STOP") == [
         "TURN_OFF_HEATERS",
         "M107 P0",
@@ -508,6 +512,8 @@ def test_end_cancel_and_timeout_abort_pending_change(macros):
         "M107 P3",
         "SET_PIN PIN=beeper VALUE=0",
         "CANCEL_PRINT_BASE",
+        "M220 S100",
+        "M221 S100",
         "SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=False",
     ]
     # Controls without the operations include have no change state.
@@ -762,3 +768,14 @@ def test_live_topology_checks_report_unknown_or_mismatch_without_raw_identity():
     assert result["controllers"]["mcu"]["SERIAL_BAUD"] is False
     assert any("MCU differs" in item for item in result["warnings"])
     assert "private" not in json.dumps(result)
+
+
+def test_clear_pause_cannot_strand_a_paused_virtual_sd_job(macros):
+    execute, printer = macros
+    printer["print_stats"]["state"] = "paused"
+    printer["pause_resume"]["is_paused"] = True
+    printer["virtual_sdcard"]["is_active"] = False
+    with pytest.raises(ValueError, match="cancel"):
+        execute("CLEAR_PAUSE")
+    printer["print_stats"]["state"] = "standby"
+    assert execute("CLEAR_PAUSE") == ["CLEAR_PAUSE_BASE"]

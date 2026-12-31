@@ -1036,8 +1036,9 @@ def test_monitor_replays_http_and_panel_pages_with_fresh_values(monkeypatch, sta
     assert port.written == [
         frame
         for sample, page in zip(snapshots, pages, strict=True)
-        for frame in (PAGE_QUERY, *render(sample, page))
+        for frame in (PAGE_QUERY, *render(sample, page, panel="2.1.3"))
     ]
+    assert b't1.txt="~0h12m"' + END in port.written
     assert b't7.txt="83%"' + END in port.written
     assert b"n1.val=40" + END in port.written
 
@@ -1106,3 +1107,26 @@ def test_monitor_stops_when_confirmation_or_data_is_lost(monkeypatch, status, fa
         with pytest.raises((OSError, ValueError)):
             bench.monitor("2.1.3", host_ui="2.1.3", write_status=True, stop=clock)
     assert port.written == [PAGE_QUERY]
+
+
+@pytest.mark.parametrize("present,verb", [(False, "Refill"), (True, "Load"), (0, "Check")])
+def test_requested_spool_disappears_after_preflight(changing, present, verb):
+    changing["plus4_box box4"] = {"online": True, "present": [True, True, True, present]}
+    assert title(changing) == f't5.txt="{verb} T1 - Box 4D"'
+    changing["plus4_box box4"]["online"] = False
+    assert title(changing) == 't5.txt="Check T1 - Box 4D"'
+
+
+def test_print_page_remaining_estimate_and_signed_z_offset_are_display_only(status):
+    status["print_stats"]["print_duration"] = 1200
+    status["display_status"]["progress"] = 0.25
+    status["gcode_move"]["homing_origin"] = [0, 0, -0.125, 0]
+    fields = commands(status, 17, panel="2.1.3")
+    assert 't1.txt="~1h0m"' in fields and 't4.txt="-0.125"' in fields
+    for version in ("2.1.1", None):
+        assert not any(x.startswith(("t1.", "t4.")) for x in commands(status, 17, panel=version))
+    for bad in (None, 0, True, float("nan"), float("inf"), 1e-300, -1):
+        status["display_status"]["progress"] = bad
+        status["gcode_move"]["homing_origin"] = [0, 0, bad, 0] if bad not in (0, -1, 1e-300) else []
+        fields = commands(status, 17, panel="2.1.3")
+        assert 't1.txt=""' in fields and 't4.txt=""' in fields

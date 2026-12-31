@@ -134,7 +134,8 @@ def test_pause_preview_does_not_suggest_a_lane_from_a_conflicting_map(tmp_path, 
     assert "private" not in json.dumps(report)
     del status["print_stats"]["filename"]
     page = summary(status, layout=layout)["screen_preview"]["17"]
-    assert page["fields"] == 0 and page["fields_2_1_3"] == 1
+    # The paired profile clears both ETA and Z in addition to the prompt.
+    assert page["fields"] == 0 and page["fields_2_1_3"] == 3
     status["plus4_tools"].update(mapping={"T0": "slot0", "T1": "slot2"}, pending_slot="slot2")
     report = summary(status, layout=layout)
     assert report["stack"]["tool_mapping_matches"] is False

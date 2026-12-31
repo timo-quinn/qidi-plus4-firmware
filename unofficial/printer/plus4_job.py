@@ -44,6 +44,10 @@ class JobPreflight:
             if self.gcode.register_command(alias, None) is None:
                 raise self.printer.config_error("Load [plus4_job] after Plus4 operations.cfg")
             self.gcode.register_command(alias, self.start)
+        self.native_resume = self.gcode.register_command("RESUME_BASE", None)
+        if self.native_resume is None:
+            raise self.printer.config_error("Load [plus4_job] after the Plus4 RESUME macro")
+        self.gcode.register_command("RESUME_BASE", self.resume)
         # Upstream M25 stops the SD reader without telling pause_resume.
         # Without sd_paused, a later CANCEL_PRINT could leave the job open.
         self.gcode.register_command("M25", None)
@@ -54,7 +58,37 @@ class JobPreflight:
             raise gcmd.error("M25 requires an active virtual SD print")
         self.gcode.run_script_from_command("PAUSE")
 
+    def resume(self, gcmd):
+        # Native RESUME restores coordinates before restarting the SD worker.
+        # Check the original open descriptor before either operation.
+        sd, pause = self.sd, self.pause
+        if (
+            self.printer.is_shutdown()
+            or sd.is_active()
+            or sd.is_cmd_from_sd()
+            or sd.print_stats.print_start_time is None
+            or pause.is_paused is not True
+            or pause.sd_paused is not True
+            or pause.pause_command_sent is not True
+        ):
+            raise gcmd.error("Resume requires a paused virtual SD job")
+        try:
+            valid = (
+                self.selected is not None
+                and sd.current_file is self.selected
+                and _stamp(self.selected) == self.stamp
+                and sd.file_size == self.stamp[-1]
+                and 0 <= sd.file_position <= sd.file_size
+            )
+        except (OSError, ValueError):
+            valid = False
+        if not valid:
+            self.selected = None
+            self._reject(gcmd, "file_changed")
+        self.native_resume(gcmd)
+
     def reset(self):
+        self.selected = self.stamp = None
         self.result = {
             "checked": False,
             "ok": None,
@@ -92,6 +126,8 @@ class JobPreflight:
             or (self.tools is not None and self.tools.pending is not None)
             or self.sd.print_stats.print_start_time is not None
         ):
+            if self.selected is self.sd.current_file and self.selected is not None:
+                raise gcmd.error("Plus4 job refused: busy")
             self._reject(gcmd, "busy")
 
     def _lines(self, selected, size):
@@ -105,8 +141,8 @@ class JobPreflight:
             yield line
 
     def start(self, gcmd):
-        self.reset()
         self._idle(gcmd)
+        self.reset()
         if gcmd.get_command() == "SDCARD_PRINT_FILE_BASE":
             name = gcmd.get("FILENAME", "").removeprefix("/")
             if not name:
@@ -163,6 +199,7 @@ class JobPreflight:
             self.sd.do_resume()
         except self.gcode.error:
             self._reject(gcmd, "start_failed")
+        self.selected, self.stamp = selected, after
         self.result.update(checked=True, ok=True)
 
     def _check_tools(self, gcmd, report, mapping):

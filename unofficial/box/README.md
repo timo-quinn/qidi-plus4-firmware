@@ -233,8 +233,9 @@ The simulated sequence for a change from T0 to T1 is as follows.
 1. The operator verifies the complete loaded path and confirms `slot0`
    with the guard while idle. An active virtual SD job's bare `T0`
    validates the current assignment and continues without a pause.
-2. The job's bare `T1` requires a present spool in `slot15`. The extra
-   records the request and calls `M600` once. The print must pause before
+2. Preflight requires a spool in `slot15`. If it disappears while T0 is
+   printing, the job's bare `T1` still records the request and calls
+   `M600` once. Restock the lane manually. The print must pause before
    the next SD command. The operator is responsible for the filament change.
 3. The previous Box's shared path must register a release. A switch
    transition latches the guard. Once the new path is verified and stable,
@@ -438,6 +439,13 @@ Moonraker object snapshots. It requires the enabled printer-side
 `webhooks`, `print_stats`, `pause_resume` and all connected `plus4_box boxN`
 objects. A raw diagnostic button or a stock controller snapshot cannot
 substitute for these inputs.
+
+With `path_changes` counters, each shared path must advance by one
+when its switch changes and remain constant otherwise. A hidden release
+and re-entry, reset or missing counter on any Box stops the rehearsal.
+Older recordings without counters on every Box can still be replayed
+if the field is omitted throughout. Those traces cannot show a brief
+interruption between samples.
 
 The following example runs entirely with synthetic data. Run it from the
 repository root. Time limits and encoder counts here are example replay

@@ -103,6 +103,8 @@ def test_m600_does_not_require_a_tool_map_or_imply_a_lane():
         "PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED",
         "PLUS_FOUR_TOOL_CLEAR",
         "RESUME_BASE",
+        "CANCEL_PRINT",
+        "PLUS_FOUR_STOP CANCEL=1",
         "M23 new.gcode",
         "M24",
         "M25",

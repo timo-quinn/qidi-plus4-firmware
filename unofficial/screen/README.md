@@ -47,7 +47,7 @@ Disconnected Box records take precedence over cached fallback telemetry.
 | Page | Fields supported in the simulator |
 | --- | --- |
 | 3, main | Extruder, bed and chamber temperatures in `n0` through `n2` |
-| 17, printing | Temperatures and targets, progress, elapsed time, flow and speed factors, speed in mm/s, sanitized basename, 2.1.3 tool labels and pause guidance, and layer counts |
+| 17, printing | Temperatures and targets, progress, elapsed time, flow and speed factors, speed in mm/s, sanitized basename, 2.1.3 tool labels, refill guidance, estimated time left, Z offset and layer counts |
 | 35, control | Temperatures and targets, part cooling, auxiliary cooling and chamber circulation percentages |
 | 99 and 100 | Bed and chamber readings |
 | 135, Box drying | Relative humidity and temperature from a selected online Box through `plus4_box` and `aht10`, stock Box telemetry or older `aht20_f` data |
@@ -173,6 +173,15 @@ still needs a valid target. Missing or malformed heater data cannot
 stand in for a passive probe.
 The hotend and bed always need targets for bench printing updates.
 
+On 2.1.3 the bridge estimates time remaining in `t1` from elapsed print
+time and `display_status.progress` once progress reaches 1%. A tilde marks
+the estimate. It assumes a constant rate. Klipper may base progress on
+file position, so changing layer times and pauses can make the estimate
+inaccurate. The bridge blanks the field when it lacks usable inputs.
+`t4` displays `gcode_move.homing_origin` Z in millimetres to three decimal
+places or clears the field when that value is unavailable. This is a
+readout only.
+
 Klipper resets both `print_stats.info.current_layer` and `total_layer`
 to `null` when selecting a new file without layer counts. For this pair
 the bridge resets the numeric layer counter to zero and blanks the total.
@@ -203,6 +212,7 @@ in the same query.
 | `Check Box 1A motion` | The guard latched a motion stall on the formerly armed lane, slot0. Check the filament path and encoder. |
 | `Check Box motion` | The guard reports a stall but the lost lane cannot be verified. |
 | `Check Box runout` | The guard is latched without a more specific confirmed warning. |
+| `Refill T1 - Box 4D` | The requested lane reports empty after preflight. The job is paused with a different lane still armed. Replenish the requested spool and verify the path. |
 | `Load T1 - Box 4D` | The change is pending for T1 mapped to slot15. A different lane is still armed. |
 | `Check T1 - Box 4D` | A tool change is pending and the guard latched or the printer switch needs checking. |
 | `T1 - Check resume` | The requested lane is armed. Verify the printer and clearances before considering resume. |
@@ -303,8 +313,11 @@ never opens a Klipper socket. The stock host lacks this endpoint.
 | Page | Input | Result |
 | --- | --- | --- |
 | 3 or 17 | Case light, widget 0 or 5 respectively | Set the opposite of the confirmed binary state. Klipper rechecks that state before writing. |
+| 3 or 35 | Control widget 34 or home widget 33 | Open the idle control page or return to the print or main page. |
+| 17 then 53 | Cancel widget 0, then confirm widget 0 | Cancel the same active or paused SD job. Widget 1 on page 53 returns without cancelling. |
 | 17 | Pause/resume, widget 1 | Pause an active virtual SD print. A paused job stays paused. Resume still needs the printer controls and any required filament confirmation. |
 | 17 | Flow setting 2, speed setting 3 | Apply 90–100% flow or 50–100% speed on the same active, checked SD job. Both ends reject a pending filament change or latched guard. |
+| 35 | Numeric settings 0, 1, 2 | Set a positive hotend, bed or installed chamber heater target to zero while idle. All nonzero requests are ignored. |
 | 35 | Numeric settings 22, 23, 24 | Set part, auxiliary or chamber circulation fan to 0–100% while idle with heater targets off. |
 
 Rehearse with `session --panel 2.1.3 --host-ui 2.1.3 --trace cycles.jsonl
@@ -322,14 +335,31 @@ interval. Keep the socket private. The per-process identifier prevents
 accidental cross-printer requests and is visible in status. It provides
 no authentication.
 
+A cancel touch on page 17 never stops the printer by itself. If the
+panel still reports page 17, the paired client sends `page 53` and
+queries it again. Only a fresh page 53 confirmation opens the ten-second
+window for the separate confirmation touch. A gap over two seconds,
+unrelated input, page change or changed job or process invalidates it.
+The dialog receives no property writes. The endpoint rechecks the SD
+state under the G-code mutex and uses `CANCEL_PRINT`. This is ordinary
+job cancellation. It can wait for a running command to finish.
+
+In paired replay, `reply_hex` is the first page response. If the bridge
+requests a page change, supply a second `navigation_hex` in the same
+cycle. For example, after confirming page 17, supply `65 11 00 01 ff ff ff`
+as `events_hex`, `66 11 ff ff ff` as `reply_hex` and `66 35 ff ff ff` as
+`navigation_hex`. On the next cycle, confirm with `65 35 00 01 ff ff ff`
+and another `66 35 ff ff ff` page reply. The two page numbers are
+hexadecimal. Replay opens no socket.
+
 The client drops ambiguous gestures and debounces settings for two seconds.
 Pause stays available immediately after a setting change. A fresh sample
 must still identify the same active job.
 The endpoint checks the process, job, state and sample age under the
 G-code mutex. Expired requests, a rejected action or lost acknowledgement
 stop the client without retrying. Check the resulting state separately.
-There is no panel request for heating, homing, standalone extrusion, resume, cutting
-or any Box motor. Page 35 fan controls also work with a passive chamber
+The panel cannot start heating, home axes, extrude, resume, cut
+or drive any Box motor. Page 35 fan controls also work with a passive chamber
 when the probe has a valid reading and both other targets are zero.
 
 ### Temperature and Box pages on 2.1.3
@@ -369,6 +399,8 @@ the local export format. These line ranges refer to that USB host export.
 | Page routing | `refresh_page_show` dispatch at ELF `0x60fd50`, indexed from page 3, with table at `0x8b5e14` |
 | Main, print and control fields | `refresh_page_main` 39542–40011, `refresh_page_printing` 37607–38780 and `refresh_page_control` 35906–37584 |
 | Printing fields | Lines 37933–37941 and 37972–37979 send elapsed time and flow to text fields `t0` and `t2`. Lines 38314–38335 send the current layer to numeric `n4` and the total to text `t6`. The reset behavior is independent. |
+| Print time and Z | Lines 37948–37954 use `t1` for calculated time. Lines 37887–37892 and 37989–37993 link Z from the homing origin to `t4`. The estimate and rounding here are independent. |
+| Cancel dialog | Lines 157827–157833 open page 53 from print widget 0. Lines 159160–159169 distinguish confirmation from return. |
 | Printing title | `refresh_page_printing` 38302–38313 sends the basename to `t5`. The tool labels and manual change prompts are independent uses of that text field. |
 | Bed and chamber | Pages 99 and 100 call `show_temperature` at ELF `0x610390` and `0x610398`. Lines 55320–55336 map `t11` and `t13`. Lines 77762–77771 and 73769–73777 tie the second field to the chamber. |
 | Box climate | Page 135 calls `RefreshBoxDrying` at ELF `0x610420`. Lines 85357–85360 and 96065–96088 map `t0` and `t1` to humidity and temperature. |

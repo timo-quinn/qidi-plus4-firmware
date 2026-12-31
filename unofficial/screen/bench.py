@@ -19,7 +19,7 @@ from .status import PANEL_213_OBJECTS, PANEL_OBJECTS, active_tool_label, pause_p
 # Preview and monitor stop on any incoming event. Extra status pages require
 # the session's page tracking and the independently identified 2.1.3 layout.
 _LIVE_PAGES = {"2.1.1": (3, 17), "2.1.3": (3, 17, 35)}
-_SESSION_PAGES = {"2.1.1": (), "2.1.3": (99, 100, 135)}
+_SESSION_PAGES = {"2.1.1": (), "2.1.3": (53, 99, 100, 135)}
 _REQUIRED = {
     3: {b"n0", b"n1", b"n2"},
     17: {b"n0", b"n1", b"n2", b"t7", b"t8", b"t9", b"t10"},
@@ -103,7 +103,15 @@ class _Traffic(ValueError):
 
 
 def _refresh(
-    port, panel: str, status: dict, *, deadline=None, stop=None, seen=None, session=None
+    port,
+    panel: str,
+    status: dict,
+    *,
+    deadline=None,
+    stop=None,
+    seen=None,
+    session=None,
+    navigate=None,
 ) -> tuple[int, int]:
     def check():
         if stop is not None and stop.is_set():
@@ -119,6 +127,18 @@ def _refresh(
     if not isinstance(webhooks, dict) or webhooks.get("state") != "ready":
         raise ValueError("Missing ready state")
     check()
+    if navigate is not None:
+        if (
+            panel != "2.1.3"
+            or session is None
+            or not session.controls
+            or navigate not in (3, 17, 35, 53)
+        ):
+            raise ValueError("Unsupported navigation")
+        frame = f"page {navigate}".encode("ascii") + END
+        if port.write(frame) != len(frame):
+            raise OSError("Short navigation write")
+        check()
     if port.write(PAGE_QUERY) != len(PAGE_QUERY):
         raise OSError("Short page query")
     reply = port.read(5)
@@ -127,11 +147,13 @@ def _refresh(
             raise _Traffic(prefix=reply)
         raise ValueError("Expected one fresh page report")
     page = reply[1]
+    if navigate is not None and page != navigate:
+        raise ValueError("Unconfirmed destination page")
     if page not in _LIVE_PAGES[panel] and (session is None or page not in _SESSION_PAGES[panel]):
         raise ValueError(f"Unsupported preview page {page}")
     box = session.confirm(page, status) if session is not None else None
     check()
-    if page == 135 and box is None:
+    if page == 53 or (page == 135 and box is None):
         return page, 0
     previous, previous_job = seen[page] if seen is not None and page in seen else (set(), None)
 

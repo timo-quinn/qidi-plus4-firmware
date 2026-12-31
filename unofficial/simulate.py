@@ -37,7 +37,7 @@ PAUSE_JOBS = {
     ),
     "tools": b"T0\nSIM_PROGRESS\nT1\n",
 }
-AFTER_RESUME = b"T1\nSIM_PROGRESS\nT0\n"
+AFTER_RESUME = b"T1\nM220 S75\nM221 S95\nSIM_PROGRESS\nT0\n"
 REFUSALS = {
     "missing": "lane_unavailable",
     "wrong_first": "initial_tool_mismatch",
@@ -366,19 +366,26 @@ def check_pause(base, scenario):
         check_indicators(armed, "ready", "slot15")
         second = json.loads((base / "second.json").read_bytes())
         if (
-            second["virtual_sdcard"]["file_position"] != len(SD_JOBS["tools"] + AFTER_RESUME)
+            second["gcode_move"]["speed_factor"] != 0.75
+            or second["gcode_move"]["extrude_factor"] != 0.95
+            or second["virtual_sdcard"]["file_position"] != len(SD_JOBS["tools"] + AFTER_RESUME)
             or second["plus4_tools"]["active_tool"] != "T1"
             or second["plus4_tools"]["pending_tool"] != "T0"
             or second["plus4_tools"]["pending_slot"] != "slot0"
         ):
             raise RuntimeError("Expected T1 to continue and T0 to pause after confirmed resume")
-        check_prompt(second, "Load T0 - Box 1A")
+        check_prompt(second, "Refill T0 - Box 1A")
+        if json.loads((base / "cancel.json").read_bytes()) != {"accepted": True}:
+            raise RuntimeError("Missing panel acknowledgement of the second change cancellation")
         check_indicators(second, "change", "slot15", "slot0")
         cancelled = json.loads((base / "cancelled.json").read_bytes())
         check_indicators(cancelled, "armed", "slot15")
         if (
             cancelled["print_stats"]["state"] != "cancelled"
             or cancelled["extruder"]["target"] != 0
+            or cancelled["gcode_move"]["speed_factor"] != 1
+            or cancelled["gcode_move"]["extrude_factor"] != 1
+            or cancelled["virtual_sdcard"]["file_size"] != 0
             or cancelled["pause_resume"]["is_paused"] is not False
             or cancelled["gcode_macro M600"]["pending"] is not False
             or cancelled["plus4_tools"]["pending_tool"] is not None
@@ -386,7 +393,8 @@ def check_pause(base, scenario):
         ):
             raise RuntimeError("Cancelled tool change left a pending pause")
         print(
-            "Passed T0, T1, Box 4D re-arm, resume, T0, page 17 prompts and cancellation", flush=True
+            "Passed T0, T1, Box 4D re-arm, resume, empty T0, refill prompt and panel cancel",
+            flush=True,
         )
     else:
         if runout:
@@ -461,7 +469,17 @@ def check_snapshot(base, layout, scenario):
         result = plan.step(status, sampled_at=1, now=1, action="select", tool="T1")
         if result["selected_slot"] != "slot15" or result["loaded_slot"] is not None:
             raise RuntimeError(f"Failed selection in fourth Box: {result['reason']}")
-        print("Passed panel reconnect, climate and T1 selection on Box 4 lane D", flush=True)
+        edited = json.loads((base / "edited.json").read_bytes())
+        paused = json.loads((base / "final.json").read_bytes())
+        if (
+            edited["plus4_job"]["reasons"] != ["file_changed"]
+            or edited["print_stats"]["state"] != "paused"
+            or edited["pause_resume"]["is_paused"] is not True
+            or edited["virtual_sdcard"] != paused["virtual_sdcard"]
+            or edited["gcode_macro M600"]["pending"] is not True
+        ):
+            raise RuntimeError("Changed file did not preserve the paused job")
+        print("Passed paused file edit refusal, panel reconnect and Box 4 selection", flush=True)
     if scenario in MAPPED:
         check_active(base, scenario)
     if scenario == "observe":
@@ -564,7 +582,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
             stationary_tags=scenario == "four_boxes",
             commission_from=profile,
             operations=profile is not None,
-            panel_controls=scenario == "panel",
+            panel_controls=scenario in ("panel", "tools"),
             runout_guard=profile is not None and bool(devices),
             tools=tools,
             indicators=scenario in MAPPED or scenario in ("runout", "stall", "observe"),

@@ -78,9 +78,9 @@ class SupervisedTools:
         target = self.mapping[tool]
         if target == g.slot:
             return
-        box, lane = divmod(int(target[4:]), 4)
-        if g.boxes[box].get_status(now)["present"][lane] is not True:
-            raise gcmd.error(f"Check filament in {target} for {tool}")
+        # A parked spool can disappear after preflight. The guard has
+        # verified the current feed and all inputs. Pause even if the new
+        # lane is empty. Re-arming still requires the replacement to be present.
         origin = int(g.slot[4:]) // 4
         self.source = (origin, g.token[1][origin])
         self.pending, self.job = tool, g.stats.print_start_time

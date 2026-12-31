@@ -452,3 +452,33 @@ def test_box_replay_cli_checks_for_ambiguous_json(monkeypatch, capsys, tmp_path)
     with pytest.raises(SystemExit) as failure:
         box_cli()
     assert failure.value.code == 2 and "Duplicate" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("counter", [None, False, -1, 3, 4, 6, 7])
+def test_transport_refuses_lost_or_unobserved_path_transitions(planner, counter):
+    def sample(t, action, edges, count):
+        data = snapshot(path=t == 2, edges=edges)
+        if count is not None:
+            data["plus4_box box1"]["path_changes"] = count
+        return planner.step(
+            data, sampled_at=t, now=t, action=action, slot="slot0" if t == 0 else None
+        )
+
+    assert sample(0, "select", 0, 4)["phase"] == "selected"
+    assert sample(1, "load", 0, 4)["phase"] == "entering_path"
+    assert sample(2, "observe", 1, counter)["phase"] == "fault"
+    assert planner.feed_request() is None
+
+
+def test_idle_box_path_cycle_during_other_box_load_stops_the_drive(planner):
+    for t, step in enumerate(("select", "load", "observe", "observe")):
+        data = snapshot(other=box(), path=t >= 2, edges=max(0, t - 1), filament=t == 3)
+        data["plus4_box box1"]["path_changes"] = 10 + int(t >= 2)
+        data["plus4_box box2"]["path_changes"] = 4 if t == 3 else 2
+        result = planner.step(
+            data, sampled_at=t, now=t, action=step, slot="slot0" if t == 0 else None
+        )
+        if t == 2:
+            assert result["phase"] == "reaching_filament"
+    assert result["phase"] == "fault"
+    assert planner.feed_request() is None

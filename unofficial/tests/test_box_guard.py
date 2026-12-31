@@ -504,9 +504,6 @@ def test_bare_slicer_tool_check_requires_active_sd_and_live_guard(mapped):
         b.call("T2", from_file=True)
     with pytest.raises(ValueError):
         b.call("T1")
-    b.boxes[0].on_sample(2, 0x3F)
-    with pytest.raises(ValueError):
-        b.call("T1", from_file=True)
     b.box.on_sample(2, 0x2F)
     with pytest.raises(ValueError):
         b.call("T0", from_file=True)
@@ -1237,3 +1234,25 @@ class TestBoxMotion:
         b.job("cancelled")
         b.command("DISARM")
         assert b.state()["state"] == "disarmed"
+
+
+def test_empty_destination_pauses_until_stocked_and_rearmed(mapped):
+    b = mapped
+    b.boxes[0].on_sample(b.clock.now, 0x3F)
+    b.wait()
+    begin_change(b)
+    assert b.tool_state()["pending_slot"] == "slot0"
+    with pytest.raises(ValueError):
+        b.call("PLUS_FOUR_TOOL_CHECK")
+    b.box.on_sample(b.clock.now, 0x36)
+    b.boxes[0].on_sample(b.clock.now, 0x2F)
+    b.wait()
+    with pytest.raises(ValueError):
+        b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    b.boxes[0].on_sample(b.clock.now, 0x2E)
+    b.wait()
+    b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    b.call("PLUS_FOUR_TOOL_CHECK")
+    assert b.tool_state()["active_tool"] == "T1"
+    assert b.pause.sd_paused and b.macro["pending"]
+    b.script.assert_called_once_with("M600")

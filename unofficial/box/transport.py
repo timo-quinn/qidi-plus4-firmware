@@ -29,6 +29,7 @@ class _Sample:
     paths: frozenset[int]
     edges: dict[int, int]
     changes: dict[str, int]
+    path_counts: dict[int, int]
 
 
 def _sample(status, when, *, track_spools):
@@ -55,17 +56,26 @@ def _sample(status, when, *, track_spools):
     view = status_report(status)
     if view["backend"] != "independent" or not view["boxes"] or view["issues"]:
         raise ValueError("Require complete, online independent Box data")
-    edges, paths = {}, set()
+    edges, paths, path_counts = {}, set(), {}
     for box in view["boxes"]:
         if box["motion_mode"] != "polling" or box["auto_insert"] is not False:
             raise ValueError("Require polling and disabled automatic insertion")
         if box["motion_edges"] is None or box["path_occupied"] is None:
             raise ValueError("Missing encoder or path sample")
-        edges[box["box"]] = box["motion_edges"]
+        number = box["box"]
+        raw = obj(f"plus4_box box{number}")
+        if "path_changes" in raw:
+            count = raw["path_changes"]
+            if type(count) is not int or count < 0:
+                raise ValueError("Invalid shared path counter")
+            path_counts[number] = count
+        edges[number] = box["motion_edges"]
         if box["path_occupied"]:
             paths.add(box["box"])
     if len(paths) > 1:
         raise ValueError("Multiple Box paths occupied")
+    if path_counts and path_counts.keys() != edges.keys():
+        raise ValueError("Incomplete shared path counters")
     lanes = frozenset(lane["slot"] for lane in view["slots"] if lane["present"])
     changes = {}
     if track_spools:
@@ -82,7 +92,7 @@ def _sample(status, when, *, track_spools):
         if None in changes.values():
             raise ValueError("Tool replay requires all four lane change counters per Box")
     idle = not paused and state not in ("paused", "printing")
-    return _Sample(when, idle, filament, lanes, frozenset(paths), edges, changes)
+    return _Sample(when, idle, filament, lanes, frozenset(paths), edges, changes, path_counts)
 
 
 class Transport:
@@ -237,6 +247,12 @@ class Transport:
                 return self._stop("Gap in sensor observations")
             if sample.edges.keys() != previous.edges.keys():
                 return self._stop("Box membership changed")
+            if sample.path_counts.keys() != previous.path_counts.keys():
+                return self._stop("Shared path counters changed availability")
+            for number, count in sample.path_counts.items():
+                changed_path = (number in sample.paths) != (number in previous.paths)
+                if count - previous.path_counts[number] != int(changed_path):
+                    return self._stop("Unobserved shared path transition or counter reset")
             for number, edge in sample.edges.items():
                 if edge < previous.edges[number]:
                     return self._stop("Encoder counter reset")

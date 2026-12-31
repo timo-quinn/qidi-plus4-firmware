@@ -1,6 +1,6 @@
 # Use the verified release directory as the build context. No host binfmt changes.
 # docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.11
+#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.12
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates qemu-user
@@ -74,5 +74,14 @@ status.update(webhooks={"state":"ready"},print_stats={"state":"standby"},
 cycle={"events_hex":"88 ff ff ff","reply_hex":"66 03 ff ff ff","now":1,
        "result":{"eventtime":1,"status":status}}
 assert next(replay([cycle],"2.1.3",host_ui="2.1.3",initialize=True))["initialized"]
-print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer and screen startup")
+status.update(plus4_panel={"profile":"2.1.3","instance":"a"*32,"job":0})
+status["heater_bed"]["target"] = 60
+def sample(t, event="", destination=""):
+    return {"events_hex":event,"reply_hex":"66 03 ff ff ff" if t < 3 else "66 23 ff ff ff",
+            "navigation_hex":destination,"now":t,"result":{"eventtime":t,"status":status}}
+records=[sample(1),sample(2,"65 03 22 01 ff ff ff","66 23 ff ff ff"),
+         sample(3,"71 23 01 00 00 ff ff ff"),sample(5,"71 23 01 01 00 ff ff ff")]
+steps=list(replay(records,"2.1.3",host_ui="2.1.3",controls=True))
+assert [s["action"] for s in steps] == [None,None,"bed.target",None]
+print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer, screen startup, navigation and idle heater-off replay")
 PY

@@ -3,6 +3,11 @@
 import uuid
 
 FANS = {"fan0.percent": 0, "fan2.percent": 2, "fan3.percent": 3}
+HEATER_OFF = {
+    "extruder.target": ("extruder", "M104 S0"),
+    "bed.target": ("heater_bed", "M140 S0"),
+    "chamber.target": ("heater_generic chamber", "M141 S0"),
+}
 FACTORS = {"speed.percent": ("M220", 50), "flow.percent": ("M221", 90)}
 
 
@@ -39,7 +44,7 @@ class Panel:
             now = self.printer.get_reactor().monotonic()
             if (
                 self.printer.get_state_message()[1] != "ready"
-                or (fields["action"] != "pause" and now - self.last < 1.5)
+                or (fields["action"] not in ("pause", "cancel") and now - self.last < 1.5)
                 or type(fields["sample"]) not in (int, float)
                 or not now - 2 < fields["sample"] <= now
                 or fields["sample"] <= self.last
@@ -63,6 +68,19 @@ class Panel:
             if light != 1 - value:
                 raise error("Case light changed")
             self.gcode.run_script_from_command(f"SET_PIN PIN=caselight VALUE={value}")
+            return
+        if action == "cancel" and value == 1 and fields["job"] > 0:
+            paused = state == "paused"
+            if (
+                state not in ("printing", "paused")
+                or pause.is_paused is not paused
+                or pause.pause_command_sent is not paused
+                or sd.is_active() is not (state == "printing")
+                or (paused and pause.sd_paused is not True)
+                or (not paused and sd.must_pause_work)
+            ):
+                raise error("No matching active or paused SD job")
+            self.gcode.run_script_from_command("CANCEL_PRINT")
             return
         if pause.is_paused or pause.pause_command_sent or sd.must_pause_work and sd.is_active():
             raise error("Pause pending or active")
@@ -93,12 +111,20 @@ class Panel:
             self.gcode.run_script_from_command(f"{FACTORS[action][0]} S{value}")
             return
         if (
-            action in FANS
-            and 0 <= value <= 100
-            and not sd.is_active()
+            ((action in FANS and 0 <= value <= 100) or (action in HEATER_OFF and value == 0))
+            and fields["job"] == 0
+            and sd.is_active() is False
             and state in ("standby", "complete", "cancelled")
             and lookup("idle_timeout").get_status(now)["state"] in ("Ready", "Idle")
         ):
+            if action in HEATER_OFF:
+                name, command = HEATER_OFF[action]
+                heater = lookup(name, None)
+                target = heater.get_status(now).get("target") if heater is not None else None
+                if type(target) not in (int, float) or not 0 < target <= 999:
+                    raise error("No active target on this heater")
+                self.gcode.run_script_from_command(command)
+                return
             heaters = [lookup("extruder"), lookup("heater_bed")]
             chamber = lookup("heater_generic chamber", None)
             if chamber is not None:
