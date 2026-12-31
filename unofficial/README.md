@@ -1,4 +1,4 @@
-# Plus4 Unofficial 0.1.0-alpha.8
+# Plus4 Unofficial 0.1.0-alpha.9
 
 [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
@@ -24,9 +24,9 @@ Installations without a tool map do not use this file check.
 
 | Component | Implemented | Remaining limits |
 | --- | --- | --- |
-| [Printer](printer/README.md) | Sensor diagnostics, stock or Beacon profiles, dual Z and CoreXY, optional measured PID and input shaper settings, guarded print macros, manual filament changes and checks for incompatible tool, heater and fan commands | Calibration quality, probe switching, cutter, wipe and purge travel still require commissioning. Printing is disabled by default. |
-| [Screen](screen/README.md) | Session replay, status refresh after ready or wake events, bed and chamber readings, active tool labels, prompts for manual changes, runout and stalls, and Box climate selection on 2.1.3 | The panel needs its resident UI. There is no TFT image or independent on-panel OS. Touches cannot command the printer. |
-| [Box](box/README.md) | USB Klipper target, four polled lanes per Box, path and encoder inputs, climate telemetry, reader identification, unloaded drive checks, supervised T0 through T15 changes, optional lane lights, runout pause and encoder stall detection | Automatic tool selection, loading and changes remain simulation-only. The native build cannot decode spool tags or control dryer heat. |
+| [Printer](printer/README.md) | Sensor diagnostics, stock or Beacon profiles, private measurement capture, dual Z and CoreXY, optional measured PID and input shaper settings, guarded print macros, manual filament changes and checks for incompatible tool, heater and fan commands | Calibration quality, probe switching, cutter, wipe and purge travel still require commissioning. Printing is disabled by default. |
+| [Screen](screen/README.md) | Session replay, status refresh after ready or wake events, bed and chamber readings, active tool labels, prompts for manual changes, runout and stalls, and Box climate selection on 2.1.3 | The panel needs its resident UI. There is no TFT image or independent on-panel OS. Only the optional paired 2.1.3 session supports the case light, idle cooling and pause. |
+| [Box](box/README.md) | USB Klipper target, four polled lanes per Box, path and encoder inputs, climate telemetry, reader identification, cold fan pulses, unloaded drive checks, supervised T0 through T15 changes, optional lane lights, runout pause and encoder stall detection | Automatic tool selection, loading and changes remain simulation-only. The native build cannot decode spool tags or control dryer heat. |
 | [Beacon](printer/README.md#beacon-host-integration) | Pinned Python extra, proximity profile, model checks and optional accelerometer mapping | The optional probe retains its own compatible firmware and requires NumPy and measured offsets. No updater is bundled. |
 
 The printer and independent Box profiles share no vendor controller modules.
@@ -53,6 +53,11 @@ observed host. It cannot confirm mechanical or thermal commissioning.
 Screen previews do not detect the physical display. Keep
 snapshots, device IDs and rendered configurations out of Git.
 
+For an X-7 with Beacon proximity homing, the [capture command](printer/README.md#capture-a-beacon-configuration)
+also compares the declared printer and Box pins against the independent
+profiles. It can stage a private printer profile. Stock Box addresses,
+macros and firmware stay out of that profile.
+
 ## Make an offline diagnostics directory
 
 ```sh
@@ -66,6 +71,9 @@ path in physical order. `--environment` adds humidity and thermistors.
 `--reader-probe` registers an explicit reader identification command and
 loads `print_stats` for the idle check without enabling virtual SD printing.
 These options leave motion, heating and automatic insertion disabled.
+Only add [`--air-test`](box/README.md#cold-fan-identification) to a separate
+diagnostics directory for an isolated empty Box. It adds three active
+fan outputs per Box and leaves the heater unassigned.
 
 The output combines `printer.cfg`, its verified `printer/` profile, optional
 `box.cfg` and a loopback-only `moonraker.conf`. Private `stack.json` records
@@ -124,6 +132,10 @@ during a virtual SD print can request a native pause. No sensor event
 will load filament or resume the print. The [2.1.3 screen session](screen/README.md#temperature-and-box-pages-on-213)
 can show the selected Box's temperature and humidity when `--environment`
 is enabled. Tab touches only select the data displayed.
+
+The [optional panel controls](screen/README.md#paired-controls-on-213)
+require both `prepare --operations --panel-controls` and an explicit
+Klippy socket in the 2.1.3 session. The normal session only updates status.
 
 ### Check for stalled filament
 
@@ -254,7 +266,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.8 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.9 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -269,10 +281,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.8
+cd artifacts/unofficial/0.1.0-alpha.9
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.8-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.8-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.9-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.9-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -291,6 +303,11 @@ profile, operations with the modified fan and guarded Box extras, and
 synthetically calibrated virtual SD jobs with one and four Boxes. A [temporary test extra](sim_snapshot.py)
 reads Klippy status in file mode and injects simulated switch inputs.
 The screen session processes ready, sleep and wake events using this status.
+An opt-in panel test passes a page 17 pause through a private Unix socket
+to Klipper and verifies the stopped SD position. The simulator also
+loads a synthetic proximity model in the pinned Beacon extension and
+checks inverse distance conversions. The cold Box test decodes MCU
+packets for the selected fan, off transition and duration limit.
 The simulator checks Box 4 climate selection, maps T1 to lane D and
 verifies that tool selection does not imply a load. Separate virtual SD
 jobs test the M600 pause, loss of a supervised lane and the printer's own
@@ -335,4 +352,4 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
 requests, pushes to `main` and manual runs. It uploads the three verified
 files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.8` publishes a GitHub prerelease.
+`plus4-v0.1.0-alpha.9` publishes a GitHub prerelease.

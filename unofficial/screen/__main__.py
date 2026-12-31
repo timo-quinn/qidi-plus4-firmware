@@ -72,10 +72,22 @@ def main(argv=None):
         command.add_argument("--interval", type=float, help="Seconds between bench batches (1–10)")
     connect.add_argument("--panel", choices=VERSIONS, required=True)
     connect.add_argument("--host-ui", choices=VERSIONS, required=True)
+    connect.add_argument(
+        "--controls-socket", type=Path, help="Opt into 2.1.3 actions using a local Klippy socket"
+    )
+    connect.add_argument(
+        "--rehearse-controls", action="store_true", help="Preview actions offline with --trace"
+    )
     mode = connect.add_mutually_exclusive_group(required=True)
     mode.add_argument("--trace", type=Path, help="Offline JSONL session cycles")
     mode.add_argument("--write-status", action="store_true", help="Dedicated bench panel only")
     args = parser.parse_args(argv)
+    if args.action == "session" and (
+        (args.trace and args.controls_socket) or (args.write_status and args.rehearse_controls)
+    ):
+        parser.error(
+            "Use --controls-socket only with --write-status and --rehearse-controls only with --trace"
+        )
     try:
         if args.action == "replay":
             for event in replay(args.trace):
@@ -91,7 +103,9 @@ def main(argv=None):
                 raise ValueError("--interval is only available for a bench session")
             with args.trace.open(encoding="utf-8") as stream:
                 cycles = (json.loads(line) for line in stream if line.strip())
-                for report in session.replay(cycles, args.panel, host_ui=args.host_ui):
+                for report in session.replay(
+                    cycles, args.panel, host_ui=args.host_ui, controls=args.rehearse_controls
+                ):
                     print(json.dumps(report))
         elif args.action in ("monitor", "session"):
             previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -102,6 +116,11 @@ def main(argv=None):
                     host_ui=args.host_ui,
                     write_status=args.write_status,
                     interval=1.0 if args.interval is None else args.interval,
+                    **(
+                        {"controls_socket": args.controls_socket}
+                        if args.action == "session" and args.controls_socket
+                        else {}
+                    ),
                 )
             finally:
                 signal.signal(signal.SIGTERM, previous)

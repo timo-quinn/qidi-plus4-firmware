@@ -1,0 +1,92 @@
+"""Small, optional Klippy endpoint for an independently paired 2.1.3 panel."""
+
+import uuid
+
+FANS = {"fan0.percent": 0, "fan2.percent": 2, "fan3.percent": 3}
+
+
+class Panel:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.gcode = self.printer.lookup_object("gcode")
+        self.last = -10.0
+        # Bind a status sample to this instance even on a multi-printer host.
+        self.instance = uuid.uuid4().hex
+        self.printer.lookup_object("webhooks").register_endpoint("plus4/panel", self.handle)
+
+    def get_status(self, eventtime):
+        stats = self.printer.lookup_object("print_stats", None)
+        stamp = stats.print_start_time if stats else None
+        return {
+            "profile": "2.1.3",
+            "instance": self.instance,
+            "job": int(stamp * 1_000_000) if stamp is not None else 0,
+        }
+
+    def handle(self, request):
+        fields = request.get_dict("event")
+        if (
+            fields.keys() != {"action", "value", "job", "sample", "instance"}
+            or fields["instance"] != self.instance
+        ):
+            raise request.error("Unexpected panel parameters")
+        with self.gcode.get_mutex():
+            now = self.printer.get_reactor().monotonic()
+            if (
+                self.printer.get_state_message()[1] != "ready"
+                or now - self.last < 1.5
+                or type(fields["sample"]) not in (int, float)
+                or not now - 2 < fields["sample"] <= now
+                or fields["sample"] <= self.last
+                or type(fields["job"]) is not int
+                or fields["job"] != self.get_status(now)["job"]
+            ):
+                raise request.error("Stale or duplicate panel event")
+            self.last = now
+            self.apply(now, fields, request.error)
+        request.send({"accepted": True})
+
+    def apply(self, now, fields, error):
+        lookup = self.printer.lookup_object
+        action, value = fields["action"], fields["value"]
+        if type(action) is not str or type(value) is not int:
+            raise error("Invalid panel action")
+        sd, pause = lookup("virtual_sdcard"), lookup("pause_resume")
+        state = lookup("print_stats").get_status(now)["state"]
+        if action == "light" and value in (0, 1):
+            light = lookup("output_pin caselight").get_status(now)["value"]
+            if light != 1 - value:
+                raise error("Case light changed")
+            self.gcode.run_script_from_command(f"SET_PIN PIN=caselight VALUE={value}")
+            return
+        if pause.is_paused or pause.pause_command_sent or sd.must_pause_work and sd.is_active():
+            raise error("Pause pending or active")
+        if (
+            action == "pause"
+            and value == 1
+            and fields["job"] > 0
+            and state == "printing"
+            and sd.is_active()
+        ):
+            pause.cmd_PAUSE(self.gcode.create_gcode_command("PAUSE", "PAUSE", {}))
+            return
+        if (
+            action in FANS
+            and 0 <= value <= 100
+            and not sd.is_active()
+            and state in ("standby", "complete", "cancelled")
+            and lookup("idle_timeout").get_status(now)["state"] in ("Ready", "Idle")
+        ):
+            heaters = [lookup("extruder"), lookup("heater_bed")]
+            chamber = lookup("heater_generic chamber", None)
+            if chamber is not None:
+                heaters.append(chamber)
+            if any(h.get_status(now)["target"] != 0 for h in heaters):
+                raise error("Fan test requires heaters off")
+            self.gcode.run_script_from_command(f"M106 P{FANS[action]} S{round(value * 255 / 100)}")
+            return
+        raise error("Panel action unavailable")
+
+
+def load_config(config):
+    return Panel(config)

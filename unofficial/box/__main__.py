@@ -31,6 +31,9 @@ def main():
         "--indicators", action="store_true", help="Automatic lane lights. Requires --runout-guard"
     )
     parser.add_argument("--bench-drives", action="store_true", help="Empty bench drive checks only")
+    parser.add_argument(
+        "--air-test", action="store_true", help="Cold fan test on isolated diagnostics"
+    )
     parser.add_argument("--reader-probe", action="store_true", help="Read-only SPI reader identity")
     parser.add_argument(
         "--runout-guard",

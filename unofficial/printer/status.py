@@ -63,6 +63,7 @@ OBJECTS = (
     "gcode_macro M600",
     "plus4_tools",
     "plus4_job",
+    "plus4_panel",
     *HEATERS,
     *SENSORS,
     *FANS,

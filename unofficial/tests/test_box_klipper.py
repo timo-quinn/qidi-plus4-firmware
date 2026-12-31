@@ -5,7 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from unofficial.box import plus4_box, plus4_box_drive, plus4_box_rfid
+from unofficial.box import plus4_box, plus4_box_air, plus4_box_drive, plus4_box_rfid
 
 
 class Command:
@@ -72,6 +72,72 @@ def bench():
         states=states,
         commands=registrations,
     )
+
+
+@pytest.fixture
+def air(bench):
+    pins = bench.objects["pins"] = Mock()
+
+    def output(kind, name):
+        assert kind == "digital_out" and name in ("mcu_box1:PA4", "mcu_box1:PA5", "mcu_box1:PA6")
+        pin = Mock()
+        pin.get_mcu.return_value.estimated_print_time.return_value = 100.0
+        return pin
+
+    pins.setup_pin.side_effect = output
+    config = SimpleNamespace(
+        get_name=lambda: "plus4_box_air box1",
+        get_printer=lambda: bench.printer,
+        error=ValueError,
+        getsection=lambda _: {"serial": "/dev/serial/by-id/usb-Klipper_stm32f401xc_DEMO-if00"},
+        has_section=lambda key: key == "plus4_box box1",
+        get_prefix_sections=lambda key: [],
+    )
+    bench.events["klippy:ready"]()
+    bench.sample(1, 63)
+    for side in "ab":
+        sensor = bench.objects[f"temperature_sensor heater_temp_{side}_box1"] = Mock()
+        sensor.get_status.return_value = {"temperature": 21}
+    return plus4_box_air.load_config_prefix(config)
+
+
+@pytest.mark.parametrize("fan", ["A", "B", "BOARD"])
+def test_one_fixed_cold_air_pulse_and_shared_cooldown(air, fan):
+    cmd = Command(BOX="box1", FAN=fan, CONFIRM="COLD_EMPTY")
+    air.pulse(cmd)
+    with pytest.raises(ValueError, match="Wait"):
+        air.pulse(cmd)
+    for key, output in air.outputs.items():
+        output.setup_start_value.assert_called_once_with(0, 0)
+        output.setup_max_duration.assert_called_once_with(2.0)
+        assert output.set_digital.call_args_list == (
+            [call(100.25, 1), call(101.25, 0)] if key == fan else []
+        )
+
+
+@pytest.mark.parametrize(
+    "bits,temperature,params",
+    [
+        (62, 20, {}),
+        (47, 20, {}),
+        (63, 35, {}),
+        (63, float("nan"), {}),
+        (63, 0, {}),
+        (63, True, {}),
+        (63, 22, {"FAN": "PA3"}),
+        (63, 22, {"CONFIRM": "OK"}),
+        (63, 22, {"TIME": "30"}),
+    ],
+)
+def test_box_air_refusals_never_write(bench, air, bits, temperature, params):
+    bench.sample(2, bits)
+    bench.objects["temperature_sensor heater_temp_b_box1"].get_status.return_value = {
+        "temperature": temperature
+    }
+    with pytest.raises(ValueError):
+        air.pulse(Command(**({"BOX": "box1", "FAN": "A", "CONFIRM": "COLD_EMPTY"} | params)))
+    for output in air.outputs.values():
+        output.set_digital.assert_not_called()
 
 
 def test_lane_counters_preserve_a_swap_between_queries(bench):

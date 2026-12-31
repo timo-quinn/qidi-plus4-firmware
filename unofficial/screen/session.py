@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import math
 
-from . import bench
+from . import actions, bench
 from .protocol import END, PAGE_QUERY, check_versions, decode
 from .status import OBJECTS, PANEL_OBJECTS
 
 
 class _Session:
-    def __init__(self, panel, host_ui):
+    def __init__(self, panel, host_ui, controls=False):
         check_versions(panel, host_ui)
+        if controls and panel != "2.1.3":
+            raise ValueError("Controls require the 2.1.3 profile")
+        self.controls = controls
+        self.confirmed = None
+        self.last_action = -10.0
         self.panel = panel
         self.page = None
         self.box = self.box_count = None
@@ -66,7 +71,10 @@ class _Session:
             if len(events) >= 8 or bench.monotonic() >= until:
                 raise ValueError("Excessive panel traffic")
             data = prefix or port.read(1)
-            size = {0x65: 7, 0x86: 4, 0x87: 4, 0x88: 4}.get(data[0]) if data else None
+            sizes = {0x65: 7, 0x86: 4, 0x87: 4, 0x88: 4}
+            if self.controls:
+                sizes[0x71] = 8
+            size = sizes.get(data[0]) if data else None
             if size is None:
                 raise ValueError("Unsupported session event")
             data, prefix = data[:size], data[size:]
@@ -76,7 +84,10 @@ class _Session:
                 raise ValueError("Invalid session event")
             event = decode(data[:-3])
             kind = event["kind"]
-            if kind == "touch":
+            if kind == "setting":
+                if self.page != event["page"] or event["intent"] is None:
+                    raise ValueError("Unexpected panel setting")
+            elif kind == "touch":
                 if (
                     self.page != event["page"]
                     or event["type_id"] not in (0, 1)
@@ -94,11 +105,14 @@ class _Session:
                 self.sleeping = kind == "sleep"
                 self.page = None
                 self.box = self.box_count = None
-            events.append(kind)
+            events.append(event)
 
-    def cycle(self, port, sample, *, stop=None):
+    def cycle(self, port, sample, *, stop=None, dispatch=None):
         events = []
         self._events(port, events)
+        previous, self.confirmed = self.confirmed, None
+        old_stamp = self.stamp
+        action = None
         page, count = None, 0
         if not self.sleeping:
             self.stamp, status, deadline = sample(self.stamp)
@@ -112,13 +126,28 @@ class _Session:
                     seen=self.seen,
                     session=self,
                 )
+                if self.controls and count:
+                    self.confirmed = status.get("plus4_panel")
+                    event = actions.proposal(events, page, previous, status, self.stamp)
+                    if event and self.stamp - old_stamp <= 2 and self.stamp - self.last_action >= 2:
+                        if (
+                            port.in_waiting
+                            or (stop and stop.is_set())
+                            or (deadline and bench.monotonic() >= deadline)
+                        ):
+                            raise ValueError("Interrupted panel action")
+                        self.last_action = self.stamp
+                        action = event["action"]
+                        if dispatch:
+                            dispatch(event)
             except bench._Traffic as exc:
                 self._events(port, events, exc.prefix)
                 # An event while querying or writing can race a page change.
                 # Require another deliberate selection before any climate writes.
                 self.box = None
         return {
-            "events": events,
+            "events": [event["kind"] for event in events],
+            **({"action": action} if self.controls else {}),
             "sleeping": self.sleeping,
             "page": page,
             "properties": count,
@@ -126,17 +155,29 @@ class _Session:
         }
 
 
-def watch(panel, *, host_ui, write_status=False, interval=1.0, stop=None):
-    """Count complete status refreshes. A touch never selects a page or sends a command."""
-    session = _Session(panel, host_ui)
+def watch(panel, *, host_ui, write_status=False, interval=1.0, stop=None, controls_socket=None):
+    """Status-only by default. A dedicated local Klipper socket opts into controls."""
+    session = _Session(panel, host_ui, controls_socket is not None)
     objects = OBJECTS if panel == "2.1.3" else PANEL_OBJECTS
+    if controls_socket is not None:
+        if not controls_socket.is_absolute() or interval > 1.5:
+            raise ValueError("Controls require an absolute socket path and a 1–1.5 s interval")
+        objects = (*objects, "plus4_panel", "output_pin caselight")
 
     def update(port, stop):
         def sample(previous):
             stamp, status = bench._sample(port, previous, objects)
             return stamp, status, stamp + bench._MAX_AGE
 
-        report = session.cycle(port, sample, stop=stop)
+        def dispatch(event):
+            bench._check_owner(port.fileno())
+            if port.in_waiting or stop.is_set():
+                raise ValueError("Interrupted panel action")
+            actions.send(controls_socket, event)
+
+        report = session.cycle(
+            port, sample, stop=stop, dispatch=dispatch if controls_socket else None
+        )
         return bool(report["properties"])
 
     return bench._watch(panel, host_ui, write_status, interval, stop, update)
@@ -181,9 +222,9 @@ class _Transcript:
         return stamp, result["status"], None
 
 
-def replay(records, panel, *, host_ui):
+def replay(records, panel, *, host_ui, controls=False):
     """Rehearse status refreshes without serial, clock delays or HTTP requests."""
-    session = _Session(panel, host_ui)
+    session = _Session(panel, host_ui, controls)
     for record in records:
         port = _Transcript(record)
         report = session.cycle(port, port.sample)

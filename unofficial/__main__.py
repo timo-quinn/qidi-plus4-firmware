@@ -201,6 +201,12 @@ def main():
     render.add_argument("--environment", action="store_true")
     render.add_argument("--reader-probe", action="store_true")
     render.add_argument(
+        "--panel-controls", action="store_true", help="Enable the dedicated Klipper panel endpoint"
+    )
+    render.add_argument(
+        "--air-test", action="store_true", help="Enable cold fan pulses only on an isolated Box"
+    )
+    render.add_argument(
         "--operations",
         action="store_true",
         help="Include print macros for offline review with a calibrated profile",
@@ -246,6 +252,8 @@ def main():
                 devices=args.device,
                 environment=args.environment,
                 reader_probe=args.reader_probe,
+                air_test=args.air_test,
+                panel_controls=args.panel_controls,
                 operations=args.operations,
                 runout_guard=args.runout_guard,
                 tools=read_tools(args.tools) if args.tools is not None else None,

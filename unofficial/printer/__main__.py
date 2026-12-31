@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .capture import capture, fetch
 from .profile import render, verify
 
 
@@ -36,9 +37,33 @@ def main() -> None:
     )
     check = actions.add_parser("verify", help="Verify an unmodified rendered configuration")
     check.add_argument("--out", required=True, type=Path)
+    match = actions.add_parser(
+        "capture", help="Check X-7 Beacon wiring and optionally stage a private printer profile"
+    )
+    source = match.add_mutually_exclusive_group(required=True)
+    source.add_argument("--url")
+    source.add_argument("--snapshot", type=Path)
+    match.add_argument("--chamber", action="store_true")
+    match.add_argument("--include-model", action="store_true")
+    match.add_argument("--out", type=Path)
     options = vars(cli.parse_args())
     action = options.pop("action")
     try:
+        if action == "capture":
+            snapshot = options.pop("snapshot")
+            url = options.pop("url")
+            if snapshot:
+                data = json.loads(snapshot.read_bytes(), object_pairs_hook=_unique_fields)
+                if not isinstance(data, dict) or "error" in data:
+                    raise ValueError("Invalid snapshot")
+                result = data.get("result", data)
+                if not isinstance(result, dict):
+                    raise ValueError("Invalid query result")
+                status = result.get("status", result)
+            else:
+                status = fetch(url)
+            print(json.dumps(capture(status, **options), indent=2))
+            return
         if path := options.get("calibration"):
             values = json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
             if not isinstance(values, dict):

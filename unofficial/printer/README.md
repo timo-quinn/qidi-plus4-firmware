@@ -80,6 +80,38 @@ Wiring choices follow the factory and modified toolhead layouts. The base
 profile includes no measured heater PID gains, Hall readings, input shaper
 values, Beacon models, meshes or machine identifiers.
 
+## Capture a Beacon configuration
+
+Use [capture](capture.py) to compare an X-7 Beacon proximity configuration
+with the renderer. It reads `webhooks.state` and `configfile.config` from
+a trusted Moonraker or a private JSON query response. The first example
+performs a read-only comparison. The second generates a new local profile
+for offline review. Keep both the input and output private.
+
+```sh
+python -m unofficial.printer capture --url "$MOONRAKER_ORIGIN"
+python -m unofficial.printer capture --snapshot "$QUERY_JSON" \
+  --chamber --include-model --out artifacts/measured-printer
+python -m unofficial.printer verify --out artifacts/measured-printer
+```
+
+Check the physical board version before relying on a comparison. The
+matcher checks the declared UART paths, pins, selected drive geometry,
+fan layout and probe method. For stock Boxes it compares the four lanes,
+indicator and fan pins, thermistors, I²C bus and reader selects per Box,
+plus the first shared path and encoder pins. It reports the count without
+carrying over vendor device IDs. Configure independent Boxes separately.
+Unknown wiring requires review. The comparison cannot test actual wiring,
+sensor polarity or electronics.
+
+The output includes the Beacon device and offsets, heater gains, supported
+axis shaping and Hall calibration when present. The profile retains the
+independent limits and omits stock macros, mesh, service configuration and
+automatic insertion. Chamber heating and the saved default Beacon model
+each require their own flag. Only reuse a model on the same probe, mount,
+nozzle and plate after checking calibration. A successful import does not
+establish clearance or calibration quality.
+
 ## Local measurements
 
 Supply a private JSON file with measurements from the specific machine and
@@ -108,7 +140,8 @@ python -m unofficial.printer verify --out artifacts/plus4-measured
 ```
 
 The renderer accepts PID coefficients from 0.001 to 1,000,000 and shaper
-frequencies from 5 to 200 Hz. These input limits cannot establish that a
+frequencies from 5 to 200 Hz. Only the chamber may also use exactly
+zero for `pid_kd` when the measured controller is PI. These input limits cannot establish that a
 measurement is appropriate for the hardware. Damping ratios must be
 nonnegative. The [pinned Klipper definitions](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/shaper_defs.py#L146-L159)
 limit them to 0.99 for `zv`, `mzv` and `zvd`, 0.4 for `ei`, 0.3 for
@@ -129,6 +162,13 @@ requires NumPy. It can run without its updater, in which case it omits the
 probe firmware version check. It still expects a compatible Beacon MCU
 and sensor firmware. The rendered mesh has no faulty-region interpolation,
 so it does not require SciPy for that feature.
+
+The optional `beacon model default` calibration object binds `serial`
+to the selected USB device. It requires ten finite `model_coef` values,
+ordered pairs for `model_domain` and `model_range`, and numeric
+`model_temp` and `model_offset` fields. The renderer checks the 2 mm
+trigger and samples the normalized polynomial for reversals. This
+screens out malformed fits but cannot verify probe performance.
 
 Beacon takes the physical bed center for proximity homing and applies its
 own XY offsets. Stock `safe_z_home` takes an already offset nozzle position.

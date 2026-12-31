@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -53,13 +54,53 @@ def _shaper_settings(values: dict) -> list[str]:
     return lines
 
 
-def _apply_calibration(text: str, calibration: dict) -> str:
+def _model_section(values: dict, device: str | None) -> str:
+    """Only the default proximity model, bound to the measured USB probe."""
+    keys = {"serial", "model_coef", "model_domain", "model_range", "model_temp", "model_offset"}
+    if not device or values.keys() != keys or values["serial"] != device:
+        raise ValueError("Expected the complete default model for this Beacon")
+    for key, count in (("model_coef", 10), ("model_domain", 2), ("model_range", 2)):
+        data = values[key]
+        if type(data) is not list or len(data) != count:
+            raise ValueError(f"Expected {count} numbers in {key}")
+        for item in data:
+            _bounded(item, key, -1e6, 1e6)
+    _bounded(values["model_temp"], "model_temp", -40, 180)
+    _bounded(values["model_offset"], "model_offset", -5, 5)
+    low, high = values["model_domain"]
+    start, stop = values["model_range"]
+    if not (0 < low < high and 0 <= start < 2 < stop):
+        raise ValueError("Invalid Beacon domain or missing 2 mm trigger distance")
+
+    # Beacon inverts this polynomial by bisection on normalized [-1, 1].
+    # Reject obvious reversals and a fitted curve that misses the trigger.
+    def distance(x):
+        result = 0.0
+        for coefficient in reversed(values["model_coef"]):
+            result = result * x + coefficient
+        return result - values["model_offset"]
+
+    samples = [distance(i / 128) for i in range(-128, 129)]
+    if not samples[0] < 2 < samples[-1] or any(b <= a for a, b in itertools.pairwise(samples)):
+        raise ValueError("Beacon curve does not increase through the trigger distance")
+    lines = ["[beacon model default]"]
+    for key in sorted(keys - {"serial"}):
+        item = values[key]
+        text = ", ".join(map(str, item)) if type(item) is list else str(item)
+        lines.append(f"{key}: {text}")
+    return "\n".join(lines)
+
+
+def _apply_calibration(text: str, calibration: dict, beacon_serial=None) -> str:
     """Allow measured settings only at the existing heater and input shaper declarations."""
     if type(calibration) is not dict or not calibration:
         raise ValueError("Expected a nonempty calibration object")
     for section, values in calibration.items():
         if type(values) is not dict or not values:
             raise ValueError("Each calibration section requires measurements")
+        if section == "beacon model default":
+            text += "\n" + _model_section(values, beacon_serial) + "\n"
+            continue
         if section == "input_shaper":
             marker = "[input_shaper]"
             lines = _shaper_settings(values)
@@ -69,7 +110,14 @@ def _apply_calibration(text: str, calibration: dict) -> str:
             marker = f"[{section}]\ncontrol: watermark"
             lines = ["control: pid"]
             for key in PID_KEYS:
-                _bounded(values[key], key, 0.001, 1_000_000)
+                # Some Plus4 chamber controllers use PI without derivative gain.
+                if not (
+                    section == "heater_generic chamber"
+                    and key == "pid_kd"
+                    and type(values[key]) in (int, float)
+                    and values[key] == 0
+                ):
+                    _bounded(values[key], key, 0.001, 1_000_000)
                 lines.append(f"{key}: {values[key]}")
         else:
             raise ValueError("Unexpected calibration section")
@@ -291,7 +339,7 @@ pause_on_runout: true""")
         files["operations.cfg"] = (fragment("operations.cfg") + "\n").encode()
     config = "\n\n".join(sections) + "\n"
     if calibration is not None:
-        config = _apply_calibration(config, calibration)
+        config = _apply_calibration(config, calibration, beacon_serial)
         settings["calibration"] = calibration
     files["printer.cfg"] = config.encode()
     report = {"board": BOARD, "settings": settings}

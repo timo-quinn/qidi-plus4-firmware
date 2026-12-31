@@ -56,6 +56,7 @@ splits a name such as `PLUS4_BOX_STATUS` after the digit.
 | `--lights` | Built-in `output_pin` | Manual white and red lane lights with low startup and shutdown values. |
 | `--indicators` | [plus4_box_indicators.py](plus4_box_indicators.py) | Automatic lane guidance with `--runout-guard`. Exclusive with `--lights`. |
 | `--reader-probe` | [plus4_box_rfid.py](plus4_box_rfid.py) | Read the FM17550 version register on standard upstream SPI. |
+| `--air-test` | [plus4_box_air.py](plus4_box_air.py) | Single cold fan pulse in isolated diagnostics with `--environment`. |
 | `--bench-drives` | [plus4_box_drive.py](plus4_box_drive.py) | Guarded, unloaded drive checks on an isolated bench. |
 | `--runout-guard` | [plus4_box_guard.py](plus4_box_guard.py) | Optional native pause for one operator-confirmed loaded lane. |
 | `--motion-distance MM` | [plus4_box_motion.py](plus4_box_motion.py) | With `--runout-guard`, pause if enough scheduled extrusion passes without a fresh edge on the armed Box. |
@@ -298,6 +299,31 @@ the tag, and it never assigns the result to a spool or rewrites inventory.
 The new upstream MCU lacks this vendor command. Native spool identification
 remains open.
 
+### Cold fan identification
+
+The default profile leaves all three fans unassigned. To review the
+optional test configuration offline, stage a separate diagnostics stack.
+
+```sh
+python -m unofficial prepare --device "$BOX_BY_ID" --environment \
+  --air-test --out artifacts/cold-box
+python -m unofficial verify --out artifacts/cold-box
+```
+
+Only an isolated, cold, empty Box with the independent MCU target is
+eligible. Confirm the board revision and fan routing separately. The
+option excludes virtual SD playback, printer heaters and bench drives.
+It requires an idle printer, an empty path, four empty lanes, two seconds
+of stable inputs and readings above 0 and below 35 °C from both NTCs.
+
+The test command is `PLUS_FOUR_BOX_AIR_TEST BOX=box1 FAN=B CONFIRM=COLD_EMPTY`.
+Choose `A` (PA4), `B` (PA5) or `BOARD` (PA6). The extra queues a one-second
+pulse with a two-second MCU duration limit and a three-second cooldown
+per Box. Startup and shutdown values are low. No general pin control is
+registered. Status in `plus4_box_air box1` records the last request and
+cooldown. Only a physical check can establish whether a fan spun and
+which way air flowed. The output has no tachometer feedback.
+
 ### Drive limits and excluded outputs
 
 The optional drive extra restricts its Klipper `MANUAL_STEPPER` entry
@@ -315,7 +341,8 @@ disconnected.
 
 The host leaves PA9 and PA10 unassigned. They were output mirrors in
 the older implementation and must not be treated as physical inputs.
-The dryer heater PA3 and fan outputs PA4–PA6 are outside this profile.
+The dryer heater PA3 remains unassigned in every profile.
+Only the isolated cold test uses PA4–PA6.
 No physical drying, filament transport, cutting, runout recovery or
 multicolour printing has been validated.
 

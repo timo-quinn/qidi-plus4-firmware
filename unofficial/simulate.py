@@ -29,6 +29,7 @@ PAUSE_JOBS = {
     "calibrated": b"M600\n",
     "runout": b"SIM_RUNOUT\n",
     "filament": b"G4 P1000\nSIM_FILAMENT_LOSS\n",
+    "panel": b"SIM_PROGRESS\nSIM_PANEL\n",
     "stall": (
         b"M83\nSIM_SAMPLE\nG1 E2 F240\nSIM_EDGE\n"
         b"G1 E2 F240\nSIM_SAMPLE\nG1 E-1 F240\nSIM_SAMPLE\n"
@@ -94,13 +95,38 @@ def _box_messages(protocol, parser, data):
             raise RuntimeError("Incomplete Box output command")
 
 
-def check_indicator_packets(base, dictionaries, count, scenario):
-    # Check the actual emitted pin commands independently of the host status.
+def box_parser(base, dictionaries):
     protocol = runpy.run_path(str(base.parent / "klippy/msgproto.py"))
     parser = protocol["MessageParser"]()
     parser.process_identify(
         (dictionaries / "plus4-box-klipper.dict").read_bytes(), decompress=False
     )
+    return protocol, parser
+
+
+def check_air_packets(base, dictionaries):
+    protocol, parser = box_parser(base, dictionaries)
+    outputs = {}
+    transitions = []
+    for name, p in _box_messages(protocol, parser, (base / "output-mcu_box1").read_bytes()):
+        if name == "config_digital_out":
+            if p["value"] or p["default_value"] or p["max_duration"] != 2 * 84_000_000:
+                raise RuntimeError("Unexpected Box fan startup or duration limit")
+            outputs[p["oid"]] = p["pin"]
+        elif name == "queue_digital_out":
+            transitions.append((outputs[p["oid"]], p["on_ticks"], p["clock"]))
+    if (
+        set(outputs.values()) != {"PA4", "PA5", "PA6"}
+        or [(pin, value) for pin, value, _ in transitions] != [("PA5", 1), ("PA5", 0)]
+        or transitions[1][2] - transitions[0][2] != 84_000_000
+    ):
+        raise RuntimeError(f"Unexpected Box cold fan sequence: {outputs}, {transitions}")
+    print("Passed cold Box B fan, one second pulse with MCU timeout and no heater pin", flush=True)
+
+
+def check_indicator_packets(base, dictionaries, count, scenario):
+    # Check the actual emitted pin commands independently of the host status.
+    protocol, parser = box_parser(base, dictionaries)
     expected = {
         "runout": {(1, "PA1"), (1, "PA2")},
         "stall": {(1, "PA1"), (1, "PA2")},
@@ -218,6 +244,31 @@ def check_pause(base, scenario):
         or sd["file_position"] != len(SD_JOBS[scenario])
     ):
         raise RuntimeError(f"{scenario} did not pause the simulated print: {sd}")
+    if scenario == "panel":
+        active = json.loads((base / "active.json").read_bytes())
+
+        def frame(stamp, events):
+            return {
+                "events_hex": events,
+                "reply_hex": "66 11 ff ff ff",
+                "now": stamp,
+                "result": {"eventtime": stamp, "status": active},
+            }
+
+        gestures = list(
+            replay(
+                [frame(1, ""), frame(2, "65 11 01 01 ff ff ff")],
+                "2.1.3",
+                host_ui="2.1.3",
+                controls=True,
+            )
+        )
+        if gestures[-1]["action"] != "pause" or json.loads((base / "panel.json").read_bytes()) != {
+            "accepted": True
+        }:
+            raise RuntimeError("Expected a native pause from page 17")
+        print("Passed panel press, Klippy endpoint and paused SD position", flush=True)
+        return
     if scenario == "filament":
         if final["filament_switch_sensor filament"]["filament_detected"] is not False:
             raise RuntimeError("Printer switch did not report a loss")
@@ -362,6 +413,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
     base = work / scenario
     box_count = {
         "box": 1,
+        "air": 1,
         "operations": 1,
         "four_boxes": 4,
         "calibrated": 4,
@@ -405,6 +457,9 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
     if scenario == "diagnostics":
         prepare(base)
         layout = verify(base)
+    elif scenario == "air":
+        prepare(base, devices=devices, environment=True, air_test=True)
+        layout = verify(base)
     elif scenario in ("box", "four_boxes") or scenario in SD_JOBS:
         tools = None
         if scenario in MAPPED:
@@ -420,6 +475,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
             reader_probe=bool(devices),
             commission_from=profile,
             operations=profile is not None,
+            panel_controls=scenario == "panel",
             runout_guard=profile is not None and bool(devices),
             tools=tools,
             indicators=scenario in MAPPED or scenario in ("runout", "stall"),
@@ -496,6 +552,15 @@ gcode:
         f.write("\n[plus4_snapshot]\n")
     (base / "objects.json").write_text(json.dumps(OBJECTS))
     commands.append("CHECK_STACK")
+    if scenario == "air":
+        commands.extend(
+            (
+                "SIM_COLD_BOX",
+                "PLUS_FOUR_BOX_AIR_TEST BOX=box1 FAN=B CONFIRM=COLD_EMPTY",
+                "G4 P2000",
+                "M400",
+            )
+        )
     if scenario in ("filament", "calibrated"):
         commands.append("SIM_FILAMENT")
     if scenario in MAPPED or scenario in ("runout", "stall"):
@@ -530,7 +595,7 @@ gcode:
         [*args, "printer.cfg"],
         check=False,
         cwd=base,
-        env=dict(os.environ, HOME=str(work)),
+        env=dict(os.environ, HOME=str(work), PYTHONPATH=str(Path(__file__).resolve().parents[1])),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -549,6 +614,8 @@ gcode:
         raise RuntimeError(f"Snapshot failed for {scenario}:\n{run.stdout[-2000:]}") from exc
     if layout and layout["indicators"]:
         check_indicator_packets(base, dictionaries, box_count, scenario)
+    if scenario == "air":
+        check_air_packets(base, dictionaries)
     print(f"Passed {scenario} ({len(outputs)} simulated controllers)", flush=True)
 
 
@@ -563,18 +630,63 @@ def simulate(payload: Path) -> None:
             work / "klippy",
             ignore=shutil.ignore_patterns("*.so", "*.pyc", "__pycache__"),
         )
+        # Check the renderer against the pinned Beacon model loader and
+        # inverse polynomial, with synthetic data and no serial transport.
+        beacon = work / "synthetic-beacon"
+        serial = "/dev/serial/by-id/usb-Beacon_SYNTHETIC-if00"
+        printer.render(
+            beacon,
+            stage="commission",
+            probe="beacon",
+            part_fan="pb4",
+            beacon_serial=serial,
+            x_offset=10,
+            y_offset=-10,
+            calibration={
+                "beacon model default": {
+                    "serial": serial,
+                    "model_coef": [2.6, 2.4] + [0.0] * 8,
+                    "model_domain": [1e-7, 2e-7],
+                    "model_range": [0.2, 5.0],
+                    "model_temp": 30.0,
+                    "model_offset": 0.0,
+                }
+            },
+        )
         subprocess.run(
-            [sys.executable, "-B", "-c", "import extras.beacon"],
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                """
+import configparser
+from extras.beacon import BeaconModel
+config=configparser.ConfigParser(interpolation=None)
+config.read("../synthetic-beacon/printer.cfg")
+class Settings:
+    section=config["beacon model default"]
+    def getfloatlist(self,key,count=None):
+        items=list(map(float,self.section[key].split(",")))
+        assert count is None or len(items)==count
+        return items
+    def getfloat(self,key,*args):
+        return self.section.getfloat(key)
+model=BeaconModel.load("default",Settings(),None)
+for z in (0.3,2.,4.9):
+    assert abs(model.freq_to_dist_raw(model.dist_to_freq_raw(z))-z)<1e-7
+""",
+            ],
             cwd=work / "klippy",
             check=True,
             timeout=30,
         )
-        print("Imported the Beacon host extension", flush=True)
+        print("Passed Beacon model loading and distance round trip", flush=True)
         shutil.copyfile(
             Path(__file__).with_name("sim_snapshot.py"), work / "klippy/extras/plus4_snapshot.py"
         )
         for name in (
             "diagnostics",
+            "air",
             "box",
             "four_boxes",
             "stock",

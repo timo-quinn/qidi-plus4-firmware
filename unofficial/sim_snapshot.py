@@ -43,6 +43,7 @@ def load_config(config):
 
     resumed = False
     filament_loss = False
+    panel_thread = None
 
     def finish():
         nonlocal resumed
@@ -51,6 +52,8 @@ def load_config(config):
         if sd and sd.is_active():
             return False
         reactor = printer.get_reactor()
+        if panel_thread and panel_thread.is_alive():
+            return False
         if filament_loss:
             # Native switch handling stops SD first, then saves the pause
             # position and emits the configured warning after pause_delay.
@@ -127,6 +130,58 @@ def load_config(config):
         snapshot("snapshot.json")
 
     gcode.register_command("CHECK_STACK", capture)
+
+    def cold_box(gcmd):
+        reactor = printer.get_reactor()
+        now = reactor.monotonic()
+        for side in ("a", "b"):
+            sensor = printer.lookup_object(f"temperature_sensor heater_temp_{side}_box1")
+            sensor.temperature_callback(now, 24.0)
+        reactor.pause(now + 2.2)
+
+    gcode.register_command("SIM_COLD_BOX", cold_box)
+
+    # Klippy disables its API server for debug input. Attach one connection
+    # inside the private simulator directory and close the listener immediately.
+    def panel_event(gcmd):
+        nonlocal panel_thread
+        import socket
+        import threading
+
+        import webhooks
+
+        from unofficial.screen import actions
+        from unofficial.screen.protocol import decode
+
+        reactor = printer.get_reactor()
+        now = reactor.monotonic()
+        previous = json.loads(Path("active.json").read_bytes())["plus4_panel"]
+        status = {
+            name: printer.lookup_object(name).get_status(now)
+            for name in ("print_stats", "virtual_sdcard", "pause_resume", "plus4_panel")
+        }
+        event = actions.proposal([decode(b"\x65\x11\x01\x01")], 17, previous, status, now)
+        if not event:
+            raise gcmd.error("Expected a pause from the simulated panel")
+
+        def submit():
+            actions.send("panel.sock", event)
+            Path("panel.json").write_text(json.dumps({"accepted": True}))
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.settimeout(2.0)
+            listener.bind("panel.sock")
+            listener.listen(1)
+            panel_thread = threading.Thread(target=submit)
+            panel_thread.start()
+            sock, _ = listener.accept()
+        sock.setblocking(False)
+        server = printer.lookup_object("webhooks").get_connection()
+        client = webhooks.ClientConnection(server, sock)
+        server.clients[client.uid] = client
+        reactor.pause(now + 0.15)
+
+    gcode.register_command("SIM_PANEL", panel_event)
     gcode.register_command("CHECK_FANS", lambda gcmd: snapshot("fans.json"))
     gcode.register_command("SIM_ARMED", lambda gcmd: snapshot("loaded.json"))
     gcode.register_command(

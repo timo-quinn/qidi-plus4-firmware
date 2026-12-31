@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.8"
+VERSION = "0.1.0-alpha.9"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -36,6 +36,7 @@ BEACON_INPUTS = {
 }
 HOST_MODULES = {"klipper": "klippy", "moonraker": "moonraker"}
 BOX_EXTRAS = (
+    "plus4_box_air",
     "plus4_box",
     "plus4_box_drive",
     "plus4_box_rfid",
@@ -50,6 +51,7 @@ MODULES = {
         "__init__.py",
         "__main__.py",
         "profile.py",
+        "capture.py",
         "job.py",
         "plus4_job.py",
         "status.py",
@@ -77,6 +79,8 @@ MODULES = {
         "__init__.py",
         "__main__.py",
         "bench.py",
+        "actions.py",
+        "plus4_panel.py",
         "protocol.py",
         "session.py",
         "status.py",
@@ -453,6 +457,7 @@ def package_inputs() -> dict[str, Path]:
     for name in BOX_EXTRAS:
         inputs[f"{extras}/{name}.py"] = ROOT / "box" / f"{name}.py"
     inputs[f"{extras}/plus4_job.py"] = ROOT / "printer/plus4_job.py"
+    inputs[f"{extras}/plus4_panel.py"] = ROOT / "screen/plus4_panel.py"
     # Klippy loads extras as top-level modules. Use the CLI's exact parser.
     inputs[f"{extras}/plus4_job_check.py"] = ROOT / "printer/job.py"
     return inputs

@@ -81,10 +81,12 @@ def compare(layout: dict, status: dict) -> dict:
             expected.add("heater_fan hotend_fan2")
     if layout["operations"]:
         expected.update(("virtual_sdcard", "print_stats", "gcode_macro M600"))
-    elif layout["reader_probe"]:
+    elif layout["reader_probe"] or layout["air_test"]:
         expected.add("print_stats")
     if layout["runout_guard"]:
         expected.add("plus4_box_guard")
+    if layout["panel_controls"]:
+        expected.add("plus4_panel")
     if layout["tool_mapping"]:
         expected.update(("plus4_tools", "plus4_job"))
     if layout["indicators"]:
@@ -110,6 +112,8 @@ def compare(layout: dict, status: dict) -> dict:
             expected.update(climate)
         if layout["reader_probe"]:
             expected.update(readers)
+        if layout["air_test"]:
+            expected.add(f"plus4_box_air box{n}")
         if controller in objects:
             cfg = objects[controller].get("mcu_constants")
             if (
@@ -140,6 +144,8 @@ def _files(
     *,
     environment: bool,
     reader_probe: bool,
+    air_test: bool,
+    panel_controls: bool,
     operations: bool,
     runout_guard: bool,
     tools: dict | None,
@@ -148,9 +154,19 @@ def _files(
 ):
     if any(
         type(flag) is not bool
-        for flag in (environment, reader_probe, operations, runout_guard, indicators)
+        for flag in (
+            environment,
+            reader_probe,
+            air_test,
+            panel_controls,
+            operations,
+            runout_guard,
+            indicators,
+        )
     ):
         raise ValueError("Stack options must be booleans")
+    if air_test and (not environment or json.loads(profile)["settings"]["stage"] != "diagnostics"):
+        raise ValueError("Cold fan tests require --environment and diagnostics")
     if operations:
         settings = json.loads(profile)["settings"]
         heaters = {"extruder", "heater_bed"}
@@ -165,6 +181,8 @@ def _files(
             )
     if runout_guard and not operations:
         raise ValueError("The Box runout guard requires operations")
+    if panel_controls and not operations:
+        raise ValueError("Panel controls require operations")
     if tools is not None and not runout_guard:
         raise ValueError("A tool map requires the Box runout guard")
     if indicators and not runout_guard:
@@ -188,6 +206,10 @@ def _files(
         "reader_probe": reader_probe,
     }
     # Preserve the format of existing observation-only stacks.
+    if air_test:
+        manifest["air_test"] = True
+    if panel_controls:
+        manifest["panel_controls"] = True
     if operations:
         manifest.update(operations=True, runout_guard=runout_guard)
     if tools is not None:
@@ -206,17 +228,20 @@ def _files(
     includes = ["[include printer/printer.cfg]"]
     if operations:
         includes.append("[include printer/operations.cfg]")
+    if panel_controls:
+        includes.append("[plus4_panel]")
     if devices:
         files["box.cfg"] = render_config(
             devices,
             environment=environment,
             reader_probe=reader_probe,
+            air_test=air_test,
             runout_guard=runout_guard,
             tools=tools,
             indicators=indicators,
             motion_distance=motion_distance,
         ).encode()
-        if reader_probe and not operations:
+        if (reader_probe or air_test) and not operations:
             # Reader idle checks need print_stats even without virtual_sdcard.
             includes.append("[print_stats]")
         includes.append("[include box.cfg]")
@@ -255,6 +280,8 @@ def verify(out: Path) -> dict:
             devices,
             environment=metadata["environment"],
             reader_probe=metadata["reader_probe"],
+            air_test=metadata.get("air_test", False),
+            panel_controls=metadata.get("panel_controls", False),
             operations=operations,
             runout_guard=runout_guard,
             tools=tools,
@@ -274,6 +301,8 @@ def verify(out: Path) -> dict:
         "boxes": len(devices),
         "environment": metadata["environment"],
         "reader_probe": metadata["reader_probe"],
+        "air_test": metadata.get("air_test", False),
+        "panel_controls": metadata.get("panel_controls", False),
         "operations": operations,
         "runout_guard": runout_guard,
         "tool_mapping": mapping(tools, devices) if tools is not None else {},
@@ -289,6 +318,8 @@ def prepare(
     devices=(),
     environment=False,
     reader_probe=False,
+    air_test=False,
+    panel_controls=False,
     operations=False,
     runout_guard=False,
     tools: dict | None = None,
@@ -321,6 +352,8 @@ def prepare(
             list(devices),
             environment=environment,
             reader_probe=reader_probe,
+            air_test=air_test,
+            panel_controls=panel_controls,
             operations=operations,
             runout_guard=runout_guard,
             tools=tools,

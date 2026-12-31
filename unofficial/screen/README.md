@@ -3,7 +3,9 @@
 [Plus4 Unofficial](../README.md) · [Widgets](status.py) · [Events](protocol.py) · [Bench preview](bench.py)
 
 This bridge uses the installed TJC display and upstream Moonraker status.
-It includes no TFT, vendor daemon, screen flasher or printer command channel.
+It includes no TFT, vendor daemon or screen flasher. Status sessions are
+read-only toward Klipper by default. An optional local endpoint accepts
+three kinds of reviewed actions on the independent host.
 The display still needs its existing panel firmware. Page assignments come
 from host protocol analysis and need testing on each physical UI revision.
 Keep the web interface available for actual control.
@@ -264,15 +266,49 @@ defaults to one second and accepts `--interval` from 1 to 10 seconds.
 
 - Ready (`88`) and wake (`87`) discard the previous page. Sleep (`86`)
   suspends queries and writes until ready or wake.
-- A mapped touch (`65`, type 0 or 1) on the last confirmed page never
-  controls the printer. The Box tabs select telemetry for display only.
+- In a status-only session, a mapped touch (`65`, type 0 or 1) on the last
+  confirmed page cannot control the printer. The Box tabs select telemetry for display only.
   Local navigation takes effect only when the panel confirms its new page.
   A notification during a query or refresh interrupts it. The next awake
   poll fetches a fresh local snapshot and queries the current page again.
 - Unknown input, unsolicited page reports, unsupported pages, malformed
   frames and bursts of more than eight events per poll end the session.
-  The bridge never forwards touches, edits or print controls. It cannot
+  The bridge never forwards raw touch or keyboard data. It cannot
   force the panel past a startup banner, update page or version mismatch.
+
+### Paired controls on 2.1.3
+
+The optional [Klipper endpoint](plus4_panel.py) and [screen client](actions.py)
+support three actions. Both require explicit activation. A normal session
+never opens a Klipper socket. The stock host lacks this endpoint.
+
+| Page | Input | Result |
+| --- | --- | --- |
+| 3 or 17 | Case light, widget 0 or 5 respectively | Set the opposite of the confirmed binary state. Klipper rechecks that state before writing. |
+| 17 | Pause/resume, widget 1 | Pause an active virtual SD print. A paused job stays paused. Resume still needs the printer controls and any required filament confirmation. |
+| 35 | Numeric settings 22, 23, 24 | Set part, auxiliary or chamber circulation fan to 0–100% while idle with heater targets off. |
+
+Rehearse with `session --panel 2.1.3 --host-ui 2.1.3 --trace cycles.jsonl
+--rehearse-controls`. Replay reports the proposed action and opens no
+socket. Use consecutive samples containing the same `plus4_panel` status
+from the independent host and the same confirmed page. The case light
+also requires `output_pin caselight`. A touch uses type 1, ignoring a
+matching type 0 release. The physical edge convention needs bench testing.
+
+On an isolated development host only, stage a calibrated stack using
+`prepare --operations --panel-controls`. Pair its `[plus4_panel]` endpoint
+by supplying the absolute `--controls-socket` path to the same Klippy
+instance in a `session --write-status` invocation. Use a 1–1.5 second
+interval. Keep the socket private. The per-process identifier prevents
+accidental cross-printer requests and is visible in status. It provides
+no authentication.
+
+The client drops ambiguous gestures and debounces for two seconds.
+The endpoint checks the process, job, state and sample age under the
+G-code mutex. Expired requests, a rejected action or lost acknowledgement
+stop the client without retrying. Check the resulting state separately.
+There is no panel request for heating, homing, extrusion, resume, cutting
+or any Box motor. Page 35 still needs all three heater targets.
 
 ### Temperature and Box pages on 2.1.3
 

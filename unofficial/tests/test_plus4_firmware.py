@@ -119,12 +119,15 @@ def test_simulator_helpers_are_kept_out_of_klippy_extras():
         "sim_snapshot.py",
         "box/inventory.py",
         "printer/job.py",
+        "printer/capture.py",
         "printer/plus4_job.py",
         "screen/session.py",
+        "screen/actions.py",
     ):
         assert f"recipe/unofficial/{module}" in inputs
     assert {name.split("/")[-1] for name in inputs if name.startswith("host/")} == {
         "plus4_box.py",
+        "plus4_box_air.py",
         "plus4_box_drive.py",
         "plus4_box_guard.py",
         "plus4_box_motion.py",
@@ -133,6 +136,7 @@ def test_simulator_helpers_are_kept_out_of_klippy_extras():
         "plus4_tools.py",
         "plus4_job.py",
         "plus4_job_check.py",
+        "plus4_panel.py",
     }
     assert (
         inputs["host/klipper/klippy/extras/plus4_job_check.py"]

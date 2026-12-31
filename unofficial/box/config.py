@@ -41,6 +41,7 @@ def render_config(
     lights=False,
     indicators=False,
     bench_drives=False,
+    air_test=False,
     reader_probe=False,
     retained_rfid=False,
     runout_guard=False,
@@ -52,6 +53,8 @@ def render_config(
         raise ValueError("Supply one to four distinct Box devices in physical order")
     if reader_probe and retained_rfid:
         raise ValueError("Choose either the SPI reader probe or the retained protocol")
+    if air_test and (not environment or bench_drives or runout_guard or retained_rfid):
+        raise ValueError("Cold fan tests require --environment and isolated diagnostics")
     if indicators and (lights or not runout_guard):
         raise ValueError("--indicators requires --runout-guard and excludes --lights")
     distance = validate_motion_distance(motion_distance)
@@ -62,12 +65,16 @@ def render_config(
         match = DEVICE.fullmatch(device)
         if not match:
             raise ValueError("Expected a Plus4 Box /dev/serial/by-id device")
+        if air_test and match[1] != "stm32f401xc":
+            raise ValueError("Fan tests require independent Box firmware")
         if runout_guard and match[1] != "stm32f401xc":
             raise ValueError("Runout guard requires independent Box firmware")
         box = f"box{number}"
         mcu = f"mcu_{box}"
         sections.append(f"[mcu {mcu}]\nserial: {device}\nrestart_method: command")
         sections.append(f"[plus4_box {box}]")
+        if air_test:
+            sections.append(f"[plus4_box_air {box}]")
         if environment:
             sections.append(
                 f"[temperature_sensor {box}]\nsensor_type: AHT2X\n"

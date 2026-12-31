@@ -15,6 +15,7 @@ OBJECTS = (
     "plus4_tools",
     *(f"box_stepper slot{i}" for i in range(16)),
     *(f"plus4_box box{i}" for i in range(1, 5)),
+    *(f"plus4_box_air box{i}" for i in range(1, 5)),
     *(f"plus4_box_rfid reader{i}" for i in range(1, 9)),
     *(f"aht10 box{i}" for i in range(1, 5)),
     *(f"temperature_sensor heater_temp_{side}_box{i}" for i in range(1, 5) for side in "ab"),
