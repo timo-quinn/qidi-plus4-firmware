@@ -1,4 +1,4 @@
-# Plus4 Unofficial 0.1.0-alpha.14
+# Plus4 Unofficial 0.1.0-alpha.15
 
 [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
@@ -26,7 +26,13 @@ panel client and macros together. Older stacks lack the resume file check
 or cancellation cleanup. The paired controls can now cancel a print
 after two separate touches. Keep controls off during initial panel tests.
 
-**New in alpha.14.** The [print page](screen/README.md#manual-changes-on-the-213-printing-page)
+**New in alpha.15.** During a [supervised tool change](box/README.md#supervised-slicer-tool-changes)
+the 2.1.3 print page shows when the old path clears, when the new path
+is settling and which slot needs manual confirmation. Direct calls to
+`RESUME_BASE` are refused. Use `RESUME` and the required filament change
+confirmation so the operations checks run before position restoration.
+
+**Alpha.14.** The [print page](screen/README.md#manual-changes-on-the-213-printing-page)
 previews the next mapped tool or `M600`. When multiple future lanes are
 empty, the screen and optional Box lights prioritize the one needed
 soonest. Install the matching Klipper extras and screen client together.
@@ -301,7 +307,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.14 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.15 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -316,10 +322,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.14
+cd artifacts/unofficial/0.1.0-alpha.15
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.14-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.14-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.15-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.15-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -359,7 +365,8 @@ re-prime, a single native pause, the screen warning and recovery without
 resuming. Replaying the same motion in observation mode checks the
 recorded gap while the file continues. A four-Box job
 requests `T0`, `T1`, `T1`, `T2` and `T0`. The simulator checks the exact file
-positions at both pauses, the 2.1.3 prompts during replacement, re-arming,
+positions at both pauses, direct resume refusal, the 2.1.3 prompts
+through path release, sensor stabilization and manual re-arming,
 confirmed resume, removal of both parked spools, `M73` progress and time,
 the warning and red LED for T2 ahead of T0, the paused refill prompt and
 two-touch cancellation through the panel socket. A separate paused
@@ -398,4 +405,4 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
 requests, pushes to `main` and manual runs. It uploads the three verified
 files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.14` publishes a GitHub prerelease.
+`plus4-v0.1.0-alpha.15` publishes a GitHub prerelease.

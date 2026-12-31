@@ -400,6 +400,12 @@ The job stays paused. Cancel it and inspect the file before starting
 over. This is a metadata check. It cannot detect every edit or prevent
 one after the check.
 
+From alpha.15, `RESUME_BASE` accepts a single position restore from
+the operations `RESUME` macro for the same open selection. Calling the
+alias directly cannot skip the macro's homing, temperature, filament
+or Box checks. A macro failure leaves no permission for a later restore.
+Use `RESUME CONFIRM=FILAMENT_CHANGED` for a pending `M600`.
+
 `CLEAR_PAUSE` refuses an active or paused SD job. Use `RESUME` with any
 required confirmation or `CANCEL_PRINT`. Cancellation stops heating and
 the three controllable fans, cancels the SD job and restores speed and

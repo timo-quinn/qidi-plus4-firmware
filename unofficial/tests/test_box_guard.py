@@ -1306,3 +1306,89 @@ def test_two_empty_lanes_follow_remaining_order_and_live_inputs(mapped):
     led.expect("refill", white="slot15", red="slot0")
     assert not b.pending
     b.script.assert_not_called()
+
+
+def test_supervised_change_tracks_the_path_without_arming_or_resuming(mapped):
+    b = mapped
+    begin_change(b)
+
+    def stage():
+        record = b.tool_state()
+        assert status_report({"plus4_tools": record})["tools"] == record
+        return record["change_stage"]
+
+    assert stage() == "release"
+    b.box.on_sample(b.clock.now, 0x36)  # old Box clear
+    b.wait(1)
+    assert stage() == "load"
+    b.data["filament_switch_sensor filament"]["filament_detected"] = False
+    b.boxes[0].on_sample(b.clock.now, 0x2E)
+    b.wait(1)
+    assert stage() == "filament"
+    b.data["filament_switch_sensor filament"]["filament_detected"] = True
+    b.wait(1)
+    assert stage() == "stabilizing"
+    with pytest.raises(ValueError, match="stable"):
+        b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    b.wait()
+    assert stage() == "confirm"
+    assert b.state()["slot"] is None
+    b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+    assert stage() == "armed"
+    assert b.pause.sd_paused and b.macro["pending"]
+    b.script.assert_called_once_with("M600")
+    b.call("PLUS_FOUR_TOOL_CHECK")
+    resume_before_sd_worker(b)
+    b.call("PLUS_FOUR_TOOL_CLEAR")
+    assert stage() is None
+
+
+def test_same_box_change_needs_release_then_fresh_stable_evidence(mapped):
+    b = mapped
+    begin_change(b, "T10")
+
+    def stage():
+        return b.tool_state()["change_stage"]
+
+    b.data["idle_timeout"]["state"] = "Printing"
+    assert stage() == "settling"
+    b.data["idle_timeout"]["state"] = "Ready"
+    b.box.on_sample(b.clock.now, 0x2E)
+    b.wait()
+    assert stage() == "release"  # old lane absent, same path still occupied
+    b.box.on_sample(b.clock.now, 0x3F)
+    b.wait()
+    assert stage() == "refill"
+    b.box.on_sample(b.clock.now, 0x2E)
+    b.wait()
+    assert stage() == "confirm"
+    b.box.on_sample(b.clock.now, 0x0E)  # edge before the next guard poll
+    assert stage() == "stabilizing"
+    b.wait()
+    assert stage() == "confirm"
+    b.boxes[0].on_sample(b.clock.now, 0x2E)
+    assert stage() == "check"  # two occupied paths
+    b.boxes[0].on_sample(b.clock.now, 0x3E)
+    b.wait()
+    assert stage() == "confirm"
+    b.clock.now += 2
+    assert stage() == "check"
+    b.wait()
+    b.objects["print_stats"].print_start_time += 1
+    assert stage() == "check"
+    assert b.pause.sd_paused and b.state()["slot"] is None
+
+
+def test_transfer_remembers_original_lane_when_the_guard_latches(mapped):
+    b = mapped
+    begin_change(b)
+    assert b.tool_state()["source_slot"] == "slot15"
+    b.box.on_sample(b.clock.now, 0x36)
+    b.wait()
+    record = b.tool_state()
+    assert record["active_tool"] is None and record["source_slot"] == "slot15"
+    record["source_slot"] = "slot0"  # destination cannot be the original
+    assert status_report({"plus4_tools": record})["tools"] is None
+    b.job("cancelled")
+    b.call("PLUS_FOUR_TOOL_CLEAR")
+    assert b.tool_state()["source_slot"] is None

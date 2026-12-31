@@ -1258,3 +1258,90 @@ def test_refill_title_uses_next_use_order_and_skips_a_restocked_lane(mapped):
     assert title(mapped) == 't5.txt="T0 Box 1A - Box 1B empty (T2 needed later)"'
     mapped["plus4_box box1"]["present"][1] = True
     assert title(mapped) == 't5.txt="T0 Box 1A - Box 4D empty (T1 needed later)"'
+
+
+def test_panel_follows_supervised_transfer_until_explicit_arm(changing):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    tools, guard = changing["plus4_tools"], changing["plus4_box_guard"]
+    source = changing["plus4_box box1"] = {"online": True, "path_occupied": True}
+    tools.update(active_tool="T0", source_slot="slot0")
+    switch = changing["filament_switch_sensor filament"] = {
+        "enabled": True,
+        "filament_detected": True,
+    }
+    box = changing["plus4_box box4"] = {
+        "online": True,
+        "present": [False, False, False, True],
+        "path_occupied": False,
+    }
+
+    def refresh(stage):
+        tools["change_stage"] = stage
+        bench._refresh(port, "2.1.3", changing, seen=seen)
+
+    refresh("settling")
+    refresh("release")
+    tools["active_tool"] = None
+    source["path_occupied"] = False
+    guard.update(state="runout", latched=True, slot=None, reason="path")
+    box["present"][3] = False
+    refresh("refill")
+    box["present"][3] = True
+    refresh("load")
+    box["path_occupied"] = True
+    switch["filament_detected"] = False
+    refresh("filament")
+    switch["filament_detected"] = True
+    refresh("stabilizing")
+    refresh("confirm")
+    guard.update(state="armed", latched=False, slot="slot15", reason=None)
+    tools["active_tool"] = "T1"
+    refresh("armed")
+    assert [frame for frame in port.written if frame.startswith(b"t5.")] == [
+        (f't5.txt="{text}"').encode("ascii") + END
+        for text in (
+            "Wait for pause - T1 Box 4D",
+            "Check Box 1A path - Next T1 Box 4D",
+            "Refill T1 - Box 4D",
+            "Load T1 - Box 4D",
+            "Check filament - T1 Box 4D",
+            "Wait for sensors - T1 Box 4D",
+            "Verify T1 Box 4D - Arm slot15",
+            "T1 - Check resume",
+        )
+    ]
+    assert title(changing, "2.1.1") == 't5.txt="cube.gcode"'
+
+
+def test_arm_prompt_rejects_conflicting_or_missing_transfer_evidence(changing):
+    changing["plus4_box_guard"].update(state="runout", latched=True, slot=None, reason="path")
+    tools = changing["plus4_tools"]
+    tools.update(active_tool=None, source_slot="slot0", change_stage="confirm")
+    source = changing["plus4_box box1"] = {"online": True, "path_occupied": False}
+    target = changing["plus4_box box4"] = {
+        "online": True,
+        "path_occupied": True,
+        "present": [False] * 3 + [True],
+    }
+    switch = changing[SWITCH] = {"enabled": True, "filament_detected": True}
+    assert "Arm slot15" in title(changing)
+    for obj, key, value in (
+        (tools, "source_slot", "slot15"),
+        (tools, "source_slot", "private"),
+        (tools, "change_stage", "private"),
+        (tools, "change_stage", None),
+        (source, "path_occupied", True),
+        (source, "online", False),
+        (target, "path_occupied", False),
+        (target, "online", False),
+        (target, "present", [False] * 4),
+        (switch, "enabled", False),
+        (switch, "filament_detected", False),
+    ):
+        before = obj[key]
+        obj[key] = value
+        assert title(changing) == 't5.txt="Check T1 - Box 4D"'
+        obj[key] = before
+    del changing["plus4_box box1"]
+    assert title(changing) == 't5.txt="Check T1 - Box 4D"'

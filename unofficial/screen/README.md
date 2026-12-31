@@ -227,10 +227,21 @@ in the same query.
 | `Check Box 1A motion` | The guard latched a motion stall on the formerly armed lane, slot0. Check the filament path and encoder. |
 | `Check Box motion` | The guard reports a stall but the lost lane cannot be verified. |
 | `Check Box runout` | The guard is latched without a more specific confirmed warning. |
-| `Refill T1 - Box 4D` | The requested lane reports empty after preflight. The job is paused with a different lane still armed. Replenish the requested spool and verify the path. |
-| `Load T1 - Box 4D` | The change is pending for T1 mapped to slot15. A different lane is still armed. |
-| `Check T1 - Box 4D` | A tool change is pending and the guard latched or the printer switch needs checking. |
+| `Wait for pause - T1 Box 4D` | SD has stopped but the printer has yet to report idle. |
+| `Refill T1 - Box 4D` | The requested lane reports empty after preflight. |
+| `Check Box 1A path - Next T1 Box 4D` | No release of the old Box path has been observed. |
+| `Load T1 - Box 4D` | The old path cleared. The requested lane has a spool. |
+| `Check filament - T1 Box 4D` | The new path is occupied but the printer switch is empty. |
+| `Wait for sensors - T1 Box 4D` | A change in sensor readings restarts the two-second wait. |
+| `Verify T1 Box 4D - Arm slot15` | Verify the physical path and material before manually confirming the requested slot. The print stays paused. |
+| `Check T1 - Box 4D` | The stage is uncertain or the observed inputs disagree. |
 | `T1 - Check resume` | The requested lane is armed. Verify the printer and clearances before considering resume. |
+
+Alpha.15 hosts report a [transfer stage](../box/README.md#supervised-slicer-tool-changes).
+The panel cross-checks the requested lane, printer switch and Box paths
+before showing the arm or resume prompt. Earlier hosts retain the simpler
+load, refill and check prompts. On those hosts `Load` can appear while
+the old path remains occupied.
 
 The bridge uses `filament_switch_sensor filament` only when `enabled`
 and `filament_detected` are booleans. A guard reason of `filament` alone

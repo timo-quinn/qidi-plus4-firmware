@@ -1,6 +1,6 @@
 # Use the verified release directory as the build context. No host binfmt changes.
 # docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.14
+#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.15
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates qemu-user
@@ -99,5 +99,14 @@ assert schedule.upcoming(3) == [(8,"M600",2),(11,"T0",3)]
 active["gcode_macro M600"] = {"pending":False}
 active["plus4_job"]["next_change"] = {"command":"M600","slot":None,"line":2}
 assert b't5.txt="Next M600 - sample.gcode"\xff\xff\xff' in render(active,17,panel="2.1.3")
-print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer, screen startup, job navigation, M73, change forecast and idle heater-off replay")
+paused=dict(active,print_stats={"state":"paused"},virtual_sdcard={"is_active":False},
+            pause_resume={"is_paused":True},
+            plus4_tools={"mapping":{"T0":"slot0","T1":"slot1"},"active_tool":None,
+                         "source_slot":"slot0","pending_tool":"T1","pending_slot":"slot1","change_stage":"confirm"},
+            plus4_box_guard={"state":"runout","latched":True,"slot":None,"reason":"path"})
+paused["gcode_macro M600"]={"pending":True}
+paused["filament_switch_sensor filament"]={"enabled":True,"filament_detected":True}
+paused["plus4_box box1"]={"online":True,"path_occupied":True,"present":[False,True,False,False]}
+assert b't5.txt="Verify T1 Box 1B - Arm slot1"\xff\xff\xff' in render(paused,17,panel="2.1.3")
+print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer, screen startup, job navigation, M73, change forecast, manual transfer and idle heater-off replay")
 PY

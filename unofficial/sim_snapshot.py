@@ -45,6 +45,20 @@ def load_config(config):
     filament_loss = False
     panel_thread = None
 
+    def expect_resume_refusal(message):
+        # File-mode dispatch exits on a command error. Use the registered
+        # handler under the same mutex to inspect the state after refusal.
+        with gcode.get_mutex():
+            try:
+                gcode.ready_gcode_handlers["RESUME_BASE"](
+                    gcode.create_gcode_command("RESUME_BASE", "RESUME_BASE", {})
+                )
+            except gcode.error as exc:
+                if str(exc) != message:
+                    raise
+            else:
+                raise RuntimeError("Unexpected direct resume of a paused job")
+
     def finish():
         nonlocal resumed
         # Klipper repeats this event until virtual SD work has stopped.
@@ -76,18 +90,7 @@ def load_config(config):
                 raise RuntimeError("Unexpected paused file fixture")
             with fixture.open("ab") as stream:
                 stream.write(b"; changed during pause\n")
-            # File-mode dispatch exits on a command error. Use the registered
-            # handler under the same mutex to inspect the state after refusal.
-            with gcode.get_mutex():
-                try:
-                    gcode.ready_gcode_handlers["RESUME_BASE"](
-                        gcode.create_gcode_command("RESUME_BASE", "RESUME_BASE", {})
-                    )
-                except gcode.error as exc:
-                    if str(exc) != "Plus4 job refused: file_changed":
-                        raise
-                else:
-                    raise RuntimeError("Unexpected resume after paused file edit")
+            expect_resume_refusal("Plus4 job refused: file_changed")
             snapshot("edited.json")
             gcode.run_script("CANCEL_PRINT")
         elif guard and guard.reason == "motion_stall":
@@ -109,9 +112,12 @@ def load_config(config):
         ):
             # Rehearse a manual transfer after the native SD worker has stopped.
             # Switch callbacks and the guard timer must establish the new path.
+            expect_resume_refusal("Use RESUME so printer and filament checks run before restore")
+            printer.lookup_object("plus4_box box1").on_sample(reactor.monotonic(), 0x3F)
+            snapshot("released.json")
             now = reactor.monotonic()
-            printer.lookup_object("plus4_box box1").on_sample(now, 0x3F)  # A and B removed
-            printer.lookup_object("plus4_box box4").on_sample(now, 0x27)  # D loaded
+            printer.lookup_object("plus4_box box4").on_sample(now, 0x27)
+            snapshot("settling.json")
             reactor.pause(now + 2.6)
             snapshot("changed.json")
             gcode.run_script("PLUS_FOUR_BOX_ARM SLOT=slot15 CONFIRM=LOADED")

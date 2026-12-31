@@ -251,6 +251,70 @@ def refill_warning(status: Mapping) -> str | None:
     return None
 
 
+def _transfer_prompt(status, tools, mapping, tool, slot):
+    """Cross-check the host's stage against the same page refresh."""
+    target = f"{tool} {_lane_label(slot)}"
+    check = f"Check {tool} - {_lane_label(slot)}"
+    stage, source = tools["change_stage"], tools.get("source_slot")
+    if source not in mapping.values() or source == slot:
+        return check
+    if stage == "settling":
+        return f"Wait for pause - {target}"
+    number, lane = divmod(_SLOTS.index(slot), 4)
+    box = _object(status, f"plus4_box box{number + 1}")
+    bits, path = box.get("present"), box.get("path_occupied")
+    guard = _object(status, "plus4_box_guard")
+    armed = guard.get("slot")
+    filament = _filament(status)
+    if (
+        box.get("online") is not True
+        or not isinstance(bits, list)
+        or len(bits) != 4
+        or any(type(bit) is not bool for bit in bits)
+        or type(path) is not bool
+        or filament is None
+    ):
+        return check
+    required = {_SLOTS.index(s) // 4 for s in mapping.values()}
+    occupied = []
+    for index in range(4):
+        name = f"plus4_box box{index + 1}"
+        if index not in required and name not in status:
+            continue
+        other = _object(status, name)
+        if other.get("online") is not True or type(other.get("path_occupied")) is not bool:
+            return check
+        if other["path_occupied"]:
+            occupied.append(index)
+    origin = _SLOTS.index(source) // 4
+    if len(occupied) > 1 or any(index not in (origin, number) for index in occupied):
+        return check
+    if not bits[lane]:
+        if stage == "refill" and armed != slot:
+            return f"Refill {tool} - {_lane_label(slot)}"
+        return check
+    if stage == "release" and armed in (None, source) and occupied == [origin]:
+        return f"Check {_lane_label(source)} path - Next {target}"
+    if occupied and occupied != [number]:
+        return check
+    if armed == slot:
+        if stage == "armed" and path and filament:
+            return f"{tool} - Check resume"
+        return check
+    if guard.get("state") != "runout" or guard.get("reason") not in ("changed", "path", "filament"):
+        return check
+    if stage == "load" and not path:
+        return f"Load {tool} - {_lane_label(slot)}"
+    if path and not filament and stage == "filament":
+        return f"Check filament - {target}"
+    if path and filament:
+        if stage == "stabilizing":
+            return f"Wait for sensors - {target}"
+        if stage == "confirm":
+            return f"Verify {target} - Arm {slot}"
+    return check
+
+
 def pause_prompt(status: Mapping) -> str | None:
     """Describe a confirmed manual intervention without passing through messages or labels."""
     if (
@@ -293,6 +357,9 @@ def pause_prompt(status: Mapping) -> str | None:
         return warning or "M600 - Change filament"
     if tool not in _TOOLS or slot not in _SLOTS or mapping.get(tool) != slot:
         return warning
+    if "change_stage" in tools:
+        return _transfer_prompt(status, tools, mapping, tool, slot)
+    # Older hosts lack a stage. Preserve their original change prompts.
     # A supervised manual change can trip the guard as the old spool is removed.
     label = f"T{_TOOLS.index(tool)}"
     verify = runout or (_SWITCH in status and filament is not True)

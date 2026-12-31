@@ -368,13 +368,26 @@ def check_pause(base, scenario):
         tool = final["plus4_tools"]
         if (guard["slot"], tool["pending_tool"], tool["pending_slot"]) != ("slot0", "T1", "slot15"):
             raise RuntimeError("Expected T0 to continue and T1 to request slot15")
-        check_prompt(final, "Load T1 - Box 4D")
+        check_prompt(final, "Check Box 1A path - Next T1 Box 4D")
         check_indicators(final, "change", "slot0", "slot15")
-        changed = json.loads((base / "changed.json").read_bytes())
-        if changed["plus4_box_guard"]["state"] != "runout":
-            raise RuntimeError("Path change failed to latch the Box guard")
-        check_prompt(changed, "Check T1 - Box 4D")
-        check_indicators(changed, "verify", red="slot15")
+        for phase, title in (
+            ("released", "Load T1 - Box 4D"),
+            ("settling", "Wait for sensors - T1 Box 4D"),
+            ("changed", "Verify T1 Box 4D - Arm slot15"),
+        ):
+            snapshot = json.loads((base / f"{phase}.json").read_bytes())
+            if (
+                snapshot["plus4_box_guard"]["state"] != "runout"
+                or snapshot["virtual_sdcard"] != sd
+                or not snapshot["pause_resume"]["is_paused"]
+            ):
+                raise RuntimeError(f"Lost pause or guard latch during {phase}")
+            check_prompt(snapshot, title)
+            check_indicators(snapshot, "verify", red="slot15")
+        print(
+            "Passed direct resume refusal, path release, sensor settling and manual arm prompt",
+            flush=True,
+        )
         armed = json.loads((base / "armed.json").read_bytes())
         if armed["plus4_box_guard"]["slot"] != "slot15" or armed["virtual_sdcard"] != sd:
             raise RuntimeError("Manual re-arm must not advance the paused SD print")
@@ -427,6 +440,8 @@ def check_pause(base, scenario):
             or cancelled["gcode_macro M600"]["pending"] is not False
             or cancelled["plus4_tools"]["pending_tool"] is not None
             or cancelled["plus4_tools"]["pending_slot"] is not None
+            or cancelled["plus4_tools"]["change_stage"] is not None
+            or cancelled["plus4_tools"]["source_slot"] is not None
         ):
             raise RuntimeError("Cancelled tool change left a pending pause")
         print(

@@ -6,6 +6,7 @@ import math
 import re
 
 from .plus4_box_motion import validate_motion_distance
+from .plus4_tools import CHANGE_STAGES
 
 OBJECTS = (
     "box_extras",
@@ -150,12 +151,23 @@ def _tools(data):
             return None
     if data.get("pending_slot") != mapping.get(pending):
         return None
-    return {
+    result = {
         "mapping": mapping.copy(),
         "active_tool": active,
         "pending_tool": pending,
         "pending_slot": mapping.get(pending),
     }
+    if "source_slot" in data:
+        source = data["source_slot"]
+        if (pending and (source not in mapping.values() or source == mapping[pending])) or (
+            not pending and source is not None
+        ):
+            return None
+        result["source_slot"] = source
+    if "change_stage" in data:
+        stage = data["change_stage"]
+        result["change_stage"] = stage if pending and stage in CHANGE_STAGES else None
+    return result
 
 
 def _indicators(data):

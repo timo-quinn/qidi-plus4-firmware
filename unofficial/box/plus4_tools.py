@@ -4,6 +4,18 @@ from __future__ import annotations
 
 import re
 
+CHANGE_STAGES = (
+    "settling",
+    "refill",
+    "release",
+    "load",
+    "filament",
+    "stabilizing",
+    "confirm",
+    "armed",
+    "check",
+)
+
 
 class SupervisedTools:
     def __init__(self, config):
@@ -46,7 +58,7 @@ class SupervisedTools:
                 raise self.printer.config_error("Tool map refers to an unconfigured Box")
 
     def _reset(self):
-        self.pending = self.job = self.source = self.checked = None
+        self.pending = self.job = self.source_slot = self.source_changes = self.checked = None
 
     def get_status(self, eventtime):
         return {
@@ -54,7 +66,55 @@ class SupervisedTools:
             "active_tool": next((t for t, s in self.mapping.items() if self.guard.slot == s), None),
             "pending_tool": self.pending,
             "pending_slot": self.mapping.get(self.pending),
+            "source_slot": self.source_slot,
+            "change_stage": self._change_stage(eventtime) if self.pending else None,
         }
+
+    def _change_stage(self, now):
+        """Describe the paused transfer without polling, arming or changing guard state."""
+        g = self.guard
+        if g.last is None or not 0 <= now - g.last <= 1:
+            return "check"
+        mode = self._pause_mode(now)
+        if mode == "settling":
+            return "settling"
+        if (
+            mode != "paused"
+            or g.reason not in (None, "changed", "path", "filament")
+            or (g.motion and (g.motion.invalid or g.motion.stalled))
+        ):
+            return "check"
+        try:
+            sample = g._observe(now, require_filament=False)
+        except ValueError:
+            return "check"
+        present, paths, changes, _ = sample
+        target = self.mapping[self.pending]
+        destination = int(target[4:]) // 4
+        origin, before = int(self.source_slot[4:]) // 4, self.source_changes
+        if (
+            len(paths) > 1
+            or changes[origin] < before
+            or any(p not in (origin, destination) for p in paths)
+        ):
+            return "check"
+        if target not in present:
+            return "refill" if g.slot != target else "check"
+        if changes[origin] == before:
+            return "release" if paths == [origin] else "check"
+        if not paths:
+            return "load"
+        if paths != [destination]:
+            return "check"
+        if not g.switch.get_status(now)["filament_detected"]:
+            return "filament"
+        if g.slot == target and g.token == (present[target], tuple(changes)):
+            return "armed"
+        if not g.reason or g.slot is not None:
+            return "check"
+        if g.signature != ("paused", sample) or now - g.stable_since < 2:
+            return "stabilizing"
+        return "confirm"
 
     def select(self, gcmd):
         """Check the loaded tool or pause for manual replacement."""
@@ -82,7 +142,7 @@ class SupervisedTools:
         # verified the current feed and all inputs. Pause even if the new
         # lane is empty. Re-arming still requires the replacement to be present.
         origin = int(g.slot[4:]) // 4
-        self.source = (origin, g.token[1][origin])
+        self.source_slot, self.source_changes = g.slot, g.token[1][origin]
         self.pending, self.job = tool, g.stats.print_start_time
         self.gcode.run_script_from_command("M600")
         if (
@@ -93,24 +153,28 @@ class SupervisedTools:
             raise gcmd.error("M600 failed to pause the tool change")
         gcmd.respond_info(f"Manually load {tool} in {target} and re-arm the Box guard")
 
-    def _same_pause(self, now):
-        return (
+    def _pause_mode(self, now):
+        if (
             self.guard.stats.print_start_time == self.job
-            and self.guard._mode(now) == "paused"
             and self.m600.get_status(now).get("pending") is True
-        )
+        ):
+            return self.guard._mode(now)
+        return None
+
+    def _same_pause(self, now):
+        return self._pause_mode(now) == "paused"
 
     def validate_arm(self, gcmd, slot, paths, *, replacement):
         """Called only after the guard has verified stable inputs."""
         if slot not in self.mapping.values():
             raise gcmd.error("Choose a mapped lane")
         if self.pending:
-            origin, before = self.source
+            origin = int(self.source_slot[4:]) // 4
             if (
                 slot != self.mapping[self.pending]
                 or not self.guard.reason
                 or not self._same_pause(self.reactor.monotonic())
-                or paths[origin] <= before
+                or paths[origin] <= self.source_changes
             ):
                 raise gcmd.error("Verify the pending tool and release of the previous Box path")
         elif replacement and slot != self.guard.lost_slot:

@@ -47,8 +47,10 @@ class JobPreflight:
                 raise self.printer.config_error("Load [plus4_job] after Plus4 operations.cfg")
             self.gcode.register_command(alias, self.start)
         self.native_resume = self.gcode.register_command("RESUME_BASE", None)
-        if self.native_resume is None:
+        self.resume_macro = self.gcode.register_command("RESUME", None)
+        if self.native_resume is None or self.resume_macro is None:
             raise self.printer.config_error("Load [plus4_job] after the Plus4 RESUME macro")
+        self.gcode.register_command("RESUME", self.supervised_resume)
         self.gcode.register_command("RESUME_BASE", self.resume)
         # Keep Klipper's display_status handling for P. Standard R is in minutes.
         self.native_progress = self.gcode.register_command("M73", None)
@@ -90,6 +92,15 @@ class JobPreflight:
             raise gcmd.error("M25 requires an active virtual SD print")
         self.gcode.run_script_from_command("PAUSE")
 
+    def supervised_resume(self, gcmd):
+        # Klipper runs the operations macro synchronously under the G-code mutex.
+        # Scope one nested restore to this selection and clear it on any error.
+        self.resuming = self.selected
+        try:
+            self.resume_macro(gcmd)
+        finally:
+            self.resuming = None
+
     def resume(self, gcmd):
         # Native RESUME restores coordinates before restarting the SD worker.
         # Check the original open descriptor before either operation.
@@ -117,10 +128,13 @@ class JobPreflight:
         if not valid:
             self.selected = None
             self._reject(gcmd, "file_changed")
+        if self.resuming is not self.selected:
+            raise gcmd.error("Use RESUME so printer and filament checks run before restore")
+        self.resuming = None
         self.native_resume(gcmd)
 
     def reset(self):
-        self.selected = self.stamp = None
+        self.selected = self.stamp = self.resuming = None
         self.last_use = {}
         self.schedule = None
         self.estimate = None

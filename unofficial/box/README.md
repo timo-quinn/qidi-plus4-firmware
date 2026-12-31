@@ -258,8 +258,29 @@ comment is allowed. Use the packaged job check before simulation.
 The parser may ignore unsupported commands outside the registered range.
 Direct Klipper commands can bypass the macros.
 
-Moonraker's `plus4_tools` reports `mapping`, `active_tool`, `pending_tool`
-and `pending_slot`. The active tool follows the confirmed guard lane.
+Moonraker's `plus4_tools` reports `mapping`, `active_tool`, `pending_tool`,
+`pending_slot`, `source_slot` and `change_stage`. The active tool follows
+the confirmed guard lane. During a transfer `source_slot` records the
+original lane even after the guard latches. It clears on resume or cancellation.
+The stage is `null` outside a pending tool request. During a manual transfer
+the host derives it from the same paused job, path counters, switch
+readings and guard timer. A query never refreshes the guard or resumes SD.
+
+| Stage | Meaning |
+| --- | --- |
+| `settling` | SD stopped and the toolhead has yet to report idle. |
+| `release` | The original path has not registered a release, even if its lane is now empty. |
+| `refill` | The requested lane is empty. |
+| `load` | The old path cleared and the requested lane has a spool. All paths are clear. |
+| `filament` | The target Box path is occupied but the printer switch is empty. |
+| `stabilizing` | The guard is waiting for two seconds of unchanged readings. |
+| `confirm` | The requested path is stable. Check the actual loaded lane before manually arming it. |
+| `armed` | The guard confirms the requested lane. The operator must still verify the printer before resuming. |
+| `check` | A complete transfer cannot be established. Check the pause, guard and sensors. |
+
+The same-Box case still requires a release and reoccupation of its shared
+path. A new encoder edge during stabilization restarts the wait.
+
 Presence cannot establish spool identity. Material, color, temperature
 and purge requirements remain operator checks. This extra never feeds,
 cuts, heats, parks or resumes automatically. It has only synthetic coverage.

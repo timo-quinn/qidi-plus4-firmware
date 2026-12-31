@@ -63,6 +63,8 @@ def bench(tmp_path, status, request):
     commands = {"M99024": Mock(), "SDCARD_PRINT_FILE_BASE": Mock(), "M25": Mock()}
 
     native_resume = commands["RESUME_BASE"] = Mock()
+    # Model the operations macro calling its renamed native command.
+    commands["RESUME"] = lambda gcmd: commands["RESUME_BASE"](gcmd)
     native_progress = commands["M73"] = Mock()
 
     def register(name, cb):
@@ -366,7 +368,7 @@ def test_resume_checks_original_open_file_before_native_restore(bench, change):
     b.sd.file_position = 3
     b.pause.is_paused = b.pause.sd_paused = b.pause.pause_command_sent = True
     if change == "none":
-        b.run("RESUME_BASE")
+        b.run("RESUME")
         b.native_resume.assert_called_once()
         return
     if change == "write":
@@ -393,7 +395,7 @@ def test_rejected_second_start_preserves_paused_file_approval(bench):
     with pytest.raises(b.error, match="busy"):
         b.run()
     assert b.result()["ok"]
-    b.run("RESUME_BASE")
+    b.run("RESUME")
     b.native_resume.assert_called_once()
 
 
@@ -569,3 +571,25 @@ def test_oversized_schedule_preserves_full_preflight_and_last_use(bench, status,
     assert "next_change" not in b.result()
     b.sd.file_position = b.sd.file_size
     assert b.result()["remaining_tools"] == []
+
+
+def test_direct_resume_cannot_skip_operations_checks_before_position_restore(bench):
+    b = bench
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.file_position = 3
+    b.pause.is_paused = b.pause.sd_paused = b.pause.pause_command_sent = True
+    b.tools.pending = "T1"
+    with pytest.raises(b.error, match="Use RESUME"):
+        b.run("RESUME_BASE")
+    b.native_resume.assert_not_called()
+    assert b.result()["ok"] and b.pause.sd_paused
+    b.tools.pending = None
+    b.native_resume.side_effect = b.error("restore failed")
+    with pytest.raises(b.error, match="restore failed"):
+        b.run("RESUME")
+    with pytest.raises(b.error, match="Use RESUME"):
+        b.run("RESUME_BASE")
+    b.native_resume.side_effect = None
+    b.run("RESUME")
+    assert b.native_resume.call_count == 2
