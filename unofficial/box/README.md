@@ -40,8 +40,8 @@ have pull-ups. One Klipper `buttons` group polls all six pins together.
 count. Each switch transition also increments one of the four
 `lane_changes` counters. The first sample sets the baseline. Before a
 sample, presence and lane counters remain unknown. No callback can
-start a feed, retry, RFID scan or tool change. The encoder count has
-no calibrated distance conversion or automatic runout action.
+start a feed, retry, RFID scan or tool change. The encoder counts
+transitions. There is no assumed distance per edge.
 Validate polarity and missed edges on a bench.
 
 Use the spelled-out `PLUS_FOUR_` prefix for these commands. The
@@ -58,6 +58,7 @@ splits a name such as `PLUS4_BOX_STATUS` after the digit.
 | `--reader-probe` | [plus4_box_rfid.py](plus4_box_rfid.py) | Read the FM17550 version register on standard upstream SPI. |
 | `--bench-drives` | [plus4_box_drive.py](plus4_box_drive.py) | Guarded, unloaded drive checks on an isolated bench. |
 | `--runout-guard` | [plus4_box_guard.py](plus4_box_guard.py) | Optional native pause for one operator-confirmed loaded lane. |
+| `--motion-distance MM` | [plus4_box_motion.py](plus4_box_motion.py) | With `--runout-guard`, pause if enough scheduled extrusion passes without a fresh edge on the armed Box. |
 | `--tools FILE` | [plus4_tools.py](plus4_tools.py), `plus4_job.py`, `plus4_job_check.py` | Virtual SD file checks and supervised slicer tool changes through the guard and M600. |
 | `--retained-rfid` | [plus4_box_rfid.py](plus4_box_rfid.py) | Optional compatibility with an existing Box MCU advertising the FM17550 tag command. Excluded from the native reader path. |
 
@@ -75,7 +76,9 @@ The optional `[plus4_box_guard]` section covers all independent Boxes in
 the include. It requires the [printer operations profile](../printer/README.md)
 with virtual SD, print statistics, pause/resume, idle timeout and the
 printer filament switch. It starts disarmed on every connection and
-forgets its lane on shutdown or disconnect. The diagnostics profile
+forgets its lane on shutdown or disconnect. Include the companion
+[plus4_box_motion.py](plus4_box_motion.py) alongside the guard even if
+motion monitoring is disabled. The diagnostics profile
 does not use it. The following commands describe the simulation interface.
 
 | Command | Effect |
@@ -95,9 +98,9 @@ job cannot arm or disarm the guard.
 Every 200 ms the host checks the lane, all shared paths and the printer
 switch. Changes to the selected lane counter or any path counter catch
 observed removal and reinsertion between checks. A loss of evidence or
-a gap longer than one second latches `runout`. A healthy encoder alone
-cannot prove filament movement, and a stalled encoder does not trigger
-this guard. The detector cannot catch transitions missed by the sensors.
+a gap longer than one second latches `runout`. By default the encoder
+does not trigger a runout. The detector cannot catch transitions missed
+by the sensors.
 
 An armed guard requests at most one [native Klipper pause](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/pause_resume.py#L47-L67)
 for the same active virtual SD print. If the lane is lost during the
@@ -120,6 +123,57 @@ Moonraker exposes `plus4_box_guard` with `state` (`disarmed`, `armed` or
 `runout`), `slot`, `latched`, `reason` and `pause_requested`. Only an armed
 guard reports a slot. A request does not confirm that pausing succeeded.
 Check `pause_resume` and `print_stats` separately. Coverage is synthetic.
+
+### Calibrated encoder stall check
+
+This option has **no default distance**. Use a positive finite threshold
+in millimetres of filament, calibrated for the encoder and material path.
+The following 5 mm value is a synthetic test input. No threshold has been
+validated on a physical Box.
+
+```sh
+python -m unofficial.box --runout-guard --motion-distance 5 --indicators \
+  --device /dev/serial/by-id/usb-Klipper_stm32f401xc_DEMO1-if00
+```
+
+The generator adds `motion_distance` to `[plus4_box_guard]`. With a
+distance or a tool map, print start and resume checks require an armed
+lane. An external spool can use the disarmed guard only when both options
+are omitted.
+
+During a virtual SD print, the guard reads the [pinned extruder's past
+position](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/kinematics/extruder.py#L256-L259)
+at the main MCU's estimated print time. This represents scheduled steps
+up to that instant. It excludes queued future travel and cannot verify
+physical delivery. The first printing sample after start or resume sets
+the baseline, so travel before that poll can be missed. Polling normally
+takes 200 ms. Monitoring stops at virtual SD end-of-file. Finish jobs
+with `PRINT_END` or `END_PRINT` so the packaged `M400` waits for queued
+steps. Without that wait, extrusion can continue after monitoring ends.
+
+An edge on the armed lane's Box resets the reference to
+the furthest sampled position. A retract and return to that position add
+no new advance. Each Box has one shared encoder, so an edge cannot
+identify a lane, direction or material. Edges on other Boxes are ignored.
+
+At or above the configured net forward distance without an edge,
+`reason` becomes `motion_stall` and the guard requests one native pause.
+The optional red indicator identifies the lost lane. Inspect the path,
+spool and encoder. Stopping SD dispatch can leave queued steps in flight.
+Wait for native pause, inactive virtual SD and `idle_timeout` reporting
+`Ready` or `Idle`. Allow the guard to sample that settled pause before
+verifying a fresh edge on the same Box. If motion resumes, wait for the
+pause to settle and verify another edge. After two stable seconds,
+manually confirm the original lane.
+Re-arming never resumes the job. A reset counter, invalid position or
+clock reading, or an extruder stepper detached from its configured
+motion queue latches `offline`. Cancel the job and investigate before
+arming again. This extra issues no motion, heater or transport commands.
+
+The calibrated guard adds `motion_distance` and `motion_advance` in
+millimetres to its status, plus `motion_active` and `lost_slot`. Advance
+freezes at the stall for inspection. A cancellation permits manual
+disarm while idle. Disarming, re-arming or disconnecting clears evidence.
 
 ### Supervised slicer tool changes
 

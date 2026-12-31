@@ -33,7 +33,7 @@ def test_guard_is_optional_and_shared_by_all_boxes(monkeypatch, capsys):
 
 
 @pytest.fixture
-def bench():
+def bench(request):
     objects, handlers, commands = {}, {}, {}
     clock = SimpleNamespace(now=0.0)
     pending = []
@@ -105,7 +105,21 @@ def bench():
         box = objects[name] = plus4_box.load_config_prefix(cfg)
         boxes.append(box)
         box.on_sample(0, 0x27 if i == 4 else 0x3F)
-    cfg = SimpleNamespace(get_printer=lambda: printer, error=ValueError)
+    distance = getattr(request, "param", None)
+    cfg = SimpleNamespace(
+        get_printer=lambda: printer,
+        error=ValueError,
+        getfloat={"motion_distance": distance}.get,
+    )
+    if distance is not None:
+        clock.position = 0.0
+        objects["mcu"] = SimpleNamespace(estimated_print_time=Mock(side_effect=lambda now: now + 7))
+        queue = object()
+        objects["extruder"] = SimpleNamespace(
+            get_trapq=lambda: queue,
+            extruder_stepper=SimpleNamespace(stepper=SimpleNamespace(get_trapq=lambda: queue)),
+            find_past_position=Mock(side_effect=lambda print_time: clock.position),
+        )
     guard = plus4_box_guard.load_config(cfg)
     objects["plus4_box_guard"] = guard
     event("connect")
@@ -929,3 +943,251 @@ def test_cancelled_runout_can_reconfigure_an_idle_mapped_lane(mapped):
     b.wait()
     b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
     assert b.tool_state()["active_tool"] == "T1"
+
+
+def start_watched_job(b):
+    b.wait()
+    b.arm()
+    b.job("printing")
+    b.wait(1)
+    assert b.state()["motion_active"] and b.state()["motion_advance"] == 0.0
+
+
+@pytest.mark.parametrize("bench", [5.0], indirect=True)
+class TestBoxMotion:
+    def test_disarmed_guard_cannot_bypass_motion_monitor(self, bench):
+        b = bench
+        with pytest.raises(ValueError, match="Arm"):
+            b.command("GUARD_CHECK")
+        b.job("printing")
+        b.wait()
+        assert not b.state()["motion_active"] and not b.pending
+        b.objects["extruder"].find_past_position.assert_not_called()
+        b.objects["extruder"].extruder_stepper = None
+        with pytest.raises(ValueError, match="stepper"):
+            b.guard.connect()
+
+    def test_only_current_extrusion_and_armed_box_count(self, bench):
+        b = bench
+        led = attach_indicators(b)
+        ext = b.objects["extruder"]
+        ext.last_position = 10000  # Queued E can be far ahead of the actual print clock.
+        b.clock.position = -6.0
+        start_watched_job(b)
+        b.objects["mcu"].estimated_print_time.assert_called_once_with(b.clock.now)
+        ext.find_past_position.assert_called_once_with(b.clock.now + 7)
+        led.expect("armed", white="slot15")
+        b.clock.position = -1.25
+        b.boxes[0].on_sample(b.clock.now, 0x1F)  # Encoder moved on a different Box.
+        b.wait(1)
+        assert b.state()["motion_advance"] == 4.75
+        b.clock.position = -1.0
+        b.wait()
+        led.expect("runout", red="slot15")
+        assert b.state() == {
+            "state": "runout",
+            "reason": "motion_stall",
+            "slot": None,
+            "lost_slot": "slot15",
+            "latched": True,
+            "pause_requested": False,
+            "motion_active": False,
+            "motion_distance": 5.0,
+            "motion_advance": 5.0,
+        }
+        assert status_report({"plus4_box_guard": b.state()})["guard"] == b.state()
+        assert len(b.pending) == 1
+        b.pending.pop()(b.clock.now)
+        b.clock.position = 300.0
+        b.wait()
+        assert not b.pending and b.state()["motion_advance"] == 5.0
+        b.pause.cmd_PAUSE.assert_called_once_with(("PAUSE", "PAUSE", {}))
+        assert "motion_stall" in b.command("GUARD_STATUS").respond_info.call_args.args[0]
+
+    @pytest.mark.parametrize("queue", [None, object()])
+    def test_detached_or_reassigned_stepper_invalidates_history(self, bench, queue):
+        b = bench
+        start_watched_job(b)
+        ext = b.objects["extruder"]
+        ext.find_past_position.reset_mock()
+        ext.extruder_stepper.stepper.get_trapq = lambda: queue
+        b.wait()
+        ext.find_past_position.assert_not_called()
+        assert b.state()["reason"] == "offline" and not b.state()["motion_active"]
+        assert len(b.pending) == 1
+        b.pending.pop()(b.clock.now)
+        b.pause.cmd_PAUSE.assert_called_once_with(("PAUSE", "PAUSE", {}))
+
+    def test_detached_stepper_fails_guard_check_before_sd_dispatch(self, bench):
+        b = bench
+        b.wait()
+        b.arm()
+        b.objects["extruder"].extruder_stepper.stepper.get_trapq = lambda: None
+        with pytest.raises(ValueError, match="latched"):
+            b.command("GUARD_CHECK")
+        assert b.state()["reason"] == "offline" and not b.pending
+
+    def test_retraction_edge_does_not_turn_reprime_into_fresh_advance(self, bench):
+        b = bench
+        b.objects["mcu"].estimated_print_time.side_effect = lambda now: 0.0
+        start_watched_job(b)
+        for position in (4.0, -3.0, 4.0):
+            b.clock.position = position
+            b.wait(1)
+        assert b.state()["motion_advance"] == 4.0 and not b.pending
+        b.clock.position = -3.0
+        b.box.on_sample(b.clock.now, 0x07)
+        b.wait(1)
+        b.clock.position = 4.0
+        b.wait(1)
+        assert b.state()["motion_advance"] == 0.0
+        b.clock.position = 8.75
+        b.wait(1)
+        assert b.state()["motion_advance"] == 4.75
+        b.box.on_sample(b.clock.now, 0x27)
+        b.wait(1)
+        assert b.state()["motion_advance"] == 0.0 and not b.pending
+        b.clock.position = 13.75
+        b.wait(1)
+        assert b.state()["reason"] == "motion_stall" and len(b.pending) == 1
+
+    def test_recovery_requires_original_lane_and_edge_after_pause(self, mapped):
+        b = mapped
+        with pytest.raises(ValueError, match="Arm"):
+            b.command("GUARD_CHECK")
+        start_watched_job(b)
+        b.clock.position = 5.1
+        b.wait(1)
+        b.box.on_sample(b.clock.now, 0x06)  # An edge before native PAUSE is insufficient.
+        b.pause.cmd_PAUSE.side_effect = lambda cmd: b.job("paused")
+        b.pending.pop()(b.clock.now)
+        b.boxes[0].on_sample(b.clock.now, 0x1E)
+        b.wait()
+        with pytest.raises(ValueError, match="encoder"):
+            b.arm()
+        with pytest.raises(ValueError, match="latched"):
+            b.call("PLUS_FOUR_TOOL_CHECK")
+        b.box.on_sample(b.clock.now, 0x26)
+        with pytest.raises(ValueError, match="stable"):
+            b.arm()
+        b.wait()
+        with pytest.raises(ValueError, match="original lane"):
+            b.command("ARM", SLOT="slot12", CONFIRM="LOADED")
+        b.arm()
+        b.call("PLUS_FOUR_TOOL_CHECK")
+        assert b.state()["motion_advance"] == 0 and b.state()["lost_slot"] is None
+        assert b.state()["state"] == "armed" and not b.state()["motion_active"]
+        assert b.data["print_stats"]["state"] == "paused"
+        b.script.assert_not_called()
+
+    @pytest.mark.parametrize("already_settled", [False, True])
+    def test_stall_recovery_needs_edge_after_last_settled_pause(self, bench, already_settled):
+        b = bench
+        start_watched_job(b)
+        b.clock.position = 6.0
+        b.wait(1)
+        if not already_settled:
+            b.data["idle_timeout"]["state"] = "Printing"
+        b.pause.cmd_PAUSE.side_effect = lambda cmd: b.job("paused")
+        b.pending.pop()(b.clock.now)
+        if already_settled:
+            # Returning to motion invalidates even a previously fresh edge.
+            b.wait()
+            b.box.on_sample(b.clock.now, 0x07)
+            b.wait(1)
+            b.data["idle_timeout"]["state"] = "Printing"
+        else:
+            # Native pause stops SD dispatch while queued steps can still execute.
+            b.box.on_sample(b.clock.now, 0x07)
+        b.wait()
+        with pytest.raises(ValueError):
+            b.arm()
+        b.data["idle_timeout"]["state"] = "Ready"
+        b.wait()
+        with pytest.raises(ValueError, match="encoder"):
+            b.arm()
+        b.box.on_sample(b.clock.now, 0x27)
+        with pytest.raises(ValueError, match="stable"):
+            b.arm()
+        b.wait()
+        b.arm()
+        assert b.state()["state"] == "armed"
+
+    def test_replacement_box_uses_its_own_counter_after_a_tool_change(self, mapped):
+        b = mapped
+        b.box.on_sample(b.clock.now, 0x06)
+        b.wait()
+        begin_change(b)
+        b.box.on_sample(b.clock.now, 0x16)
+        b.boxes[0].on_sample(b.clock.now, 0x2E)
+        b.wait()
+        b.command("ARM", SLOT="slot0", CONFIRM="LOADED")
+        b.call("PLUS_FOUR_TOOL_CHECK")
+        resume_before_sd_worker(b)
+        b.call("PLUS_FOUR_TOOL_CLEAR")
+        b.macro["pending"] = False
+        b.job("printing")
+        b.wait(1)
+        assert b.state()["motion_active"]
+        b.box.on_sample(b.clock.now, 0x36)  # The original Box is no longer monitored.
+        b.clock.position = 5.0
+        b.wait(1)
+        assert b.state()["lost_slot"] == "slot0" and b.state()["reason"] == "motion_stall"
+
+    def test_baseline_resets_on_worker_change_job_pause_and_disconnect(self, bench):
+        b = bench
+        start_watched_job(b)
+        b.clock.position = 4.0
+        b.wait(1)
+        assert b.state()["motion_advance"] == 4.0
+        b.job("paused")
+        b.clock.position += 100
+        b.wait()
+        assert b.state()["motion_advance"] == 0 and not b.state()["motion_active"]
+        resume_before_sd_worker(b)
+        b.wait(1)
+        b.job("printing")
+        b.clock.position += 100
+        b.wait(1)
+        assert b.state()["motion_advance"] == 0 and b.state()["motion_active"]
+        b.sd.work_timer = object()
+        b.clock.position += 100
+        b.wait(1)
+        b.objects["print_stats"].print_start_time = 5
+        b.clock.position += 100
+        b.wait(1)
+        assert b.state()["motion_advance"] == 0 and b.state()["motion_active"]
+        assert not b.pending
+        b.event("disconnect")
+        assert not b.state()["motion_active"] and b.state()["state"] == "disarmed"
+
+    @pytest.mark.parametrize(
+        "fault", ["reset", "bad_count", "time", "clock_reset", "position", "io"]
+    )
+    def test_invalid_history_or_counter_latches_and_pauses(self, bench, fault):
+        b = bench
+        b.box.on_sample(0, 0x07)
+        start_watched_job(b)
+        if fault == "reset":
+            b.box.motion_edges = 0
+        elif fault == "bad_count":
+            b.box.motion_edges = None
+        elif fault == "time":
+            b.objects["mcu"].estimated_print_time.side_effect = lambda _: float("nan")
+        elif fault == "clock_reset":
+            b.objects["mcu"].estimated_print_time.side_effect = lambda _: 0
+        elif fault == "position":
+            b.clock.position = float("inf")
+        else:
+            b.objects["extruder"].find_past_position.side_effect = RuntimeError("read failed")
+        b.wait()
+        assert b.state()["reason"] == "offline" and len(b.pending) == 1
+        b.pending.pop()(b.clock.now)
+        b.job("paused")
+        b.box.motion_edges = 3
+        b.wait()
+        with pytest.raises(ValueError, match="Cancel"):
+            b.arm()
+        b.job("cancelled")
+        b.command("DISARM")
+        assert b.state()["state"] == "disarmed"

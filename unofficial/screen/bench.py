@@ -154,6 +154,14 @@ def _refresh(
         if prompt and previous_job is not None and annotated_job != previous_job:
             refuse("Job changed during a manual pause")
     frames = render(status, page, box=box, panel=panel)
+    if page == 17 and panel == "2.1.3":
+        # Optional text from an earlier print can be erased without inventing
+        # a measurement. Keep malformed readings and numeric widgets strict.
+        if b"t0" in previous and job.get("print_duration") is None:
+            frames += (b't0.txt=""' + END,)
+        move = status.get("gcode_move", {})
+        if b"t2" in previous and isinstance(move, dict) and move.get("extrude_factor") is None:
+            frames += (b't2.txt=""' + END,)
     fields = {frame.split(b".", 1)[0] for frame in frames}
     if not _REQUIRED[page] <= fields or not previous <= fields:
         refuse("Incomplete status for this page")

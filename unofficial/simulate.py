@@ -28,16 +28,27 @@ TOOLS = {
 PAUSE_JOBS = {
     "calibrated": b"M600\n",
     "runout": b"SIM_RUNOUT\n",
+    "filament": b"G4 P1000\nSIM_FILAMENT_LOSS\n",
+    "stall": (
+        b"M83\nSIM_SAMPLE\nG1 E2 F240\nSIM_EDGE\n"
+        b"G1 E2 F240\nSIM_SAMPLE\nG1 E-1 F240\nSIM_SAMPLE\n"
+        b"G1 E1 F240\nSIM_SAMPLE\nG1 E2 F240\nSIM_SAMPLE\n"
+    ),
     "tools": b"T0\nSIM_PROGRESS\nT1\n",
 }
 AFTER_RESUME = b"T1\nSIM_PROGRESS\nT0\n"
-REFUSALS = {"missing": "lane_unavailable", "wrong_first": "initial_tool_mismatch"}
+REFUSALS = {
+    "missing": "lane_unavailable",
+    "wrong_first": "initial_tool_mismatch",
+    "passive_heat": "job_invalid",
+}
 SD_JOBS = {
     **PAUSE_JOBS,
     "selected": b"T0\nSIM_PROGRESS\n",
     # A marker before the first tool proves there was no partial playback.
     "missing": b"SIM_PROGRESS\nT0\nT1\n",
     "wrong_first": b"SIM_PROGRESS\nT1\n",
+    "passive_heat": b"SIM_PROGRESS\nT0\nM141 S25\n",
 }
 MAPPED = {"tools", "selected", *REFUSALS}
 
@@ -92,6 +103,7 @@ def check_indicator_packets(base, dictionaries, count, scenario):
     )
     expected = {
         "runout": {(1, "PA1"), (1, "PA2")},
+        "stall": {(1, "PA1"), (1, "PA2")},
         "selected": {(1, "PA1")},
         "tools": {(1, "PA1"), (1, "PA2"), (4, "PC4"), (4, "PC5")},
     }[scenario]
@@ -150,6 +162,7 @@ def check_refusal(base, scenario, run):
         result["checked"] is not True
         or result["ok"] is not False
         or result["reasons"] != [REFUSALS[scenario]]
+        or (scenario == "passive_heat" and result["issue_line"] != 3)
         or result["missing_tools"] != (["T1"] if scenario == "missing" else [])
         or status["print_stats"]["state"] != "standby"
         or status["virtual_sdcard"]["is_active"] is not False
@@ -159,22 +172,64 @@ def check_refusal(base, scenario, run):
     print(f"Passed {scenario} refusal before the first SD command", flush=True)
 
 
+def check_stall(base, final):
+    # All six samples use past MCU step positions. Only the first positive
+    # move has an encoder edge, and the retract/prime pair cancels out.
+    for index, mm in enumerate((0, 0, 2, 1, 2, 4)):
+        sample = json.loads((base / f"motion-{index}.json").read_bytes())
+        guard = sample["plus4_box_guard"]
+        if (
+            abs(guard["motion_advance"] - mm) > 0.01
+            or guard["motion_distance"] != 3.0
+            or sample["plus4_box box1"]["motion_edges"] != int(index > 0)
+            or guard["latched"] is not (index == 5)
+        ):
+            raise RuntimeError(f"Unexpected motion sample {index}: {guard}")
+    guard = final["plus4_box_guard"]
+    if guard["reason"] != "motion_stall" or guard["lost_slot"] != "slot0":
+        raise RuntimeError(f"Expected a latched Box 1A stall: {guard}")
+    check_prompt(final, "Check Box 1A motion")
+    check_indicators(final, "runout", red="slot0")
+    recovered = json.loads((base / "recovered.json").read_bytes())
+    guard = recovered["plus4_box_guard"]
+    if (
+        guard["state"] != "armed"
+        or guard["slot"] != "slot0"
+        or recovered["plus4_box box1"]["motion_edges"] != 2
+        or not recovered["pause_resume"]["is_paused"]
+        or recovered["virtual_sdcard"] != final["virtual_sdcard"]
+    ):
+        raise RuntimeError("Expected supervised recovery without advancing SD")
+    check_indicators(recovered, "armed", "slot0")
+    print(
+        "Passed extrusion history, retraction, encoder stall, panel and manual re-arm", flush=True
+    )
+
+
 def check_pause(base, scenario):
     final = json.loads((base / "final.json").read_bytes())
     sd = final["virtual_sdcard"]
-    runout = scenario == "runout"
+    runout = scenario in ("runout", "stall")
     if (
-        final["gcode_macro M600"]["pending"] is not (not runout)
+        final["gcode_macro M600"]["pending"] is not (scenario in ("calibrated", "tools"))
         or not final["pause_resume"]["is_paused"]
         or final["print_stats"]["state"] != "paused"
         or sd["is_active"]
         or sd["file_position"] != len(SD_JOBS[scenario])
     ):
         raise RuntimeError(f"{scenario} did not pause the simulated print: {sd}")
+    if scenario == "filament":
+        if final["filament_switch_sensor filament"]["filament_detected"] is not False:
+            raise RuntimeError("Printer switch did not report a loss")
+        check_prompt(final, "Check printer filament")
+        print("Passed printer-only filament loss pause and page 17 prompt", flush=True)
+        return
     guard = final["plus4_box_guard"]
     if guard["latched"] is not runout or guard["pause_requested"] is not runout:
         raise RuntimeError(f"Unexpected Box guard status after {scenario}: {guard}")
-    if scenario == "tools":
+    if scenario == "stall":
+        check_stall(base, final)
+    elif scenario == "tools":
         tool = final["plus4_tools"]
         if (guard["slot"], tool["pending_tool"], tool["pending_slot"]) != ("slot0", "T1", "slot15"):
             raise RuntimeError("Expected T0 to continue and T1 to request slot15")
@@ -224,11 +279,16 @@ def check_pause(base, scenario):
 
 def check_snapshot(base, layout, scenario):
     errors = json.loads((base / "errors.json").read_bytes())
-    if errors:
+    if scenario == "filament":
+        if errors != ["!! Filament sensor triggered"]:
+            raise RuntimeError(f"Expected exactly the printer switch warning: {errors}")
+    elif errors:
         raise RuntimeError(f"{scenario} Klipper command failed: {errors[0]}")
     status = json.loads((base / "snapshot.json").read_bytes())
     report = summary(status, layout=layout)
     if layout:
+        if report["stack"]["motion_distance_matches"] is False:
+            raise RuntimeError("Host encoder distance differs from the staged profile")
         if layout["indicators"]:
             check_indicators(status, "off")
             loaded = json.loads((base / "loaded.json").read_bytes())
@@ -306,6 +366,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
         "four_boxes": 4,
         "calibrated": 4,
         "runout": 1,
+        "stall": 1,
         "tools": 4,
     }.get(scenario, 1 if scenario in MAPPED else 0)
     devices = [BOX.replace("SYNTHETIC", f"SYNTHETIC{i}") for i in range(box_count)]
@@ -313,7 +374,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
     if scenario in SD_JOBS:
         profile = work / f"{scenario}-measurements"
         # Parser fixtures only. No heating commands are sent.
-        chamber = scenario != "selected"
+        chamber = scenario not in ("selected", "passive_heat")
         printer.render(
             profile,
             stage="commission",
@@ -355,13 +416,14 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
         prepare(
             base,
             devices=devices,
-            environment=True,
-            reader_probe=True,
+            environment=bool(devices),
+            reader_probe=bool(devices),
             commission_from=profile,
             operations=profile is not None,
-            runout_guard=profile is not None,
+            runout_guard=profile is not None and bool(devices),
             tools=tools,
-            indicators=scenario in MAPPED or scenario == "runout",
+            indicators=scenario in MAPPED or scenario in ("runout", "stall"),
+            motion_distance=3.0 if scenario == "stall" else None,
         )
         layout = verify(base)
         if scenario in SD_JOBS:
@@ -372,6 +434,10 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
                 report = check_job(base, job)
                 if not report["ok"] or report["initial_slot"] != "slot0":
                     raise RuntimeError("Staged mapping did not match simulated tool requests")
+            if scenario == "passive_heat":
+                report = check_job(base, job)
+                if report["ok"] or report["issues"][0]["line"] != 3:
+                    raise RuntimeError("Offline check missed chamber heating on passive profile")
         # Exercise the same host-state prerequisites as the reader without issuing SPI requests.
         with (base / "printer.cfg").open("a") as f:
             f.write("""
@@ -430,7 +496,9 @@ gcode:
         f.write("\n[plus4_snapshot]\n")
     (base / "objects.json").write_text(json.dumps(OBJECTS))
     commands.append("CHECK_STACK")
-    if scenario in MAPPED or scenario == "runout":
+    if scenario in ("filament", "calibrated"):
+        commands.append("SIM_FILAMENT")
+    if scenario in MAPPED or scenario in ("runout", "stall"):
         load = "SIM_TWO_SPOOLS" if scenario == "wrong_first" else "SIM_LOADED"
         # Let the indicator timer observe an armed lane before injecting loss.
         commands.extend((load, "PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED", "SIM_ARMED"))
@@ -475,7 +543,10 @@ gcode:
         (base / name).is_file() and (base / name).stat().st_size for name in outputs
     ):
         raise RuntimeError(f"Klippy file-output check failed for {scenario}:\n{run.stdout[-2000:]}")
-    check_snapshot(base, layout, scenario)
+    try:
+        check_snapshot(base, layout, scenario)
+    except Exception as exc:
+        raise RuntimeError(f"Snapshot failed for {scenario}:\n{run.stdout[-2000:]}") from exc
     if layout and layout["indicators"]:
         check_indicator_packets(base, dictionaries, box_count, scenario)
     print(f"Passed {scenario} ({len(outputs)} simulated controllers)", flush=True)

@@ -55,7 +55,7 @@ def test_unknown_or_conflicting_observations(status, name, update, reason):
 
 
 @pytest.fixture
-def bench(tmp_path, status):
+def bench(tmp_path, status, request):
     path = tmp_path / "private.gcode"
     path.write_bytes(b"T0\nT1\n")
     readers = []
@@ -107,8 +107,10 @@ def bench(tmp_path, status):
             "gcode_macro M600": SimpleNamespace(get_status=lambda _: {"pending": False}),
         }
     )
+    if getattr(request, "param", False):
+        objects["heater_generic chamber"] = object()
     host = SimpleNamespace(
-        lookup_object=objects.__getitem__,
+        lookup_object=objects.get,
         get_reactor=lambda: reactor,
         lookup_objects=lambda name: [
             (key, val) for key, val in objects.items() if key.startswith(name + " ")
@@ -174,6 +176,9 @@ def test_start_uses_native_selection_and_rewinds_same_file(bench):
         (b"T1\nT0\n", "initial_tool_mismatch"),
         (b"T0\nT3\n", "job_invalid"),
         (b"T0\nBOX_LOAD PRIVATE\n", "job_invalid"),
+        (b"T0\nM104 S399\n", "job_invalid"),
+        (b"T0\nM106 P1\n", "job_invalid"),
+        (b"T0\nSET_HEATER_TEMPERATURE HEATER=private TARGET=1\n", "job_invalid"),
         (b"T0", "job_invalid"),
         (b"M600\xff\n", "read_failed"),
         (b";" + b"x" * 65536 + b"\n", "read_failed"),
@@ -195,6 +200,25 @@ def test_rejected_selection_cannot_start_via_either_alias(bench, body, reason):
             assert b.result()["issue_line"] == 2
         assert b.sd.current_file.tell() == 0
     b.sd.do_resume.assert_not_called()
+
+
+@pytest.mark.parametrize("bench", [True, False], indirect=True)
+def test_native_scan_uses_only_the_loaded_chamber_object(bench):
+    b = bench
+    b.path.write_bytes(b"T0\nM141 S50\n")
+    b.select()
+    if b.host.lookup_object("heater_generic chamber") is None:
+        with pytest.raises(b.error, match="job_invalid at line 2"):
+            b.run()
+        b.sd.do_resume.assert_not_called()
+    else:
+        b.run()
+        b.sd.do_resume.assert_called_once_with()
+        b.path.write_bytes(b"T0\nSET_HEATER_TEMPERATURE HEATER=chamber TARGET=20\n")
+        b.select()
+        with pytest.raises(b.error, match="job_invalid at line 2"):
+            b.run()
+        b.sd.do_resume.assert_called_once_with()
 
 
 def test_nonzero_seek_paused_or_busy_selection_is_rejected(bench):

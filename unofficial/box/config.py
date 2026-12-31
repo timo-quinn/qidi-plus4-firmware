@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 from .inventory import Inventory
 from .plus4_box import DEVICE, INDICATOR_PINS
+from .plus4_box_motion import validate_motion_distance
 
 # Step, direction, active-low enable on the reference Box.
 DRIVES = (
@@ -43,6 +44,7 @@ def render_config(
     reader_probe=False,
     retained_rfid=False,
     runout_guard=False,
+    motion_distance=None,
     tools=None,
 ) -> str:
     """Render Klipper sections in operator-supplied Box order, one to four devices."""
@@ -52,6 +54,9 @@ def render_config(
         raise ValueError("Choose either the SPI reader probe or the retained protocol")
     if indicators and (lights or not runout_guard):
         raise ValueError("--indicators requires --runout-guard and excludes --lights")
+    distance = validate_motion_distance(motion_distance)
+    if distance is not None and not runout_guard:
+        raise ValueError("--motion-distance requires --runout-guard")
     sections = []
     for number, device in enumerate(devices, 1):
         match = DEVICE.fullmatch(device)
@@ -99,7 +104,8 @@ def render_config(
                     + ("\nretained_protocol: True" if retained_rfid else "")
                 )
     if runout_guard:
-        sections.append("[plus4_box_guard]")
+        setting = "" if distance is None else f"\nmotion_distance: {distance}"
+        sections.append("[plus4_box_guard]" + setting)
     if tools is not None:
         if not runout_guard:
             raise ValueError("Supervised tool changes require --runout-guard")

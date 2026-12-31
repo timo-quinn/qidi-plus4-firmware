@@ -8,7 +8,7 @@ import pytest
 
 from unofficial.box import OBJECTS, status_report
 from unofficial.box.__main__ import main as cli
-from unofficial.box.config import mapping, render_config
+from unofficial.box.config import mapping, render_config, validate_motion_distance
 from unofficial.box.inventory import read_tools
 
 USB = "/dev/serial/by-id/usb-Klipper_stm32f401xc_"
@@ -40,6 +40,48 @@ def test_tool_config_exports_only_validated_installed_lanes(monkeypatch, tmp_pat
     path.write_text('{"T0":{"slot":"slot0","material":"PLA","slot":"slot1"}}')
     with pytest.raises(ValueError, match="Duplicate"):
         read_tools(path)
+
+
+@pytest.mark.parametrize("value", [False, True, -1, 0, 10**400, float("inf"), float("nan"), "5"])
+def test_motion_limit_requires_positive_finite_numeric_calibration(value):
+    with pytest.raises(ValueError, match="positive"):
+        validate_motion_distance(value)
+    with pytest.raises(ValueError, match="positive"):
+        render_config([USB + "A-if00"], runout_guard=True, motion_distance=value)
+
+
+def test_motion_limit_is_opt_in_and_requires_guard(monkeypatch, capsys):
+    device = USB + "A-if00"
+    assert validate_motion_distance(None) is None
+    assert validate_motion_distance(5) == 5.0
+    assert "motion_distance" not in render_config([device], runout_guard=True)
+    with pytest.raises(ValueError, match="--runout-guard"):
+        render_config([device], motion_distance=4.75)
+    with pytest.raises(ValueError, match="independent"):
+        render_config([RETAINED], motion_distance=4.75, runout_guard=True)
+    args = ["box", "--device", device, "--runout-guard", "--motion-distance", "4.75"]
+    monkeypatch.setattr(sys, "argv", args)
+    cli()
+    text = capsys.readouterr().out
+    assert text.endswith("[plus4_box_guard]\nmotion_distance: 4.75\n")
+    args[-1] = "nan"
+    with pytest.raises(SystemExit, match="2"):
+        cli()
+
+
+def test_motion_telemetry_adapter_strips_invalid_values():
+    guard = {
+        "state": "runout",
+        "lost_slot": "slot16",
+        "reason": "motion_stall",
+        "motion_distance": float("inf"),
+        "motion_advance": "secret",
+        "motion_active": "invalid",
+    }
+    result = status_report({"plus4_box_guard": guard})["guard"]
+    assert result["reason"] == "motion_stall"
+    for key in ("lost_slot", "motion_distance", "motion_advance", "motion_active"):
+        assert result[key] is None
 
 
 def test_indicators_cli_requires_exclusive_independent_guard(monkeypatch, capsys):

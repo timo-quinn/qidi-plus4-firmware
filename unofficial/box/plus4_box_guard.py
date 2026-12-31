@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import re
 
+from .plus4_box_motion import EncoderWatch, validate_motion_distance
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -13,6 +15,11 @@ class BoxGuard:
         self.printer = config.get_printer()
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object("gcode")
+        try:
+            distance = validate_motion_distance(config.getfloat("motion_distance", None))
+        except ValueError as exc:
+            raise config.error(str(exc)) from exc
+        self.motion = EncoderWatch(distance) if distance is not None else None
         self.timer = None
         self._clear()
         self.printer.register_event_handler("klippy:connect", self.connect)
@@ -42,8 +49,12 @@ class BoxGuard:
                 "Box guard requires consecutive Boxes starting with box1"
             )
         self.boxes = [boxes[name] for name in names]
+        if self.motion:
+            self.motion.connect(self.printer)
 
-    def _clear(self):
+    def _clear(self, edges=None):
+        if self.motion:
+            self.motion.reset(edges)
         self.slot = self.lost_slot = self.token = self.reason = None
         self.deferred_pause = None
         self.pause_requested = False
@@ -75,11 +86,18 @@ class BoxGuard:
                 return "starting"
             if job == "paused" and started and self.pause.sd_paused is False:
                 return "resuming"
-        if active is False and self.idle.get_status(now).get("state") in ("Ready", "Idle"):
-            if job in ("standby", "complete", "cancelled") and paused is False and sent is False:
-                return "idle"
+        if active is False:
+            idle = self.idle.get_status(now).get("state") in ("Ready", "Idle")
             if job == "paused" and paused is True and sent is True and self.pause.sd_paused is True:
-                return "paused"
+                # Stopping SD dispatch does not drain already queued steps.
+                return "paused" if idle else "settling"
+            if (
+                idle
+                and job in ("standby", "complete", "cancelled")
+                and paused is False
+                and sent is False
+            ):
+                return "idle"
         return "busy"
 
     def _observe(self, now, *, require_filament):
@@ -137,6 +155,11 @@ class BoxGuard:
         }
         return tokens, sample
 
+    @staticmethod
+    def _edges(slot, sample):
+        # The last observation field holds (lane counters, encoder count) per Box.
+        return sample[3][int(slot[4:]) // 4][1]
+
     def _refresh(self, now):
         mode = self._mode(now)
         gap = self.last is not None and not 0 <= now - self.last <= 1
@@ -149,13 +172,30 @@ class BoxGuard:
         signature = (mode, sample)
         if signature != self.signature or gap:
             self.signature, self.stable_since = signature, now
-        if self.slot and (gap or tokens.get(self.slot) != self.token):
-            self.reason = "gap" if gap else fault or "changed"
+        if self.slot:
+            if gap or tokens.get(self.slot) != self.token:
+                fault = "gap" if gap else fault or "changed"
+            elif self.motion:
+                worker = self.sd.work_timer if mode == "printing" else None
+                fault = self.motion.check(
+                    now, self._edges(self.slot, sample), worker, self.stats.print_start_time
+                )
+        if self.slot and fault:
+            self.reason = fault
+            if self.motion:
+                self.motion.invalid = fault == "offline"
+                self.motion.stop()
             # Retain the recovery constraint without reporting an active spool.
             self.lost_slot = self.slot
             self.slot = self.token = None
             if mode in ("starting", "resuming", "printing") and self.sd.work_timer is not None:
                 self.deferred_pause = self.epoch, self.sd.work_timer, self.stats.print_start_time
+        if self.motion and self.motion.stalled:
+            self.motion.observe_pause(
+                self._edges(self.lost_slot, sample) if mode == "paused" and sample else None
+            )
+            if self.motion.invalid:
+                self.reason = "offline"
         if self.deferred_pause is not None:
             epoch, worker, job = self.deferred_pause
             # A first start acquires its timestamp only after seek succeeds.
@@ -199,6 +239,8 @@ class BoxGuard:
             try:
                 # Use the pinned native implementation, never a custom PAUSE macro.
                 self.pause.cmd_PAUSE(self.gcode.create_gcode_command("PAUSE", "PAUSE", {}))
+                if self.epoch is epoch and self.motion and self.motion.stalled:
+                    self._refresh(self.reactor.monotonic())
             except Exception:
                 LOGGER.exception("Box guard native pause failed")
                 if self.epoch is epoch:
@@ -220,10 +262,12 @@ class BoxGuard:
             raise gcmd.error("Arm manually while idle or after a latched pause")
         if slot not in tokens or now - self.stable_since < 2:
             raise gcmd.error("Verify the lane, path and printer switch for two stable seconds")
+        if self.motion and replacement:
+            self.motion.validate_recovery(gcmd, slot, self.lost_slot)
         tools = self.printer.lookup_object("plus4_tools", None)
         if tools is not None:
             tools.validate_arm(gcmd, slot, tokens[slot][1], replacement=replacement)
-        self._clear()
+        self._clear(self._edges(slot, self.signature[1]))
         self.slot, self.token = slot, tokens[slot]
         self.last = now
         self.status(gcmd)
@@ -245,6 +289,8 @@ class BoxGuard:
             self._refresh(self.reactor.monotonic())
         if self.reason:
             raise gcmd.error("Box runout guard latched. Check and re-arm before resuming.")
+        if self.motion and not self.slot:
+            raise gcmd.error("Arm a Box lane before starting or resuming with motion monitoring")
         tools = self.printer.lookup_object("plus4_tools", None)
         if tools is not None and self.slot not in tools.mapping.values():
             raise gcmd.error("Arm a mapped lane before starting or resuming a supervised job")
@@ -252,16 +298,30 @@ class BoxGuard:
     def status(self, gcmd):
         """Report Box supervision without changing the latch."""
         data = self.get_status(self.reactor.monotonic())
-        gcmd.respond_info(f"Box guard {data['state']} slot={self.slot} reason={self.reason}")
+        info = f"Box guard {data['state']} slot={self.slot} reason={self.reason}"
+        if self.motion:
+            info += (
+                f" lost_slot={self.lost_slot} motion_active={data['motion_active']}"
+                f" motion_advance={self.motion.advance} motion_distance={self.motion.distance}"
+            )
+        gcmd.respond_info(info)
 
     def get_status(self, eventtime):
-        return {
+        data = {
             "state": "runout" if self.reason else "armed" if self.slot else "disarmed",
             "slot": self.slot,
             "reason": self.reason,
             "latched": self.reason is not None,
             "pause_requested": self.pause_requested,
         }
+        if self.motion:
+            data.update(
+                lost_slot=self.lost_slot,
+                motion_distance=self.motion.distance,
+                motion_advance=self.motion.advance,
+                motion_active=self.motion.worker is not None,
+            )
+        return data
 
 
 def load_config(config):

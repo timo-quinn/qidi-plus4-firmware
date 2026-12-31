@@ -42,6 +42,7 @@ def load_config(config):
         Path(filename).write_text(json.dumps(status, allow_nan=False))
 
     resumed = False
+    filament_loss = False
 
     def finish():
         nonlocal resumed
@@ -49,18 +50,36 @@ def load_config(config):
         sd = printer.lookup_object("virtual_sdcard", None)
         if sd and sd.is_active():
             return False
+        reactor = printer.get_reactor()
+        if filament_loss:
+            # Native switch handling stops SD first, then saves the pause
+            # position and emits the configured warning after pause_delay.
+            reactor.pause(reactor.monotonic() + 0.8)
         snapshot("second.json" if resumed else "final.json")
+        guard = printer.lookup_object("plus4_box_guard", None)
         if resumed:
             # Cancel the reverse change without re-arming the original lane.
             gcode.run_script("CANCEL_PRINT")
             snapshot("cancelled.json")
+        elif guard and guard.reason == "motion_stall":
+            # A fresh edge on the same lane must follow the settled pause.
+            deadline = reactor.monotonic() + 5.0
+            while guard.motion.recovery_edges is None:
+                now = reactor.monotonic()
+                if now >= deadline:
+                    raise RuntimeError("Guard did not observe a settled native pause")
+                reactor.pause(now + 0.1)
+            printer.lookup_object("plus4_box box1").on_sample(reactor.monotonic(), 0x2E)
+            reactor.pause(reactor.monotonic() + 2.6)
+            gcode.run_script("PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED")
+            snapshot("recovered.json")
+            gcode.run_script("CANCEL_PRINT")
         elif (
             printer.lookup_object("plus4_tools", None) is not None
             and printer.lookup_object("pause_resume").is_paused
         ):
             # Rehearse a manual transfer after the native SD worker has stopped.
             # Switch callbacks and the guard timer must establish the new path.
-            reactor = printer.get_reactor()
             now = reactor.monotonic()
             printer.lookup_object("plus4_box box1").on_sample(now, 0x3E)  # A parked
             printer.lookup_object("plus4_box box4").on_sample(now, 0x27)  # D loaded
@@ -133,4 +152,48 @@ def load_config(config):
     gcode.register_command("SIM_LOADED", inject)
     gcode.register_command("SIM_TWO_SPOOLS", inject)
     gcode.register_command("SIM_RUNOUT", inject)
+
+    def advance_clock(gcmd):
+        mcu = printer.lookup_object("mcu")
+        if not mcu.is_fileoutput():
+            raise gcmd.error("Synthetic clock requires file output")
+        toolhead = printer.lookup_object("toolhead")
+        # File mode normally reports print time zero forever. Advance only
+        # this test clock past each flushed move, retaining Klipper's real
+        # kinematics, step generation and extruder position history.
+        toolhead.flush_step_generation()
+        stamp = toolhead.print_time + 1.0
+        mcu.estimated_print_time = lambda _now: stamp
+
+    def filament(gcmd):
+        nonlocal filament_loss
+        reactor = printer.get_reactor()
+        now = reactor.monotonic()
+        filament_loss = gcmd.get_command() == "SIM_FILAMENT_LOSS"
+        if not filament_loss:
+            # The next G4 must synchronize print time for idle_timeout.
+            advance_clock(gcmd)
+        elif printer.lookup_object("idle_timeout").get_status(now)["state"] != "Printing":
+            raise gcmd.error("No active motion at the simulated switch loss")
+        switch = printer.lookup_object("filament_switch_sensor filament")
+        switch._button_handler(now, not filament_loss)
+        # Allow switch startup suppression to expire before testing a loss.
+        reactor.pause(now + (0.15 if filament_loss else 2.2))
+
+    gcode.register_command("SIM_FILAMENT", filament)
+    gcode.register_command("SIM_FILAMENT_LOSS", filament)
+
+    sample_count = 0
+
+    def sample_motion(gcmd):
+        nonlocal sample_count
+        advance_clock(gcmd)
+        if gcmd.get_command() == "SIM_EDGE":
+            now = printer.get_reactor().monotonic()
+            printer.lookup_object("plus4_box box1").on_sample(now, 0x0E)
+        snapshot(f"motion-{sample_count}.json")
+        sample_count += 1
+
+    gcode.register_command("SIM_EDGE", sample_motion)
+    gcode.register_command("SIM_SAMPLE", sample_motion)
     return capture

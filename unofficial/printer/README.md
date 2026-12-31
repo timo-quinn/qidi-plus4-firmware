@@ -254,10 +254,15 @@ command reads the local files without submitting or executing the job.
 python -m unofficial check-job --stack "$STACK_DIR" --gcode "$JOB_FILE"
 ```
 
-The [inspector](job.py) checks tool syntax and coverage against the
-verified stack. An operations profile without a tool map accepts manual
-`M600` changes but cannot resolve any `T` command. Supply plain UTF-8 text
-without a byte order mark, numbered lines or checksums. End every command
+The [inspector](job.py) checks tool syntax, mapped lanes, heater targets
+and fan requests against the verified stack. An operations profile without
+a tool map accepts manual `M600` changes but cannot resolve any `T` command.
+Keep extruder setup outside slicer files. The inspector rejects
+`SYNC_EXTRUDER_MOTION` and `SET_EXTRUDER_ROTATION_DISTANCE` because they
+can disconnect the stepper or alter the calibrated extrusion distance.
+It also rejects `SET_FILAMENT_SENSOR` so slicer commands cannot silently
+disable the switch. Supply plain UTF-8 text without a byte order mark,
+numbered lines or checksums. End every command
 with LF or CRLF. The CLI limits each line to 64 KiB. The pinned
 [virtual SD reader](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/virtual_sdcard.py#L254-L273)
 dispatches complete lines only.
@@ -275,15 +280,46 @@ dispatches complete lines only.
   common automatic filament commands and manual-only controls. Exit
   code 2 indicates a file, stack or invocation error.
 
-A clean tool report does not validate arbitrary G-code, evaluate macros,
-predict travel or heater behavior, verify filament identity, or certify
-that a job can print. Review the slicer's start, change and end sequences
-separately.
-
 For a mapped stack, append `--snapshot "$QUERY_JSON"` to compare the job
 with a saved Moonraker query. The optional `supply` report checks the idle
 printer, guard, configured paths and filament switches. A snapshot only
 describes the instant it was taken. The native check always runs again.
+
+### Heater and fan requests
+
+Both the offline inspector and the mapped SD gate apply the following
+checks to explicit lines in a job. Temperature values are in °C. Limits
+come from [hardware.cfg](hardware.cfg), [operations.cfg](operations.cfg)
+and [controls.cfg](controls.cfg).
+
+| Request | Accepted parameters |
+| --- | --- |
+| `PRINT_START` | One `BED` or `BED_TEMP` from 0 to below 125 and one `HOTEND` or `EXTRUDER_TEMP` from 175 to below 370. Optional `CHAMBER` or `CHAMBER_TEMP` follows the chamber limit below. |
+| `M104`, `M109` | `S` from 0 through 370. Optional `T0` addresses the only physical extruder. |
+| `M140`, `M190` | `S` from 0 through 125. |
+| `M141`, `M191` | `S` from 0 through 65 with a chamber heater. Only zero is accepted without one. |
+| `SET_HEATER_TEMPERATURE` | `HEATER=extruder` or `HEATER=heater_bed` with explicit `TARGET` in the respective direct range. An installed `HEATER=chamber` accepts only `TARGET=0`. Use `M141` or `M191` for chamber heating so homing and height checks run. |
+| `M106`, `M107` | Optional `P0`, `P2` or `P3`. The default is `P0`. Only `M106` accepts `S` from 0 through 255, defaulting to 255. |
+| `SET_FAN_SPEED` | `FAN=auxiliary_cooling_fan` or `FAN=chamber_circulation_fan` and `SPEED` from 0 through 1. |
+
+Use `PRINT_START` as the entry point. This profile has no `START_PRINT`.
+Mapped tool numbers select spools only. For example, `T1` can request a
+manual change but `M104 T1 S220` would address a second extruder.
+
+The inspector accepts compact commands such as `M104S215T0` and quoted
+values in Klipper's extended commands. It flags missing, non-finite,
+duplicate and unsupported parameters, including aliases for the same
+target. It also rejects `M109 R220`, which leaves Klipper's `S` unset.
+Use decimal values in traditional M-codes. The pinned
+[command parser](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/gcode.py#L201-L216)
+reads the exponent in `S2e2` as a separate parameter. The offline report
+locates problems with `heater_target` or `fan_target` and a line number.
+
+A clean report does not validate arbitrary G-code, expand macros, predict
+travel or heater behavior, verify filament identity, or certify that a job
+can print. These target checks cannot evaluate calibration, homing, mesh
+state or chamber clearance at playback time. Review the slicer's start,
+change and end sequences separately.
 
 ## Native preflight for mapped jobs
 

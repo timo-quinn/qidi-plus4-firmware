@@ -73,7 +73,7 @@ class BoxIndicators:
         # The input may have changed since the guard's last tick. Read only.
         try:
             if g.reason:
-                if g.reason not in ("changed", "path", "filament", "pause_failed"):
+                if g.reason not in ("changed", "path", "filament", "pause_failed", "motion_stall"):
                     return OFF
                 g._observe(now, require_filament=False)
                 if g.lost_slot not in self.outputs[1]:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import re
 
+from .plus4_box_motion import validate_motion_distance
+
 OBJECTS = (
     "box_extras",
     "multi_color_controller",
@@ -72,15 +74,32 @@ def _guard(data):
     state = data.get("state")
     reason = data.get("reason")
     slot = _slot(data.get("slot"))
-    return {
+    result = {
         "state": state if state in ("armed", "runout", "disarmed") else None,
         "slot": slot if state == "armed" and slot != "slot16" else None,
         "reason": reason
-        if reason in ("gap", "filament", "offline", "path", "changed", "pause_failed")
+        if reason
+        in ("gap", "filament", "offline", "path", "changed", "pause_failed", "motion_stall")
         else None,
         "latched": _bit(data.get("latched")),
         "pause_requested": _bit(data.get("pause_requested")),
     }
+    if "motion_distance" in data:
+        lost = _slot(data.get("lost_slot"))
+        advance = data.get("motion_advance")
+        try:
+            distance = validate_motion_distance(data["motion_distance"])
+            if not (type(advance) in (int, float) and advance >= 0 and math.isfinite(advance)):
+                advance = None
+        except (ValueError, OverflowError):
+            distance = advance = None
+        result.update(
+            lost_slot=lost if state == "runout" and lost != "slot16" else None,
+            motion_distance=distance,
+            motion_advance=advance,
+            motion_active=_bit(data.get("motion_active")),
+        )
+    return result
 
 
 def _tools(data):

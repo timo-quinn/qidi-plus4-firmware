@@ -34,6 +34,7 @@ class JobPreflight:
         self.tools = lookup("plus4_tools")
         self.change = lookup("gcode_macro M600")
         self.pause = lookup("pause_resume")
+        self.chamber = lookup("heater_generic chamber", None) is not None
         # operations.cfg registers these aliases at connect. Replace both starts
         # so invoking either alias directly still scans the native selection.
         # Native pause_resume uses do_resume() directly and remains unchanged.
@@ -125,7 +126,9 @@ class JobPreflight:
             before = _stamp(selected)
             selected.seek(0)
             try:
-                report = inspect_job(self._lines(selected, before[-1]), mapping)
+                report = inspect_job(
+                    self._lines(selected, before[-1]), mapping, chamber=self.chamber
+                )
             finally:
                 selected.seek(0)
             after = _stamp(selected)

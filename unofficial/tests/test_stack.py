@@ -194,6 +194,161 @@ def mapped_stack(tmp_path, calibrated):
     return stack, job, status
 
 
+def test_measured_motion_limit_follows_the_stack_and_live_guard(
+    mapped_stack, calibrated, tmp_path, monkeypatch, capsys
+):
+    original, job, status = mapped_stack
+    default = verify(original)
+    assert default["motion_distance"] is None
+    assert "motion_distance" not in (original / "box.cfg").read_text()
+    assert summary(status, layout=default)["stack"]["motion_distance_matches"] is None
+    tools, out, sample = tmp_path / "tools.json", tmp_path / "motion", tmp_path / "snapshot"
+    tools.write_text(json.dumps({"T0": TOOLS["T0"], "T1": {"slot": "slot3", "material": "PETG"}}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plus4",
+            "prepare",
+            "--commission-from",
+            str(calibrated),
+            "--out",
+            str(out),
+            "--operations",
+            "--device",
+            DEVICE,
+            "--runout-guard",
+            "--motion-distance",
+            "8.25",
+            "--tools",
+            str(tools),
+        ],
+    )
+    main()
+    capsys.readouterr()
+    layout = verify(out)
+    assert layout["motion_distance"] == 8.25
+    config = (out / "box.cfg").read_text()
+    assert config.count("motion_distance: 8.25") == 1
+    guard = status["plus4_box_guard"]
+    guard.update(motion_active=False, motion_advance=0.0, lost_slot=None)
+    status["plus4_box box1"]["motion_edges"] = 12
+    for value in (None, 8.5, True, "8.25", 8.25):
+        if value is not None:
+            guard["motion_distance"] = value
+        sample.write_text(json.dumps(status))
+        matches = value == 8.25
+        assert summary(status, layout=layout)["stack"]["motion_distance_matches"] is matches
+        result = check_job(out, job, snapshot=sample)
+        assert result["ok"] is matches
+        assert result["supply"]["reasons"] == ([] if matches else ["motion_distance_mismatch"])
+        assert "private" not in json.dumps(result).lower()
+    assert not check_job(original, job, snapshot=sample)["ok"]
+    for obj, field, value, reason in (
+        (guard, "motion_active", True, "guard_conflict"),
+        (guard, "motion_advance", 7.5, "guard_conflict"),
+        (guard, "motion_advance", False, "guard_conflict"),
+        (guard, "lost_slot", "slot0", "guard_conflict"),
+        (status["plus4_box box1"], "motion_edges", None, "path_unconfirmed"),
+        (status["plus4_box box1"], "motion_edges", True, "path_unconfirmed"),
+        (status["plus4_box box1"], "motion_edges", -1, "path_unconfirmed"),
+    ):
+        previous, obj[field] = obj[field], value
+        sample.write_text(json.dumps(status))
+        obj[field] = previous
+        result = check_job(out, job, snapshot=sample)
+        assert not result["ok"] and reason in result["supply"]["reasons"]
+    (out / "box.cfg").write_text(config.replace("8.25", "8.5"))
+    with pytest.raises(ValueError):
+        verify(out)
+
+
+@pytest.mark.parametrize("value", [True, -1, 0, float("nan"), float("inf"), "1"])
+def test_motion_limit_validation_precedes_output(tmp_path, calibrated, value):
+    out = tmp_path / "invalid"
+    with pytest.raises(ValueError):
+        prepare(
+            out,
+            commission_from=calibrated,
+            devices=[DEVICE],
+            operations=True,
+            runout_guard=True,
+            motion_distance=value,
+        )
+    assert not out.exists()
+
+
+def test_motion_requires_guard_and_verified_metadata(tmp_path, calibrated):
+    out = tmp_path / "guard"
+    with pytest.raises(ValueError, match="guard"):
+        prepare(
+            out, commission_from=calibrated, devices=[DEVICE], operations=True, motion_distance=1
+        )
+    assert not out.exists()
+    prepare(
+        out,
+        commission_from=calibrated,
+        devices=[DEVICE],
+        operations=True,
+        runout_guard=True,
+        motion_distance=1,
+    )
+    status = {"plus4_box_guard": {"motion_distance": True}}
+    assert summary(status, layout=verify(out))["stack"]["motion_distance_matches"] is False
+    manifest = out / "stack.json"
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "motion_distance": True}))
+    with pytest.raises(ValueError):
+        verify(out)
+
+
+def test_confirmed_stall_renders_only_the_physical_lane(mapped_stack):
+    stack, _, status = mapped_stack
+    status["print_stats"]["state"] = "paused"
+    status["pause_resume"]["is_paused"] = True
+    status["plus4_tools"]["active_tool"] = None
+    status["plus4_box_guard"].update(
+        slot=None,
+        state="runout",
+        latched=True,
+        reason="motion_stall",
+        lost_slot="slot0",
+        motion_active=False,
+        motion_distance=8.25,
+        motion_advance=8.5,
+    )
+    report = summary(status, layout=verify(stack))
+    assert report["stack"]["motion_distance_matches"] is False
+    assert report["screen_preview"]["17"]["pause_prompt_2_1_3"] == "Check Box 1A motion"
+    assert "private" not in json.dumps(report).lower()
+
+
+def test_check_job_uses_verified_chamber_capability_and_fan_numbers(tmp_path, calibrated):
+    active = tmp_path / "active"
+    printer.render(
+        active,
+        stage="commission",
+        part_fan="stock",
+        x_offset=0,
+        y_offset=0,
+        z_offset=1,
+        chamber=True,
+        calibration={"extruder": PID, "heater_bed": PID, "heater_generic chamber": PID},
+    )
+    job = tmp_path / "private.gcode"
+    for source in (calibrated, active):
+        out = tmp_path / (source.name + "-ops")
+        prepare(out, commission_from=source, operations=True)
+        job.write_bytes(b"M106 P2 S128\nM141 S25 ; private\n")
+        report = check_job(out, job)
+        assert report["ok"] is (source == active)
+        if source == calibrated:
+            assert report["issues"][0]["code"] == "heater_target"
+            assert report["issues"][0]["line"] == 2
+            assert "private" not in json.dumps(report).lower()
+        job.write_bytes(b"M106 P1 S100\n")
+        assert check_job(out, job)["issues"][0]["code"] == "fan_target"
+
+
 def test_stack_requires_installed_gate_and_explicit_indicators(mapped_stack, tmp_path, calibrated):
     stack, _, status = mapped_stack
     config = (stack / "box.cfg").read_text()
@@ -340,10 +495,10 @@ def test_growing_job_fails_before_any_supply_query(mapped_stack, monkeypatch):
     stack, job, _ = mapped_stack
     original = printer.inspect_job
 
-    def inspect_while_writing(lines, mapping):
+    def inspect_while_writing(lines, mapping, **options):
         with job.open("ab") as stream:
             stream.write(b"T2\n")
-        return original(lines, mapping)
+        return original(lines, mapping, **options)
 
     monkeypatch.setattr(printer, "inspect_job", inspect_while_writing)
     monkeypatch.setattr(moonraker, "query", lambda *a, **kw: pytest.fail("network"))

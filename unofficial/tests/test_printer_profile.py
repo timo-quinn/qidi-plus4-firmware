@@ -9,7 +9,7 @@ from itertools import product
 import jinja2
 import pytest
 
-from unofficial.printer import OBJECTS, assess, render, verify
+from unofficial.printer import OBJECTS, assess, inspect_job, render, verify
 from unofficial.printer.__main__ import main
 
 STOCK = {
@@ -40,6 +40,28 @@ def config(out, *, operations=False, **settings):
     if operations:
         cfg.read(out / "operations.cfg", encoding="utf-8")
     return cfg
+
+
+@pytest.mark.parametrize("options", [STOCK, BEACON])
+def test_inspector_tracks_actual_profile_heater_limits_and_fans(tmp_path, options):
+    cfg = config(tmp_path / "commission", **options, operations=True, chamber=True)
+
+    def accepts(line):
+        return inspect_job([line + "\n"], {}, chamber=True)["ok"]
+
+    for heater, command in (("heater_bed", "M140"), ("extruder", "M104")):
+        maximum = cfg.getfloat(heater, "max_temp")
+        assert cfg.getfloat(heater, "min_temp") == 0
+        assert accepts(f"{command} S{maximum}")
+        assert not accepts(f"{command} S{maximum + 0.1}")
+        assert accepts(f"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={maximum}")
+        assert not accepts(f"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={maximum + 0.1}")
+    minimum = cfg.getfloat("extruder", "min_extrude_temp")
+    assert accepts(f"PRINT_START BED=60 HOTEND={minimum}")
+    assert not accepts(f"PRINT_START BED=60 HOTEND={minimum - 0.1}")
+    for section in cfg.sections():
+        if section.startswith("fan_generic "):
+            assert accepts(f"SET_FAN_SPEED FAN={section.split()[1]} SPEED=1")
 
 
 def test_default_diagnostics_is_inputs_only(tmp_path):

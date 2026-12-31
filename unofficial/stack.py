@@ -8,12 +8,21 @@ import tempfile
 from pathlib import Path
 
 from . import box, printer
-from .box.config import DEVICE, mapping, render_config
+from .box.config import DEVICE, mapping, render_config, validate_motion_distance
 from .box.inventory import unique_keys
 from .printer.profile import linked
 from .printer.status import DRIVERS, controller_checks
 
 BOX_CONTROLLERS = tuple(f"mcu mcu_box{i}" for i in range(1, 5))
+
+
+def motion_matches(layout: dict, guard: dict) -> bool | None:
+    """Compare only the threshold. A matching value cannot establish calibration."""
+    expected = layout["motion_distance"]
+    observed = guard.get("motion_distance")
+    if expected is None and observed is None:
+        return None
+    return type(observed) in (int, float) and observed == expected
 
 
 def compare(layout: dict, status: dict) -> dict:
@@ -113,6 +122,7 @@ def compare(layout: dict, status: dict) -> dict:
                 mismatches.add(controller)
     return {
         **layout,
+        "motion_distance_matches": motion_matches(layout, objects.get("plus4_box_guard", {})),
         "tool_mapping_matches": (
             objects.get("plus4_tools", {}).get("mapping") == layout["tool_mapping"]
             if layout["tool_mapping"]
@@ -127,12 +137,14 @@ def compare(layout: dict, status: dict) -> dict:
 def _files(
     profile: bytes,
     devices: list[str],
+    *,
     environment: bool,
     reader_probe: bool,
     operations: bool,
     runout_guard: bool,
     tools: dict | None,
     indicators: bool,
+    motion_distance: float | None,
 ):
     if any(
         type(flag) is not bool
@@ -157,6 +169,9 @@ def _files(
         raise ValueError("A tool map requires the Box runout guard")
     if indicators and not runout_guard:
         raise ValueError("Automatic Box indicators require the Box runout guard")
+    motion_distance = validate_motion_distance(motion_distance)
+    if motion_distance is not None and not runout_guard:
+        raise ValueError("A motion distance requires the Box runout guard")
     if not isinstance(devices, list) or any(
         not isinstance(path, str)
         or not (match := DEVICE.fullmatch(path))
@@ -179,6 +194,8 @@ def _files(
         manifest["tools"] = tools
     if indicators:
         manifest["indicators"] = True
+    if motion_distance is not None:
+        manifest["motion_distance"] = motion_distance
     files = {
         "stack.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
         "moonraker.conf": (
@@ -197,6 +214,7 @@ def _files(
             runout_guard=runout_guard,
             tools=tools,
             indicators=indicators,
+            motion_distance=motion_distance,
         ).encode()
         if reader_probe and not operations:
             # Reader idle checks need print_stats even without virtual_sdcard.
@@ -231,15 +249,17 @@ def verify(out: Path) -> dict:
         runout_guard = metadata.get("runout_guard", False)
         tools = metadata.get("tools")
         indicators = metadata.get("indicators", False)
+        motion_distance = metadata.get("motion_distance")
         expected = _files(
             profile,
             devices,
-            metadata["environment"],
-            metadata["reader_probe"],
-            operations,
-            runout_guard,
-            tools,
-            indicators,
+            environment=metadata["environment"],
+            reader_probe=metadata["reader_probe"],
+            operations=operations,
+            runout_guard=runout_guard,
+            tools=tools,
+            indicators=indicators,
+            motion_distance=motion_distance,
         )
     except (KeyError, TypeError) as exc:
         raise ValueError("Invalid stack metadata") from exc
@@ -258,6 +278,7 @@ def verify(out: Path) -> dict:
         "runout_guard": runout_guard,
         "tool_mapping": mapping(tools, devices) if tools is not None else {},
         "indicators": indicators,
+        "motion_distance": motion_distance,
     }
 
 
@@ -272,6 +293,7 @@ def prepare(
     runout_guard=False,
     tools: dict | None = None,
     indicators=False,
+    motion_distance: float | None = None,
     commission_from: Path | None = None,
 ) -> None:
     """Stage a fresh offline directory. Operations require explicit opt-in."""
@@ -297,12 +319,13 @@ def prepare(
         for name, body in _files(
             profile,
             list(devices),
-            environment,
-            reader_probe,
-            operations,
-            runout_guard,
-            tools,
-            indicators,
+            environment=environment,
+            reader_probe=reader_probe,
+            operations=operations,
+            runout_guard=runout_guard,
+            tools=tools,
+            indicators=indicators,
+            motion_distance=motion_distance,
         ).items():
             (root / name).write_bytes(body)
         verify(root)

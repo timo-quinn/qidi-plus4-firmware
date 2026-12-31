@@ -37,6 +37,12 @@ def main():
         action="store_true",
         help="Optional supervised pause for a manually verified lane",
     )
+    parser.add_argument(
+        "--motion-distance",
+        type=float,
+        metavar="MM",
+        help="Calibrated extrusion limit without a Box encoder edge. Requires --runout-guard",
+    )
     parser.add_argument("--retained-rfid", action="store_true", help="Retained FM17550 MCU only")
     parser.add_argument(
         "--tools", type=Path, help="Manual T0–T15 lane map. Requires --runout-guard"

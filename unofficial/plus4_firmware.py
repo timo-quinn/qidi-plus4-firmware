@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.7"
+VERSION = "0.1.0-alpha.8"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -40,6 +40,7 @@ BOX_EXTRAS = (
     "plus4_box_drive",
     "plus4_box_rfid",
     "plus4_box_guard",
+    "plus4_box_motion",
     "plus4_box_indicators",
     "plus4_tools",
 )

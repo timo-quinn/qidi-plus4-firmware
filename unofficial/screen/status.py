@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from math import inf
 
 from unofficial.box import status_report
 
@@ -30,10 +31,12 @@ PANEL_OBJECTS = (
     "virtual_sdcard",
     "gcode_move",
 )
+_SWITCH = "filament_switch_sensor filament"
 PANEL_213_OBJECTS = (
     *PANEL_OBJECTS,
     "pause_resume",
     "gcode_macro M600",
+    _SWITCH,
     "plus4_box_guard",
     "plus4_tools",
 )
@@ -106,6 +109,37 @@ def _lane_label(slot: str) -> str:
     return f"Box {box + 1}{'ABCD'[lane]}"
 
 
+def _filament(status: Mapping) -> bool | None:
+    switch = _object(status, _SWITCH)
+    detected = switch.get("filament_detected")
+    if switch.get("enabled") is True and type(detected) is bool:
+        return detected
+    return None
+
+
+def _box_warning(status: Mapping, guard: Mapping) -> str:
+    # Only the guard can diagnose a stall. Do not infer it from a stationary
+    # encoder, extrusion distance or an untrusted status message.
+    if guard.get("reason") != "motion_stall" or guard.get("motion_active", False) is not False:
+        return "Check Box runout"
+    if "motion_distance" in guard or "motion_advance" in guard:
+        limit, advance = guard.get("motion_distance"), guard.get("motion_advance")
+        if (
+            type(limit) not in (int, float)
+            or type(advance) not in (int, float)
+            or not 0 < limit <= advance < inf
+        ):
+            return "Check Box runout"
+    lost = guard.get("lost_slot")
+    tools = _object(status, "plus4_tools")
+    if lost not in _SLOTS or (
+        "plus4_tools" in status
+        and (tools.get("active_tool") is not None or lost not in _tool_mapping(tools).values())
+    ):
+        return "Check Box motion"
+    return f"Check {_lane_label(lost)} motion"
+
+
 def active_tool_label(status: Mapping) -> str | None:
     """Identify the armed tool only during a confirmed, uninterrupted SD print."""
     guard = _object(status, "plus4_box_guard")
@@ -117,8 +151,10 @@ def active_tool_label(status: Mapping) -> str | None:
         or _object(status, "virtual_sdcard").get("is_active") is not True
         or _object(status, "pause_resume").get("is_paused") is not False
         or _object(status, "gcode_macro M600").get("pending") is not False
+        or (_SWITCH in status and _filament(status) is not True)
         or guard.get("state") != "armed"
         or guard.get("latched") is not False
+        or guard.get("lost_slot") is not None
         or guard.get("pause_requested", False) is not False
         or guard.get("reason") is not None
         or tools.get("pending_tool", False) is not None
@@ -143,14 +179,19 @@ def pause_prompt(status: Mapping) -> str | None:
 
     guard = _object(status, "plus4_box_guard")
     state, latch, armed = guard.get("state"), guard.get("latched"), guard.get("slot")
-    runout = state == "runout" and latch is True and armed is None
+    runout = state == "runout" and latch is True and guard.get("slot", False) is None
     if "plus4_box_guard" in status and not (
         runout
         or (state == "armed" and latch is False and armed in _SLOTS)
         or (state == "disarmed" and latch is False and armed is None)
     ):
         return None
-    warning = "Check Box runout" if runout else None
+    if not runout and (guard.get("lost_slot") is not None or guard.get("reason") == "motion_stall"):
+        return None
+    warning = _box_warning(status, guard) if runout else None
+    filament = _filament(status)
+    if filament is False:
+        warning = "Check printer filament"
     if _object(status, "gcode_macro M600").get("pending") is not True:
         return warning
     if "plus4_tools" not in status:
@@ -170,9 +211,10 @@ def pause_prompt(status: Mapping) -> str | None:
         return warning
     # A supervised manual change can trip the guard as the old spool is removed.
     label = f"T{_TOOLS.index(tool)}"
-    if armed == slot:
+    verify = runout or (_SWITCH in status and filament is not True)
+    if armed == slot and not verify:
         return f"{label} - Check resume"
-    verb = "Check" if runout else "Load"
+    verb = "Check" if verify else "Load"
     return f"{verb} {label} - {_lane_label(slot)}"
 
 
@@ -219,6 +261,15 @@ def _printing(status: Mapping, panel: str | None) -> dict:
         widgets["n4"] = current
     if type(total) is int:
         widgets["t6"] = f"/{total}"
+    if (
+        panel == "2.1.3"
+        and stats.get("state") in ("printing", "paused")
+        and info.get("current_layer", False) is None
+        and info.get("total_layer", False) is None
+    ):
+        # Pinned Klipper resets both fields to null for a new, unnumbered
+        # job. Reset the numeric counter and remove the previous total.
+        widgets["n4"], widgets["t6"] = 0, ""
     return widgets
 
 

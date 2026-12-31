@@ -37,7 +37,7 @@ complete JSON response. A minimal synthetic `snapshot.json` is shown below.
 ```
 
 Output lists one ASCII assignment and the corresponding framed hex per line.
-Missing or invalid values are omitted except for the 2.1.3 title and target resets
+Missing or invalid values are omitted except for the 2.1.3 print field resets
 described below. A reported Klipper state other than
 `ready` prevents rendering. The dryer's one-based Box number must be explicit.
 Disconnected Box records take precedence over cached fallback telemetry.
@@ -148,7 +148,8 @@ it with Ctrl+C or SIGTERM. Each batch requires all of the following.
   job, progress and all configured heater targets. Only 2.1.3 page 17
   supports the passive chamber profile described below. The control page
   requires all three targets and fan speeds. A field that disappears after
-  an earlier batch on the same page also stops the monitor.
+  an earlier batch on the same page also stops the monitor, except for the
+  specific printing page resets below.
 
 Interrupted or unexpected serial traffic, including a touch, stops updates
 and releases the port. Errors end the session without retries. A screen
@@ -166,6 +167,14 @@ With a valid probe reading and no `heater_generic chamber`, page 17 shows
 the measured temperature in `n2` and clears the chamber target with
 `t10.txt=""`. A configured chamber heater still needs a valid target.
 The hotend and bed always need targets for bench printing updates.
+
+Klipper resets both `print_stats.info.current_layer` and `total_layer`
+to `null` when selecting a new file without layer counts. For this pair
+the bridge resets the numeric layer counter to zero and blanks the total.
+Zero with a blank total means no layer data. A monitor or session also
+blanks previously displayed elapsed time and flow percentage if the values
+disappear or become `null`. A partial layer update or a malformed reading
+cannot substitute for a previously displayed value.
 
 On confirmed page 17, a mapped SD print can show `T0 Box 1A - cube.gcode`
 in the filename field (`t5`). The complete title fits within 48 ASCII
@@ -185,10 +194,26 @@ in the same query.
 | Example prompt | What the host reported |
 | --- | --- |
 | `M600 - Change filament` | A manual change is pending without a requested tool. |
-| `Check Box runout` | The Box guard is latched without a verified pending tool. |
+| `Check printer filament` | The enabled printer switch reports no filament. This also works without a Box. |
+| `Check Box 1A motion` | The guard latched a motion stall on the formerly armed lane, slot0. Check the filament path and encoder. |
+| `Check Box motion` | The guard reports a stall but the lost lane cannot be verified. |
+| `Check Box runout` | The guard is latched without a more specific confirmed warning. |
 | `Load T1 - Box 4D` | The change is pending for T1 mapped to slot15. A different lane is still armed. |
-| `Check T1 - Box 4D` | The guard latched during replacement. Verify the filament path and requested lane. |
+| `Check T1 - Box 4D` | A tool change is pending and the guard latched or the printer switch needs checking. |
 | `T1 - Check resume` | The requested lane is armed. Verify the printer and clearances before considering resume. |
+
+The bridge uses `filament_switch_sensor filament` only when `enabled`
+and `filament_detected` are booleans. A guard reason of `filament` alone
+cannot distinguish an empty switch from a disabled one. A verified tool
+request keeps its lane visible during replacement. Otherwise a confirmed
+empty printer switch takes priority over a Box warning or standalone M600.
+
+Only a latched `motion_stall` with no armed slot identifies an encoder
+stall. If supplied, the motion monitor must be inactive and its recorded
+advance must reach the configured distance. The bridge never infers a
+stall from an idle encoder. A displayed lane comes from `lost_slot` and
+must agree with any tool mapping. Verify the path, recover the guard and
+check the live readings before resuming. Re-arming clears the stall prompt.
 
 Tool prompts require a pending `gcode_macro M600` change, a matching
 `plus4_tools` request and one-to-one mapping, and consistent Box guard
@@ -285,6 +310,7 @@ the local export format. These line ranges refer to that USB host export.
 | Boot, UART and pending TFT handling | `main` lines 221–240 and 430–509, `mks_get_version` 44192–44237 |
 | Page routing | `refresh_page_show` dispatch at ELF `0x60fd50`, indexed from page 3, with table at `0x8b5e14` |
 | Main, print and control fields | `refresh_page_main` 39542–40011, `refresh_page_printing` 37607–38780 and `refresh_page_control` 35906–37584 |
+| Printing fields | Lines 37933–37941 and 37972–37979 send elapsed time and flow to text fields `t0` and `t2`. Lines 38314–38335 send the current layer to numeric `n4` and the total to text `t6`. The reset behavior is independent. |
 | Printing title | `refresh_page_printing` 38302–38313 sends the basename to `t5`. The tool labels and manual change prompts are independent uses of that text field. |
 | Bed and chamber | Pages 99 and 100 call `show_temperature` at ELF `0x610390` and `0x610398`. Lines 55320–55336 map `t11` and `t13`. Lines 77762–77771 and 73769–73777 tie the second field to the chamber. |
 | Box climate | Page 135 calls `RefreshBoxDrying` at ELF `0x610420`. Lines 85357–85360 and 96065–96088 map `t0` and `t1` to humidity and temperature. |

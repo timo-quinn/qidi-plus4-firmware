@@ -16,6 +16,8 @@ from unofficial.screen.__main__ import main, replay
 from unofficial.screen.protocol import END, PAGE_QUERY
 from unofficial.screen.status import active_tool_label
 
+SWITCH = "filament_switch_sensor filament"
+
 
 @pytest.fixture
 def status():
@@ -80,6 +82,49 @@ def test_printing_values_keep_page_specific_units(status):
     }
     del status["display_status"]
     assert 't7.txt="25%"' in commands(status, 17)
+
+
+def test_print_transition_resets_prior_layers_only_for_explicit_213_null_pair(status):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", status, seen=seen)
+    port.written.clear()
+    status["print_stats"].update(
+        filename="next.gcode", info={"current_layer": None, "total_layer": None}
+    )
+    bench._refresh(port, "2.1.3", status, seen=seen)
+    assert b"n4.val=0" + END in port.written
+    assert b't6.txt=""' + END in port.written
+    assert b't5.txt="next.gcode"' + END in port.written
+    for panel in (None, "2.1.1"):
+        assert not any(f.startswith((b"n4.", b"t6.")) for f in render(status, 17, panel=panel))
+    status["print_stats"]["info"].update(current_layer=0, total_layer=12)
+    bench._refresh(port, "2.1.3", status, seen=seen)
+    assert b't6.txt="/12"' + END in port.written
+
+
+@pytest.mark.parametrize("bad", [None, False, -1, 1.0, "1", []])
+def test_invalid_layer_is_never_a_reset_or_a_false_zero(status, bad):
+    status["print_stats"]["info"]["current_layer"] = bad
+    assert not any(f.startswith(b"n4.") for f in render(status, 17, panel="2.1.3"))
+
+
+def test_213_monitor_clears_optional_print_text_without_guessing_telemetry(status):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", status, seen=seen)
+    port.written.clear()
+    status["print_stats"]["filename"] = "another.gcode"
+    del status["print_stats"]["print_duration"]
+    status["gcode_move"]["extrude_factor"] = None
+    bench._refresh(port, "2.1.3", status, seen=seen)
+    assert b't0.txt=""' + END in port.written
+    assert b't2.txt=""' + END in port.written
+    port.written.clear()
+    status["gcode_move"]["extrude_factor"] = "private"
+    with pytest.raises(ValueError, match="Incomplete"):
+        bench._refresh(port, "2.1.3", status, seen=seen)
+    assert port.written == [PAGE_QUERY]
 
 
 @pytest.fixture
@@ -152,6 +197,7 @@ def test_active_tool_uses_only_confirmed_213_print_title_and_sanitized_basename(
         ("plus4_box_guard", {"latched": 0}),
         ("plus4_box_guard", {"reason": "private fault"}),
         ("plus4_box_guard", {"pause_requested": True}),
+        ("plus4_box_guard", {"lost_slot": "slot0"}),
         ("plus4_tools", {"active_tool": "T1"}),
         ("plus4_tools", {"active_tool": []}),
         ("plus4_tools", {"pending_tool": "T1"}),
@@ -175,6 +221,13 @@ def test_active_label_requires_a_consistent_snapshot(mapped, name, update):
 def test_partial_tool_report_drops_active_label(mapped, key):
     del mapped["plus4_tools"][key]
     assert title(mapped) == 't5.txt="cube.gcode"'
+
+
+def test_active_label_is_suppressed_if_present_switch_disagrees(mapped):
+    mapped[SWITCH] = {"enabled": True, "filament_detected": False}
+    assert title(mapped) == 't5.txt="cube.gcode"'
+    mapped[SWITCH]["filament_detected"] = True
+    assert title(mapped) == 't5.txt="T0 Box 1A - cube.gcode"'
 
 
 def test_active_tool_title_changes_after_manual_change_then_clears(mapped):
@@ -299,6 +352,122 @@ def test_manual_change_and_runout_need_distinct_prompts(changing):
     assert title(changing) == 't5.txt="M600 - Change filament"'
 
 
+@pytest.fixture
+def stalled(changing):
+    changing["gcode_macro M600"]["pending"] = False
+    changing["plus4_tools"].update(active_tool=None, pending_tool=None, pending_slot=None)
+    changing["plus4_box_guard"].update(
+        state="runout",
+        slot=None,
+        latched=True,
+        reason="motion_stall",
+        lost_slot="slot0",
+        motion_active=False,
+        motion_distance=10.0,
+        motion_advance=11.2,
+    )
+    return changing
+
+
+def test_stall_prompt_uses_only_the_latched_lane_and_clears_after_rearm(stalled):
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    assert title(stalled) == 't5.txt="Check Box 1A motion"'
+    assert title(stalled, None) == title(stalled, "2.1.1") == 't5.txt="cube.gcode"'
+    bench._refresh(port, "2.1.3", stalled, seen=seen)
+    stalled["plus4_box_guard"].update(
+        state="armed", slot="slot0", lost_slot=None, reason=None, latched=False
+    )
+    stalled["plus4_tools"]["active_tool"] = "T0"
+    bench._refresh(port, "2.1.3", stalled, seen=seen)
+    assert [f for f in port.written if f.startswith(b"t5.")] == [
+        b't5.txt="Check Box 1A motion"' + END,
+        b't5.txt="cube.gcode"' + END,
+    ]
+
+
+@pytest.mark.parametrize("slot", [None, "slot01", "slot16", 'private"\npage 46', [], "slot8"])
+def test_unverified_lost_lane_never_appears_in_stall_warning(stalled, slot):
+    stalled["plus4_box_guard"]["lost_slot"] = slot
+    assert title(stalled) == 't5.txt="Check Box motion"'
+    del stalled["plus4_box_guard"]["lost_slot"]
+    assert title(stalled) == 't5.txt="Check Box motion"'
+
+
+def test_motion_warning_without_tool_map_and_ordinary_latch_are_distinct(stalled):
+    del stalled["plus4_tools"]
+    stalled["plus4_box_guard"]["lost_slot"] = "slot15"
+    assert title(stalled) == 't5.txt="Check Box 4D motion"'
+    for reason in ("filament", "path", "changed", "private", None):
+        stalled["plus4_box_guard"]["reason"] = reason
+        assert title(stalled) == 't5.txt="Check Box runout"'
+
+
+@pytest.mark.parametrize(
+    "name,update",
+    [
+        ("plus4_box_guard", {"latched": 1}),
+        ("plus4_box_guard", {"slot": "slot0"}),
+        ("plus4_box_guard", {"state": "armed", "latched": False, "slot": "slot0"}),
+        ("pause_resume", {"is_paused": False}),
+        ("virtual_sdcard", {"is_active": True}),
+    ],
+)
+def test_contradictory_status_does_not_diagnose_motion(stalled, name, update):
+    stalled[name].update(update)
+    assert title(stalled) == 't5.txt="cube.gcode"'
+
+
+def test_inconsistent_motion_or_tool_report_cannot_identify_a_stalled_lane(stalled):
+    stalled["plus4_tools"]["active_tool"] = "T1"
+    assert title(stalled) == 't5.txt="Check Box motion"'
+    stalled["plus4_box_guard"]["motion_active"] = True
+    assert title(stalled) == 't5.txt="Check Box runout"'
+    stalled["print_stats"]["state"] = "error"
+    assert title(stalled) == 't5.txt=""'
+
+
+@pytest.mark.parametrize("advance", [True, float("nan"), float("inf"), "private", 9.99])
+def test_conflicting_stall_metrics_keep_only_general_guard_warning(stalled, advance):
+    stalled["plus4_box_guard"]["motion_advance"] = advance
+    assert title(stalled) == 't5.txt="Check Box runout"'
+
+
+def test_explicit_stall_needs_no_distance_inference_and_keeps_tool_request(stalled):
+    guard = stalled["plus4_box_guard"]
+    del guard["motion_distance"], guard["motion_advance"]
+    assert title(stalled) == 't5.txt="Check Box 1A motion"'
+    stalled["plus4_tools"].update(pending_tool="T1", pending_slot="slot15")
+    stalled["gcode_macro M600"]["pending"] = True
+    assert title(stalled) == 't5.txt="Check T1 - Box 4D"'
+
+
+def test_enabled_printer_switch_without_box_can_report_runout_and_recover(changing):
+    del changing["plus4_tools"], changing["plus4_box_guard"], changing["gcode_macro M600"]
+    changing[SWITCH] = {"enabled": True, "filament_detected": False, "name": "private"}
+    assert title(changing) == 't5.txt="Check printer filament"'
+    assert title(changing, None) == title(changing, "2.1.1") == 't5.txt="cube.gcode"'
+    changing["virtual_sdcard"]["is_active"] = True
+    assert title(changing) == 't5.txt="cube.gcode"'
+    changing["virtual_sdcard"]["is_active"] = False
+    for enabled, detected in ((True, True), (False, False), (1, False), (True, 0), (True, None)):
+        changing[SWITCH].update(enabled=enabled, filament_detected=detected)
+        assert title(changing) == 't5.txt="cube.gcode"'
+
+
+def test_switch_loss_keeps_requested_lane_visible_without_suggesting_resume(changing):
+    changing[SWITCH] = {"enabled": True, "filament_detected": False}
+    changing["plus4_box_guard"].update(state="runout", slot=None, latched=True, reason="filament")
+    assert title(changing) == 't5.txt="Check T1 - Box 4D"'
+    changing["plus4_box_guard"].update(state="armed", slot="slot15", latched=False, reason=None)
+    assert title(changing) == 't5.txt="Check T1 - Box 4D"'
+    changing[SWITCH]["filament_detected"] = True
+    assert title(changing) == 't5.txt="T1 - Check resume"'
+    changing["gcode_macro M600"]["pending"] = False
+    changing[SWITCH]["filament_detected"] = False
+    assert title(changing) == 't5.txt="Check printer filament"'
+
+
 @pytest.mark.parametrize("invalid", ["empty", "disarmed", "missing", "active", "unmapped"])
 def test_mapped_m600_needs_a_consistent_guard_even_without_a_pending_tool(changing, invalid):
     tools = changing["plus4_tools"]
@@ -353,6 +522,7 @@ def test_print_prompt_only_uses_a_fresh_query_on_confirmed_213_page(monkeypatch,
     port = Port(b"\x66\x11" + END)
 
     def query(objects, timeout):
+        assert SWITCH in objects
         assert {"pause_resume", "plus4_tools", "plus4_box_guard", "gcode_macro M600"} <= set(
             objects
         )

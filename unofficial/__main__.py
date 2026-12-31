@@ -10,7 +10,7 @@ from pathlib import Path
 from . import box, moonraker, printer, screen
 from .box.inventory import read_tools, unique_keys
 from .screen.status import active_tool_label, pause_prompt
-from .stack import BOX_CONTROLLERS, compare, prepare, verify
+from .stack import BOX_CONTROLLERS, compare, motion_matches, prepare, verify
 
 OBJECTS = tuple(dict.fromkeys((*printer.OBJECTS, *box.OBJECTS, *screen.OBJECTS, *BOX_CONTROLLERS)))
 SUPPLY_OBJECTS = (
@@ -65,7 +65,23 @@ def _supply_status(report: dict, layout: dict, status: dict) -> dict:
     if [name for name in known if name in status] != configured:
         reasons.append("box_layout_mismatch")
     guard = obj("plus4_box_guard")
-    if guard.get("pause_requested", False) is not False or guard.get("reason") is not None:
+    if motion_matches(layout, guard) is False:
+        reasons.append("motion_distance_mismatch")
+    monitored = layout["motion_distance"] is not None
+    advance = guard.get("motion_advance")
+    if (
+        guard.get("pause_requested", False) is not False
+        or guard.get("reason") is not None
+        or guard.get("lost_slot") is not None
+        or (
+            monitored
+            and (
+                guard.get("motion_active") is not False
+                or type(advance) not in (int, float)
+                or advance != 0
+            )
+        )
+    ):
         reasons.append("guard_conflict")
     if not {"pending_tool", "pending_slot"} <= obj("plus4_tools").keys():
         reasons.append("tool_state_unknown")
@@ -75,12 +91,14 @@ def _supply_status(report: dict, layout: dict, status: dict) -> dict:
         for i, name in enumerate(configured):
             data = obj(name)
             lanes = data.get("present")
+            edges = data.get("motion_edges")
             if (
                 data.get("online") is not True
                 or not isinstance(lanes, list)
                 or len(lanes) != 4
                 or any(type(bit) is not bool for bit in lanes)
                 or data.get("motion_mode") != "polling"
+                or (monitored and (type(edges) is not int or edges < 0))
                 or data.get("auto_insert") is not False
                 or data.get("path_occupied") is not (i == source)
             ):
@@ -93,7 +111,7 @@ def _supply_status(report: dict, layout: dict, status: dict) -> dict:
 def check_job(
     stack: Path, gcode: Path, *, snapshot: Path | None = None, url: str | None = None
 ) -> dict:
-    """Check slicer requests against the exact staged mappings, without executing G-code."""
+    """Check slicer requests against the staged printer and lanes without executing G-code."""
     layout = verify(stack)
     if not layout["operations"]:
         raise ValueError("A slicer job requires a stack prepared with --operations")
@@ -106,7 +124,9 @@ def check_job(
     with gcode.open("rb") as stream:
         before = os.fstat(stream.fileno())
         report = printer.inspect_job(
-            printer.job_lines(stream, expected_bytes=before.st_size), mapping
+            printer.job_lines(stream, expected_bytes=before.st_size),
+            mapping,
+            chamber=layout["chamber"],
         )
         after = os.fstat(stream.fileno())
         if before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
@@ -196,6 +216,12 @@ def main():
     render.add_argument(
         "--indicators", action="store_true", help="Enable supervised Box lane lights"
     )
+    render.add_argument(
+        "--motion-distance",
+        type=float,
+        metavar="MM",
+        help="Pause for this much forward extrusion without an edge on the armed Box",
+    )
     check = actions.add_parser("verify", help="Check a previously staged stack offline")
     check.add_argument("--out", type=Path, required=True)
     job = actions.add_parser(
@@ -224,6 +250,7 @@ def main():
                 runout_guard=args.runout_guard,
                 tools=read_tools(args.tools) if args.tools is not None else None,
                 indicators=args.indicators,
+                motion_distance=args.motion_distance,
             )
             print(f"Staged configuration in {args.out}. No services or devices changed.")
         elif args.action == "verify":
