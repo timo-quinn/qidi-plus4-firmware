@@ -9,6 +9,52 @@ from .plus4_panel import FANS, HEATER_OFF, valid_factor
 from .status import HEATERS, passive_chamber
 
 
+def _paired(panel):
+    return (
+        isinstance(panel, dict)
+        and panel.get("profile") == "2.1.3"
+        and type(panel.get("job")) is int
+        and panel["job"] >= 0
+        and isinstance(panel.get("instance"), str)
+        and re.fullmatch("[a-f0-9]{32}", panel["instance"]) is not None
+    )
+
+
+def follow_job(previous, page, status):
+    """Allow one page transition between consecutive paired status samples."""
+    panel = status.get("plus4_panel")
+    if not _paired(previous) or not _paired(panel) or previous["instance"] != panel["instance"]:
+        return None
+
+    def obj(name):
+        data = status.get(name)
+        return data if isinstance(data, dict) else {}
+
+    state = obj("print_stats").get("state")
+    active = obj("virtual_sdcard").get("is_active")
+    if obj("pause_resume").get("is_paused") is not False:
+        return None
+    if (
+        page == 3
+        and previous["job"] == 0
+        and panel["job"] > 0
+        and state == "printing"
+        and active is True
+        and obj("plus4_job").get("checked") is True
+        and obj("plus4_job").get("ok") is True
+    ):
+        return 17
+    if (
+        page in (17, 53)
+        and previous["job"] > 0
+        and panel["job"] == 0
+        and state in ("complete", "cancelled")
+        and active is False
+    ):
+        return 3
+    return None
+
+
 def proposal(events, page, previous, status, stamp, *, dialog=False):
     """One deliberate gesture between confirmations, with matching job identity."""
     if not previous or len(events) not in (1, 2):
@@ -22,17 +68,9 @@ def proposal(events, page, previous, status, stamp, *, dialog=False):
     if not opening and page != event.get("page"):
         return None
     panel = status.get("plus4_panel")
-    if not isinstance(panel, dict) or panel.get("profile") != "2.1.3" or previous != panel:
+    if not _paired(panel) or previous != panel:
         return None
-    job = panel.get("job")
-    instance = panel.get("instance")
-    if (
-        type(job) is not int
-        or job < 0
-        or not isinstance(instance, str)
-        or not re.fullmatch("[a-f0-9]{32}", instance)
-    ):
-        return None
+    job, instance = panel["job"], panel["instance"]
 
     def obj(name):
         data = status.get(name)

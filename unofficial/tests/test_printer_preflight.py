@@ -63,6 +63,7 @@ def bench(tmp_path, status, request):
     commands = {"M99024": Mock(), "SDCARD_PRINT_FILE_BASE": Mock(), "M25": Mock()}
 
     native_resume = commands["RESUME_BASE"] = Mock()
+    native_progress = commands["M73"] = Mock()
 
     def register(name, cb):
         if cb is None:
@@ -78,6 +79,7 @@ def bench(tmp_path, status, request):
         current_file=None,
         file_size=0,
         file_position=0,
+        must_pause_work=False,
         is_active=Mock(return_value=False),
         is_cmd_from_sd=Mock(return_value=False),
         print_stats=SimpleNamespace(print_start_time=None),
@@ -129,6 +131,9 @@ def bench(tmp_path, status, request):
     job = plus4_job.load_config(SimpleNamespace(get_printer=lambda: host))
     events["klippy:connect"]()
 
+    def m73(line):
+        commands["M73"](SimpleNamespace(get_commandline=lambda: line))
+
     def run(name="M99024"):
         gcmd = SimpleNamespace(
             get_command=lambda: name, get=lambda *_: "/folder/private.gcode", error=Error
@@ -139,6 +144,8 @@ def bench(tmp_path, status, request):
         yield SimpleNamespace(
             run=run,
             native_resume=native_resume,
+            m73=m73,
+            native_progress=native_progress,
             error=Error,
             path=path,
             select=select,
@@ -388,3 +395,109 @@ def test_rejected_second_start_preserves_paused_file_approval(bench):
     assert b.result()["ok"]
     b.run("RESUME_BASE")
     b.native_resume.assert_called_once()
+
+
+def test_future_refills_follow_sd_byte_position_across_repeated_tools(bench, status):
+    b = bench
+    prefix = ("; café\r\n" + "T0\r\n" * 70 + "T1 ; change\r\n").encode("utf-8")
+    last = b" t0 ; return\n"
+    b.path.write_bytes(prefix + last + b"PRINT_END\n")
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.is_active.return_value = True
+    b.sd.file_position = len(prefix)
+    status["plus4_tools"]["active_tool"] = "T1"
+    status["plus4_box_guard"]["slot"] = "slot15"
+    status["plus4_box box1"]["present"][0] = False
+    report = b.result()
+    assert report["remaining_tools"] == ["T0"] and report["refill_tools"] == ["T0"]
+    assert report["missing_tools"] == [] and report["ok"] is True
+    assert printer.assess({"plus4_job": report})["job_preflight"] == report
+    status["plus4_box box1"]["present"][0] = True
+    assert b.result()["refill_tools"] == []
+    status["plus4_box box1"]["present"][0] = False
+    b.sd.file_position += len(last)
+    assert b.result()["remaining_tools"] == [] and b.result()["refill_tools"] == []
+    b.sd.print_stats.print_start_time = None
+    assert "remaining_tools" not in b.result() and "refill_tools" not in b.result()
+
+
+@pytest.mark.parametrize("bench", ["single"], indirect=True)
+def test_slicer_minutes_follow_active_print_time_and_preserve_native_progress(bench):
+    b = bench
+    b.path.write_bytes(b"M73 P20 R65\nPRINT_END\n")
+    b.run("SDCARD_PRINT_FILE_BASE")
+    stats = {"print_duration": 45.0, "state": "printing"}
+    b.sd.print_stats.get_status = lambda _: stats
+    b.sd.print_stats.print_start_time = 1
+    b.sd.is_active.return_value = True
+    b.m73("M73 R10")  # console
+    assert "slicer_remaining_minutes" not in b.result()
+    b.sd.is_cmd_from_sd.return_value = True
+    b.m73("m73p20r65 ; R1")
+    b.native_progress.assert_called()
+    assert b.result()["slicer_remaining_minutes"] == 65
+    b.sd.is_cmd_from_sd.return_value = False
+    b.m73("M73 R5")
+    stats.update(print_duration=106.5, state="paused")
+    b.sd.is_active.return_value = False
+    assert b.result()["slicer_remaining_minutes"] == 64
+    stats.update(state="printing")
+    b.sd.is_active.return_value = b.sd.is_cmd_from_sd.return_value = True
+    b.m73("M73 P25")
+    assert b.result()["slicer_remaining_minutes"] == 64
+    b.m73("M73 P26 R59 Q25 S90")
+    assert b.result()["slicer_remaining_minutes"] == 59
+    report = b.result()
+    assert printer.assess({"plus4_job": report})["job_preflight"] == report
+    b.sd.print_stats.print_start_time = None
+    assert "slicer_remaining_minutes" not in b.result()
+    assert b.native_progress.call_count == 5
+
+
+@pytest.mark.parametrize("bad", ["R-2", "R65R66", "R600000", "R1.5", "R" + "9" * 5000, "Rnan"])
+def test_invalid_slicer_estimate_drops_only_the_eta(bench, bad):
+    b = bench
+    b.run("SDCARD_PRINT_FILE_BASE")
+    stats = {"state": "printing", "print_duration": 0}
+    b.sd.print_stats.get_status = lambda _: stats
+    b.sd.print_stats.print_start_time = 10
+    b.sd.is_active.return_value = b.sd.is_cmd_from_sd.return_value = True
+    b.m73("M73 R0")
+    assert b.result()["slicer_remaining_minutes"] == 0
+    stats["print_duration"] = 60
+    assert "slicer_remaining_minutes" not in b.result()
+    b.m73("M73 R20")
+    assert b.result()["slicer_remaining_minutes"] == 20
+    b.m73("M73 P20 " + bad)
+    assert "slicer_remaining_minutes" not in b.result()
+    assert b.native_progress.call_count == 3
+    assert b.result()["ok"]
+
+
+@pytest.mark.parametrize(
+    "fault", ["latched", "pause", "pending", "offline", "bad", "active", "unmapped"]
+)
+def test_upcoming_refill_requires_live_supervision_and_real_empty_lane(bench, status, fault):
+    b = bench
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.is_active.return_value = True
+    b.sd.file_position = 3
+    box = status["plus4_box box4"]
+    box["present"][3] = False
+    if fault == "latched":
+        status["plus4_box_guard"]["latched"] = True
+    if fault == "pause":
+        b.pause.pause_command_sent = True
+    if fault == "pending":
+        b.tools.pending = "T1"
+    if fault == "offline":
+        box["online"] = False
+    if fault == "bad":
+        box["present"][3] = 0
+    if fault == "active":
+        status["plus4_box_guard"]["slot"] = "slot15"
+    if fault == "unmapped":
+        status["plus4_box_guard"]["slot"] = None
+    assert b.result()["refill_tools"] == []

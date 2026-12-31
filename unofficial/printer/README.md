@@ -312,6 +312,9 @@ dispatches complete lines only.
 - `tool_counts` includes repeated and unmapped requests. `m600_count`
   counts explicit `M600` lines only. The actual number of pauses depends
   on the currently armed lane.
+- `tool_last_byte` gives the UTF-8 byte offset immediately after each
+  tool's final command, including the line ending. The scanner retains
+  one offset per tool even when the sequence preview is truncated.
 - `sequence` and `issues` show up to 64 entries each with one-based line
   numbers. Counts cover the full file. Truncation flags indicate omitted
   details. The report excludes filenames, raw commands and comments.
@@ -419,6 +422,29 @@ and arm the correct lane. For `job_invalid`, run the offline inspector
 for line details. Resetting the SD file clears the result. The report
 omits filenames, raw G-code and comments.
 
+
+### Progress during playback
+
+On a checked virtual SD print, `M73 P60 R75` updates native Klipper
+progress to 60% and supplies a 75-minute estimate to `plus4_job`.
+`slicer_remaining_minutes` counts down by whole minutes of Klipper
+`print_duration`, which excludes pauses. Speed changes do not rescale
+the slicer's estimate. The next valid `R` replaces it. Console progress
+updates still reach Klipper but cannot provide a job estimate.
+
+Use integer minute values from 0 through 599999. Compact P, Q, R and S
+fields are accepted. Only R supplies the estimate. A missing R leaves the
+estimate alone. A malformed or duplicate R clears it. The estimate expires
+after its zero-minute interval. Selection reset, cancellation and completion
+remove the live fields. Klipper still handles its own P syntax and errors.
+
+For mapped jobs `remaining_tools` lists tools with at least one command
+beyond the current SD position. `refill_tools` lists those on confirmed
+empty, inactive lanes while printing. Both follow first appearance in the
+file. The lists describe future commands, without forecasting the order of
+upcoming changes or how much filament remains. `missing_tools` continues to
+describe the start check. The status report exposes these fields under
+`printer.job_preflight`.
 
 ## Service geometry
 

@@ -1,6 +1,8 @@
 """Klipper preflight for all independent Plus4 virtual SD profiles."""
 
+import math
 import os
+import re
 import stat
 
 if __package__ == "unofficial.printer":
@@ -48,10 +50,40 @@ class JobPreflight:
         if self.native_resume is None:
             raise self.printer.config_error("Load [plus4_job] after the Plus4 RESUME macro")
         self.gcode.register_command("RESUME_BASE", self.resume)
+        # Keep Klipper's display_status handling for P. Standard R is in minutes.
+        self.native_progress = self.gcode.register_command("M73", None)
+        if self.native_progress is None:
+            raise self.printer.config_error("Plus4 operations require [display_status]")
+        self.gcode.register_command("M73", self.progress)
         # Upstream M25 stops the SD reader without telling pause_resume.
         # Without sd_paused, a later CANCEL_PRINT could leave the job open.
         self.gcode.register_command("M25", None)
         self.gcode.register_command("M25", self.pause_sd)
+
+    def progress(self, gcmd):
+        self.native_progress(gcmd)
+        sd = self.sd
+        if (
+            not sd.is_cmd_from_sd()
+            or not sd.is_active()
+            or self.selected is None
+            or self.selected is not sd.current_file
+            or sd.print_stats.print_start_time is None
+        ):
+            return
+        command = gcmd.get_commandline().partition(";")[0].strip().upper()
+        if "R" not in command:
+            return
+        self.estimate = None
+        # Ignore malformed estimates without aborting an otherwise valid print.
+        if command.count("R") != 1 or not re.fullmatch(r"M73(?:\s*[PQRS]\s*[0-9]+)+", command):
+            return
+        minutes = re.search(r"R\s*([0-9]{1,6})(?![0-9])", command)
+        if minutes is None or int(minutes[1]) >= 600000:
+            return
+        now = self.reactor.monotonic()
+        elapsed = sd.print_stats.get_status(now)["print_duration"]
+        self.estimate = sd.print_stats.print_start_time, elapsed, int(minutes[1])
 
     def pause_sd(self, gcmd):
         if not self.sd.is_active():
@@ -89,6 +121,8 @@ class JobPreflight:
 
     def reset(self):
         self.selected = self.stamp = None
+        self.last_use = {}
+        self.estimate = None
         self.result = {
             "checked": False,
             "ok": None,
@@ -101,7 +135,67 @@ class JobPreflight:
         }
 
     def get_status(self, eventtime):
-        return self.result.copy()
+        status = self.result.copy()
+        if (
+            self.selected is not None
+            and self.sd.current_file is self.selected
+            and self.sd.print_stats.print_start_time is not None
+            and self.result["ok"] is True
+            and 0 <= self.sd.file_position <= self.sd.file_size
+        ):
+            if self.estimate is not None:
+                job, start, minutes = self.estimate
+                stats = self.sd.print_stats.get_status(eventtime)
+                delta = stats["print_duration"] - start
+                if (
+                    job == self.sd.print_stats.print_start_time
+                    and stats["state"] in ("printing", "paused")
+                    and 0 <= delta < (minutes + 1) * 60
+                ):
+                    status["slicer_remaining_minutes"] = max(0, minutes - math.floor(delta / 60))
+            if self.tools is not None:
+                remaining = [t for t, end in self.last_use.items() if end > self.sd.file_position]
+                status["remaining_tools"] = remaining
+                status["refill_tools"] = self._refills(eventtime, remaining)
+        return status
+
+    def _refills(self, now, remaining):
+        # Keep start-time refusal evidence separate from changing live inputs.
+        if (
+            not remaining
+            or self.sd.is_active() is not True
+            or self.sd.must_pause_work
+            or self.pause.pause_command_sent is not False
+            or self.tools.pending is not None
+        ):
+            return []
+        guard = self.guard.get_status(now)
+        if (
+            guard.get("state") != "armed"
+            or guard.get("latched") is not False
+            or guard.get("slot") not in self.tools.mapping.values()
+        ):
+            return []
+        boxes = {
+            name: box.get_status(now) for name, box in self.printer.lookup_objects("plus4_box")
+        }
+        empty = []
+        for tool in remaining:
+            slot = self.tools.mapping[tool]
+            if slot == guard.get("slot"):
+                continue
+            number, lane = divmod(int(slot[4:]), 4)
+            data = boxes.get(f"plus4_box box{number + 1}", {})
+            bits = data.get("present")
+            if (
+                data.get("online") is True
+                and isinstance(bits, list)
+                and len(bits) == 4
+                and all(type(bit) is bool for bit in bits)
+                and not bits[lane]
+            ):
+                empty.append(tool)
+        return empty
 
     def _reject(self, gcmd, reason=None):
         self.result.update(checked=True, ok=False)
@@ -200,6 +294,7 @@ class JobPreflight:
         except self.gcode.error:
             self._reject(gcmd, "start_failed")
         self.selected, self.stamp = selected, after
+        self.last_use = report["tool_last_byte"]
         self.result.update(checked=True, ok=True)
 
     def _check_tools(self, gcmd, report, mapping):

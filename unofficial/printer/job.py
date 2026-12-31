@@ -248,7 +248,8 @@ def inspect_job(lines: Iterable[str], mapping: dict[str, str], *, chamber: bool 
     if type(chamber) is not bool:
         raise ValueError("Expected a boolean chamber selection")
     mapping = _mapping(mapping)
-    counts = {}
+    counts, last_use = {}, {}
+    offset = 0
     sequence, issues = [], []
     line_no = pauses = issue_count = 0
     has_commands = False
@@ -262,6 +263,8 @@ def inspect_job(lines: Iterable[str], mapping: dict[str, str], *, chamber: bool 
     for line_no, raw in enumerate(lines, 1):
         if not isinstance(raw, str):
             raise TypeError("Expected text lines")
+        # The pinned SD worker uses UTF-8 byte positions including CRLF.
+        offset += len(raw.encode("utf-8"))
         terminated = raw.endswith("\n")
         line = raw[:-2] if raw.endswith("\r\n") else raw.removesuffix("\n")
         if _CONTROL.search(line):
@@ -280,6 +283,7 @@ def inspect_job(lines: Iterable[str], mapping: dict[str, str], *, chamber: bool 
         if TOOL.fullmatch(code):
             slot = mapping.get(code)
             counts[code] = counts.get(code, 0) + 1
+            last_use[code] = offset
             if slot is None:
                 issue("unmapped_tool", f"No lane is mapped to {code}.")
         elif code == "M600":
@@ -316,6 +320,7 @@ def inspect_job(lines: Iterable[str], mapping: dict[str, str], *, chamber: bool 
         "ok": not issue_count,
         "lines": line_no,
         "tool_counts": counts,
+        "tool_last_byte": last_use,
         "m600_count": pauses,
         "initial_tool": first,
         "initial_slot": mapping.get(first),

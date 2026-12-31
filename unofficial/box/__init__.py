@@ -163,10 +163,10 @@ def _indicators(data):
     state = data.get("state")
     white, red = data.get("white_slot"), data.get("red_slot")
     if (
-        state not in ("off", "armed", "runout", "change", "verify", "ready")
+        state not in ("off", "armed", "runout", "change", "verify", "ready", "refill")
         or ("white_slot" not in data or "red_slot" not in data)
-        or (white is not None) != (state in ("armed", "change", "ready"))
-        or (red is not None) != (state in ("runout", "change", "verify"))
+        or (white is not None) != (state in ("armed", "change", "ready", "refill"))
+        or (red is not None) != (state in ("runout", "change", "verify", "refill"))
         or (white is not None and white == red)
         or any(_slot(slot) in (None, "slot16") for slot in (white, red) if slot is not None)
     ):

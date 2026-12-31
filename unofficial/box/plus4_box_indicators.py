@@ -44,6 +44,7 @@ class BoxIndicators:
     def connect(self):
         self.guard = self.printer.lookup_object("plus4_box_guard")
         self.tools = self.printer.lookup_object("plus4_tools", None)
+        self.job = self.printer.lookup_object("plus4_job", None)
 
     def ready(self):
         self.timer = self.reactor.register_timer(self.poll, self.reactor.NOW)
@@ -81,7 +82,8 @@ class BoxIndicators:
                 if target:
                     return "verify", None, target
                 return "runout", None, g.lost_slot
-            if g.slot not in self.outputs[0] or g._read(now)[0].get(g.slot) != g.token:
+            tokens, sample = g._read(now)
+            if g.slot not in self.outputs[0] or tokens.get(g.slot) != g.token:
                 return OFF
         except ValueError:
             return OFF
@@ -89,6 +91,17 @@ class BoxIndicators:
             return "ready", target, None
         if target:
             return "change", g.slot, target
+        if self.tools and self.job and g._mode(now) == "printing":
+            report = self.job.get_status(now)
+            if report.get("checked") is True and report.get("ok") is True:
+                for tool in report.get("refill_tools", ()):
+                    slot = self.tools.mapping.get(tool)
+                    if (
+                        tool in report.get("remaining_tools", ())
+                        and slot in self.outputs[1]
+                        and slot not in sample[0]
+                    ):
+                        return "refill", g.slot, slot
         return "armed", g.slot, None
 
     def _show(self, display):

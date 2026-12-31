@@ -1,6 +1,6 @@
 # Use the verified release directory as the build context. No host binfmt changes.
 # docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.12
+#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.13
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates qemu-user
@@ -83,5 +83,14 @@ records=[sample(1),sample(2,"65 03 22 01 ff ff ff","66 23 ff ff ff"),
          sample(3,"71 23 01 00 00 ff ff ff"),sample(5,"71 23 01 01 00 ff ff ff")]
 steps=list(replay(records,"2.1.3",host_ui="2.1.3",controls=True))
 assert [s["action"] for s in steps] == [None,None,"bed.target",None]
-print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer, screen startup, navigation and idle heater-off replay")
+active = dict(status, print_stats={"state":"printing","filename":"sample.gcode"},
+              virtual_sdcard={"is_active":True,"progress":0.6},
+              plus4_panel=dict(status["plus4_panel"],job=1),
+              plus4_job={"checked":True,"ok":True,"slicer_remaining_minutes":75})
+start=sample(2,destination="66 11 ff ff ff")
+start["result"]["status"]=active
+steps=list(replay([sample(1),start],"2.1.3",host_ui="2.1.3",controls=True))
+assert steps[1]["page"] == 17 and steps[1]["action"] is None
+assert b't1.txt="1h15m"\xff\xff\xff' in render(active,17,panel="2.1.3")
+print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer, screen startup, job navigation, M73 and idle heater-off replay")
 PY

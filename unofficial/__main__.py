@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import box, moonraker, printer, screen
 from .box.inventory import read_tools, unique_keys
-from .screen.status import active_tool_label, pause_prompt
+from .screen.status import active_tool_label, pause_prompt, refill_warning
 from .stack import BOX_CONTROLLERS, compare, motion_matches, prepare, verify
 
 OBJECTS = tuple(dict.fromkeys((*printer.OBJECTS, *box.OBJECTS, *screen.OBJECTS, *BOX_CONTROLLERS)))
@@ -176,6 +176,7 @@ def summary(status: dict, *, layout=None) -> dict:
             active = None
     previews["17"]["pause_prompt_2_1_3"] = prompt
     previews["17"]["active_tool_2_1_3"] = active
+    previews["17"]["refill_2_1_3"] = refill_warning(status) if active else None
     previews["17"]["fields_2_1_3"] = len(screen.render(status, 17, panel="2.1.3"))
     return result
 

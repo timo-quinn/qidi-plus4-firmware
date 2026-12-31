@@ -88,7 +88,9 @@ def _preflight(data):
     if not data:
         return None
     status = {}
-    for key in ("required_tools", "missing_tools", "reasons"):
+    for key in ("required_tools", "missing_tools", "reasons", "remaining_tools", "refill_tools"):
+        if key in ("remaining_tools", "refill_tools") and key not in data:
+            continue
         items = data.get(key)
         if not isinstance(items, list) or len(items) > 16:
             return None
@@ -98,6 +100,9 @@ def _preflight(data):
             ):
                 return None
         status[key] = list(items)
+    minutes = data.get("slicer_remaining_minutes")
+    if type(minutes) is int and 0 <= minutes < 600000:
+        status["slicer_remaining_minutes"] = minutes
     tool, slot, line = data.get("initial_tool"), data.get("initial_slot"), data.get("issue_line")
     if tool is not None and (type(tool) is not str or not TOOL.fullmatch(tool)):
         return None

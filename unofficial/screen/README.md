@@ -173,7 +173,9 @@ still needs a valid target. Missing or malformed heater data cannot
 stand in for a passive probe.
 The hotend and bed always need targets for bench printing updates.
 
-On 2.1.3 the bridge estimates time remaining in `t1` from elapsed print
+On 2.1.3 `t1` first uses the checked job's `slicer_remaining_minutes`.
+For example, `M73 P60 R75` shows `1h15m` and 60%. Without a valid slicer
+estimate, the bridge estimates time remaining from elapsed print
 time and `display_status.progress` once progress reaches 1%. A tilde marks
 the estimate. It assumes a constant rate. Klipper may base progress on
 file position, so changing layer times and pauses can make the estimate
@@ -199,6 +201,12 @@ a ready host, `print_stats.state` equal to `printing`, an active
 The label identifies the operator-confirmed lane. It does not measure
 the material in the nozzle. The 2.1.1 profile and offline renders without
 `--panel 2.1.3` keep the filename alone.
+
+When the checked job still needs a tool on a confirmed empty lane, the
+title can show `T1 Box 4D - Box 1A empty (T0 needed later)`. This keeps
+the current tool visible. A refill warning is advisory. Check the job
+state before handling spools. The title returns to the filename after
+the warning clears.
 
 During a manual intervention, a short prompt replaces the title.
 It requires a ready host, `print_stats.state` equal to `paused`,
@@ -334,6 +342,14 @@ instance in a `session --write-status` invocation. Use a 1–1.5 second
 interval. Keep the socket private. The per-process identifier prevents
 accidental cross-printer requests and is visible in status. It provides
 no authentication.
+
+With controls enabled the bridge can follow a checked SD job from
+home to page 17. After completion or cancellation it returns from page
+17 or 53 to home. These transitions require consecutive samples from
+the same paired process, a change of job identity, no competing input,
+a confirmed source page and a new destination reply. Replay supplies
+the second reply as `navigation_hex`. Neither transition sends Klipper
+an action. Status-only sessions never initiate these changes.
 
 A cancel touch on page 17 never stops the printer by itself. If the
 panel still reports page 17, the paired client sends `page 53` and

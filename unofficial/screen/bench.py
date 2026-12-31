@@ -112,6 +112,7 @@ def _refresh(
     seen=None,
     session=None,
     navigate=None,
+    follow=None,
 ) -> tuple[int, int]:
     def check():
         if stop is not None and stop.is_set():
@@ -151,6 +152,22 @@ def _refresh(
         raise ValueError("Unconfirmed destination page")
     if page not in _LIVE_PAGES[panel] and (session is None or page not in _SESSION_PAGES[panel]):
         raise ValueError(f"Unsupported preview page {page}")
+    if follow is not None and page == session.page:
+        # Reconfirm the source first. Never override a page chosen meanwhile.
+        fields = {f.split(b".", 1)[0] for f in render(status, follow, panel=panel)}
+        if not _REQUIRED[follow] <= fields:
+            raise ValueError("Incomplete status for job navigation")
+        seen.pop(17, None)
+        return _refresh(
+            port,
+            panel,
+            status,
+            deadline=deadline,
+            stop=stop,
+            seen=seen,
+            session=session,
+            navigate=follow,
+        )
     box = session.confirm(page, status) if session is not None else None
     check()
     if page == 53 or (page == 135 and box is None):

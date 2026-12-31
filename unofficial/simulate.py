@@ -37,7 +37,7 @@ PAUSE_JOBS = {
     ),
     "tools": b"T0\nSIM_PROGRESS\nT1\n",
 }
-AFTER_RESUME = b"T1\nM220 S75\nM221 S95\nSIM_PROGRESS\nT0\n"
+AFTER_RESUME = b"T1\nM220 S75\nM221 S95\nM73 P60 R75\nSIM_PROGRESS\nT0\n"
 REFUSALS = {
     "missing": "lane_unavailable",
     "wrong_first": "initial_tool_mismatch",
@@ -233,8 +233,19 @@ def check_active(base, scenario):
         print("Passed M23/M24, T0 indicator and passive chamber print page", flush=True)
     else:
         continued = json.loads((base / "continued.json").read_bytes())
-        check_prompt(continued, "T1 Box 4D - tools.gcode")
-        check_indicators(continued, "armed", "slot15")
+        forecast = continued["plus4_job"]
+        if (
+            forecast["remaining_tools"] != ["T0"]
+            or forecast["refill_tools"] != ["T0"]
+            or forecast["slicer_remaining_minutes"] != 75
+            or continued["display_status"]["progress"] != 0.60
+        ):
+            raise RuntimeError(f"Unexpected remaining job details: {forecast}")
+        if b't1.txt="1h15m"' + b"\xff\xff\xff" not in screen.render(continued, 17, panel="2.1.3"):
+            raise RuntimeError("Expected the slicer time on the paired panel")
+        check_prompt(continued, "T1 Box 4D - Box 1A empty (T0 needed later)")
+        check_indicators(continued, "refill", "slot15", "slot0")
+        print("Passed M73 progress, remaining time and early empty lane guidance", flush=True)
 
 
 def check_refusal(base, scenario, run):
@@ -380,8 +391,27 @@ def check_pause(base, scenario):
         check_indicators(second, "change", "slot15", "slot0")
         cancelled = json.loads((base / "cancelled.json").read_bytes())
         check_indicators(cancelled, "armed", "slot15")
+        initial = json.loads((base / "snapshot.json").read_bytes())
+        active = json.loads((base / "active.json").read_bytes())
+        records = [
+            {
+                "reply_hex": f"66 {page:02x} ff ff ff",
+                "navigation_hex": f"66 {dest:02x} ff ff ff" if dest else "",
+                "now": t,
+                "result": {"eventtime": t, "status": sample},
+            }
+            for t, (sample, page, dest) in enumerate(
+                ((initial, 3, None), (active, 3, 17), (second, 17, None), (cancelled, 17, 3)), 1
+            )
+        ]
+        pages = list(replay(records, "2.1.3", host_ui="2.1.3", controls=True))
+        if [r["page"] for r in pages] != [3, 17, 17, 3] or any(r["action"] for r in pages):
+            raise RuntimeError("Paired display did not follow the virtual SD job")
+        print("Passed paired home, printing and cancelled job transitions", flush=True)
         if (
             cancelled["print_stats"]["state"] != "cancelled"
+            or "slicer_remaining_minutes" in cancelled["plus4_job"]
+            or "refill_tools" in cancelled["plus4_job"]
             or cancelled["extruder"]["target"] != 0
             or cancelled["gcode_move"]["speed_factor"] != 1
             or cancelled["gcode_move"]["extrude_factor"] != 1

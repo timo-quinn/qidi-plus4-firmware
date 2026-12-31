@@ -39,12 +39,13 @@ PANEL_213_OBJECTS = (
     _SWITCH,
     "plus4_box_guard",
     "plus4_tools",
+    "plus4_job",
+    *(f"plus4_box box{i}" for i in range(1, 5)),
 )
 OBJECTS = (
     *PANEL_213_OBJECTS,
     "box_extras",
     "multi_color_controller",
-    *(f"plus4_box box{i}" for i in range(1, 5)),
     *(f"aht10 box{i}" for i in range(1, 5)),
     *(f"aht20_f heater_box{i}" for i in range(1, 5)),
 )
@@ -174,6 +175,42 @@ def active_tool_label(status: Mapping) -> str | None:
     return f"T{_TOOLS.index(tool)} {_lane_label(slot)}"
 
 
+def refill_warning(status: Mapping) -> str | None:
+    """Only annotate an uninterrupted job with a confirmed empty future lane."""
+    job = _object(status, "plus4_job")
+    if job.get("checked") is not True or job.get("ok") is not True or not active_tool_label(status):
+        return None
+    tools = _object(status, "plus4_tools")
+    mapping = _tool_mapping(tools)
+    for key in ("required_tools", "remaining_tools", "refill_tools"):
+        items = job.get(key)
+        if (
+            not isinstance(items, list)
+            or len(items) > 16
+            or any(type(t) is not str or t not in mapping for t in items)
+            or len(set(items)) != len(items)
+        ):
+            return None
+    if not set(job["refill_tools"]) <= set(job["remaining_tools"]) <= set(job["required_tools"]):
+        return None
+    for tool in job["refill_tools"]:
+        if tool == tools["active_tool"]:
+            continue
+        slot = mapping[tool]
+        number, lane = divmod(_SLOTS.index(slot), 4)
+        box = _object(status, f"plus4_box box{number + 1}")
+        bits = box.get("present")
+        if (
+            box.get("online") is True
+            and isinstance(bits, list)
+            and len(bits) == 4
+            and all(type(bit) is bool for bit in bits)
+            and not bits[lane]
+        ):
+            return f"{_lane_label(slot)} empty ({tool} needed later)"
+    return None
+
+
 def pause_prompt(status: Mapping) -> str | None:
     """Describe a confirmed manual intervention without passing through messages or labels."""
     if (
@@ -255,7 +292,16 @@ def _printing(status: Mapping, panel: str | None) -> dict:
         # Mark the linear estimate explicitly. Avoid extrapolating from
         # early startup or using byte position when progress is unavailable.
         widgets["t1"] = widgets["t4"] = ""
-        if elapsed and progress is not None and progress >= 0.01:
+        job = _object(status, "plus4_job")
+        minutes = job.get("slicer_remaining_minutes")
+        if (
+            job.get("checked") is True
+            and job.get("ok") is True
+            and type(minutes) is int
+            and 0 <= minutes < 600000
+        ):
+            widgets["t1"] = f"{minutes // 60}h{minutes % 60}m"
+        elif elapsed and progress is not None and progress >= 0.01:
             remaining = int(elapsed * (1 - progress) / progress) // 60
             if remaining < 10000 * 60:
                 widgets["t1"] = f"~{remaining // 60}h{remaining % 60}m"
@@ -279,8 +325,11 @@ def _printing(status: Mapping, panel: str | None) -> dict:
             widgets["n3"] = int(speed) * widgets["t3"] // 6000
     prompt = pause_prompt(status) if panel == "2.1.3" else None
     filename = stats.get("filename")
+    warning = refill_warning(status) if panel == "2.1.3" else None
     if prompt:
         widgets["t5"] = prompt
+    elif warning:
+        widgets["t5"] = f"{active_tool_label(status)} - {warning}"
     elif panel == "2.1.3" and (
         stats.get("state") not in ("printing", "paused") or not isinstance(filename, str)
     ):

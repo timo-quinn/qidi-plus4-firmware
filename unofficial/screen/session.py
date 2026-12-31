@@ -160,6 +160,10 @@ class _Session:
             self.stamp, status, deadline = sample(self.stamp)
             if initialized:
                 self._initialize(port, status, deadline, stop)
+            fresh = self.stamp - old_stamp <= 2
+            follow = None
+            if self.controls and fresh and not events:
+                follow = actions.follow_job(previous, self.page, status)
             try:
                 page, count = bench._refresh(
                     port,
@@ -169,10 +173,10 @@ class _Session:
                     stop=stop,
                     seen=self.seen,
                     session=self,
+                    follow=follow,
                 )
                 if self.controls and (count or page == 53):
                     self.confirmed = status.get("plus4_panel")
-                    fresh = self.stamp - old_stamp <= 2
                     dialog = (
                         page == 53
                         and fresh
@@ -253,7 +257,7 @@ def watch(
     if controls_socket is not None:
         if not controls_socket.is_absolute() or interval > 1.5:
             raise ValueError("Controls require an absolute socket path and a 1–1.5 s interval")
-        objects = (*objects, "plus4_panel", "plus4_job", "output_pin caselight")
+        objects = (*objects, "plus4_panel", "output_pin caselight")
 
     def update(port, stop):
         def sample(previous):

@@ -284,10 +284,18 @@ physical path before handling filament.
 | --- | --- | --- | --- |
 | `off` | — | — | Disarmed, starting, stopped or missing trustworthy readings. |
 | `armed` | Confirmed | — | The guard still verifies the operator's selection. |
+| `refill` | Confirmed | Empty | Printing continues. A future tool command needs the empty lane. |
 | `runout` | — | Lost | The guard latched outside a pending tool change. |
 | `change` | Confirmed | Requested | A mapped tool change paused the job. The original lane is still armed. |
 | `verify` | — | Requested | The guard latched during the change. Verify release and replacement before re-arming. |
 | `ready` | Requested | — | The requested lane is armed. The job still awaits manual confirmation and resume. |
+
+The `refill` and `change` patterns use the same colors. Always check the
+print state separately. A refill warning alone never pauses or moves
+filament. If several future lanes are empty, the first in the job's
+original tool order gets the red light. Filling it or passing its last
+use clears that indication. A pending tool request or latched guard takes
+priority. Older jobs without live refill data keep the normal armed state.
 
 The `plus4_box_indicators` object reports the last scheduled state.
 Slots use `slot0` through `slot15`, with `null` for an unlit color. A

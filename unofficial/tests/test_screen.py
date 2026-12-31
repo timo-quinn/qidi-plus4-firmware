@@ -1130,3 +1130,65 @@ def test_print_page_remaining_estimate_and_signed_z_offset_are_display_only(stat
         status["gcode_move"]["homing_origin"] = [0, 0, bad, 0] if bad not in (0, -1, 1e-300) else []
         fields = commands(status, 17, panel="2.1.3")
         assert 't1.txt=""' in fields and 't4.txt=""' in fields
+
+
+def test_printing_title_warns_only_for_verified_empty_future_tools(mapped):
+    from unofficial.__main__ import summary
+
+    job = mapped["plus4_job"] = {
+        "checked": True,
+        "ok": True,
+        "required_tools": ["T0", "T1"],
+        "remaining_tools": ["T1"],
+        "refill_tools": ["T1"],
+    }
+    box = mapped["plus4_box box4"] = {"online": True, "present": [True, False, False, False]}
+    assert title(mapped) == 't5.txt="T0 Box 1A - Box 4D empty (T1 needed later)"'
+    preview = summary(mapped)["screen_preview"]["17"]
+    assert preview["refill_2_1_3"] == "Box 4D empty (T1 needed later)"
+    assert title(mapped, "2.1.1") == 't5.txt="cube.gcode"'
+    for obj, key, value in [
+        (job, "checked", False),
+        (job, "remaining_tools", []),
+        (job, "refill_tools", ["private"]),
+        (job, "refill_tools", ["T0"]),
+        (job, "required_tools", ["T0"]),
+        (box, "online", False),
+        (box, "present", [True, False, False, 0]),
+        (box, "present", [True] * 4),
+    ]:
+        before = obj[key]
+        obj[key] = value
+        assert title(mapped) == 't5.txt="T0 Box 1A - cube.gcode"'
+        obj[key] = before
+    mapped["print_stats"]["state"] = "paused"
+    mapped["virtual_sdcard"]["is_active"] = False
+    mapped["pause_resume"]["is_paused"] = True
+    mapped["gcode_macro M600"]["pending"] = True
+    mapped["plus4_tools"].update(pending_tool="T1", pending_slot="slot15")
+    assert title(mapped) == 't5.txt="Refill T1 - Box 4D"'
+
+
+@pytest.mark.parametrize(
+    "minutes,expected",
+    [
+        (0, "0h0m"),
+        (131, "2h11m"),
+        (None, "~1h0m"),
+        (True, "~1h0m"),
+        (-2, "~1h0m"),
+        ("private", "~1h0m"),
+        (600000, "~1h0m"),
+    ],
+)
+def test_printing_time_prefers_checked_slicer_estimate(status, minutes, expected):
+    status["display_status"]["progress"] = 0.25
+    status["print_stats"]["print_duration"] = 1200
+    job = status["plus4_job"] = {
+        "checked": True,
+        "ok": True,
+        "slicer_remaining_minutes": minutes,
+    }
+    assert f't1.txt="{expected}"' in commands(status, 17, panel="2.1.3")
+    job["ok"] = False
+    assert 't1.txt="~1h0m"' in commands(status, 17, panel="2.1.3")

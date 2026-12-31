@@ -433,7 +433,7 @@ def tools_config(bench, options):
 def mapped(bench):
     b = bench
     b.macro = {"pending": False}
-    b.objects["plus4_job"] = object()
+    b.objects["plus4_job"] = SimpleNamespace(get_status=lambda _: {})
     b.objects["gcode_macro M600"] = SimpleNamespace(get_status=lambda now: b.macro)
     b.boxes[0].on_sample(0, 0x3E)  # 1A present
     b.box.on_sample(0, 0x26)  # 4A and 4D present. Shared path occupied.
@@ -1256,3 +1256,30 @@ def test_empty_destination_pauses_until_stocked_and_rearmed(mapped):
     assert b.tool_state()["active_tool"] == "T1"
     assert b.pause.sd_paused and b.macro["pending"]
     b.script.assert_called_once_with("M600")
+
+
+def test_indicator_for_empty_future_lane_never_changes_the_loaded_tool(mapped):
+    from unofficial.box import status_report
+
+    b = mapped
+    report = {"checked": True, "ok": True, "refill_tools": ["T1"], "remaining_tools": ["T1"]}
+    b.objects["plus4_job"] = SimpleNamespace(get_status=lambda _: report)
+    led = attach_indicators(b)
+    b.arm()
+    b.job("printing")
+    led.expect("armed", white="slot15")  # Current inputs override a delayed report.
+    b.boxes[0].on_sample(b.clock.now, 0x3F)
+    b.wait(1)
+    led.expect("refill", white="slot15", red="slot0")
+    lights = led.lights.get_status(b.clock.now)
+    assert status_report({"plus4_box_indicators": lights})["indicators"] == lights
+    assert not b.pending and b.tool_state()["active_tool"] == "T0"
+    b.script.assert_not_called()
+    b.job("paused")
+    led.expect("armed", white="slot15")
+    b.job("printing")
+    report["remaining_tools"] = []
+    led.expect("armed", white="slot15")
+    report["remaining_tools"] = ["T1"]
+    b.boxes[0].on_sample(b.clock.now, 0x3E)
+    led.expect("armed", white="slot15")

@@ -488,3 +488,26 @@ def test_endpoint_limits_heater_events_to_idle_shutdown(host, heater, action, co
     else:
         send(action=action, value=0)
         run.assert_called_once_with(command)
+
+
+@pytest.mark.parametrize("terminal,page", [("complete", 17), ("cancelled", 53)])
+def test_paired_session_follows_checked_job_start_and_finish(terminal, page):
+    start = dialog(2, page=3, paused=False)
+    start["result"]["status"]["plus4_job"] = {"checked": True, "ok": True}
+    start["navigation_hex"] = "66 11 ff ff ff"
+    last = frame(4, page=page)
+    last["result"]["status"]["print_stats"]["state"] = terminal
+    last["navigation_hex"] = "66 03 ff ff ff"
+    records = [frame(1), start, dialog(3, OPEN_CANCEL if page == 53 else b"", page=page), last]
+    reports = list(session.replay(records, "2.1.3", host_ui="2.1.3", controls=True))
+    assert [r["page"] for r in reports] == [3, 17, page, 3]
+    assert reports[1]["properties"] >= 7 and reports[-1]["properties"] == 3
+    assert not any(r["action"] for r in reports)
+    # Status-only sessions and unmatched or interrupted transitions must not steer the UI.
+    del start["navigation_hex"]
+    normal = list(session.replay([frame(1), start], "2.1.3", host_ui="2.1.3"))
+    assert normal[-1]["page"] == 3
+    assert replay(frame(1, identity="c" * 32), start) == [None, None]
+    assert replay(frame(1), start | {"events_hex": PRESS.hex()}) == [None, None]
+    start["result"]["status"]["plus4_job"]["ok"] = False
+    assert replay(frame(1), start) == [None, None]
