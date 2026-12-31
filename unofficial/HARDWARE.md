@@ -1,6 +1,6 @@
 # Plus4 hardware verification
 
-This is a source checkout checklist for alpha.15. Keep the completed copy,
+This is a source checkout checklist for alpha.16. Keep the completed copy,
 device identities, captures, profiles and measurements outside Git. The
 package is for development. It has no OS, automatic flasher or rollback
 service. Keep the working stock installation intact.
@@ -13,7 +13,7 @@ the only build context.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-  --output type=cacheonly artifacts/unofficial/0.1.0-alpha.15
+  --output type=cacheonly artifacts/unofficial/0.1.0-alpha.16
 ```
 
 The [test image](arm64.Dockerfile) fetches Ubuntu 24.04 packages and

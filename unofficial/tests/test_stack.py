@@ -956,3 +956,44 @@ def test_query_does_not_follow_redirects(monkeypatch):
     with pytest.raises(ValueError, match="302"):
         moonraker.query(OBJECTS)
     assert calls == [("GET", "/printer/objects/list"), "closed"]
+
+
+def test_retained_box_requires_explicit_diagnostics(tmp_path, calibrated, monkeypatch):
+    stock = DEVICE.replace("stm32f401xc", "QIDI_BOX_V1_1.1.1")
+    out = tmp_path / "diag"
+    for opts in (
+        {"devices": []},
+        {"devices": [DEVICE]},
+        {"devices": [stock, DEVICE]},
+        {"air_test": True},
+        {"reader_probe": True},
+        {"commission_from": calibrated},
+    ):
+        with pytest.raises(ValueError):
+            prepare(out, **({"devices": [stock], "environment": True, "retained_box": True} | opts))
+        assert not out.exists()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plus4",
+            "prepare",
+            "--out",
+            str(out),
+            "--retained-box",
+            "--device",
+            stock,
+            "--environment",
+            "--probe",
+            "beacon",
+        ],
+    )
+    main()
+    assert verify(out)["retained_box"]
+    assert stock in (out / "box.cfg").read_text()
+    manifest = out / "stack.json"
+    data = json.loads(manifest.read_text())
+    del data["retained_box"]
+    manifest.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    with pytest.raises(ValueError):
+        verify(out)

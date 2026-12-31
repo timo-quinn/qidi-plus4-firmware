@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.15"
+VERSION = "0.1.0-alpha.16"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -440,6 +440,10 @@ def local_inputs() -> dict[str, Path]:
         ROOT / "simulate.py",
         ROOT / "sim_snapshot.py",
         ROOT / "stack.py",
+        ROOT / "remote.py",
+        ROOT / "remote_agent.py",
+        ROOT / "remote_bundle.py",
+        ROOT / "REMOTE.md",
         ROOT / "moonraker.py",
         ROOT / "__main__.py",
         *(ROOT / component / name for component, files in MODULES.items() for name in files),

@@ -146,6 +146,7 @@ def _files(
     profile: bytes,
     devices: list[str],
     *,
+    retained_box: bool,
     environment: bool,
     reader_probe: bool,
     stationary_tags: bool,
@@ -161,6 +162,7 @@ def _files(
     if any(
         type(flag) is not bool
         for flag in (
+            retained_box,
             environment,
             reader_probe,
             stationary_tags,
@@ -173,6 +175,13 @@ def _files(
         )
     ):
         raise ValueError("Stack options must be booleans")
+    if retained_box and (
+        not devices
+        or reader_probe
+        or air_test
+        or json.loads(profile)["settings"]["stage"] != "diagnostics"
+    ):
+        raise ValueError("Retained Box requires sensor diagnostics only")
     if stationary_tags and (
         not reader_probe or json.loads(profile)["settings"]["stage"] != "diagnostics"
     ):
@@ -207,9 +216,11 @@ def _files(
     if not isinstance(devices, list) or any(
         not isinstance(path, str)
         or not (match := DEVICE.fullmatch(path))
-        or match[1] != "stm32f401xc"
+        or match[1] != ("QIDI_BOX_V1_1.1.1" if retained_box else "stm32f401xc")
         for path in devices
     ):
+        if retained_box:
+            raise ValueError("Expected retained QIDI Box devices only")
         raise ValueError("The combined profile requires independent Box firmware")
     if (environment or reader_probe or runout_guard) and not devices:
         raise ValueError("Box options require a device")
@@ -220,6 +231,8 @@ def _files(
         "reader_probe": reader_probe,
     }
     # Preserve the format of existing observation-only stacks.
+    if retained_box:
+        manifest["retained_box"] = True
     if air_test:
         manifest["air_test"] = True
     if stationary_tags:
@@ -299,6 +312,7 @@ def verify(out: Path) -> dict:
         expected = _files(
             profile,
             devices,
+            retained_box=metadata.get("retained_box", False),
             environment=metadata["environment"],
             reader_probe=metadata["reader_probe"],
             stationary_tags=metadata.get("stationary_tags", False),
@@ -322,6 +336,7 @@ def verify(out: Path) -> dict:
         "chamber": settings["chamber"],
         "hall": settings["hall_raw"] is not None,
         "boxes": len(devices),
+        **({"retained_box": True} if metadata.get("retained_box") else {}),
         "environment": metadata["environment"],
         "reader_probe": metadata["reader_probe"],
         "stationary_tags": metadata.get("stationary_tags", False),
@@ -341,6 +356,7 @@ def prepare(
     *,
     probe=None,
     devices=(),
+    retained_box=False,
     environment=False,
     reader_probe=False,
     stationary_tags=False,
@@ -377,6 +393,7 @@ def prepare(
         for name, body in _files(
             profile,
             list(devices),
+            retained_box=retained_box,
             environment=environment,
             reader_probe=reader_probe,
             stationary_tags=stationary_tags,

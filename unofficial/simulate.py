@@ -571,6 +571,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
     box_count = {
         "box": 1,
         "air": 1,
+        "retained": 1,
         "operations": 1,
         "four_boxes": 4,
         "calibrated": 4,
@@ -614,6 +615,10 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
     layout = None
     if scenario == "diagnostics":
         prepare(base)
+        layout = verify(base)
+    elif scenario == "retained":
+        devices = [devices[0].replace("stm32f401xc", "QIDI_BOX_V1_1.1.1")]
+        prepare(base, devices=devices, probe="beacon", environment=True, retained_box=True)
         layout = verify(base)
     elif scenario == "air":
         prepare(base, devices=devices, environment=True, air_test=True)
@@ -854,6 +859,7 @@ for z in (0.3,2.,4.9):
         )
         for name in (
             "diagnostics",
+            "retained",
             "air",
             "box",
             "four_boxes",

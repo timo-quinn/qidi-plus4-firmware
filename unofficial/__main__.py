@@ -201,6 +201,11 @@ def main():
         "--commission-from", type=Path, help="Verified printer commissioning folder"
     )
     render.add_argument("--device", action="append", default=[], help="Independent Box by-id path")
+    render.add_argument(
+        "--retained-box",
+        action="store_true",
+        help="Use installed QIDI Box 1.1.1 for diagnostics only",
+    )
     render.add_argument("--environment", action="store_true")
     render.add_argument("--reader-probe", action="store_true")
     render.add_argument(
@@ -263,6 +268,7 @@ def main():
                 probe=args.probe,
                 commission_from=args.commission_from,
                 devices=args.device,
+                retained_box=args.retained_box,
                 environment=args.environment,
                 reader_probe=args.reader_probe,
                 stationary_tags=args.stationary_tags,
