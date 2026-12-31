@@ -292,8 +292,9 @@ physical path before handling filament.
 
 The `refill` and `change` patterns use the same colors. Always check the
 print state separately. A refill warning alone never pauses or moves
-filament. If several future lanes are empty, the first in the job's
-original tool order gets the red light. Filling it or passing its last
+filament. If several future lanes are empty, the red light follows the
+next use in the checked file. Jobs above the [forecast limit](../printer/README.md#progress-during-playback)
+fall back to original tool order. Filling the lane or passing its last
 use clears that indication. A pending tool request or latched guard takes
 priority. Older jobs without live refill data keep the normal armed state.
 

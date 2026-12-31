@@ -100,6 +100,23 @@ def _preflight(data):
             ):
                 return None
         status[key] = list(items)
+    change = data.get("next_change")
+    if isinstance(change, dict) and data.get("checked") is True and data.get("ok") is True:
+        command, slot, line = change.get("command"), change.get("slot"), change.get("line")
+        if (
+            type(line) is int
+            and line > 0
+            and (
+                (command == "M600" and slot is None)
+                or (
+                    command in status.get("remaining_tools", ())
+                    and command in status["required_tools"]
+                    and type(slot) is str
+                    and SLOT.fullmatch(slot)
+                )
+            )
+        ):
+            status["next_change"] = {"command": command, "slot": slot, "line": line}
     minutes = data.get("slicer_remaining_minutes")
     if type(minutes) is int and 0 <= minutes < 600000:
         status["slicer_remaining_minutes"] = minutes

@@ -94,10 +94,10 @@ class BoxIndicators:
         if self.tools and self.job and g._mode(now) == "printing":
             report = self.job.get_status(now)
             if report.get("checked") is True and report.get("ok") is True:
-                for tool in report.get("refill_tools", ()):
+                for tool in report.get("remaining_tools", ()):
                     slot = self.tools.mapping.get(tool)
                     if (
-                        tool in report.get("remaining_tools", ())
+                        tool in report.get("refill_tools", ())
                         and slot in self.outputs[1]
                         and slot not in sample[0]
                     ):

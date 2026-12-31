@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import re
 import shlex
+from array import array
+from bisect import bisect_right
 from collections.abc import Iterable
 
 TOOL = re.compile(r"T(?:[0-9]|1[0-5])")
 SLOT = re.compile(r"slot(?:[0-9]|1[0-5])")
 LIMIT = 64
+SCHEDULE_LIMIT = 65536
 JOB_REASONS = (
     "job_invalid",
     "mapping_mismatch",
@@ -241,7 +244,42 @@ def _mapping(mapping):
     return mapping.copy()
 
 
-def inspect_job(lines: Iterable[str], mapping: dict[str, str], *, chamber: bool = False) -> dict:
+class JobSchedule:
+    """Index each command separately so repeated selections cost one lookup per tool."""
+
+    def __init__(self):
+        self.entries = {}
+        self.count = 0
+
+    def record(self, command, end, line):
+        # At most 1 MiB of offsets and line numbers, plus array overhead.
+        # Discard an incomplete index rather than predicting from a prefix.
+        if self.count >= SCHEDULE_LIMIT:
+            self.entries.clear()
+            return
+        if command not in self.entries:
+            self.entries[command] = array("Q"), array("Q")
+        offsets, lines = self.entries[command]
+        offsets.append(end)
+        lines.append(line)
+        self.count += 1
+
+    def upcoming(self, position):
+        future = []
+        for command, (offsets, lines) in self.entries.items():
+            index = bisect_right(offsets, position)
+            if index < len(offsets):
+                future.append((offsets[index], command, lines[index]))
+        return sorted(future)
+
+
+def inspect_job(
+    lines: Iterable[str],
+    mapping: dict[str, str],
+    *,
+    chamber: bool = False,
+    schedule: JobSchedule | None = None,
+) -> dict:
     """Inspect a UTF-8 text stream with line endings intact. Never return raw job text."""
     if isinstance(lines, (str, bytes)):
         raise TypeError("Pass a text file or iterable of complete lines")
@@ -310,6 +348,8 @@ def inspect_job(lines: Iterable[str], mapping: dict[str, str], *, chamber: bool 
             if error:
                 issue(*error)
             continue
+        if schedule is not None:
+            schedule.record(code, offset, line_no)
         if len(sequence) < LIMIT:
             sequence.append({"line": line_no, "command": code, "slot": slot})
 

@@ -1,4 +1,4 @@
-# Plus4 Unofficial 0.1.0-alpha.13
+# Plus4 Unofficial 0.1.0-alpha.14
 
 [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
@@ -26,7 +26,12 @@ panel client and macros together. Older stacks lack the resume file check
 or cancellation cleanup. The paired controls can now cancel a print
 after two separate touches. Keep controls off during initial panel tests.
 
-**New in alpha.13.** Use the matching Klipper extras and panel client for
+**New in alpha.14.** The [print page](screen/README.md#manual-changes-on-the-213-printing-page)
+previews the next mapped tool or `M600`. When multiple future lanes are
+empty, the screen and optional Box lights prioritize the one needed
+soonest. Install the matching Klipper extras and screen client together.
+
+**Alpha.13** added
 [remaining print time](printer/README.md#progress-during-playback),
 [early Box refill warnings](box/README.md#automatic-lane-indicators)
 and [paired job navigation](screen/README.md#paired-controls-on-213).
@@ -225,7 +230,9 @@ previews this text in `screen_preview["17"].pause_prompt_2_1_3` and
 counts the profile's fields separately in `fields_2_1_3`. Always check
 host status after a communication interruption.
 
-During playback, a verified empty lane needed by a later tool command
+During playback, `screen_preview["17"].next_change_2_1_3` shows the
+predicted change when available. The live title gives refill warnings
+priority. A verified empty lane needed by a later tool command
 replaces the filename with a warning. The active tool stays visible.
 `screen_preview["17"].refill_2_1_3` reports the warning separately and
 suppresses it on a tool map mismatch. Wait for a confirmed pause and
@@ -294,7 +301,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.13 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.14 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -309,10 +316,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.13
+cd artifacts/unofficial/0.1.0-alpha.14
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.13-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.13-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.14-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.14-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -351,10 +358,10 @@ over generated extruder steps. It checks an encoder edge, retraction and
 re-prime, a single native pause, the screen warning and recovery without
 resuming. Replaying the same motion in observation mode checks the
 recorded gap while the file continues. A four-Box job
-requests `T0`, `T1`, `T1` and `T0`. The simulator checks the exact file
+requests `T0`, `T1`, `T1`, `T2` and `T0`. The simulator checks the exact file
 positions at both pauses, the 2.1.3 prompts during replacement, re-arming,
-confirmed resume, removal of the first spool, `M73` progress and time,
-the early refill warning and lane lights, the paused refill prompt and
+confirmed resume, removal of both parked spools, `M73` progress and time,
+the warning and red LED for T2 ahead of T0, the paused refill prompt and
 two-touch cancellation through the panel socket. A separate paused
 job checks refusal after a file edit. The simulator supplies synthetic homing and
 hotend state for the resume check. A separate one-Box print exercises
@@ -391,4 +398,4 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
 requests, pushes to `main` and manual runs. It uploads the three verified
 files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.13` publishes a GitHub prerelease.
+`plus4-v0.1.0-alpha.14` publishes a GitHub prerelease.

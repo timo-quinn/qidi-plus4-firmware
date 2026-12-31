@@ -1192,3 +1192,69 @@ def test_printing_time_prefers_checked_slicer_estimate(status, minutes, expected
     assert f't1.txt="{expected}"' in commands(status, 17, panel="2.1.3")
     job["ok"] = False
     assert 't1.txt="~1h0m"' in commands(status, 17, panel="2.1.3")
+
+
+def test_printing_forecast_matches_live_mapping_and_yields_to_refills(mapped):
+    from unofficial.__main__ import summary
+
+    change = {"command": "T1", "slot": "slot15", "line": 72}
+    job = mapped["plus4_job"] = {
+        "checked": True,
+        "ok": True,
+        "required_tools": ["T0", "T1"],
+        "remaining_tools": ["T0", "T1"],
+        "refill_tools": [],
+        "next_change": change,
+    }
+    assert title(mapped) == 't5.txt="T0 Box 1A - Next T1 Box 4D - cube.gcode"'
+    assert summary(mapped)["screen_preview"]["17"]["next_change_2_1_3"] == "Next T1 Box 4D"
+    assert title(mapped, "2.1.1") == 't5.txt="cube.gcode"'
+    for obj, key, value in [
+        (change, "slot", "slot0"),
+        (change, "command", "private"),
+        (change, "line", True),
+        (job, "remaining_tools", ["T0"]),
+        (job, "checked", False),
+        (job, "ok", False),
+    ]:
+        previous = obj[key]
+        obj[key] = value
+        assert title(mapped) == 't5.txt="T0 Box 1A - cube.gcode"'
+        obj[key] = previous
+    job["refill_tools"] = ["T1"]
+    mapped["plus4_box box4"] = {"online": True, "present": [False] * 4}
+    assert title(mapped) == 't5.txt="T0 Box 1A - Box 4D empty (T1 needed later)"'
+
+
+def test_manual_forecast_clears_on_panel_refresh_when_print_finishes(mapped):
+    del mapped["plus4_tools"], mapped["plus4_box_guard"]
+    mapped["plus4_job"] = {
+        "checked": True,
+        "ok": True,
+        "next_change": {"command": "M600", "line": 5, "slot": None},
+    }
+    port = Port(b"\x66\x11" + END)
+    seen = {}
+    bench._refresh(port, "2.1.3", mapped, seen=seen)
+    assert b't5.txt="Next M600 - cube.gcode"' + END in port.written
+    port.written.clear()
+    mapped["print_stats"]["state"] = "complete"
+    with pytest.raises(ValueError):
+        bench._refresh(port, "2.1.3", mapped, seen=seen)
+    assert port.written == [PAGE_QUERY, b't5.txt=""' + END]
+
+
+def test_refill_title_uses_next_use_order_and_skips_a_restocked_lane(mapped):
+    mapped["plus4_tools"]["mapping"]["T2"] = "slot1"
+    mapped["plus4_job"] = {
+        "checked": True,
+        "ok": True,
+        "required_tools": ["T0", "T1", "T2"],
+        "remaining_tools": ["T2", "T1"],
+        "refill_tools": ["T1", "T2"],
+    }
+    mapped["plus4_box box1"] = {"online": True, "present": [True, False, False, False]}
+    mapped["plus4_box box4"] = {"online": True, "present": [False] * 4}
+    assert title(mapped) == 't5.txt="T0 Box 1A - Box 1B empty (T2 needed later)"'
+    mapped["plus4_box box1"]["present"][1] = True
+    assert title(mapped) == 't5.txt="T0 Box 1A - Box 4D empty (T1 needed later)"'

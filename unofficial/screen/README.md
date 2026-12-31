@@ -202,8 +202,15 @@ The label identifies the operator-confirmed lane. It does not measure
 the material in the nozzle. The 2.1.1 profile and offline renders without
 `--panel 2.1.3` keep the filename alone.
 
+The title can preview the next change, for example
+`T0 Box 1A - Next T1 Box 4D - cube.gcode`. An explicit manual change
+appears as `Next M600`, including on printers without a Box. These labels
+come from the [checked SD file](../printer/README.md#progress-during-playback).
+A forecast is informational. Wait for the actual pause.
+
 When the checked job still needs a tool on a confirmed empty lane, the
-title can show `T1 Box 4D - Box 1A empty (T0 needed later)`. This keeps
+title prioritizes the first upcoming empty lane, for example
+`T1 Box 4D - Box 1B empty (T2 needed later)`. This keeps
 the current tool visible. A refill warning is advisory. Check the job
 state before handling spools. The title returns to the filename after
 the warning clears.

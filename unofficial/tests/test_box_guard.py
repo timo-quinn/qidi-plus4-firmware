@@ -1283,3 +1283,26 @@ def test_indicator_for_empty_future_lane_never_changes_the_loaded_tool(mapped):
     report["remaining_tools"] = ["T1"]
     b.boxes[0].on_sample(b.clock.now, 0x3E)
     led.expect("armed", white="slot15")
+
+
+def test_two_empty_lanes_follow_remaining_order_and_live_inputs(mapped):
+    b = mapped
+    report = {
+        "checked": True,
+        "ok": True,
+        "refill_tools": ["T1", "T10"],
+        "remaining_tools": ["T10", "T1"],
+    }
+    b.objects["plus4_job"] = SimpleNamespace(get_status=lambda _: report)
+    led = attach_indicators(b)
+    b.arm()
+    b.job("printing")
+    b.boxes[0].on_sample(b.clock.now, 0x3F)
+    b.box.on_sample(b.clock.now, 0x27)
+    b.wait(1)
+    led.expect("refill", white="slot15", red="slot12")
+    b.box.on_sample(b.clock.now, 0x26)
+    b.wait(1)
+    led.expect("refill", white="slot15", red="slot0")
+    assert not b.pending
+    b.script.assert_not_called()

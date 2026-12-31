@@ -438,13 +438,23 @@ estimate alone. A malformed or duplicate R clears it. The estimate expires
 after its zero-minute interval. Selection reset, cancellation and completion
 remove the live fields. Klipper still handles its own P syntax and errors.
 
-For mapped jobs `remaining_tools` lists tools with at least one command
-beyond the current SD position. `refill_tools` lists those on confirmed
-empty, inactive lanes while printing. Both follow first appearance in the
-file. The lists describe future commands, without forecasting the order of
-upcoming changes or how much filament remains. `missing_tools` continues to
-describe the start check. The status report exposes these fields under
-`printer.job_preflight`.
+During uninterrupted playback `next_change` gives the next bare `M600`
+or selection of a different tool. It contains the command, its one-based
+line number and the mapped slot (`null` for `M600`). A repeated selection
+of the active tool does not predict a pause. The forecast covers explicit
+file commands only. It cannot predict macro effects, runout or time to a change.
+
+For mapped jobs `remaining_tools` lists each tool once in order of its
+next command beyond the current SD position. `refill_tools` filters that
+list to confirmed empty, inactive lanes while printing. `required_tools`
+and `missing_tools` retain the original preflight results. The status report
+exposes these fields under `printer.job_preflight`.
+
+Preflight indexes up to 65,536 tool and manual change commands using
+UTF-8 byte offsets and line numbers. Above that limit, the whole job is
+still checked, `next_change` is omitted and both live lists fall back to
+first appearance in the file, removing tools after their last use. The
+offline 64-entry sequence preview has a separate limit.
 
 ## Service geometry
 

@@ -6,9 +6,9 @@ import re
 import stat
 
 if __package__ == "unofficial.printer":
-    from .job import check_supply, inspect_job, job_lines
+    from .job import JobSchedule, check_supply, inspect_job, job_lines
 else:
-    from .plus4_job_check import check_supply, inspect_job, job_lines
+    from .plus4_job_check import JobSchedule, check_supply, inspect_job, job_lines
 
 
 def _stamp(selected):
@@ -122,6 +122,7 @@ class JobPreflight:
     def reset(self):
         self.selected = self.stamp = None
         self.last_use = {}
+        self.schedule = None
         self.estimate = None
         self.result = {
             "checked": False,
@@ -153,36 +154,54 @@ class JobPreflight:
                     and 0 <= delta < (minutes + 1) * 60
                 ):
                     status["slicer_remaining_minutes"] = max(0, minutes - math.floor(delta / 60))
-            if self.tools is not None:
-                remaining = [t for t, end in self.last_use.items() if end > self.sd.file_position]
-                status["remaining_tools"] = remaining
-                status["refill_tools"] = self._refills(eventtime, remaining)
+            self._forecast(status, eventtime)
         return status
 
-    def _refills(self, now, remaining):
-        # Keep start-time refusal evidence separate from changing live inputs.
+    def _forecast(self, status, now):
+        position = self.sd.file_position
+        future = self.schedule.upcoming(position)
+        mapping = self.tools.mapping if self.tools is not None else {}
+        if self.tools is not None:
+            # Even if the schedule exceeded its budget, retain last-use warnings.
+            remaining = [cmd for _, cmd, _ in future if cmd in mapping]
+            if not future:
+                remaining = [t for t, end in self.last_use.items() if end > position]
+            status["remaining_tools"] = remaining
+            status["refill_tools"] = []
         if (
-            not remaining
+            (not future and not status.get("remaining_tools"))
             or self.sd.is_active() is not True
             or self.sd.must_pause_work
             or self.pause.pause_command_sent is not False
-            or self.tools.pending is not None
+            or self.change.get_status(now).get("pending") is not False
         ):
-            return []
-        guard = self.guard.get_status(now)
-        if (
-            guard.get("state") != "armed"
-            or guard.get("latched") is not False
-            or guard.get("slot") not in self.tools.mapping.values()
-        ):
-            return []
+            return
+        active = None
+        if self.guard is not None:
+            guard = self.guard.get_status(now)
+            if guard.get("state") != "armed" or guard.get("latched") is not False:
+                return
+            active = guard.get("slot")
+        if self.tools is not None:
+            if self.tools.pending is not None or active not in mapping.values():
+                return
+            if remaining:
+                status["refill_tools"] = self._refills(now, remaining, active)
+        for _, command, line in future:
+            slot = mapping.get(command)
+            if command == "M600" or slot != active:
+                status["next_change"] = {"command": command, "slot": slot, "line": line}
+                break
+
+    def _refills(self, now, remaining, active):
+        # Keep start-time refusal evidence separate from changing live inputs.
         boxes = {
             name: box.get_status(now) for name, box in self.printer.lookup_objects("plus4_box")
         }
         empty = []
         for tool in remaining:
             slot = self.tools.mapping[tool]
-            if slot == guard.get("slot"):
+            if slot == active:
                 continue
             number, lane = divmod(int(slot[4:]), 4)
             data = boxes.get(f"plus4_box box{number + 1}", {})
@@ -254,12 +273,16 @@ class JobPreflight:
         if self.sd.file_position != 0:
             self._reject(gcmd, "invalid_selection")
         mapping = self.tools.mapping.copy() if self.tools is not None else {}
+        schedule = JobSchedule()
         try:
             before = _stamp(selected)
             selected.seek(0)
             try:
                 report = inspect_job(
-                    self._lines(selected, before[-1]), mapping, chamber=self.chamber
+                    self._lines(selected, before[-1]),
+                    mapping,
+                    chamber=self.chamber,
+                    schedule=schedule,
                 )
             finally:
                 selected.seek(0)
@@ -295,6 +318,7 @@ class JobPreflight:
             self._reject(gcmd, "start_failed")
         self.selected, self.stamp = selected, after
         self.last_use = report["tool_last_byte"]
+        self.schedule = schedule
         self.result.update(checked=True, ok=True)
 
     def _check_tools(self, gcmd, report, mapping):

@@ -148,18 +148,24 @@ def _box_warning(status: Mapping, guard: Mapping) -> str:
     return f"Check {_lane_label(lost)} motion"
 
 
+def _uninterrupted(status: Mapping) -> bool:
+    return (
+        _object(status, "webhooks").get("state") == "ready"
+        and _object(status, "print_stats").get("state") == "printing"
+        and _object(status, "virtual_sdcard").get("is_active") is True
+        and _object(status, "pause_resume").get("is_paused") is False
+        and _object(status, "gcode_macro M600").get("pending") is False
+        and (_SWITCH not in status or _filament(status) is True)
+    )
+
+
 def active_tool_label(status: Mapping) -> str | None:
     """Identify the armed tool only during a confirmed, uninterrupted SD print."""
     guard = _object(status, "plus4_box_guard")
     tools = _object(status, "plus4_tools")
     tool, slot = tools.get("active_tool"), guard.get("slot")
     if (
-        _object(status, "webhooks").get("state") != "ready"
-        or _object(status, "print_stats").get("state") != "printing"
-        or _object(status, "virtual_sdcard").get("is_active") is not True
-        or _object(status, "pause_resume").get("is_paused") is not False
-        or _object(status, "gcode_macro M600").get("pending") is not False
-        or (_SWITCH in status and _filament(status) is not True)
+        not _uninterrupted(status)
         or guard.get("state") != "armed"
         or guard.get("latched") is not False
         or guard.get("lost_slot") is not None
@@ -175,13 +181,7 @@ def active_tool_label(status: Mapping) -> str | None:
     return f"T{_TOOLS.index(tool)} {_lane_label(slot)}"
 
 
-def refill_warning(status: Mapping) -> str | None:
-    """Only annotate an uninterrupted job with a confirmed empty future lane."""
-    job = _object(status, "plus4_job")
-    if job.get("checked") is not True or job.get("ok") is not True or not active_tool_label(status):
-        return None
-    tools = _object(status, "plus4_tools")
-    mapping = _tool_mapping(tools)
+def _valid_forecast(job: Mapping, mapping: Mapping) -> bool:
     for key in ("required_tools", "remaining_tools", "refill_tools"):
         items = job.get(key)
         if (
@@ -190,11 +190,51 @@ def refill_warning(status: Mapping) -> str | None:
             or any(type(t) is not str or t not in mapping for t in items)
             or len(set(items)) != len(items)
         ):
-            return None
-    if not set(job["refill_tools"]) <= set(job["remaining_tools"]) <= set(job["required_tools"]):
+            return False
+    return set(job["refill_tools"]) <= set(job["remaining_tools"]) <= set(job["required_tools"])
+
+
+def next_change_label(status: Mapping) -> str | None:
+    """Only project known SD commands, never source text or arbitrary labels."""
+    job = _object(status, "plus4_job")
+    change = _object(job, "next_change")
+    line = change.get("line")
+    if (
+        job.get("checked") is not True
+        or job.get("ok") is not True
+        or type(line) is not int
+        or line < 1
+        or not _uninterrupted(status)
+    ):
         return None
-    for tool in job["refill_tools"]:
-        if tool == tools["active_tool"]:
+    command, slot = change.get("command"), change.get("slot")
+    if "plus4_tools" in status and not active_tool_label(status):
+        return None
+    if command == "M600" and slot is None:
+        return "Next M600"
+    tools = _object(status, "plus4_tools")
+    mapping = _tool_mapping(tools)
+    if command not in _TOOLS or slot not in _SLOTS or mapping.get(command) != slot:
+        return None
+    if not _valid_forecast(job, mapping):
+        return None
+    active = tools.get("active_tool")
+    if next((t for t in job["remaining_tools"] if t != active), None) != command:
+        return None
+    return f"Next {command} {_lane_label(slot)}"
+
+
+def refill_warning(status: Mapping) -> str | None:
+    """Only annotate an uninterrupted job with a confirmed empty future lane."""
+    job = _object(status, "plus4_job")
+    if job.get("checked") is not True or job.get("ok") is not True or not active_tool_label(status):
+        return None
+    tools = _object(status, "plus4_tools")
+    mapping = _tool_mapping(tools)
+    if not _valid_forecast(job, mapping):
+        return None
+    for tool in job["remaining_tools"]:
+        if tool == tools["active_tool"] or tool not in job["refill_tools"]:
             continue
         slot = mapping[tool]
         number, lane = divmod(_SLOTS.index(slot), 4)
@@ -337,7 +377,8 @@ def _printing(status: Mapping, panel: str | None) -> dict:
     elif isinstance(filename, str):
         base = filename.replace("\\", "/").rsplit("/", 1)[-1]
         label = active_tool_label(status) if panel == "2.1.3" and base else None
-        prefix = f"{label} - " if label else ""
+        upcoming = next_change_label(status) if panel == "2.1.3" and base else None
+        prefix = "".join(f"{part} - " for part in (label, upcoming) if part)
         name = re.sub(r"[^A-Za-z0-9_. +()-]", "_", base[: _TITLE_LIMIT - len(prefix)])
         widgets["t5"] = prefix + name
     current = _number(info.get("current_layer"), 100000)

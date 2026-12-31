@@ -501,3 +501,71 @@ def test_upcoming_refill_requires_live_supervision_and_real_empty_lane(bench, st
     if fault == "unmapped":
         status["plus4_box_guard"]["slot"] = None
     assert b.result()["refill_tools"] == []
+
+
+def test_forecast_ranks_two_empty_lanes_by_next_use_after_resume(bench, status):
+    b = bench
+    b.tools.mapping["T2"] = status["plus4_tools"]["mapping"]["T2"] = "slot1"
+    box = status["plus4_box box1"]["present"]
+    box[1] = True
+    prefix = ("; café\r\n" + "T0\r\n" * 70 + "T1\r\n").encode()
+    after = b"t1 ; repeat\nm600\r\n"
+    b.path.write_bytes(prefix + after + b"T2\nT0\n")
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.is_active.return_value = True
+    assert b.result()["next_change"] == {"command": "T1", "slot": "slot15", "line": 72}
+    b.sd.file_position = len(prefix)
+    status["plus4_box_guard"]["slot"] = "slot15"
+    status["plus4_tools"]["active_tool"] = "T1"
+    box[0] = box[1] = False
+    report = b.result()
+    assert report["required_tools"] == ["T0", "T1", "T2"]
+    assert report["remaining_tools"] == ["T1", "T2", "T0"]
+    assert report["refill_tools"] == ["T2", "T0"]
+    assert report["next_change"] == {"command": "M600", "slot": None, "line": 74}
+    b.sd.file_position += len(after)
+    b.pause.pause_command_sent = True
+    assert "next_change" not in b.result()
+    b.pause.pause_command_sent = False
+    report = b.result()
+    assert report["next_change"] == {"command": "T2", "slot": "slot1", "line": 75}
+    assert printer.assess({"plus4_job": report})["job_preflight"] == report
+    for malformed in ({"line": True}, {"slot": "private"}, {"command": "private"}):
+        invalid = dict(report, next_change={**report["next_change"], **malformed})
+        assert "next_change" not in printer.assess({"plus4_job": invalid})["job_preflight"]
+    b.sd.file_position += 3
+    assert b.result()["refill_tools"] == ["T0"]
+    assert b.result()["next_change"]["command"] == "T0"
+    b.sd.file_position += 3
+    assert "next_change" not in b.result()
+
+
+@pytest.mark.parametrize("bench", ["single", "guarded"], indirect=True)
+def test_forecast_manual_changes_without_a_tool_map(bench):
+    b = bench
+    b.path.write_bytes(b"; M600\nM600\nG90\nM600\n")
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.is_active.return_value = True
+    assert b.result()["next_change"] == {"command": "M600", "slot": None, "line": 2}
+    b.sd.file_position = len(b"; M600\nM600\n")
+    assert b.result()["next_change"]["line"] == 4
+    b.events["virtual_sdcard:reset_file"]()
+    assert "next_change" not in b.result()
+
+
+def test_oversized_schedule_preserves_full_preflight_and_last_use(bench, status, monkeypatch):
+    from unofficial.printer import job
+
+    monkeypatch.setattr(job, "SCHEDULE_LIMIT", 2)
+    b = bench
+    b.path.write_bytes(b"T0\nM600\nT1\n")
+    b.run("SDCARD_PRINT_FILE_BASE")
+    b.sd.print_stats.print_start_time = 1
+    b.sd.is_active.return_value = True
+    status["plus4_box box4"]["present"][3] = False
+    assert b.result()["refill_tools"] == ["T1"]
+    assert "next_change" not in b.result()
+    b.sd.file_position = b.sd.file_size
+    assert b.result()["remaining_tools"] == []

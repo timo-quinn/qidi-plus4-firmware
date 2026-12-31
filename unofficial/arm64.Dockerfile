@@ -1,6 +1,6 @@
 # Use the verified release directory as the build context. No host binfmt changes.
 # docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.13
+#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.14
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates qemu-user
@@ -24,6 +24,7 @@ import sys, sysconfig
 from pathlib import Path
 import chelper
 from unofficial import printer
+from unofficial.printer.job import JobSchedule
 from unofficial.box.dryer import Dryer
 from unofficial.box.plus4_fm17550 import _crc_a
 from unofficial.printer.service import ServicePath
@@ -92,5 +93,11 @@ start["result"]["status"]=active
 steps=list(replay([sample(1),start],"2.1.3",host_ui="2.1.3",controls=True))
 assert steps[1]["page"] == 17 and steps[1]["action"] is None
 assert b't1.txt="1h15m"\xff\xff\xff' in render(active,17,panel="2.1.3")
-print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer, screen startup, job navigation, M73 and idle heater-off replay")
+schedule = JobSchedule()
+assert printer.inspect_job(["T0\n","M600\n","T0\n"], {"T0":"slot0"}, schedule=schedule)["ok"]
+assert schedule.upcoming(3) == [(8,"M600",2),(11,"T0",3)]
+active["gcode_macro M600"] = {"pending":False}
+active["plus4_job"]["next_change"] = {"command":"M600","slot":None,"line":2}
+assert b't5.txt="Next M600 - sample.gcode"\xff\xff\xff' in render(active,17,panel="2.1.3")
+print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer, screen startup, job navigation, M73, change forecast and idle heater-off replay")
 PY

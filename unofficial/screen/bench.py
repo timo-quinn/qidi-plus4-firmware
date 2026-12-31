@@ -14,7 +14,14 @@ from time import monotonic
 from unofficial import moonraker
 
 from .protocol import END, PAGE_QUERY, check_versions
-from .status import PANEL_213_OBJECTS, PANEL_OBJECTS, active_tool_label, pause_prompt, render
+from .status import (
+    PANEL_213_OBJECTS,
+    PANEL_OBJECTS,
+    active_tool_label,
+    next_change_label,
+    pause_prompt,
+    render,
+)
 
 # Preview and monitor stop on any incoming event. Extra status pages require
 # the session's page tracking and the independently identified 2.1.3 layout.
@@ -188,7 +195,7 @@ def _refresh(
     annotated_job = None
     if page == 17 and panel == "2.1.3":
         prompt = pause_prompt(status)
-        if prompt or active_tool_label(status):
+        if prompt or active_tool_label(status) or next_change_label(status):
             annotated_job = job.get("filename") if isinstance(job.get("filename"), str) else ""
         if prompt and previous_job is not None and annotated_job != previous_job:
             refuse("Job changed during a manual pause")

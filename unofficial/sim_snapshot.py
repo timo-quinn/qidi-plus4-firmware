@@ -110,7 +110,7 @@ def load_config(config):
             # Rehearse a manual transfer after the native SD worker has stopped.
             # Switch callbacks and the guard timer must establish the new path.
             now = reactor.monotonic()
-            printer.lookup_object("plus4_box box1").on_sample(now, 0x3F)  # A removed
+            printer.lookup_object("plus4_box box1").on_sample(now, 0x3F)  # A and B removed
             printer.lookup_object("plus4_box box4").on_sample(now, 0x27)  # D loaded
             reactor.pause(now + 2.6)
             snapshot("changed.json")
@@ -265,9 +265,11 @@ def load_config(config):
         reactor = printer.get_reactor()
         now = reactor.monotonic()
         box = printer.lookup_object("plus4_box box1")
-        if gcmd.get_command() in ("SIM_LOADED", "SIM_TWO_SPOOLS"):
-            # A and shared path occupied. Optionally park a second spool in D.
-            box.on_sample(now, 0x26 if gcmd.get_command() == "SIM_TWO_SPOOLS" else 0x2E)
+        # A and shared path occupied. Park D for the wrong-first job,
+        # or B alongside the fourth Box's D for the three-tool job.
+        samples = {"SIM_LOADED": 0x2E, "SIM_TWO_SPOOLS": 0x26, "SIM_THREE_SPOOLS": 0x2C}
+        if gcmd.get_command() in samples:
+            box.on_sample(now, samples[gcmd.get_command()])
             switch = printer.lookup_object("filament_switch_sensor filament")
             switch._button_handler(now, True)
             reactor.pause(now + 2.6)  # wait for stable observations
@@ -277,6 +279,7 @@ def load_config(config):
 
     gcode.register_command("SIM_LOADED", inject)
     gcode.register_command("SIM_TWO_SPOOLS", inject)
+    gcode.register_command("SIM_THREE_SPOOLS", inject)
     gcode.register_command("SIM_RUNOUT", inject)
 
     def advance_clock(gcmd):

@@ -23,6 +23,7 @@ BOX = "/dev/serial/by-id/usb-Klipper_stm32f401xc_SYNTHETIC-if00"
 TOOLS = {
     "T0": {"slot": "slot0", "material": "PLA"},
     "T1": {"slot": "slot15", "material": "PLA"},
+    "T2": {"slot": "slot1", "material": "PLA"},
 }
 # The pause tests must stop at the end of the corresponding prefix.
 PAUSE_JOBS = {
@@ -37,7 +38,7 @@ PAUSE_JOBS = {
     ),
     "tools": b"T0\nSIM_PROGRESS\nT1\n",
 }
-AFTER_RESUME = b"T1\nM220 S75\nM221 S95\nM73 P60 R75\nSIM_PROGRESS\nT0\n"
+AFTER_RESUME = b"T1\nM220 S75\nM221 S95\nM73 P60 R75\nSIM_PROGRESS\nT2\n"
 REFUSALS = {
     "missing": "lane_unavailable",
     "wrong_first": "initial_tool_mismatch",
@@ -190,7 +191,7 @@ def check_indicator_packets(base, dictionaries, count, scenario):
         "stall": {(1, "PA1"), (1, "PA2")},
         "observe": {(1, "PA1")},
         "selected": {(1, "PA1")},
-        "tools": {(1, "PA1"), (1, "PA2"), (4, "PC4"), (4, "PC5")},
+        "tools": {(1, "PA1"), (1, "PB5"), (4, "PC4"), (4, "PC5")},
     }[scenario]
     lit = set()
     for number in range(1, count + 1):
@@ -213,7 +214,7 @@ def check_indicator_packets(base, dictionaries, count, scenario):
 def check_active(base, scenario):
     active = json.loads((base / "active.json").read_bytes())
     preflight = active["plus4_job"]
-    required = ["T0", "T1"] if scenario == "tools" else ["T0"]
+    required = ["T0", "T1", "T2"] if scenario == "tools" else ["T0"]
     if (
         preflight["checked"] is not True
         or preflight["ok"] is not True
@@ -222,7 +223,10 @@ def check_active(base, scenario):
     ):
         raise RuntimeError(f"Missing mapped SD preflight: {preflight}")
     check_indicators(active, "armed", "slot0")
-    check_prompt(active, f"T0 Box 1A - {scenario}.gcode")
+    if scenario == "tools":
+        check_prompt(active, "T0 Box 1A - Next T1 Box 4D - tools.gcode")
+    else:
+        check_prompt(active, "T0 Box 1A - selected.gcode")
     if scenario == "selected":
         frames = screen.render(active, 17, panel="2.1.3")
         if b't10.txt=""\xff\xff\xff' not in frames:
@@ -235,17 +239,18 @@ def check_active(base, scenario):
         continued = json.loads((base / "continued.json").read_bytes())
         forecast = continued["plus4_job"]
         if (
-            forecast["remaining_tools"] != ["T0"]
-            or forecast["refill_tools"] != ["T0"]
+            forecast["remaining_tools"] != ["T2", "T0"]
+            or forecast["refill_tools"] != ["T2", "T0"]
+            or forecast.get("next_change") != {"command": "T2", "slot": "slot1", "line": 9}
             or forecast["slicer_remaining_minutes"] != 75
             or continued["display_status"]["progress"] != 0.60
         ):
             raise RuntimeError(f"Unexpected remaining job details: {forecast}")
         if b't1.txt="1h15m"' + b"\xff\xff\xff" not in screen.render(continued, 17, panel="2.1.3"):
             raise RuntimeError("Expected the slicer time on the paired panel")
-        check_prompt(continued, "T1 Box 4D - Box 1A empty (T0 needed later)")
-        check_indicators(continued, "refill", "slot15", "slot0")
-        print("Passed M73 progress, remaining time and early empty lane guidance", flush=True)
+        check_prompt(continued, "T1 Box 4D - Box 1B empty (T2 needed later)")
+        check_indicators(continued, "refill", "slot15", "slot1")
+        print("Passed M73 and next-use priority for two empty lanes on screen and Box", flush=True)
 
 
 def check_refusal(base, scenario, run):
@@ -381,14 +386,15 @@ def check_pause(base, scenario):
             or second["gcode_move"]["extrude_factor"] != 0.95
             or second["virtual_sdcard"]["file_position"] != len(SD_JOBS["tools"] + AFTER_RESUME)
             or second["plus4_tools"]["active_tool"] != "T1"
-            or second["plus4_tools"]["pending_tool"] != "T0"
-            or second["plus4_tools"]["pending_slot"] != "slot0"
+            or second["plus4_tools"]["pending_tool"] != "T2"
+            or second["plus4_tools"]["pending_slot"] != "slot1"
+            or "next_change" in second["plus4_job"]
         ):
-            raise RuntimeError("Expected T1 to continue and T0 to pause after confirmed resume")
-        check_prompt(second, "Refill T0 - Box 1A")
+            raise RuntimeError("Expected T1 to continue and T2 to pause after confirmed resume")
+        check_prompt(second, "Refill T2 - Box 1B")
         if json.loads((base / "cancel.json").read_bytes()) != {"accepted": True}:
             raise RuntimeError("Missing panel acknowledgement of the second change cancellation")
-        check_indicators(second, "change", "slot15", "slot0")
+        check_indicators(second, "change", "slot15", "slot1")
         cancelled = json.loads((base / "cancelled.json").read_bytes())
         check_indicators(cancelled, "armed", "slot15")
         initial = json.loads((base / "snapshot.json").read_bytes())
@@ -411,6 +417,7 @@ def check_pause(base, scenario):
         if (
             cancelled["print_stats"]["state"] != "cancelled"
             or "slicer_remaining_minutes" in cancelled["plus4_job"]
+            or "next_change" in cancelled["plus4_job"]
             or "refill_tools" in cancelled["plus4_job"]
             or cancelled["extruder"]["target"] != 0
             or cancelled["gcode_move"]["speed_factor"] != 1
@@ -423,7 +430,7 @@ def check_pause(base, scenario):
         ):
             raise RuntimeError("Cancelled tool change left a pending pause")
         print(
-            "Passed T0, T1, Box 4D re-arm, resume, empty T0, refill prompt and panel cancel",
+            "Passed T0, T1, Box 4D re-arm, resume, empty T2, refill prompt and panel cancel",
             flush=True,
         )
     else:
@@ -622,7 +629,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
         layout = verify(base)
         if scenario in SD_JOBS:
             job = work / f"printer_data/gcodes/{scenario}.gcode"
-            followup = AFTER_RESUME if scenario == "tools" else b""
+            followup = AFTER_RESUME + b"T0\n" if scenario == "tools" else b""
             job.write_bytes(SD_JOBS[scenario] + followup + b"PRINT_END\n")
             if scenario == "tools":
                 report = check_job(base, job)
@@ -706,7 +713,9 @@ gcode:
     if scenario in ("filament", "calibrated"):
         commands.append("SIM_FILAMENT")
     if scenario in MAPPED or scenario in ("runout", "stall", "observe"):
-        load = "SIM_TWO_SPOOLS" if scenario == "wrong_first" else "SIM_LOADED"
+        load = {"wrong_first": "SIM_TWO_SPOOLS", "tools": "SIM_THREE_SPOOLS"}.get(
+            scenario, "SIM_LOADED"
+        )
         # Let the indicator timer observe an armed lane before injecting loss.
         commands.extend((load, "PLUS_FOUR_BOX_ARM SLOT=slot0 CONFIRM=LOADED", "SIM_ARMED"))
     if scenario in ("selected", "missing", "single_fan"):
