@@ -56,6 +56,7 @@ splits a name such as `PLUS4_BOX_STATUS` after the digit.
 | `--lights` | Built-in `output_pin` | Manual white and red lane lights with low startup and shutdown values. |
 | `--indicators` | [plus4_box_indicators.py](plus4_box_indicators.py) | Automatic lane guidance with `--runout-guard`. Exclusive with `--lights`. |
 | `--reader-probe` | [plus4_box_rfid.py](plus4_box_rfid.py) | Read the FM17550 version register on standard upstream SPI. |
+| `--stationary-tags` | [plus4_fm17550.py](plus4_fm17550.py) and [plus4_box_rfid.py](plus4_box_rfid.py) | With `--reader-probe`, allow a manual read of one standard spool on isolated diagnostics. |
 | `--air-test` | [plus4_box_air.py](plus4_box_air.py) | Single cold fan pulse in isolated diagnostics with `--environment`. |
 | `--bench-drives` | [plus4_box_drive.py](plus4_box_drive.py) | Guarded, unloaded drive checks on an isolated bench. |
 | `--runout-guard` | [plus4_box_guard.py](plus4_box_guard.py) | Optional native pause for one operator-confirmed loaded lane. |
@@ -307,7 +308,7 @@ Each Box has two chip selects on PC6 and PC7 sharing SPI2. The first
 reader covers A and B, the second C and D. Numbering continues across
 Boxes. The two generator options for readers are mutually exclusive.
 
-In the independent mode, `PLUS_FOUR_BOX_READER_ID READER=reader1` and
+With the independent version probe, `PLUS_FOUR_BOX_READER_ID READER=reader1` and
 `PLUS_FOUR_BOX_READER_ID READER=reader2` each issue two fixed SPI reads on
 their respective chip selects. Both must return the documented revision
 to identify the part. The [FM17550 data sheet, sections 3.2.4.8 and 4.2](https://doc.chipmall.com/datasheet/rev_2412240058_fudan-micro-fm17550-qna-t-g_c80279230.pdf)
@@ -322,8 +323,35 @@ tag twice. The full responses must agree, with material in 1–99 and
 palette entry in 1–24. Only those indices are exposed. They belong to
 the reader's latest sample. The host cannot infer which lane presented
 the tag, and it never assigns the result to a spool or rewrites inventory.
-The new upstream MCU lacks this vendor command. Native spool identification
-remains open.
+The upstream MCU lacks this vendor command. The independent reader below
+uses only the standard Klipper SPI transport.
+
+### Independent spool reader
+
+Prepare a new diagnostics stack with `--device "$BOX_BY_ID" --reader-probe
+--stationary-tags`. The latter option excludes printer operations, lane
+drives and cold fan tests. Version detection alone never starts a tag scan.
+Do not use the tag option on an unverified board.
+
+On an isolated bench the explicit command is
+`PLUS_FOUR_BOX_TAG READER=reader1 CONFIRM=STANDARD_SPOOL`. Present one
+stationary, authorized standard spool. The reader checks its version
+and performs two independent RF cycles. It uses the
+[FM17550 built-in commands, sections 3 and 14](https://doc.chipmall.com/datasheet/rev_2412240058_fudan-micro-fm17550-qna-t-g_c80279230.pdf)
+and the [documented standard spool format](https://github.com/DnG-Crafts/QIDI-RFID).
+Only single-level, four-byte identity Classic 1K tags with standard
+spool access and data in block 4 are supported. A collision, timeout,
+checksum error, unsupported tag, changed inputs or disagreement rejects
+the sample. The host turns the RF field off after each attempt and
+registers a field-off message with Klipper for MCU shutdown.
+
+A verified sample reports material, palette and manufacturer codes.
+Identifiers and raw blocks are omitted from the status. A change of
+Box inputs invalidates the cached reading. Moving a tag by hand may
+not change any switch. The sample identifies neither lane nor current
+spool ownership. Never use it to select a lane automatically. The tests
+emulate chip registers. They cannot establish RF coupling, real card
+timing or actual antenna shutdown.
 
 ### Cold fan identification
 
@@ -367,12 +395,41 @@ disconnected.
 
 The host leaves PA9 and PA10 unassigned. They were output mirrors in
 the older implementation and must not be treated as physical inputs.
-The dryer heater PA3 remains unassigned in every profile.
+The dryer heater PA3 remains unassigned in every generated hardware profile.
 Only the isolated cold test uses PA4–PA6.
 No physical drying, filament transport, cutting, runout recovery or
 multicolour printing has been validated.
 
+### Dryer replay
+
+[The dryer model](dryer.py) runs offline with synthetic feedback.
+`python -m unofficial.box.dryer --box 1 --target 40 --seconds 600 < samples.jsonl`
+consumes one JSON object per line. Each contains `now`, `sampled_at`
+(monotonic seconds), boolean `airflow`, `status` and an optional
+`action` of `start`, `observe` or `stop`. Use the independent query
+with print, pause and virtual SD states, Box inputs, AHT and both
+heater probes. A row with only `now` advances the clock. A row of
+`{"action":"power_lost"}` ends the cycle.
+
+The model sequences fan startup, warmup, timed hold, hysteresis and
+cooldown. Missing or inconsistent probes, stalled warming, stale data,
+loss of airflow and printer activity latch faults. The simulated hold
+begins when air first reaches target. The model uses synthetic limits.
+It cannot establish safe heating parameters. There is no fan feedback
+on the current profile. Never infer actual airflow from a fan command.
+
+The separate file-output test queues simulated PA3 through PA6
+transitions and decodes the MCU packets. Only the temporary test extra
+does this. Neither the CLI nor the generated Klipper profiles control
+a physical dryer.
+
 ## Replay a material change offline
+
+The file-output simulator consumes the model's signed feed requests.
+A synthetic load, change and unload produce step packets for lanes A and B.
+The test checks the actual pin assignments, direction counts and return
+to origin. All feed distances are synthetic. The test does not establish
+the filament path length or apply force to a drive.
 
 [Transport](transport.py) is a dry-run model with no serial, network,
 G-code, heater, cutter or motor interface. It consumes full independent

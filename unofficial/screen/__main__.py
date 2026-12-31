@@ -73,6 +73,11 @@ def main(argv=None):
     connect.add_argument("--panel", choices=VERSIONS, required=True)
     connect.add_argument("--host-ui", choices=VERSIONS, required=True)
     connect.add_argument(
+        "--initialize-on-ready",
+        action="store_true",
+        help="Initialize an idle 2.1.3 GLOBAL panel on a fresh ready notification",
+    )
+    connect.add_argument(
         "--controls-socket", type=Path, help="Opt into 2.1.3 actions using a local Klippy socket"
     )
     connect.add_argument(
@@ -104,7 +109,11 @@ def main(argv=None):
             with args.trace.open(encoding="utf-8") as stream:
                 cycles = (json.loads(line) for line in stream if line.strip())
                 for report in session.replay(
-                    cycles, args.panel, host_ui=args.host_ui, controls=args.rehearse_controls
+                    cycles,
+                    args.panel,
+                    host_ui=args.host_ui,
+                    controls=args.rehearse_controls,
+                    initialize=args.initialize_on_ready,
                 ):
                     print(json.dumps(report))
         elif args.action in ("monitor", "session"):
@@ -116,6 +125,11 @@ def main(argv=None):
                     host_ui=args.host_ui,
                     write_status=args.write_status,
                     interval=1.0 if args.interval is None else args.interval,
+                    **(
+                        {"initialize": True}
+                        if args.action == "session" and args.initialize_on_ready
+                        else {}
+                    ),
                     **(
                         {"controls_socket": args.controls_socket}
                         if args.action == "session" and args.controls_socket

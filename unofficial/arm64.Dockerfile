@@ -1,6 +1,6 @@
 # Use the verified release directory as the build context. No host binfmt changes.
 # docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.10
+#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.11
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates qemu-user
@@ -24,6 +24,10 @@ import sys, sysconfig
 from pathlib import Path
 import chelper
 from unofficial import printer
+from unofficial.box.dryer import Dryer
+from unofficial.box.plus4_fm17550 import _crc_a
+from unofficial.printer.service import ServicePath
+from unofficial.screen.session import replay
 from unofficial.__main__ import check_job
 from unofficial.stack import prepare, verify
 from unofficial.screen import render
@@ -39,6 +43,14 @@ assert drive!=ffi.NULL
 out=Path("/tmp/diagnostics")
 prepare(out,devices=["/dev/serial/by-id/usb-Klipper_stm32f401xc_TEST-if00"],environment=True,air_test=True)
 assert verify(out)["air_test"]
+tags = Path("/tmp/tags")
+prepare(tags,devices=["/dev/serial/by-id/usb-Klipper_stm32f401xc_TEST-if00"],reader_probe=True,stationary_tags=True)
+assert verify(tags)["stationary_tags"] and _crc_a(b"\x30\x04") == b"\x26\xee"
+assert not Dryer(1,35,20).power_lost()["heat"]
+route=ServicePath({"entry":[1,1],"approach":[1,2],"cut":[1,3],"chute":[2,3],
+                   "brush_start":[3,4],"brush_end":[2,4],"z":1,"purge_mm":1,"wipes":1,
+                   "clearance":[0,0,5,5]})
+assert route.report()["cut_travel_mm"]==4
 profile = Path("/tmp/commission")
 pid = {"pid_kp": 10, "pid_ki": 1, "pid_kd": 20}
 printer.render(profile, stage="commission", part_fan="stock", x_offset=0, y_offset=0,
@@ -57,5 +69,10 @@ status = {"extruder": {"temperature":22,"target":0}, "heater_bed": {"temperature
 assert len(render(status,3,panel="2.1.3")) == 3
 frames = render(status,35,panel="2.1.3")
 assert len(frames) == 9 and b"n5.val=0\xff\xff\xff" in frames
-print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, Box observation profile and passive screen")
+status.update(webhooks={"state":"ready"},print_stats={"state":"standby"},
+              virtual_sdcard={"is_active":False},pause_resume={"is_paused":False})
+cycle={"events_hex":"88 ff ff ff","reply_hex":"66 03 ff ff ff","now":1,
+       "result":{"eventtime":1,"status":status}}
+assert next(replay([cycle],"2.1.3",host_ui="2.1.3",initialize=True))["initialized"]
+print("Passed ARM64 Python",sys.version,"CoreXY, Z, extruder, job checks, service path, Box observation, tags, dryer and screen startup")
 PY

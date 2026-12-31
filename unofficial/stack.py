@@ -148,6 +148,7 @@ def _files(
     *,
     environment: bool,
     reader_probe: bool,
+    stationary_tags: bool,
     air_test: bool,
     panel_controls: bool,
     operations: bool,
@@ -162,6 +163,7 @@ def _files(
         for flag in (
             environment,
             reader_probe,
+            stationary_tags,
             air_test,
             panel_controls,
             operations,
@@ -171,6 +173,10 @@ def _files(
         )
     ):
         raise ValueError("Stack options must be booleans")
+    if stationary_tags and (
+        not reader_probe or json.loads(profile)["settings"]["stage"] != "diagnostics"
+    ):
+        raise ValueError("Stationary tags require --reader-probe and isolated diagnostics")
     if air_test and (not environment or json.loads(profile)["settings"]["stage"] != "diagnostics"):
         raise ValueError("Cold fan tests require --environment and diagnostics")
     if operations:
@@ -216,6 +222,8 @@ def _files(
     # Preserve the format of existing observation-only stacks.
     if air_test:
         manifest["air_test"] = True
+    if stationary_tags:
+        manifest["stationary_tags"] = True
     if panel_controls:
         manifest["panel_controls"] = True
     if operations:
@@ -245,6 +253,7 @@ def _files(
             devices,
             environment=environment,
             reader_probe=reader_probe,
+            stationary_tags=stationary_tags,
             air_test=air_test,
             runout_guard=runout_guard,
             tools=tools,
@@ -292,6 +301,7 @@ def verify(out: Path) -> dict:
             devices,
             environment=metadata["environment"],
             reader_probe=metadata["reader_probe"],
+            stationary_tags=metadata.get("stationary_tags", False),
             air_test=metadata.get("air_test", False),
             panel_controls=metadata.get("panel_controls", False),
             operations=operations,
@@ -314,6 +324,7 @@ def verify(out: Path) -> dict:
         "boxes": len(devices),
         "environment": metadata["environment"],
         "reader_probe": metadata["reader_probe"],
+        "stationary_tags": metadata.get("stationary_tags", False),
         "air_test": metadata.get("air_test", False),
         "panel_controls": metadata.get("panel_controls", False),
         "operations": operations,
@@ -332,6 +343,7 @@ def prepare(
     devices=(),
     environment=False,
     reader_probe=False,
+    stationary_tags=False,
     air_test=False,
     panel_controls=False,
     operations=False,
@@ -367,6 +379,7 @@ def prepare(
             list(devices),
             environment=environment,
             reader_probe=reader_probe,
+            stationary_tags=stationary_tags,
             air_test=air_test,
             panel_controls=panel_controls,
             operations=operations,

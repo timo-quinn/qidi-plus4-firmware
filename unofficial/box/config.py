@@ -43,6 +43,7 @@ def render_config(
     bench_drives=False,
     air_test=False,
     reader_probe=False,
+    stationary_tags=False,
     retained_rfid=False,
     runout_guard=False,
     motion_distance=None,
@@ -54,6 +55,13 @@ def render_config(
         raise ValueError("Supply one to four distinct Box devices in physical order")
     if reader_probe and retained_rfid:
         raise ValueError("Choose either the SPI reader probe or the retained protocol")
+    if type(stationary_tags) is not bool or (
+        stationary_tags
+        and (
+            not reader_probe or retained_rfid or bench_drives or runout_guard or air_test or lights
+        )
+    ):
+        raise ValueError("--stationary-tags requires isolated --reader-probe diagnostics")
     if air_test and (not environment or bench_drives or runout_guard or retained_rfid):
         raise ValueError("Cold fan tests require --environment and isolated diagnostics")
     if indicators and (lights or not runout_guard):
@@ -107,6 +115,8 @@ def render_config(
                     "position_min: -1\nposition_max: 1\nvelocity: 1\naccel: 5"
                 )
         if reader_probe or retained_rfid:
+            if stationary_tags and match[1] != "stm32f401xc":
+                raise ValueError("Stationary tags require independent Box firmware")
             if retained_rfid and match[1] != "QIDI_BOX_V1_1.1.1":
                 raise ValueError("FM17550 reader commands require a compatible retained Box MCU")
             for offset, pin in enumerate(("PC6", "PC7")):
@@ -114,6 +124,7 @@ def render_config(
                 sections.append(
                     f"[plus4_box_rfid reader{reader}]\ncs_pin: {mcu}:{pin}\nspi_bus: spi2"
                     + ("\nretained_protocol: True" if retained_rfid else "")
+                    + ("\nstationary_tags: True" if stationary_tags else "")
                 )
     if runout_guard:
         setting = "" if distance is None else f"\nmotion_distance: {distance}"

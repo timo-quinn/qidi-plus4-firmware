@@ -119,6 +119,13 @@ class Transport:
                 report[f"{role}_tool"] = self.inventory.by_slot.get(report[f"{role}_slot"])
         return report
 
+    def feed_request(self):
+        """Return the signed direction for one simulated feed increment, or None."""
+        if self.phase not in TRANSIT or not self.selected:
+            return None
+        direction = 1 if self.phase in ("entering_path", "reaching_filament") else -1
+        return self.selected, direction
+
     def _stop(self, reason, phase="fault"):
         if phase == "runout" and self.inventory:
             reason += (

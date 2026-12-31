@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .capture import capture, fetch
 from .profile import render, verify
+from .service import ServicePath
 
 
 def _unique_fields(pairs):
@@ -46,9 +47,17 @@ def main() -> None:
     match.add_argument("--chamber", action="store_true")
     match.add_argument("--include-model", action="store_true")
     match.add_argument("--out", type=Path)
+    service = actions.add_parser("check-service", help="Check service station geometry offline")
+    service.add_argument("measurements", type=Path)
     options = vars(cli.parse_args())
     action = options.pop("action")
     try:
+        if action == "check-service":
+            path = ServicePath(
+                json.loads(options["measurements"].read_bytes(), object_pairs_hook=_unique_fields)
+            )
+            print(json.dumps(path.report(), indent=2))
+            return
         if action == "capture":
             snapshot = options.pop("snapshot")
             url = options.pop("url")

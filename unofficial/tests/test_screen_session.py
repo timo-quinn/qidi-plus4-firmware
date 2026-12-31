@@ -361,3 +361,69 @@ def test_interrupted_property_batch_requires_new_status_and_confirmation(monkeyp
         PAGE_QUERY,
         *render({**STATUS, "extruder": {"temperature": 12}}),
     ]
+
+
+def boot_record(now, event=READY, reply=HOME):
+    item = record(now, event, reply)
+    item["result"]["status"] = {
+        **STATUS,
+        "print_stats": {"state": "standby"},
+        "pause_resume": {"is_paused": False},
+        "virtual_sdcard": {"is_active": False},
+    }
+    return item
+
+
+def test_global_startup_needs_explicit_fresh_ready_and_home_confirmation():
+    state = session._Session("2.1.3", "2.1.3", initialize=True)
+    for when, event in enumerate((b"", READY, b"\x87" + END, b"", READY), 1):
+        port = session._Transcript(boot_record(when, event))
+        orig = port.write
+        frames = []
+
+        def write(frame, orig=orig, frames=frames):
+            frames.append(frame)
+            return orig(frame)
+
+        port.write = write
+        result = state.cycle(port, port.sample)
+        assert result["initialized"] is (event == READY)
+        prefix = (
+            [b"logo.version.val=0020103" + END, b"logo.region.val=1" + END, b"page 3" + END]
+            if event == READY
+            else []
+        )
+        assert frames == prefix + [PAGE_QUERY, *render(STATUS, 3, panel="2.1.3")]
+    with pytest.raises(ValueError, match="home page"):
+        list(
+            session.replay(
+                [boot_record(1, reply=CLIMATE)], "2.1.3", host_ui="2.1.3", initialize=True
+            )
+        )
+    with pytest.raises(ValueError):
+        list(
+            session.replay(
+                [boot_record(1, READY + READY)], "2.1.3", host_ui="2.1.3", initialize=True
+            )
+        )
+    with pytest.raises(ValueError):
+        list(session.replay([], "2.1.1", host_ui="2.1.1", initialize=True))
+
+
+@pytest.mark.parametrize(
+    "name,change",
+    [
+        ("print_stats", {"state": "printing"}),
+        ("webhooks", {}),
+        ("pause_resume", {"is_paused": True}),
+        ("virtual_sdcard", {}),
+        ("extruder", {}),
+    ],
+)
+def test_no_boot_writes_with_incomplete_or_busy_status(name, change):
+    item = boot_record(1)
+    item["result"]["status"][name] = change
+    port = session._Transcript(item)
+    port.write = lambda frame: pytest.fail("unexpected panel command")
+    with pytest.raises(ValueError):
+        session._Session("2.1.3", "2.1.3", initialize=True).cycle(port, port.sample)

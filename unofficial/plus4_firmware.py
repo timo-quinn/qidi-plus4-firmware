@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.10"
+VERSION = "0.1.0-alpha.11"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -40,6 +40,7 @@ BOX_EXTRAS = (
     "plus4_box",
     "plus4_box_drive",
     "plus4_box_rfid",
+    "plus4_fm17550",
     "plus4_box_guard",
     "plus4_box_motion",
     "plus4_box_indicators",
@@ -52,6 +53,7 @@ MODULES = {
         "__main__.py",
         "profile.py",
         "capture.py",
+        "service.py",
         "job.py",
         "plus4_job.py",
         "status.py",
@@ -71,6 +73,7 @@ MODULES = {
         "__main__.py",
         "config.py",
         "inventory.py",
+        "dryer.py",
         "transport.py",
         "README.md",
         *(f"{name}.py" for name in BOX_EXTRAS),

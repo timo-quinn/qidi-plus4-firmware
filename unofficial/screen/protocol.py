@@ -17,7 +17,7 @@ def check_versions(panel: str, host_ui: str) -> None:
 
 
 def startup_plan(panel: str, *, host_ui: str | None = None) -> tuple[bytes, ...]:
-    """Simulate a configured GLOBAL host's normal boot for protocol comparisons only."""
+    """Fixed GLOBAL startup frames for comparison or an explicitly paired bench session."""
     check_versions(panel, panel if host_ui is None else host_ui)
     return (
         b"logo.version.val=" + VERSIONS[panel] + END,

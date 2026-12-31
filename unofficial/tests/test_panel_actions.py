@@ -259,3 +259,63 @@ def test_one_local_request_no_retry(monkeypatch, tmp_path, reply):
         "method": "plus4/panel",
         "params": {"event": event},
     }
+
+
+@pytest.mark.parametrize(
+    "widget,value,expected",
+    [
+        (2, 89, None),
+        (2, 90, "flow.percent"),
+        (3, 50, "speed.percent"),
+        (2, 101, None),
+        (3, 49, None),
+        (3, 100, "speed.percent"),
+    ],
+)
+def test_print_factor_requires_same_checked_job_and_pause_stays_available(widget, value, expected):
+    def printing(t, event):
+        sample = frame(t, event, page=17, job=42)
+        sample["result"]["status"].update(
+            {
+                "print_stats": {"state": "printing", "filename": "job.gcode"},
+                "virtual_sdcard": {"is_active": True, "progress": 0.5},
+                "plus4_job": {"checked": True, "ok": True},
+                "gcode_macro M600": {"pending": False},
+            }
+        )
+        return sample
+
+    first = printing(1, b"")
+    second = printing(2, bytes([113, 17, widget, value, 0]) + END)
+    third = printing(3, b"\x65\x11\x01\x01" + END)
+    assert replay(first, second, third) == [None, expected, "pause"]
+    second["result"]["status"]["plus4_box_guard"] = {"latched": True}
+    assert replay(first, second) == [None, None]
+
+
+@pytest.mark.parametrize(
+    "action,value,command",
+    [
+        ("speed.percent", 75, "M220 S75"),
+        ("flow.percent", 95, "M221 S95"),
+        ("speed.percent", 101, None),
+        ("flow.percent", 89, None),
+    ],
+)
+def test_endpoint_revalidates_print_adjustments(host, action, value, command):
+    objects, send = host
+    stats = objects["print_stats"]
+    stats.print_start_time = 1.0
+    stats.get_status.return_value = {"state": "printing"}
+    objects["virtual_sdcard"].is_active.return_value = True
+    objects["plus4_job"] = Mock()
+    objects["plus4_job"].get_status.return_value = {"checked": True, "ok": True}
+    objects["gcode_macro M600"] = Mock()
+    objects["gcode_macro M600"].get_status.return_value = {"pending": False}
+    if command:
+        send(action=action, value=value, job=1000000)
+        objects["gcode"].run_script_from_command.assert_called_once_with(command)
+    else:
+        with pytest.raises(ValueError):
+            send(action=action, value=value, job=1000000)
+        objects["gcode"].run_script_from_command.assert_not_called()

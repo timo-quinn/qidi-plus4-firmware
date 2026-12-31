@@ -158,19 +158,29 @@ def load_config(config):
         previous = json.loads(Path("active.json").read_bytes())["plus4_panel"]
         status = {
             name: printer.lookup_object(name).get_status(now)
-            for name in ("print_stats", "virtual_sdcard", "pause_resume", "plus4_panel")
+            for name in (
+                "print_stats",
+                "virtual_sdcard",
+                "pause_resume",
+                "plus4_panel",
+                "plus4_job",
+                "gcode_macro M600",
+            )
         }
-        event = actions.proposal([decode(b"\x65\x11\x01\x01")], 17, previous, status, now)
-        if not event:
-            raise gcmd.error("Expected a pause from the simulated panel")
+        adjust = gcmd.get_command() == "SIM_SPEED"
+        frame = b"\x71\x11\x03\x4b\x00" if adjust else b"\x65\x11\x01\x01"
+        event = actions.proposal([decode(frame)], 17, previous, status, now)
+        if not event or event["action"] != ("speed.percent" if adjust else "pause"):
+            raise gcmd.error("Unexpected simulated panel action")
+        name = "speed" if adjust else "panel"
 
         def submit():
-            actions.send("panel.sock", event)
-            Path("panel.json").write_text(json.dumps({"accepted": True}))
+            actions.send(name + ".sock", event)
+            Path(name + ".json").write_text(json.dumps({"accepted": True}))
 
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.settimeout(2.0)
-            listener.bind("panel.sock")
+            listener.bind(name + ".sock")
             listener.listen(1)
             panel_thread = threading.Thread(target=submit)
             panel_thread.start()
@@ -182,6 +192,7 @@ def load_config(config):
         reactor.pause(now + 0.15)
 
     gcode.register_command("SIM_PANEL", panel_event)
+    gcode.register_command("SIM_SPEED", panel_event)
     gcode.register_command("CHECK_FANS", lambda gcmd: snapshot("fans.json"))
     gcode.register_command("SIM_ARMED", lambda gcmd: snapshot("loaded.json"))
     gcode.register_command(
@@ -251,4 +262,142 @@ def load_config(config):
 
     gcode.register_command("SIM_EDGE", sample_motion)
     gcode.register_command("SIM_SAMPLE", sample_motion)
+    if config.getboolean("cycle", False) is True:
+        _register_cycle(printer, gcode, config)
     return capture
+
+
+def _register_cycle(printer, gcode, config):
+    """File-output fixture only. Never configure a real heating or feeding path."""
+    from unofficial.box.dryer import Dryer
+    from unofficial.box.transport import Transport
+    from unofficial.printer.service import ServicePath
+
+    pins = printer.lookup_object("pins")
+    outputs = []
+    for pin in ("PA3", "PA4", "PA5", "PA6"):
+        obj = pins.setup_pin("digital_out", "mcu_box1:" + pin)
+        obj.setup_start_value(0, 0)
+        obj.setup_max_duration(2)
+        outputs.append(obj)
+
+    def cycle(gcmd):
+        if not all(mcu.is_fileoutput() for _, mcu in printer.lookup_objects("mcu")):
+            raise gcmd.error("Expected only file transports")
+        # Fictional fixture geometry. Klipper still plans the CoreXY and
+        # extrusion moves and emits them through the two MCU dictionaries.
+        path = ServicePath(
+            {
+                "entry": [10, 10],
+                "approach": [12, 10],
+                "cut": [13, 10],
+                "chute": [10, 15],
+                "brush_start": [11, 15],
+                "brush_end": [14, 15],
+                "z": 10,
+                "purge_mm": 1.0,
+                "wipes": 2,
+                "clearance": [9, 9, 16, 16],
+            }
+        )
+        toolhead = printer.lookup_object("toolhead")
+        toolhead.set_position([*path.points["entry"], path.z, 0], homing_axes="xyz")
+
+        def service(stage):
+            for (x, y), amount in path.route(stage):
+                toolhead.manual_move(
+                    [x, y, path.z, toolhead.get_position()[3] + amount], 1 if amount else 5
+                )
+            toolhead.wait_moves()
+
+        status = json.loads(Path("snapshot.json").read_bytes())
+        box = printer.lookup_object("plus4_box box1")
+        switch = status["filament_switch_sensor filament"]
+        switch.update(enabled=True, filament_detected=False)
+        transport = Transport(
+            max_age=2,
+            stall_timeout=3,
+            operation_timeout=8,
+            tools={
+                "T0": {"slot": "slot0", "material": "PLA"},
+                "T1": {"slot": "slot1", "material": "PLA"},
+            },
+        )
+        # Two synthetic tags parked. Four distinct switch transitions per
+        # round trip. Only the feedback state machine can choose a drive.
+        actions = [
+            ("observe", None),
+            ("select", "T0"),
+            ("load", None),
+            ("observe", None),
+            ("observe", None),
+            ("change", "T1"),
+            ("observe", None),
+            ("observe", None),
+            ("load", None),
+            ("observe", None),
+            ("observe", None),
+            ("unload", None),
+            ("observe", None),
+            ("observe", None),
+        ]
+        requests = []
+        for t, (action, tool) in enumerate(actions):
+            bits = 0x3C
+            if t in (3, 4, 5, 6, 9, 10, 11, 12):
+                bits ^= 16
+            if t in (3, 6, 9, 12):
+                bits ^= 32
+            box.on_sample(t, bits)
+            status["plus4_box box1"] = box.get_status(t)
+            switch["filament_detected"] = t in (4, 5, 10, 11)
+            result = transport.step(status, sampled_at=t, now=t, action=action, tool=tool)
+            if result["reason"]:
+                raise gcmd.error(f"Feed rehearsal failed at {t}: {result}")
+            if action == "change":
+                service("cut")
+            if result["loaded_tool"] == "T1" and result["phase"] == "loaded":
+                service("purge")
+            request = transport.feed_request()
+            if request is None:
+                continue
+            slot, direction = request
+            requests.append((slot, direction))
+            drive = printer.lookup_object("plus4_box_drive plus4_lane" + slot[4:])
+            try:
+                drive.do_enable(True)
+                drive.do_move(
+                    drive.commanded_pos + 0.25 * direction, speed=1.0, accel=5.0, sync=True
+                )
+                printer.lookup_object("toolhead").wait_moves()
+            finally:
+                drive.do_enable(False)
+        if result["phase"] != "empty" or requests != [
+            (slot, d) for slot in ("slot0", "slot1") for d in (1, 1, -1, -1)
+        ]:
+            raise gcmd.error("Unexpected simulated feed sequence")
+
+        if list(toolhead.get_position()) != [*path.points["entry"], path.z, path.purge]:
+            raise gcmd.error("Service path did not return to entry with expected extrusion")
+        # Exercise output scheduling with synthetic temperatures and airflow.
+        # Refresh the watchdog on every simulated second with an active output.
+        dryer = Dryer(1, 35, 3)
+        start = printer.lookup_object("toolhead").get_last_move_time() + 1
+        for tick, temp in enumerate((22, 22, 22, 33, 35, 34, 35, 35, 29, 29, 29, 29, 29, 29)):
+            status["aht10 box1"] = {"temperature": temp, "humidity": 35}
+            for side in "ab":
+                status[f"temperature_sensor heater_temp_{side}_box1"] = {"temperature": temp}
+            state = dryer.step(
+                status,
+                sampled_at=tick,
+                now=tick,
+                airflow=True,
+                action="start" if not tick else "observe",
+            )
+            for out, on in zip(outputs, [state["heat"]] + [state["fans"]] * 3):
+                out.set_digital(start + tick, int(on))
+        if state["phase"] != "complete":
+            raise gcmd.error(f"Dryer replay did not complete: {state}")
+        printer.lookup_object("toolhead").dwell(16)
+
+    gcode.register_command("SIM_BOX_CYCLE", cycle)

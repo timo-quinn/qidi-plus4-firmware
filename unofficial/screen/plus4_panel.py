@@ -3,6 +3,11 @@
 import uuid
 
 FANS = {"fan0.percent": 0, "fan2.percent": 2, "fan3.percent": 3}
+FACTORS = {"speed.percent": ("M220", 50), "flow.percent": ("M221", 90)}
+
+
+def valid_factor(action, value):
+    return action in FACTORS and type(value) is int and FACTORS[action][1] <= value <= 100
 
 
 class Panel:
@@ -34,7 +39,7 @@ class Panel:
             now = self.printer.get_reactor().monotonic()
             if (
                 self.printer.get_state_message()[1] != "ready"
-                or now - self.last < 1.5
+                or (fields["action"] != "pause" and now - self.last < 1.5)
                 or type(fields["sample"]) not in (int, float)
                 or not now - 2 < fields["sample"] <= now
                 or fields["sample"] <= self.last
@@ -69,6 +74,23 @@ class Panel:
             and sd.is_active()
         ):
             pause.cmd_PAUSE(self.gcode.create_gcode_command("PAUSE", "PAUSE", {}))
+            return
+        if (
+            valid_factor(action, value)
+            and fields["job"] > 0
+            and state == "printing"
+            and sd.is_active()
+        ):
+            job = lookup("plus4_job").get_status(now)
+            guard = lookup("plus4_box_guard", None)
+            if (
+                job.get("checked") is not True
+                or job.get("ok") is not True
+                or lookup("gcode_macro M600").get_status(now).get("pending") is not False
+                or (guard is not None and guard.get_status(now).get("latched") is not False)
+            ):
+                raise error("Unverified or interrupted job")
+            self.gcode.run_script_from_command(f"{FACTORS[action][0]} S{value}")
             return
         if (
             action in FANS

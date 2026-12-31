@@ -404,3 +404,29 @@ Box connections. For `initial_tool_mismatch`, verify the loaded spool
 and arm the correct lane. For `job_invalid`, run the offline inspector
 for line details. Resetting the SD file clears the result. The report
 omits filenames, raw G-code and comments.
+
+
+## Service geometry
+
+`python -m unofficial.printer check-service measurements.json` validates a
+local service area and reports travel distances. It has no printer connection.
+Keep the measurements private. The file is a JSON object with these fields.
+
+| Fields | Meaning |
+| --- | --- |
+| `entry`, `approach`, `cut`, `chute`, `brush_start`, `brush_end` | Six distinct XY pairs in mm. Both the cutter stroke and brush stroke follow a single axis. |
+| `clearance` | One clear rectangle in machine coordinates, ordered as minimum X, minimum Y, maximum X, maximum Y. Every segment must fit. |
+| `z`, `purge_mm`, `wipes` | Fixed service plane, positive extrusion length and number of brush round trips. |
+
+The [planner](service.py) returns from the cutter before unloading. The
+purge route begins only after the simulation confirms the replacement
+path. It extrudes at the chute and returns to entry after wiping.
+The simulator uses fictional coordinates and checks both CoreXY step
+streams, the extruder and stationary Z. The file check cannot detect
+obstructions, determine cutter contact, verify waste collection or plan
+the transition from the printed part. No service move is installed.
+
+The virtual SD inspector also checks `M220` and `M221` for a single
+positive finite `S` percentage. This syntax check does not establish
+a suitable print speed or flow. The optional screen controls have
+narrower limits described in the [panel guide](../screen/README.md#paired-controls-on-213).

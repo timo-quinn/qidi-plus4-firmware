@@ -36,6 +36,11 @@ def main():
     )
     parser.add_argument("--reader-probe", action="store_true", help="Read-only SPI reader identity")
     parser.add_argument(
+        "--stationary-tags",
+        action="store_true",
+        help="Opt into stationary spool reads with --reader-probe",
+    )
+    parser.add_argument(
         "--runout-guard",
         action="store_true",
         help="Optional supervised pause for a manually verified lane",

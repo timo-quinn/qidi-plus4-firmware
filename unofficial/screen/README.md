@@ -5,7 +5,7 @@
 This bridge uses the installed TJC display and upstream Moonraker status.
 It includes no TFT, vendor daemon or screen flasher. Status sessions are
 read-only toward Klipper by default. An optional local endpoint accepts
-three kinds of reviewed actions on the independent host.
+the specific actions listed under [paired controls](#paired-controls-on-213).
 The display still needs its existing panel firmware. Page assignments come
 from host protocol analysis and need testing on each physical UI revision.
 Keep the web interface available for actual control.
@@ -279,16 +279,32 @@ defaults to one second and accepts `--interval` from 1 to 10 seconds.
   The bridge never forwards raw touch or keyboard data. It cannot
   force the panel past a startup banner, update page or version mismatch.
 
+### GLOBAL startup on ready
+
+The 2.1.3 session can initialize a confirmed GLOBAL display with
+`--initialize-on-ready`. Rehearse it with `--trace` before considering a
+dedicated panel. This option is independent of the Klipper control socket.
+Only a single fresh `88 ff ff ff` notification starts the sequence. The
+printer must be ready and idle with all three temperatures, idle
+`print_stats`, inactive virtual SD and a confirmed unpaused state.
+The bridge sends the three fixed GLOBAL frames and requires a fresh
+page 3 reply before writing status. Replay reports `initialized`.
+
+Neither waking nor connecting triggers initialization. Stop on a version
+mismatch or unexpected page. This mode cannot identify a display,
+install a UI resource or recover a failed update.
+
 ### Paired controls on 2.1.3
 
 The optional [Klipper endpoint](plus4_panel.py) and [screen client](actions.py)
-support three actions. Both require explicit activation. A normal session
+support the actions below. Both require explicit activation. A normal session
 never opens a Klipper socket. The stock host lacks this endpoint.
 
 | Page | Input | Result |
 | --- | --- | --- |
 | 3 or 17 | Case light, widget 0 or 5 respectively | Set the opposite of the confirmed binary state. Klipper rechecks that state before writing. |
 | 17 | Pause/resume, widget 1 | Pause an active virtual SD print. A paused job stays paused. Resume still needs the printer controls and any required filament confirmation. |
+| 17 | Flow setting 2, speed setting 3 | Apply 90–100% flow or 50–100% speed on the same active, checked SD job. Both ends reject a pending filament change or latched guard. |
 | 35 | Numeric settings 22, 23, 24 | Set part, auxiliary or chamber circulation fan to 0–100% while idle with heater targets off. |
 
 Rehearse with `session --panel 2.1.3 --host-ui 2.1.3 --trace cycles.jsonl
@@ -306,11 +322,13 @@ interval. Keep the socket private. The per-process identifier prevents
 accidental cross-printer requests and is visible in status. It provides
 no authentication.
 
-The client drops ambiguous gestures and debounces for two seconds.
+The client drops ambiguous gestures and debounces settings for two seconds.
+Pause stays available immediately after a setting change. A fresh sample
+must still identify the same active job.
 The endpoint checks the process, job, state and sample age under the
 G-code mutex. Expired requests, a rejected action or lost acknowledgement
 stop the client without retrying. Check the resulting state separately.
-There is no panel request for heating, homing, extrusion, resume, cutting
+There is no panel request for heating, homing, standalone extrusion, resume, cutting
 or any Box motor. Page 35 fan controls also work with a passive chamber
 when the probe has a valid reading and both other targets are zero.
 

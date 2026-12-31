@@ -329,3 +329,12 @@ def test_incompatible_fan_requests(bad):
 @pytest.mark.parametrize("bad", ["START_PRINT BED=60 HOTEND=200", "M99106S255", "M99107"])
 def test_undeclared_or_private_controls_are_refused(bad):
     assert inspect_job(records(bad), {})["issues"][0]["code"] == "unsupported_command"
+
+
+@pytest.mark.parametrize(
+    "line", ["M220 S0", "M221 S-1", "M221 SNaN", "M220 S5 S7", "M221 D0", "M220 S100 P1"]
+)
+def test_preflight_rejects_invalid_speed_and_flow(line):
+    report = inspect_job(records("M220 S90", "M221 S100.0", line), {})
+    assert not report["ok"] and report["issue_count"] == 1
+    assert report["issues"][0]["line"] == 3 and report["issues"][0]["code"] == "print_factor"

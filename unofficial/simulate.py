@@ -29,7 +29,7 @@ PAUSE_JOBS = {
     "calibrated": b"M600\n",
     "runout": b"SIM_RUNOUT\n",
     "filament": b"G4 P1000\nSIM_FILAMENT_LOSS\n",
-    "panel": b"SIM_PROGRESS\nSIM_PANEL\n",
+    "panel": b"SIM_PROGRESS\nSIM_SPEED\nSIM_PANEL\n",
     "stall": (
         b"M83\nSIM_SAMPLE\nG1 E2 F240\nSIM_EDGE\n"
         b"G1 E2 F240\nSIM_SAMPLE\nG1 E-1 F240\nSIM_SAMPLE\n"
@@ -105,6 +105,61 @@ def box_parser(base, dictionaries):
         (dictionaries / "plus4-box-klipper.dict").read_bytes(), decompress=False
     )
     return protocol, parser
+
+
+def check_cycle_packets(base, dictionaries):
+    protocol, parser = box_parser(base, dictionaries)
+    outputs, drives = {}, {}
+    ticks = {pin: [] for pin in ("PA3", "PA4", "PA5", "PA6")}
+    positions = {}
+    directions = {}
+    for name, p in _box_messages(protocol, parser, (base / "output-mcu_box1").read_bytes()):
+        if name == "config_digital_out" and p["pin"] in ticks:
+            if p["value"] or p["default_value"] or p["max_duration"] != 2 * 84000000:
+                raise RuntimeError("Unexpected simulated dryer output configuration")
+            outputs[p["oid"]] = p["pin"]
+        elif name == "queue_digital_out" and p["oid"] in outputs:
+            ticks[outputs[p["oid"]]].append(p["on_ticks"])
+        elif name == "config_stepper":
+            drives[p["oid"]] = p["step_pin"]
+        elif name == "set_next_step_dir":
+            directions[p["oid"]] = p["dir"]
+        elif name == "queue_step":
+            pin = drives[p["oid"]]
+            counts = positions.setdefault(pin, [0, 0])
+            counts[directions.get(p["oid"], 0)] += p["count"]
+    if positions != {"PC14": [118, 118], "PB9": [118, 118]}:
+        raise RuntimeError(f"Expected a reversible half millimetre on each of A and B: {positions}")
+    for board, output in (("mainboard", "output-U_1"), ("toolhead", "output")):
+        parser = protocol["MessageParser"]()
+        parser.process_identify(
+            (dictionaries / f"plus4-{board}-klipper.dict").read_bytes(), decompress=False
+        )
+        pins, steps, directions = {}, {}, {}
+        for name, p in _box_messages(protocol, parser, (base / output).read_bytes()):
+            if name == "config_stepper":
+                pins[p["oid"]] = p["step_pin"]
+            elif name == "set_next_step_dir":
+                directions[p["oid"]] = p["dir"]
+            elif name == "queue_step":
+                counts = steps.setdefault(pins[p["oid"]], [0, 0])
+                counts[directions.get(p["oid"], 0)] += p["count"]
+        if board == "mainboard":
+            if set(steps) != {"PB4", "PC14"} or any(
+                abs(a - b) > 1 or min(a, b) < 100 for a, b in steps.values()
+            ):
+                raise RuntimeError(f"Expected reversible CoreXY service travel: {steps}")
+        elif set(steps) != {"PB9"} or abs(sum(steps["PB9"]) - 532) > 1:
+            raise RuntimeError(f"Expected a synthetic 1 mm purge: {steps}")
+    print("Passed CoreXY cutter and brush return, purge and stationary Z", flush=True)
+    for pin, values in ticks.items():
+        expected = [int(i in (2, 3, 5) if pin == "PA3" else i < 13) for i in range(14)]
+        if values != expected:
+            raise RuntimeError(f"Unexpected simulated dryer sequence on {pin}: {values}")
+    print(
+        "Passed reversible lane A/B transport, dryer hold, cooldown and shutdown packets",
+        flush=True,
+    )
 
 
 def check_air_packets(base, dictionaries):
@@ -275,7 +330,12 @@ def check_pause(base, scenario):
             "accepted": True
         }:
             raise RuntimeError("Expected a native pause from page 17")
-        print("Passed panel press, Klippy endpoint and paused SD position", flush=True)
+        if (
+            json.loads((base / "speed.json").read_bytes()) != {"accepted": True}
+            or abs(final["gcode_move"]["speed_factor"] - 0.75) > 0.00001
+        ):
+            raise RuntimeError("Panel adjustment did not reach the Klipper speed override")
+        print("Passed panel speed override, immediate pause and paused SD position", flush=True)
         return
     if scenario == "filament":
         if final["filament_switch_sensor filament"]["filament_detected"] is not False:
@@ -374,7 +434,10 @@ def check_snapshot(base, layout, scenario):
         {"events_hex": "86 ff ff ff"},
         cycle(3, "87", 35 if calibrated or scenario == "panel" else 3),
     ]
-    counts = [item["properties"] for item in replay(records, "2.1.3", host_ui="2.1.3")]
+    updates = list(replay(records, "2.1.3", host_ui="2.1.3", initialize=scenario == "panel"))
+    if scenario == "panel" and [item["initialized"] for item in updates] != [True, False, False]:
+        raise RuntimeError("Expected one panel startup on ready")
+    counts = [item["properties"] for item in updates]
     if counts != [3, 0, 9 if calibrated or scenario == "panel" else 3]:
         raise RuntimeError(f"Unexpected panel updates for {scenario}: {counts}")
     if calibrated:
@@ -498,6 +561,7 @@ def exercise(payload: Path, work: Path, scenario: str) -> None:
             devices=devices,
             environment=bool(devices),
             reader_probe=bool(devices),
+            stationary_tags=scenario == "four_boxes",
             commission_from=profile,
             operations=profile is not None,
             panel_controls=scenario == "panel",
@@ -576,8 +640,12 @@ gcode:
         commands.extend(("PLUS_FOUR_BOX_GUARD_STATUS", "PLUS_FOUR_BOX_GUARD_CHECK"))
     with (base / "printer.cfg").open("a") as f:
         f.write("\n[plus4_snapshot]\n")
+        if scenario == "operations":
+            f.write("cycle: True\n")
     (base / "objects.json").write_text(json.dumps(OBJECTS))
     commands.append("CHECK_STACK")
+    if scenario == "operations":
+        commands.extend(("SIM_BOX_CYCLE", "M400"))
     if scenario == "air":
         commands.extend(
             (
@@ -642,6 +710,8 @@ gcode:
         check_indicator_packets(base, dictionaries, box_count, scenario)
     if scenario == "air":
         check_air_packets(base, dictionaries)
+    if scenario == "operations":
+        check_cycle_packets(base, dictionaries)
     print(f"Passed {scenario} ({len(outputs)} simulated controllers)", flush=True)
 
 

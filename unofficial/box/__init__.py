@@ -63,7 +63,12 @@ def _reader(status, number):
         "state": state
         if state in ("idle", "reading", "verified", "identified", "failed")
         else None,
-        "version": _uint(data.get("version")) if state == "identified" else None,
+        "version": _uint(data.get("version")) if state in ("identified", "verified") else None,
+        **(
+            {"manufacturer": _uint(data.get("manufacturer")) if state == "verified" else None}
+            if data.get("stationary_tags") is True
+            else {}
+        ),
         "material": _uint(data.get("material")) if state == "verified" else None,
         "color": _uint(data.get("color")) if state == "verified" else None,
     }

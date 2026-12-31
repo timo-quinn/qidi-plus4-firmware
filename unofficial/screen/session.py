@@ -5,16 +5,20 @@ from __future__ import annotations
 import math
 
 from . import actions, bench
-from .protocol import END, PAGE_QUERY, check_versions, decode
-from .status import OBJECTS, PANEL_OBJECTS
+from .protocol import END, PAGE_QUERY, check_versions, decode, startup_plan
+from .status import OBJECTS, PANEL_OBJECTS, render
 
 
 class _Session:
-    def __init__(self, panel, host_ui, controls=False):
+    def __init__(self, panel, host_ui, controls=False, initialize=False):
         check_versions(panel, host_ui)
         if controls and panel != "2.1.3":
             raise ValueError("Controls require the 2.1.3 profile")
         self.controls = controls
+        if initialize and panel != "2.1.3":
+            raise ValueError("Panel initialization requires the 2.1.3 profile")
+        self.boot = startup_plan(panel, host_ui=host_ui) if initialize else ()
+        self.awaiting_home = False
         self.confirmed = None
         self.last_action = -10.0
         self.panel = panel
@@ -26,6 +30,10 @@ class _Session:
 
     def confirm(self, page, status):
         """Only send climate readings for an explicitly selected, still-online Box."""
+        if self.awaiting_home:
+            if page != 3:
+                raise ValueError("Expected the home page after panel initialization")
+            self.awaiting_home = False
         self.page = page
         if page != 135:
             self.box = self.box_count = None
@@ -107,6 +115,33 @@ class _Session:
                 self.box = self.box_count = None
             events.append(event)
 
+    def _initialize(self, port, status, deadline, stop):
+        # A ready notification is the only trigger. Never force a page on
+        # reconnect, wake, or while a file is active or paused.
+        def obj(name):
+            data = status.get(name)
+            return data if isinstance(data, dict) else {}
+
+        if (
+            obj("webhooks").get("state") != "ready"
+            or obj("print_stats").get("state") not in ("standby", "complete", "cancelled")
+            or obj("pause_resume").get("is_paused") is not False
+            or obj("virtual_sdcard").get("is_active") is not False
+            or len(render(status, 3, panel=self.panel)) != 3
+        ):
+            raise ValueError("Panel initialization requires a ready, idle operations profile")
+        self.seen.clear()
+        self.awaiting_home = True
+        for frame in self.boot:
+            if (
+                port.in_waiting
+                or (stop and stop.is_set())
+                or (deadline is not None and bench.monotonic() >= deadline)
+            ):
+                raise ValueError("Interrupted panel initialization")
+            if port.write(frame) != len(frame):
+                raise OSError("Incomplete panel initialization")
+
     def cycle(self, port, sample, *, stop=None, dispatch=None):
         events = []
         self._events(port, events)
@@ -114,8 +149,15 @@ class _Session:
         old_stamp = self.stamp
         action = None
         page, count = None, 0
+        initialized = False
+        if self.boot and any(event["kind"] == "ready" for event in events):
+            if len(events) != 1 or self.awaiting_home:
+                raise ValueError("Ambiguous panel startup")
+            initialized = True
         if not self.sleeping:
             self.stamp, status, deadline = sample(self.stamp)
+            if initialized:
+                self._initialize(port, status, deadline, stop)
             try:
                 page, count = bench._refresh(
                     port,
@@ -129,7 +171,11 @@ class _Session:
                 if self.controls and count:
                     self.confirmed = status.get("plus4_panel")
                     event = actions.proposal(events, page, previous, status, self.stamp)
-                    if event and self.stamp - old_stamp <= 2 and self.stamp - self.last_action >= 2:
+                    if (
+                        event
+                        and self.stamp - old_stamp <= 2
+                        and (event["action"] == "pause" or self.stamp - self.last_action >= 2)
+                    ):
                         if (
                             port.in_waiting
                             or (stop and stop.is_set())
@@ -141,12 +187,15 @@ class _Session:
                         if dispatch:
                             dispatch(event)
             except bench._Traffic as exc:
+                if initialized:
+                    raise ValueError("Interrupted panel initialization") from exc
                 self._events(port, events, exc.prefix)
                 # An event while querying or writing can race a page change.
                 # Require another deliberate selection before any climate writes.
                 self.box = None
         return {
             "events": [event["kind"] for event in events],
+            **({"initialized": initialized} if self.boot else {}),
             **({"action": action} if self.controls else {}),
             "sleeping": self.sleeping,
             "page": page,
@@ -155,14 +204,23 @@ class _Session:
         }
 
 
-def watch(panel, *, host_ui, write_status=False, interval=1.0, stop=None, controls_socket=None):
+def watch(
+    panel,
+    *,
+    host_ui,
+    write_status=False,
+    interval=1.0,
+    stop=None,
+    controls_socket=None,
+    initialize=False,
+):
     """Status-only by default. A dedicated local Klipper socket opts into controls."""
-    session = _Session(panel, host_ui, controls_socket is not None)
+    session = _Session(panel, host_ui, controls_socket is not None, initialize)
     objects = OBJECTS if panel == "2.1.3" else PANEL_OBJECTS
     if controls_socket is not None:
         if not controls_socket.is_absolute() or interval > 1.5:
             raise ValueError("Controls require an absolute socket path and a 1–1.5 s interval")
-        objects = (*objects, "plus4_panel", "output_pin caselight")
+        objects = (*objects, "plus4_panel", "plus4_job", "output_pin caselight")
 
     def update(port, stop):
         def sample(previous):
@@ -222,9 +280,9 @@ class _Transcript:
         return stamp, result["status"], None
 
 
-def replay(records, panel, *, host_ui, controls=False):
+def replay(records, panel, *, host_ui, controls=False, initialize=False):
     """Rehearse status refreshes without serial, clock delays or HTTP requests."""
-    session = _Session(panel, host_ui, controls)
+    session = _Session(panel, host_ui, controls, initialize)
     for record in records:
         port = _Transcript(record)
         report = session.cycle(port, port.sample)

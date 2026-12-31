@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 
-from .plus4_box import require_idle
+from .plus4_box import DEVICE, require_idle
+from .plus4_fm17550 import FIELD_OFF, StationaryReader
 
 READ = "fm17550_read_card_cb oid=%c"
 REPLY = "fm17550_read_card_return oid=%c status=%c data=%*s"
@@ -49,6 +50,19 @@ class BoxReader:
         if config.get("spi_bus") != "spi2" or config.get("spi_software_sclk_pin", None):
             raise config.error("Box readers require SPI2")
         self.retained = config.getboolean("retained_protocol", False)
+        self.native = config.getboolean("stationary_tags", False)
+        if self.native:
+            device = DEVICE.fullmatch(config.getsection("mcu mcu_" + self.box).get("serial"))
+            if (
+                self.retained
+                or not device
+                or device[1] != "stm32f401xc"
+                or config.has_section("virtual_sdcard")
+                or config.has_section("extruder")
+                or config.get_prefix_sections("plus4_box_drive ")
+                or config.get_prefix_sections("plus4_box_air ")
+            ):
+                raise config.error("Stationary tags require isolated independent diagnostics")
         speed = 5_000_000 if self.retained else 1_000_000
         self.spi = bus.MCU_SPI_from_config(config, 0, default_speed=speed)
         if self.retained:
@@ -58,6 +72,15 @@ class BoxReader:
         self.query = None
         self.state = "idle"
         self.tag = None
+        if self.native:
+            self.spi.setup_shutdown_msg(list(FIELD_OFF))
+            self.printer.lookup_object("gcode").register_mux_command(
+                "PLUS_FOUR_BOX_TAG",
+                "READER",
+                self.name,
+                self.read_tag,
+                desc="Read one stationary standard spool tag",
+            )
         self.printer.lookup_object("gcode").register_mux_command(
             "PLUS_FOUR_BOX_RFID" if self.retained else "PLUS_FOUR_BOX_READER_ID",
             "READER",
@@ -105,7 +128,52 @@ class BoxReader:
                 self.state = "failed"
         gcmd.respond_info(f"{self.name} material={first[0]} color={first[1]}")
 
+    def read_tag(self, gcmd):
+        if (
+            set(gcmd.get_command_parameters()) != {"READER", "CONFIRM"}
+            or gcmd.get("CONFIRM") != "STANDARD_SPOOL"
+            or self.state == "reading"
+        ):
+            raise gcmd.error("Present one standard spool and confirm with CONFIRM=STANDARD_SPOOL")
+        self.state, self.tag = "reading", None
+        try:
+            initial = require_idle(self.printer, self.box, gcmd)
+            engine = StationaryReader(self.spi, self.printer.get_reactor())
+            samples = []
+            for _ in range(2):
+                version(self.spi)
+                samples.append(engine.sample())
+                if initial != require_idle(self.printer, self.box, gcmd):
+                    raise ValueError("Box inputs changed during scan")
+            if samples[0] != samples[1]:
+                raise ValueError("Stationary spool samples disagree")
+            data = samples[0][1]
+            if not 1 <= data[0] <= 99 or not 1 <= data[1] <= 24:
+                raise ValueError("Unrecognized spool indices")
+            self.tag = data[:3]
+            self.observed = initial
+            self.state = "verified"
+        except ValueError as exc:
+            raise gcmd.error(str(exc)) from exc
+        finally:
+            if self.state == "reading":
+                self.state = "failed"
+        gcmd.respond_info(f"{self.name} material={data[0]} color={data[1]} manufacturer={data[2]}")
+
     def get_status(self, eventtime):
+        if self.native:
+            if self.tag is not None:
+                box = self.printer.lookup_object("plus4_box " + self.box, None)
+                if box is None or box.get_status(eventtime) != self.observed:
+                    self.state, self.tag = "idle", None
+            return {
+                "state": self.state,
+                "stationary_tags": True,
+                "version": 0xA1 if self.state in ("identified", "verified") else None,
+                "material": self.tag[0] if self.tag else None,
+                "color": self.tag[1] if self.tag else None,
+                "manufacturer": self.tag[2] if self.tag else None,
+            }
         if not self.retained:
             return {"state": self.state, "version": 0xA1 if self.state == "identified" else None}
         return {

@@ -133,6 +133,7 @@ def test_simulator_helpers_are_kept_out_of_klippy_extras():
         "plus4_box_motion.py",
         "plus4_box_indicators.py",
         "plus4_box_rfid.py",
+        "plus4_fm17550.py",
         "plus4_tools.py",
         "plus4_job.py",
         "plus4_job_check.py",

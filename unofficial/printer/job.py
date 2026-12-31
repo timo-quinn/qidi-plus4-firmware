@@ -90,7 +90,7 @@ _CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\ufeff]")
 # The two X-7 wiring profiles share hardware.cfg. Direct Klipper setters
 # include max_temp. PRINT_START in operations.cfg excludes it.
 _HOTEND_MIN, _HOTEND_MAX, _BED_MAX, _CHAMBER_MAX = 175, 370, 125, 65
-_CLASSIC = re.compile(r"M\s*0*(104|109|140|190|141|191|106|107)(?![0-9])")
+_CLASSIC = re.compile(r"M\s*0*(104|109|140|190|141|191|106|107|220|221)(?![0-9])")
 _EXTENDED = ("PRINT_START", "SET_HEATER_TEMPERATURE", "SET_FAN_SPEED")
 _FIELDS = re.compile(r"([A-Z_]+|\*)")
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?")
@@ -145,12 +145,17 @@ def _target_issue(text, code, chamber):
         return None
     fan = name in ("M106", "M107", "SET_FAN_SPEED")
     category = "fan_target" if fan else "heater_target"
+    if name in ("M220", "M221"):
+        category = "print_factor"
     message = f"Check {name} syntax and remove duplicate or unsupported parameters."
     try:
         if not code.startswith(name):
             raise ValueError
         params = _params(name, text[len(name) :])
-        if name == "PRINT_START":
+        if category == "print_factor":
+            message = "Use one positive finite speed or flow percentage S."
+            valid = 0 < _number(params.pop("S")) < float("inf")
+        elif name == "PRINT_START":
             message = "Supply one BED (0 to below 125), HOTEND (175 to below 370) and optional CHAMBER (0 to 65 with heater)."
             bed = _number(params.pop("BED"), emitted_as_mcode=True)
             hotend = _number(params.pop("HOTEND"))

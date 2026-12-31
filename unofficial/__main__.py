@@ -201,6 +201,11 @@ def main():
     render.add_argument("--environment", action="store_true")
     render.add_argument("--reader-probe", action="store_true")
     render.add_argument(
+        "--stationary-tags",
+        action="store_true",
+        help="Opt into stationary spool reads with --reader-probe",
+    )
+    render.add_argument(
         "--panel-controls", action="store_true", help="Enable the dedicated Klipper panel endpoint"
     )
     render.add_argument(
@@ -257,6 +262,7 @@ def main():
                 devices=args.device,
                 environment=args.environment,
                 reader_probe=args.reader_probe,
+                stationary_tags=args.stationary_tags,
                 air_test=args.air_test,
                 panel_controls=args.panel_controls,
                 operations=args.operations,

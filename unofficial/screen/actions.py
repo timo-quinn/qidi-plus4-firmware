@@ -5,7 +5,7 @@ import re
 import socket
 from time import monotonic
 
-from .plus4_panel import FANS
+from .plus4_panel import FANS, valid_factor
 from .status import HEATERS, passive_chamber
 
 
@@ -54,6 +54,18 @@ def proposal(events, page, previous, status, stamp):
         else:
             return None
     elif (
+        event["kind"] == "setting"
+        and page == 17
+        and valid_factor(intent, event["value"])
+        and job > 0
+        and obj("print_stats").get("state") == "printing"
+        and obj("pause_resume").get("is_paused") is False
+        and obj("virtual_sdcard").get("is_active") is True
+        and obj("plus4_job").get("checked") is True
+        and obj("plus4_job").get("ok") is True
+        and obj("gcode_macro M600").get("pending") is False
+        and ("plus4_box_guard" not in status or obj("plus4_box_guard").get("latched") is False)
+    ) or (
         event["kind"] == "setting"
         and page == 35
         and intent in FANS
