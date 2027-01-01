@@ -1392,6 +1392,23 @@ class Server(ThreadingHTTPServer):
         if path == "/server/database/list" and method == "GET":
             require(not params)
             return self.preferences.listing()
+        if path in (
+            "/server/database/backup",
+            "/server/database/restore",
+            "/server/database/compact",
+        ):
+            if not self.control:
+                raise Failure(403, "Read-only bridge")
+            with self.exclusive():
+                live = self.snapshot()["status"]
+                if (
+                    live["webhooks"]["state"] != "ready"
+                    or live.get("print_stats", {}).get("state")
+                    not in ("standby", "complete", "cancelled")
+                    or live.get("virtual_sdcard", {}).get("is_active")
+                ):
+                    raise Failure(409, "Database maintenance needs an idle printer")
+                return self.preferences.maintain(method, path.rsplit("/", 1)[1], params)
         if path.startswith("/server/database/config/"):
             action = path[len("/server/database/config/") :]
             if not self.control and action not in ("select", "select_all"):
@@ -2185,7 +2202,13 @@ class Handler(BaseHTTPRequestHandler):
             return 201, octoprint.uploaded(change, FILES) if local else change
         if length:
             require(
-                (self.command == "POST" or (self.command == "DELETE" and path == BATCH_DELETE))
+                (
+                    self.command == "POST"
+                    or (
+                        self.command == "DELETE"
+                        and path in (BATCH_DELETE, "/server/database/backup")
+                    )
+                )
                 and length <= (bridge_rpc.LIMIT if path == "/server/database/item" else MAX_FIELDS)
                 and self.headers.get_content_type() == "application/json"
             )

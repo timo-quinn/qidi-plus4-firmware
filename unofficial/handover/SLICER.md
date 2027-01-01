@@ -1091,7 +1091,7 @@ bridge stores this namespace in the independent job library.
 
 | HTTP | JSON-RPC | Operation |
 | --- | --- | --- |
-| `GET /server/database/list` | `server.database.list` | List populated client namespaces. There are no database backups on this route. |
+| `GET /server/database/list` | `server.database.list` | List populated client namespaces and saved [preference backups](#preference-backups). |
 | `GET /server/database/item` | `server.database.get_item` | Read a single key, or omit it to read the namespace. |
 | `POST /server/database/item` | `server.database.post_item` | Store a JSON `value` at a required `key` in control mode. |
 | `DELETE /server/database/item` | `server.database.delete_item` | Remove a key and return the previous value in control mode. |
@@ -1106,6 +1106,38 @@ Dashboard values have no authority over printer settings, broker binding
 or camera sources. The vendor configuration database and its account
 records are unavailable here. The packaged WebSocket replay exercises
 these methods during a paused job.
+
+### Preference backups
+
+These 2.1.3 maintenance requests work in control mode with Klipper ready
+and no active or paused print. Use the authenticated bridge. A backup
+covers the Fluidd namespace and the supported [QIDI client settings](#qidi-client-preferences).
+It excludes uploaded jobs, queues, history, credentials managed by the
+service and machine configuration. Anyone with control access can restore
+or replace these shared settings. Keep secrets out of client preferences.
+
+| HTTP | JSON-RPC | Result |
+| --- | --- | --- |
+| `POST /server/database/backup` | `server.database.post_backup` | Save the current preferences. Returns `backup_path`. |
+| `DELETE /server/database/backup` | `server.database.delete_backup` | Delete one named snapshot and return `backup_path`. |
+| `POST /server/database/restore` | `server.database.restore` | Verify the checksum and restore both tables in one transaction. Returns `restored_tables` and `restored_namespaces`. |
+| `POST /server/database/compact` | `server.database.compact` | Compact the local SQLite library. Returns `previous_size` and `new_size` in bytes. |
+
+Pass `filename` when restoring or deleting. To create a snapshot, omit
+`filename` for a timestamped `sqldb-backup-YYYYMMDD-HHMMSS.db` name
+or supply a name beginning with a letter or digit. Use up to 96 ASCII
+letters, digits, dots, underscores or hyphens. Reusing a name replaces
+that snapshot. The bridge retains up to 16 names. Read `backups` in
+`server.database.list` for the names to pass back.
+
+`backup_path` is a logical identifier under `backup/database/`. The
+snapshots live in the same SQLite library and survive restarts only
+with `--library`. They cannot recover a lost library or import a vendor
+database. Restore takes effect immediately. Refresh connected clients
+to load the restored settings. Compaction accepts no arguments and
+requires a library of at most 64 MiB with twice its size plus 16 MiB
+free. It rewrites the library, including job storage, without restoring
+any previous jobs.
 
 ### QIDI client preferences
 

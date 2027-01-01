@@ -4134,3 +4134,146 @@ def test_qidi_config_batch_atomic_private_and_read_only(client):
         ]
     )
     assert not calls
+
+
+def test_local_preference_backup_restore_delete_and_compaction(client):
+    request, calls, status, _ = client
+    status["print_stats"]["state"] = "standby"
+    base = "/server/database/"
+    item = {"namespace": "fluidd", "key": "uiSettings.layout", "value": ["camera", "printer"]}
+    config = {"section": "general", "key": "language", "value": "fr_FR"}
+    assert request(base + "item", item)[0] == 200
+    assert request(base + "config/update", config)[0] == 200
+
+    def call(action, **args):
+        return request("/server/jsonrpc", rpc("server.database." + action, args))[1]["result"]
+
+    name = "settings.db"
+    path = call("post_backup", filename=name)["backup_path"]
+    assert path == "backup/database/" + name
+    assert request(base + "list")[1]["result"]["backups"] == [name]
+    assert request(base + "item", dict(item, value="other"))[0] == 200
+    assert request(base + "config/delete?section=general", method="DELETE")[0] == 200
+    assert request("/server/files/upload", upload())[0] == 201
+    restored = call("restore", filename=name)
+    assert restored == {
+        "restored_tables": ["fluidd", "client_config"],
+        "restored_namespaces": ["fluidd"],
+    }
+    assert call("get_item", namespace="fluidd", key=item["key"]) == item
+    assert call("config.select_all")["general.language"] == "fr_FR"
+    result = call("compact")
+    assert result["previous_size"] > 0 and result["new_size"] > 0
+    assert request("/server/files/gcodes/Cube%201.gcode") == (200, JOB)
+    assert request(base + "backup?filename=settings.db", method="DELETE")[1]["result"] == {
+        "backup_path": path
+    }
+    assert request(base + "restore", {"filename": name})[0] == 404
+    generated = request(base + "backup", {})[1]["result"]["backup_path"].split("/")[-1]
+    assert generated.startswith("sqldb-backup-") and generated.endswith(".db")
+    assert call("delete_backup", filename=generated)["backup_path"].endswith(generated)
+    assert call("list") == {"namespaces": ["fluidd"], "backups": []}
+    assert not calls
+
+
+def test_preferences_backup_admission_and_capacity(client):
+    request, calls, status, server = client
+    base = "/server/database/"
+    for action in ("backup", "restore", "compact"):
+        assert request(base + action, {})[0] == 409
+    status["print_stats"]["state"] = "standby"
+    for filename in ("../foo.db", "/tmp/name", "a\\b.db", ".db", "", None, True, "a" * 100):
+        assert request(base + "backup", {"filename": filename})[0] == 400
+    server.control = False
+    for action in ("backup", "restore", "compact"):
+        assert request(base + action, {})[0] == 403
+    assert request(base + "backup?filename=first.db", method="DELETE")[0] == 403
+    server.control = True
+    for i in range(16):
+        assert request(base + "backup", {"filename": str(i) + ".db"})[0] == 200
+    assert request(base + "backup", {"filename": "excess.db"})[0] == 409
+    assert request(base + "backup", {"filename": "0.db"})[0] == 200
+    assert request(base + "compact", {"path": "anything"})[0] == 400
+    assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Persistent storage requires POSIX ownership")
+def test_settings_restore_persistent_atomic_and_bounded(client, tmp_path):
+    root = tmp_path / "backups"
+    root.mkdir(mode=0o700)
+    base = "/server/database/"
+    args = {"filename": "initial.db"}
+    _, _, status, _ = client
+    status["print_stats"]["state"] = "complete"
+    key = {"namespace": "fluidd", "key": "language"}
+    with slicer.Server(tmp_path, KEY, port=0, library=root, control=True) as server:
+        server.invoke("POST", base + "backup", args)
+        server.invoke("POST", base + "item", dict(key, value="de"))
+    with slicer.Server(tmp_path, KEY, port=0, library=root, control=True) as server:
+        assert server.invoke("GET", base + "list", {})["backups"] == ["initial.db"]
+        assert not server.invoke("POST", base + "restore", args)["restored_namespaces"]
+        assert not server.invoke("GET", base + "list", {})["namespaces"]
+        server.invoke("POST", base + "item", dict(key, value="es"))
+        with server.library.connect() as db:
+            db.execute("UPDATE preference_backups SET payload='{}'")
+        with pytest.raises(slicer.Failure) as exc:
+            server.invoke("POST", base + "restore", args)
+        assert exc.value.status == 409
+        assert server.invoke("GET", base + "item", key)["value"] == "es"
+
+
+def test_preferences_backup_rolls_back_a_failed_second_table_write(client):
+    request, calls, status, server = client
+    status["print_stats"]["state"] = "standby"
+    base = "/server/database/"
+    key = {"namespace": "fluidd", "key": "theme"}
+    language = {"section": "general", "key": "language"}
+    args = {"filename": "before.db"}
+    for theme, locale in (("light", "en_US"), ("dark", "fr_FR")):
+        assert request(base + "item", dict(key, value=theme))[0] == 200
+        assert request(base + "config/update", dict(language, value=locale))[0] == 200
+        if theme == "light":
+            assert request(base + "backup", args)[0] == 200
+    with server.library.connect() as db:
+        db.execute(
+            "CREATE TRIGGER fail_restore BEFORE INSERT ON client_config "
+            "BEGIN SELECT RAISE(ABORT, 'write failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        server.invoke("POST", base + "restore", args)
+    assert request(base + "item?namespace=fluidd&key=theme")[1]["result"]["value"] == "dark"
+    assert request(base + "config/select_all", {})[1]["result"]["general.language"] == "fr_FR"
+    assert not calls
+
+
+def test_database_maintenance_over_live_websocket(client):
+    from websockets.sync.client import connect
+
+    request, calls, status, server = client
+    status["print_stats"]["state"] = "standby"
+    address = f"127.0.0.1:{server.server_port}"
+    with connect(
+        "ws://" + address + "/websocket",
+        origin="http://" + address,
+        proxy=None,
+        additional_headers={"X-Api-Key": KEY},
+        open_timeout=3,
+        close_timeout=2,
+    ) as ws:
+
+        def call(action, params=None):
+            ws.send(json.dumps(rpc("server.database." + action, params)))
+            return json.loads(ws.recv(timeout=3))
+
+        args = {"filename": "web.db"}
+        assert call("post_backup", args)["result"]["backup_path"] == "backup/database/web.db"
+        assert call("list")["result"]["backups"] == ["web.db"]
+        assert call("post_backup", {"filename": 1})["error"]["code"] == -32602
+        status["print_stats"]["state"] = "paused"
+        assert call("restore", args)["error"]["code"] == 409
+        status["print_stats"]["state"] = "complete"
+        assert not call("restore", args)["result"]["restored_namespaces"]
+        assert call("compact")["result"]["new_size"] > 0
+        assert call("delete_backup", args)["result"]["backup_path"] == "backup/database/web.db"
+    assert request("/server/database/list")[1]["result"]["backups"] == []
+    assert not calls

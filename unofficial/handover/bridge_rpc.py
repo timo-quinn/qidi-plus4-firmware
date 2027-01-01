@@ -64,6 +64,8 @@ CONTROL = {
     "printer.gcode.script",
     "server.history.reset_totals",
     "server.history.update.one_job_id",
+    "server.database.restore",
+    "server.database.compact",
     "server.database.config.select",
     "server.database.config.select_all",
     "server.database.config.update",
@@ -73,6 +75,8 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "server.database.post_backup": ("POST", "/server/database/backup"),
+    "server.database.delete_backup": ("DELETE", "/server/database/backup"),
     "server.database.config.delete": ("DELETE", "/server/database/config/delete"),
     "server.database.get_item": ("GET", "/server/database/item"),
     "server.database.post_item": ("POST", "/server/database/item"),
@@ -398,6 +402,9 @@ class Session:
             "printer.multi_color_controller.set_filament_info",
             "server.files.zip",
             "server.files.delete_batch_file",
+            "server.database.post_backup",
+            "server.database.delete_backup",
+            "server.database.restore",
             "server.database.get_item",
             "server.database.post_item",
             "server.database.delete_item",
