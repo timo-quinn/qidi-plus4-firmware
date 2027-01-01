@@ -187,7 +187,9 @@ class QuietGate:
         self.printer = printer
         self.devices = devices
         self.job = None
-        printer.lookup_object("webhooks").register_endpoint("plus4/panel_quiet", self.handle)
+        hooks = printer.lookup_object("webhooks")
+        hooks.register_endpoint("plus4/panel_quiet", self.handle)
+        hooks.register_endpoint("plus4/panel_tune", self.tune)
 
     def active(self, now):
         if self.job is not None:
@@ -199,19 +201,26 @@ class QuietGate:
                 self.job = None
         return self.job is not None
 
-    def handle(self, req):
+    def tune(self, req):
+        self.handle(req, keypad=True)
+
+    def handle(self, req, *, keypad=False):
         fields = req.get_dict("event")
         with self.printer.lookup_object("gcode").get_mutex():
-            accepted = not req.get_client_connection().is_closed() and self.toggle(fields)
+            accepted = not req.get_client_connection().is_closed() and self.apply(fields, keypad)
         req.send({"accepted": accepted})
 
-    def toggle(self, fields):
+    def apply(self, fields, keypad):
         now = self.printer.get_reactor().monotonic()
         lookup = self.printer.lookup_object
         panel = lookup("plus4_panel")
         service = self.devices
-        factor = lookup("gcode_move").get_status(now)["speed_factor"]
-        target = 100 if self.active(now) else 50
+        flow = keypad and fields.get("action") == "flow.percent"
+        factor = (
+            lookup("gcode_move").get_status(now).get("extrude_factor" if flow else "speed_factor")
+        )
+        target = fields.get("value") if keypad else (100 if self.active(now) else 50)
+        minimum = 90 if flow else 50
         if (
             fields.keys() != {"instance", "job", "sample", "value", "action", "factor"}
             or fields["instance"] != panel.instance
@@ -221,12 +230,13 @@ class QuietGate:
             or type(fields["sample"]) not in (int, float)
             or not max(panel.last, now - 1.5) < fields["sample"] <= now
             or now - panel.last < 1.5
-            or fields["action"] != "speed.percent"
+            or fields["action"] != ("flow.percent" if flow else "speed.percent")
             or type(fields["value"]) is not int
+            or not minimum <= target <= 100
             or fields["value"] != target
             or type(fields["factor"]) not in (int, float)
             or type(factor) not in (int, float)
-            or not 0.5 <= fields["factor"] <= 1
+            or not minimum / 100 <= fields["factor"] <= 1
             or fields["factor"] != factor
             or self.printer.get_state_message()[1] != "ready"
             or service.state != "connected"
@@ -249,7 +259,8 @@ class QuietGate:
         except Refused:
             return False
         panel.last = now
-        self.job = fields["job"] if target == 50 else None
+        if not flow:
+            self.job = fields["job"] if not keypad and target == 50 else None
         return True
 
 
@@ -379,8 +390,8 @@ def panel_session():
         def _events(self, port, events, prefix=b""):
             # The pinned session lacks some Controls buttons. Pass all
             # other complete or partial events back to its normal decoder.
-            release = getattr(self, "fan_release", None)
-            self.fan_release = None
+            release = getattr(self, "late_release", None)
+            self.late_release = None
             if (self.page == 35 or release) and not prefix and port.in_waiting:
                 from unofficial.screen.protocol import END
 
@@ -393,7 +404,7 @@ def panel_session():
                         self.page == 35
                         and prefix[:2] == bytes([101, 35])
                         and len(prefix) == 7
-                        and prefix[2] in (6, 7, 8, 9, 13, 35, 37)
+                        and prefix[2] in (3, 6, 7, 8, 9, 13, 35, 37)
                         and prefix[3:4] in (b"\x00", b"\x01")
                         and prefix[4:] == END
                     ):
@@ -404,6 +415,7 @@ def panel_session():
                                 "widget": prefix[2],
                                 "type_id": prefix[3],
                                 "intent": {
+                                    3: "heater.edit",
                                     13: "box.open",
                                     35: "files.open",
                                     37: "settings.open",
@@ -416,6 +428,23 @@ def panel_session():
                             events.append(dict(events[0], type_id=0))
                         prefix = b""
             super()._events(port, events, prefix)
+            # Keypad results are consumed on pages 18 and 36. Never replay
+            # a delayed value on the parent. Retain direct heater packets
+            # on panels that have never opened page 36, and always allow Off.
+            if any(
+                e["kind"] == "setting"
+                and (
+                    self.page == 17
+                    or (
+                        self.page == 35
+                        and getattr(self, "heater_keypad", False)
+                        and e["widget"] in (0, 1, 2)
+                        and e["value"]
+                    )
+                )
+                for e in events
+            ):
+                events.clear()
             self.gestures = events
 
     return PairedSession("2.1.3", "2.1.3", controls=True, initialize=True)
@@ -489,7 +518,7 @@ class AutomaticTitle:
         return getattr(self.port, name)
 
 
-def fan_press(events, page, widget):
+def single_press(events, page, widget):
     if not events:
         return False
     first = events[0]
@@ -581,8 +610,8 @@ def fan_page(session, port, work, stop, current, sample=None):
         events = []
     session.gestures = events
     catalog = panel_files.read(work, status)
-    back = fan_press(events, 58, 22)
-    if not catalog or not catalog.manual_route or back or fan_press(events, 58, 33):
+    back = single_press(events, 58, 22)
+    if not catalog or not catalog.manual_route or back or single_press(events, 58, 33):
         destination = (
             17
             if session.confirmed["job"]
@@ -600,12 +629,12 @@ def fan_page(session, port, work, stop, current, sample=None):
             session=session,
             navigate=destination,
         )
-        if back or fan_press(events, 58, 33):
-            session.fan_release = bytes([101, 58, events[0]["widget"], 0]) + END
+        if back or single_press(events, 58, 33):
+            session.late_release = bytes([101, 58, events[0]["widget"], 0]) + END
         session.gestures = []
         return dict(report, page=page, properties=count)
 
-    if fan_press(events, 58, 9):
+    if single_press(events, 58, 9):
         session.drag_until = session.stamp + 4
     # Page 58 reuses the six temperature fields from Controls.
     frames = render(status, 35, panel="2.1.3")
@@ -674,19 +703,9 @@ class HeaterButtons:
         return self.presets.get(widget, (0, None))[1]
 
 
-def controls(session, port, work, stop, report, current, previous, before):
-    from unofficial.screen import bench
-    from unofficial.screen.protocol import END
-
-    old = getattr(session, "controls_view", None)
-    session.controls_view = None
-    page = report["page"]
-    if page not in (3, 35, 58) or not report["properties"] or not session.confirmed:
-        return
-    status = current["status"]
+def manual_view(status, catalog, page):
     data = status.get("plus4_handover", {})
     stamp = status.get("toolhead", {}).get("print_time")
-    catalog = panel_files.read(work, status)
     if (
         not catalog
         or not catalog.manual_route
@@ -697,7 +716,24 @@ def controls(session, port, work, stop, report, current, previous, before):
         return
     targets = tuple(status.get(name, {}).get("target") for name in manual.HEATERS.values())
     speeds = tuple(status.get(name, {}).get("speed") for name in manual.PANEL_FANS)
-    view = (catalog.manual_route, session.confirmed, page, stamp, targets, speeds)
+    return (catalog.manual_route, status["plus4_panel"].copy(), page, stamp, targets, speeds)
+
+
+def controls(session, port, work, stop, report, current, previous, before):
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END
+
+    old = getattr(session, "controls_view", None)
+    session.controls_view = None
+    page = report["page"]
+    if page not in (3, 35, 58) or not report["properties"] or not session.confirmed:
+        return
+    status = current["status"]
+    catalog = panel_files.read(work, status)
+    view = manual_view(status, catalog, page)
+    if not view:
+        return
+    _, _, _, stamp, targets, speeds = view
     continuous = (
         old is not None
         and old[:3] == view[:3]
@@ -710,10 +746,19 @@ def controls(session, port, work, stop, report, current, previous, before):
     session.buttons.observe(targets, catalog.response, session.stamp)
     session.controls_view = view
     events = getattr(session, "gestures", [])
+    if page == 35 and continuous and old == view and single_press(events, 35, 3):
+        keypad_confirm(port, stop, current, 36, opening=True)
+        session.keypad = (35, 3, view, session.stamp + 30)
+        session.heater_keypad = True
+        session.page = 36
+        session.distance = None
+        session.gestures = []
+        report.update(page=36, properties=0)
+        return
     if page == 58:
         # While a finger is down the display is intentionally not refreshed.
         # Compare against the start of the edit, even across several polls.
-        if fan_press(events, 58, 9):
+        if single_press(events, 58, 9):
             session.drag_view = view if continuous and old == view else False
         elif session.drag_view is not None:
             if not continuous or old != view or session.drag_view != view:
@@ -864,6 +909,202 @@ def quiet_button(session, port, work, stop, report, current, previous, before):
         report["action"] = "quiet"
 
 
+def tuning_view(status, stamp):
+    from unofficial.screen import actions
+
+    service = status.get("plus4_handover", {})
+    colour = service.get("colour")
+    panel = status.get("plus4_panel")
+    move = status.get("gcode_move", {})
+    factor = move.get("speed_factor")
+    flow = move.get("extrude_factor")
+    check = {"kind": "setting", "page": 17, "value": 100, "intent": "speed.percent"}
+    if (
+        not actions.proposal([check], 17, panel, status, stamp)
+        or service.get("panel") != "connected"
+        or service.get("thermal_wait") is not None
+        or (colour and colour.get("phase") != "printing")
+        or status.get("plus4_tools", {}).get("pending_tool")
+        or type(factor) not in (int, float)
+        or not 0.5 <= factor <= 1
+        or type(flow) not in (int, float)
+        or not 0.9 <= flow <= 1
+    ):
+        return None
+    return panel.copy(), flow, factor, service.get("quiet")
+
+
+def keypad_confirm(port, stop, current, page, *, opening=False):
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END, PAGE_QUERY
+
+    for frame in ([f"page {page}".encode("ascii") + END] if opening else []) + [PAGE_QUERY]:
+        if stop.is_set() or port.in_waiting or bench.monotonic() >= current["deadline"]:
+            raise ValueError("Interrupted keypad navigation")
+        if port.write(frame) != len(frame):
+            raise OSError("Short keypad frame")
+    if port.read(5) != bytes([102, page]) + END or port.in_waiting:
+        raise ValueError("Unconfirmed keypad page")
+
+
+def keypad_input(port, source, widget):
+    from unofficial.screen.protocol import END, decode
+
+    if not port.in_waiting:
+        return None
+    first = port.read(1)
+    if first in (bytes([134]), bytes([135])):
+        if port.read(3) != END:
+            raise ValueError("Incomplete keypad sleep notification")
+        return decode(first)
+    if first == bytes([101]):
+        frame = first + port.read(6)
+        if frame == bytes([101, source, widget, 0]) + END and not port.in_waiting:
+            return None
+        if len(frame) != 7 or not frame.endswith(END):
+            raise ValueError("Invalid keypad gesture")
+        if port.in_waiting and port.read(7) != frame[:3] + bytes([0]) + END:
+            raise ValueError("Mixed keypad gestures")
+        if frame[1] == {17: 18, 35: 36}[source] and frame[3] == 1:
+            return decode(frame[:-3])
+        return {}
+    if first != bytes([113]):
+        raise ValueError("Unexpected keypad input")
+    frame = first + port.read(7)
+    if len(frame) != 8 or not frame.endswith(END):
+        raise ValueError("Invalid keypad result")
+    if port.in_waiting:
+        # Reject both results, including a duplicate sent before the next poll.
+        if port.read(8) != frame:
+            raise ValueError("Mixed keypad results")
+        return {}
+    event = decode(frame[:-3])
+    expected = (0, 1, 2) if source == 35 else (widget,)
+    if event["page"] != source or event["widget"] not in expected:
+        return {}
+    return event
+
+
+def keypad_cycle(session, port, work, stop, current, sample, dispatch):
+    from unofficial.screen import actions, bench
+    from unofficial.screen.protocol import END
+
+    source, widget, view, until = session.keypad
+    report = {
+        "page": session.page,
+        "properties": 0,
+        "action": None,
+        "box": None,
+        "initialized": False,
+        "sleeping": False,
+        "events": [],
+    }
+    result = keypad_input(port, source, widget)
+    if result and result["kind"] in ("sleep", "wake"):
+        session.sleeping = result["kind"] == "sleep"
+        result = {}
+    if session.sleeping:
+        # Hold serial output until wake. No edit survives a sleep notification.
+        session.keypad = (source, widget, view, -1)
+        return dict(report, sleeping=True)
+    before = session.stamp
+    session.stamp, status, _ = sample(before)
+    keypad_confirm(port, stop, current, session.page)
+    panel = status["plus4_panel"]
+    if source == 35:
+        catalog = panel_files.read(work, status)
+        observed = manual_view(status, catalog, 35)
+        destination = 17 if panel["job"] else 35 if catalog and catalog.manual_route else 3
+    else:
+        observed = tuning_view(status, session.stamp)
+        destination = 17 if panel["job"] else 3
+    valid = 0 < session.stamp - before <= 2 and session.stamp < until and view == observed
+    if valid and result is None:
+        return report
+    session.keypad = None
+    session.gestures = []
+    urgent = None
+    if result and result["kind"] == "touch":
+        session.late_release = bytes([101, session.page, result["widget"], 0]) + END
+        if valid and source == 35 and result["widget"] == 33:
+            destination = 3
+            session.controls_view = None
+        if valid and source == 17 and result["widget"] in (0, 1):
+            urgent = actions.proposal([dict(result, page=17)], 17, view[0], status, session.stamp)
+            if urgent and urgent["action"] == "cancel.dialog":
+                destination = 53
+        result = None
+    page, count = bench._refresh(
+        port,
+        session.panel,
+        status,
+        deadline=current["deadline"],
+        stop=stop,
+        seen=session.seen,
+        session=session,
+        navigate=destination,
+    )
+    session.confirmed = panel
+    report.update(page=page, properties=count)
+    if urgent:
+        if urgent["action"] == "cancel.dialog":
+            session.cancel_until = session.stamp + 10
+        elif urgent["action"] == "pause" and bench.monotonic() < current["deadline"]:
+            session.last_action = session.stamp
+            dispatch(urgent)
+            report["action"] = "pause"
+        return report
+    if source == 35:
+        if not valid:
+            session.controls_view = None
+        elif result:
+            session.gestures = [result]
+            report["events"] = ["setting"]
+            controls(session, port, work, stop, report, current, view[1], before)
+        return report
+    if not valid or not result or session.stamp - session.last_action < 2:
+        return report
+    event = actions.proposal([result], source, view[0], status, session.stamp)
+    if (
+        event
+        and not port.in_waiting
+        and not stop.is_set()
+        and bench.monotonic() < current["deadline"]
+    ):
+        session.last_action = session.stamp
+        response = printctl.request(
+            work, "plus4/panel_tune", timeout=2, event=dict(event, factor=view[widget - 1])
+        )
+        if response == {"accepted": True}:
+            report.update(action=event["action"], events=["setting"])
+    return report
+
+
+def open_keypad(session, port, stop, current, report, previous, before):
+    old = getattr(session, "tuning_view", None)
+    session.tuning_view = None
+    if report["page"] != 17 or not report["properties"] or report["action"]:
+        return
+    view = tuning_view(current["status"], session.stamp)
+    session.tuning_view = view
+    if (
+        not view
+        or old != view
+        or previous != session.confirmed
+        or not 0 < session.stamp - before <= 2
+    ):
+        return
+    for widget in (2, 3):
+        if single_press(session.gestures, 17, widget):
+            keypad_confirm(port, stop, current, 18, opening=True)
+            session.keypad = (17, widget, view, session.stamp + 30)
+            session.page = 18
+            session.tuning_view = session.quiet_view = None
+            session.gestures = []
+            report.update(page=18, properties=0)
+            return
+
+
 def cycle(session, port, work, stop):
     from unofficial.screen import bench
     from unofficial.screen.status import OBJECTS
@@ -925,6 +1166,8 @@ def cycle(session, port, work, stop):
     if getattr(session, "browser", None) is not None:
         return panel_files.refresh(session, display, work, stop, sample)
     confirmed = session.confirmed
+    if getattr(session, "keypad", None):
+        return keypad_cycle(session, display, work, stop, current, sample, dispatch)
     if session.page == 58:
         report = fan_page(session, display, work, stop, current, sample)
     else:
@@ -936,7 +1179,7 @@ def cycle(session, port, work, stop):
             and confirmed == session.confirmed
             and 0 < session.stamp - before <= 2
             and getattr(session, "controls_view", None)
-            and fan_press(session.gestures, 35, 22)
+            and single_press(session.gestures, 35, 22)
         ):
             catalog = panel_files.read(work, current["status"])
             if (
@@ -947,6 +1190,7 @@ def cycle(session, port, work, stop):
                 report = fan_page(session, display, work, stop, current)
     quiet_button(session, port, work, stop, report, current, confirmed, before)
     controls(session, port, work, stop, report, current, confirmed, before)
+    open_keypad(session, display, stop, current, report, confirmed, before)
     if (
         report["page"] in (3, 35, 58)
         and report["properties"]

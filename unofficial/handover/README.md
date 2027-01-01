@@ -338,6 +338,28 @@ Both actions require matching consecutive panel samples and an active
 print. Pauses, heater waits, Box faults, tool changes and stale requests
 prevent switching. No fan, driver or Z setting changes with this button.
 
+### Print keypad
+
+On a verified active print, select **Flow** for 90–100% or **Speed** for
+50–100%. Enter one value on the keypad and check the updated percentage
+on the printing page. Changing speed here clears Quiet mode, even at
+50%. A flow change leaves Quiet mode alone. Allow two seconds between
+commands. The keypad also supports Pause and the separate cancellation
+dialog. Returning without a value leaves both factors unchanged.
+
+The paired service confirms page 17, opens page 18, and expects a single
+page 17 setting for the selected widget. It checks the job, both factors
+and the interlocks during the edit. It abandons the edit on sleep,
+a missed refresh, a conflicting change or a 30-second timeout. The
+printer rechecks the selected factor under the G-code lock before
+issuing `M220` or `M221`. The 2.1.3 `xindi` handlers at lines
+157827–157875 and 162574–162591 identify the page and widget mapping.
+The independent service keeps its existing ranges and rejects values
+outside them. The `dashboard-tune` replay checks both settings against
+a packaged SD job. Physical keypad timing remains untested.
+
+### Paired resume
+
 To resume an ordinary supervised pause,
 first check the printer and clearances and re-arm the lane if needed.
 Use `permit-resume --yes` once. This authorizes the paired panel for

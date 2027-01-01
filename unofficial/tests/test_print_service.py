@@ -2362,6 +2362,11 @@ def test_quiet_press_needs_confirmed_speed_and_single_job(monkeypatch, tmp_path)
         "job",
         "lag",
         "bad-action",
+        "keypad-speed",
+        "keypad-flow",
+        "keypad-stale",
+        "keypad-limit",
+        "keypad-guard",
         "closed",
         "replay",
         "feed",
@@ -2394,12 +2399,15 @@ def test_quiet_gate_rechecks_job_and_speed_inside_gcode_mutex(change):
         finally:
             locked.pop()
 
-    speed = {"speed_factor": 1.0}
+    speed = {"speed_factor": 1.0, "extrude_factor": 0.95}
 
     def issue(command):
         assert locked
         calls.append(command)
-        speed["speed_factor"] = {"M220 S50": 0.5, "M220 S100": 1.0}[command]
+        if command == "M221 S94":
+            speed["extrude_factor"] = 0.94
+        else:
+            speed["speed_factor"] = {"M220 S50": 0.5, "M220 S100": 1.0}[command]
 
     stats = SimpleNamespace(print_start_time=1.1, get_status=lambda _: {"state": "printing"})
     objects = {
@@ -2413,7 +2421,7 @@ def test_quiet_gate_rechecks_job_and_speed_inside_gcode_mutex(change):
             get_status=lambda _: {"pending": change == "m600" and bool(calls)}
         ),
         "plus4_box_guard": SimpleNamespace(
-            get_status=lambda _: {"latched": change == "guard" and bool(calls)}
+            get_status=lambda _: {"latched": change in ("guard", "keypad-guard") and bool(calls)}
         ),
         "plus4_job": SimpleNamespace(
             get_status=lambda _: {"checked": True, "ok": not (change == "unchecked" and calls)}
@@ -2454,6 +2462,22 @@ def test_quiet_gate_rechecks_job_and_speed_inside_gcode_mutex(change):
     assert calls == ["M220 S50"]
     clock[0] = 7.0
     fields.update(factor=0.5, sample=6.9, value=100)
+    if change.startswith("keypad-"):
+        if change == "keypad-speed":
+            fields.update(value=50)
+        else:
+            fields.update(
+                action="flow.percent",
+                value=89 if change == "keypad-limit" else 94,
+                factor=0.96 if change == "keypad-stale" else 0.95,
+            )
+        gate.tune(req)
+        assert replies.pop() == {"accepted": change in ("keypad-speed", "keypad-flow")}
+        assert calls[1:] == {"keypad-speed": ["M220 S50"], "keypad-flow": ["M221 S94"]}.get(
+            change, []
+        )
+        assert gate.active(7) is (change != "keypad-speed")
+        return
     if change == "manual":
         speed["speed_factor"] = 0.95
         assert not gate.active(6)

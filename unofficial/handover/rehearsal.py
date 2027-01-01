@@ -584,7 +584,7 @@ def panel_cycle(work, session, page, touch=None, destination=None, *, setting=No
     if setting is not None:
         widget, value = setting
         reply["events_hex"] = (
-            bytes([113, 35 if page == 58 else page, widget])
+            bytes([113, {18: 17, 36: 35, 58: 35}.get(page, page), widget])
             + value.to_bytes(2, "little")
             + b"\xff" * 3
         ).hex()
@@ -1269,6 +1269,20 @@ def exercise(work, process, guarded):
         time.sleep(1.0)
         assert panel_cycle(work, session, 17, 13)["action"] == "quiet" and speed() == 1
         print("Verified paired Quiet reduced and restored active SD speed", flush=True)
+        for widget, value, field in ((3, 78, "speed_factor"), (2, 94, "extrude_factor")):
+            time.sleep(1.05)
+            panel_cycle(work, session, 17)
+            assert panel_cycle(work, session, 17, widget, 18)["page"] == 18
+            time.sleep(1.05)
+            attempt = panel_cycle(work, session, 18, destination=17, setting=(widget, value))
+            assert attempt["action"] == ("speed.percent" if widget == 3 else "flow.percent"), (
+                attempt
+            )
+            factor = api(work, "objects/query", objects={"gcode_move": [field]})["status"][
+                "gcode_move"
+            ][field]
+            assert abs(factor - value / 100) < 0.00001
+        print("Verified page 18 keyboard speed and flow with the active SD job", flush=True)
         for script in (
             "EXCLUDE_OBJECT NAME=LID.STL_1",
             "M220 S95",
@@ -1428,7 +1442,14 @@ def exercise(work, process, guarded):
                 controls.refresh_panel()
                 panel_cycle(work, session, 35)
                 controls.panel_response = []
-                panel_cycle(work, session, 35, touch, setting=setting)
+                if setting:
+                    assert panel_cycle(work, session, 35, 3, 36)["page"] == 36
+                    assert (
+                        panel_cycle(work, session, 36, destination=35, setting=setting)["page"]
+                        == 35
+                    )
+                else:
+                    panel_cycle(work, session, 35, touch)
                 wait(lambda: bool(controls.panel_response))
                 assert controls.panel_response[1] == "accepted", (
                     touch,
@@ -1457,7 +1478,7 @@ def exercise(work, process, guarded):
                 button(setting=(widget, target))
                 assert status()[heater]["target"] == target
             wait(lambda: view()["idle_timeout"]["state"] == "Ready")
-            print("Verified page 35 PID heater targets", flush=True)
+            print("Verified page 36 keypad PID heater targets", flush=True)
             controls.refresh_panel()
             panel_cycle(work, session, 35)
             time.sleep(1.1)
@@ -3186,7 +3207,7 @@ def simulate(payload, work, guarded):
         job.write_text(
             "PRINT_START BED=50 HOTEND=205\nG90\nM83\nG1 X20 Y20 E0.1 F600\n"
             "EXCLUDE_OBJECT_DEFINE NAME=CUBE_0\nEXCLUDE_OBJECT_DEFINE NAME=LID.STL_1\n"
-            + "G4 P10\n" * 32
+            + "G4 P10\n" * 52
             + "EXCLUDE_OBJECT_START NAME=CUBE_0\n"
             + "".join(f"G1 X{x} E0.1 F600\n" for x in range(21, 27))
             + "EXCLUDE_OBJECT_END NAME=CUBE_0\nEXCLUDE_OBJECT_START NAME=LID.STL_1\n"

@@ -44,7 +44,7 @@ def replay(tmp_path, monkeypatch, request):
     )
     session = accessories.panel_session()
 
-    def tick(page, widget=None, nav=None):
+    def tick(page, widget=None, nav=None, *, action=None):
         clock[0] += 1
         frames = []
 
@@ -66,7 +66,7 @@ def replay(tmp_path, monkeypatch, request):
             }
         )
         report = accessories.cycle(session, port, tmp_path, threading.Event())
-        assert report["action"] is None
+        assert report["action"] == action
         return report["page"], frames
 
     manual = getattr(request, "param", False) == "manual"
@@ -1387,3 +1387,205 @@ def test_wrong_fan_page_packets_never_dispatch(replay, monkeypatch, packet):
     assert tick(35, 22, 58)[0] == 58
     with pytest.raises(ValueError, match="fan"):
         tick(58, packet)
+
+
+@pytest.fixture
+def tuning(replay, monkeypatch):
+    tick, _, status = replay
+    controls_status(status)
+    status.update(
+        {
+            "plus4_panel": dict(status["plus4_panel"], job=71),
+            "print_stats": {"state": "printing", "filename": "part.gcode"},
+            "virtual_sdcard": {"is_active": True, "progress": 0.2},
+            "plus4_job": {"checked": True, "ok": True},
+            "gcode_macro M600": {"pending": False},
+            "gcode_move": {"speed_factor": 1.0, "extrude_factor": 0.96},
+        }
+    )
+    status["plus4_handover"]["quiet"] = False
+    calls = []
+    orig = printctl.request
+
+    def capture(work, method, **args):
+        if method == "objects/query":
+            return orig(work, method, **args)
+        if method == "plus4/panel":
+            assert args["event"]["action"] in ("pause", "cancel")
+        else:
+            assert method == "plus4/panel_tune"
+        calls.append(args["event"])
+        return {"accepted": True}
+
+    monkeypatch.setattr(printctl, "request", capture)
+    assert tick(3, None, 17)[0] == 17
+    return tick, status, calls
+
+
+@pytest.mark.parametrize(
+    "widget,value,field,factor", [(2, 93, "flow.percent", 0.96), (3, 72, "speed.percent", 1.0)]
+)
+def test_print_keypad_commits_only_the_open_field(tuning, widget, value, field, factor):
+    tick, _, calls = tuning
+    assert tick(17, widget, 18)[0] == 18
+    assert tick(18, bytes([101, 17, widget, 0]) + END)[0] == 18
+    assert tick(18)[1] == [b"sendme"]
+    packet = bytes([113, 17, widget, value, 0]) + END
+    assert tick(18, packet, 17, action=field)[0] == 17
+    tick(17, packet)
+    [event] = calls
+    assert (event["action"], event["value"], event["job"], event["factor"]) == (
+        field,
+        value,
+        71,
+        factor,
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "job",
+        "factor",
+        "pause",
+        "warmup",
+        "tool",
+        "guard",
+        "wrong",
+        "limit",
+        "cancel",
+        "timeout",
+        "ambiguous",
+    ],
+)
+def test_print_keypad_discards_changed_or_ambiguous_gestures(tuning, change):
+    tick, status, calls = tuning
+    assert tick(17, 3, 18)[0] == 18
+    packet = bytes([113, 17, 3, 97, 0]) + END
+    if change == "job":
+        status["plus4_panel"] = dict(status["plus4_panel"], job=72)
+    elif change == "factor":
+        status["gcode_move"]["speed_factor"] = 0.9
+    elif change == "pause":
+        status["pause_resume"]["is_paused"] = True
+    elif change == "warmup":
+        status["plus4_handover"]["thermal_wait"] = "extruder"
+    elif change == "tool":
+        status["plus4_handover"]["colour"] = {"phase": "cutting"}
+    elif change == "guard":
+        status["plus4_box_guard"] = {"latched": True}
+    elif change == "wrong":
+        packet = bytes([113, 17, 2, 97, 0]) + END
+    elif change == "limit":
+        packet = bytes([113, 17, 3, 101, 0]) + END
+    elif change == "cancel":
+        packet = 12
+    elif change == "timeout":
+        for _ in range(29):
+            assert tick(18)[0] == 18
+    elif change == "ambiguous":
+        packet += packet
+    assert tick(18, packet, 17)[0] == 17
+    assert not calls
+
+
+@pytest.mark.parametrize("replay", ["manual"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="local panel datagrams")
+@pytest.mark.parametrize(
+    "change",
+    [
+        "valid",
+        "bed",
+        "chamber",
+        "motion",
+        "newer",
+        "warmup",
+        "job",
+        "timeout",
+        "lost",
+        "fan",
+        "wrong",
+        "cancel",
+        "replay",
+    ],
+)
+def test_heater_keypad_needs_same_stationary_controller(replay, monkeypatch, change):
+    tick, server, status = replay
+    controls_status(status)
+    status["heater_generic chamber"] = {"temperature": 30, "target": 0}
+    packets = []
+    monkeypatch.setattr(
+        accessories.panel_files, "send_box", lambda work, route, msg: packets.append(msg[4])
+    )
+    tick(3, 34, 35)
+    page, frames = tick(35, 3, 36)
+    assert page == 36 and b"page 36" in frames
+    assert tick(36, bytes([101, 35, 3, 0]) + END)[0] == 36
+    widget, value = {"bed": (1, 55), "chamber": (2, 45)}.get(change, (0, 205))
+    packet = bytes([113, 35, widget, value, 0]) + END
+    target = 35
+    if change == "motion":
+        status["toolhead"]["print_time"] += 1
+    elif change == "newer":
+        status["extruder"]["target"] = 213
+    elif change == "warmup":
+        status["plus4_handover"]["thermal_wait"] = "heater_bed"
+    elif change == "job":
+        status["plus4_panel"] = dict(status["plus4_panel"], job=44)
+        status["print_stats"] = {"state": "printing", "filename": "part.gcode"}
+        status["virtual_sdcard"].update(is_active=True, progress=0.3)
+        target = 17
+    elif change == "timeout":
+        for _ in range(28):
+            assert tick(36)[0] == 36
+    elif change == "lost":
+        server.panel_manual = False
+        server.refresh_panel()
+        target = 3
+    elif change == "wrong":
+        packet = bytes([113, 17, 3, 80, 0]) + END
+    elif change == "fan":
+        packet = bytes([113, 35, 22, 80, 0]) + END
+    elif change == "cancel":
+        packet = 33
+        target = 3
+    assert tick(36, packet, target)[0] == target
+    if change == "replay":
+        tick(35)
+        tick(35, packet)
+    assert packets == (
+        [{"widget": widget, "value": value, "target": 0}]
+        if change in ("valid", "bed", "chamber", "replay")
+        else []
+    )
+
+
+def test_print_keypad_pause_and_confirmed_cancel(tuning):
+    tick, _, calls = tuning
+    assert tick(17, 2, 18)[0] == 18
+    assert tick(18, 1, 17, action="pause")[0] == 17
+    assert [e["action"] for e in calls] == ["pause"]
+    tick(17, bytes([101, 18, 1, 0]) + END)
+    assert tick(17, 3, 18)[0] == 18
+    assert tick(18, 0, 53)[0] == 53
+    assert len(calls) == 1
+    tick(53, bytes([101, 18, 0, 0]) + END)
+    tick(53, 0, action="cancel")
+    assert [e["action"] for e in calls] == ["pause", "cancel"]
+
+
+def test_print_keypad_requires_matching_navigation(tuning):
+    tick, _, calls = tuning
+    with pytest.raises(ValueError, match="Unconfirmed"):
+        tick(17, 3, 19)
+    assert not calls
+
+
+def test_print_keypad_sleep_abandons_edit_until_reconfirmed(tuning):
+    tick, _, calls = tuning
+    assert tick(17, 3, 18)[0] == 18
+    assert tick(18, bytes([134]) + END)[1] == []
+    assert tick(18)[1] == []
+    assert tick(18, bytes([135]) + END, 17)[0] == 17
+    tick(17, bytes([113, 17, 3, 91, 0]) + END)
+    assert not calls

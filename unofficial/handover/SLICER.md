@@ -1254,10 +1254,14 @@ turn off the heaters.
   lose the session or miss fresh samples. Each press requests one move.
   Retraction and extrusion use 5 mm/s on a hot external spool. The
   [dashboard travel and heater checks](#manual-controls) also apply here.
-* Enter a hotend target from 1 to 369 °C, a bed target from 1 to 120 °C
+* Open the temperature keypad from Controls and finish the entry within
+  30 seconds. Enter a hotend target from 1 to 369 °C, a bed target from 1 to 120 °C
   or an installed chamber heater target from 45 to 65 °C. The configured
   PID maximum must be higher. Enter zero to turn a heater off. A passive
-  chamber probe cannot accept targets.
+  chamber probe cannot accept targets. Opening the keypad clears the
+  selected move distance. Select it again before jogging. A motion,
+  target, fan speed or job change during entry cancels the edit.
+  Check the current reading before starting again.
 * Press a heater button to switch it off. A second press on Controls can
   restore a temperature entered on this visit only after the bridge has
   acknowledged both requests and the observed targets agree. Typing zero
@@ -1277,7 +1281,13 @@ turn off the heaters.
   an external spool. Support the machine as needed and home again before
   jogging. Files and enabled Settings tabs also open from Controls.
 
-The 2.1.3 `xindi` click handler maps page 35 buttons 6–9 to both move
+The 2.1.3 `xindi` click handler opens the heater keypad on page 36
+from page 35 button 3 (158583–158607). The keypad sends a page 35
+setting and returns to Controls (162594–162659). After opening the keypad,
+the bridge ignores late positive targets outside it. A session that
+never opens the keypad still accepts direct Controls settings.
+See also the separate [print keypad](README.md#print-keypad).
+The same click handler maps page 35 buttons 6–9 to both move
 and filament distance, 10–11 to home and release, and 14–21 to signed
 axis and filament moves. Its separate numeric handler uses little-endian
 values on widgets 0–2 and 22–24. Page 58 uses buttons 6–8 for the fans
