@@ -30,6 +30,7 @@ with tempfile.TemporaryDirectory() as tmp:
 PY
 mkdir -p /run/plus4-diagnostics /run/plus4-recovery
 chown nobody /run/plus4-diagnostics
+install -d -m 0700 -o nobody /var/lib/plus4-box
 echo '{"box":"/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SYNTHETIC-if00"}' > /run/plus4-recovery/device
 if [ "$PRINT_MODE" = 1 ]; then
     echo 1234567890abcdef1234567890abcdef >/etc/machine-id
@@ -81,7 +82,7 @@ def stop(self,port,baud,*args):
     assert "extras.plus4_handover" in sys.modules
     if os.environ.get("PRINT_MODE")=="1":
         assert "extras.plus4_job" in sys.modules
-        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories","print_status","feed","extras.manual_stepper","colours","extras.plus4_tools"} <= sys.modules.keys()
+        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories","print_status","feed","extras.manual_stepper","colours","reload_store","extras.plus4_tools"} <= sys.modules.keys()
         import unofficial.screen.session, serial
         assert Path("/run/plus4-diagnostics/klippy.sock").is_socket()
         print("Commissioned ARM64 job module and socket active",flush=True)

@@ -1370,3 +1370,77 @@ def test_material_wait_holds_station_and_guard_through_ramp(reserve, source, des
         assert events[:2] == ["armed", "target"]
         assert len(events) == 3 and events[2][0] == "purge" and events[2][1] >= 3
         assert c.phase == "returning"
+
+
+@pytest.mark.parametrize("enabled", [True, False, 0, 1, None, "true", {}])
+def test_auto_reload_boot_policy_requires_boolean_and_spares(reserve, enabled):
+    data = json.loads(reserve.read_text())
+    data["automatic"]["auto_reload"] = enabled
+    reserve.write_text(json.dumps(data))
+    if type(enabled) is bool:
+        assert read(reserve)["automatic"]["auto_reload"] is enabled
+        del data["automatic"]["spares"]
+        reserve.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        read(reserve)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "fault",
+        "printing",
+        "runout_wait",
+        "pending",
+        "selected",
+        "preparing",
+        "pause",
+        "warm",
+        "occupied",
+        "inlet",
+        "armed",
+        "guard",
+        "unstable",
+        "invalid",
+        "no_spares",
+        "stale",
+        "instance",
+        "locked",
+    ],
+)
+def test_reload_setting_refused_without_cold_clear_idle_and_fresh_sample(recovery, reason):
+    from contextlib import nullcontext
+
+    change, evidence, _ = recovery
+    change.automatic = {"spares": {"T0": "slot1"}} if reason != "no_spares" else AUTO
+    change.phase = reason if reason in ("fault", "printing", "runout_wait") else "idle"
+    change.devices = SimpleNamespace(
+        instance="live", preparation={"phase": "running" if reason == "preparing" else "idle"}
+    )
+    change.tools.pending = "T1" if reason == "pending" else None
+    change.sd.current_file = object() if reason == "selected" else None
+    change.guard.pause.pause_command_sent = reason == "pause"
+    change.printer.idle = reason != "warm"
+    evidence.paths = [1] if reason == "occupied" else []
+    evidence.occupied = reason == "inlet"
+    change.guard.slot = "slot1" if reason == "armed" else None
+    change.guard.reason = "changed" if reason == "guard" else None
+    change.preference = SimpleNamespace(write=evidence.commands.append)
+    previous = change.lookup
+    box = SimpleNamespace(changed=0 if reason == "unstable" else -3)
+    change.lookup = lambda name: box if name == colours.BOX else previous(name)
+    mutex = nullcontext()
+    mutex.test = lambda: reason == "locked"
+    change.gcode.get_mutex = lambda: mutex
+    change.last = -10
+    now = change.reactor.monotonic()
+    values = {
+        "action": "auto-reload",
+        "instance": "other" if reason == "instance" else "live",
+        "sample": now - 2 if reason == "stale" else now,
+        "enable": "2" if reason == "invalid" else "0",
+    }
+    req = SimpleNamespace(get_str=values.get, get_float=values.get, error=ValueError)
+    with pytest.raises(ValueError):
+        change.handle(req)
+    assert change.reload_override is None and not evidence.commands

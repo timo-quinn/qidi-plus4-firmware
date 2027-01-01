@@ -44,6 +44,8 @@ def load_config(config):
             raise config.error("Expected private print socket and live controllers")
         printing.register(printer, profile)
         devices = Accessories(config)
+        if devices.colours:
+            devices.colours.restore_reload(profile)
     elif not args.get("debuginput") or args.get("debugoutput") or args.get("apiserver"):
         raise config.error("Expected private input and retained MCU transports")
     reactor = printer.get_reactor()

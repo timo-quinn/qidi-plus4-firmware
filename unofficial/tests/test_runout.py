@@ -1085,3 +1085,29 @@ def test_final_path_requires_quiet_encoder_disabled_motor_and_released_inlet(fin
     c.box["motion_edges"] += 1
     with pytest.raises(ValueError):
         c.check()
+
+
+def test_disabled_auto_reload_prevents_recovery_before_any_travel(active):
+    active.reload_override = False
+    with pytest.raises(ValueError, match="Active filament path lost"):
+        active.detect_runout(20)
+    assert active.recovery is None and active.tools.mapping == active.profile["tools"]
+
+
+def test_disabled_auto_reload_prevents_parked_substitution(parking):
+    parking.reload_override = False
+    with pytest.raises(ValueError, match="reload disabled"):
+        parking.check()
+    assert parking.dest == "slot1"
+    assert parking.tools.mapping == parking.profile["tools"]
+
+
+def test_disabled_auto_reload_checks_only_primary_before_feed(active):
+    active.automatic = dict(AUTO, auto_reload=False)
+    assert active.auto_reload is False
+    current = colours.inventory(active.box)
+    assert active.select_lane("T1", active.tools.mapping, active.initial, current) == "slot1"
+    with pytest.raises(ValueError, match="reload disabled"):
+        active.select_lane("T0", active.tools.mapping, active.initial, current)
+    active.reload_override = True
+    assert active.select_lane("T0", active.tools.mapping, active.initial, current) == "slot2"

@@ -261,3 +261,76 @@ def test_renew_adjusts_cadence_without_replacing_fields_or_corrupting_expiry(ses
     assert not s.report(token, 0.7, sample(112))
     assert s.report(token, 2, sample(111))
     assert broker.sent[-1][1]["data"]["status"]["extruder"]["target"] == 200
+
+
+def test_box_focus_projects_only_public_hardware_with_reload_deltas(session):
+    client, broker = session
+    token = client.focus(
+        "focus.start",
+        {
+            "expireAt": 1235000,
+            "objects": {
+                "multi_color_controller": [],
+                "box_extras": ["loaded_slot", "e_endstop_state"],
+                "box_stepper slot2": [],
+                "aht10 box1": ["humidity"],
+            },
+        },
+    )
+    colour = {"phase": "printing", "automatic": True, "auto_reload": True, "operation_slot": None}
+    state = {
+        "webhooks": {"state": "ready"},
+        "plus4_handover": {
+            "instance": "private",
+            "slot": "slot2",
+            "box_activity": {"colour": colour},
+            "job_uid": "private",
+        },
+        "plus4_box box1": {
+            "online": True,
+            "path_occupied": True,
+            "present": [False, False, True, True],
+            "motion_edges": 3,
+            "lane_changes": [0] * 4,
+        },
+        "plus4_box_guard": {"slot": "slot2", "state": "armed", "latched": False},
+        "filament_switch_sensor filament": {"filament_detected": True, "enabled": True},
+        "aht10 box1": {"humidity": 38.6, "temperature": 27},
+        "multi_color_controller": {"box": {"path": "private"}, "task": {"filename": "private"}},
+        "box_extras": {"loaded_slot": "private"},
+    }
+    data = {"status": state, "eventtime": 1}
+    assert client.report(token, 0, data)
+    first = broker.sent[-1][1]["data"]["status"]
+    assert "private" not in json.dumps(first)
+    assert first["box_extras"] == {"loaded_slot": "slot2", "e_endstop_state": 1}
+    assert first["box_stepper slot2"] == {"runout_button": 0}
+    assert first["aht10 box1"] == {"humidity": 38.6}
+    controller = first["multi_color_controller"]
+    assert controller["auto_reload_detect"] == 1
+    assert controller["box"]["box0_aht20_humidity"] == 38
+    assert len(controller["box"]) == 441
+    assert not client.report(token, 1, data)
+    colour["auto_reload"] = False
+    assert client.report(token, 2, data)
+    assert broker.sent[-1][1]["data"]["status"] == {
+        "multi_color_controller": {"auto_reload_detect": 0}
+    }
+    state["plus4_box box1"]["online"] = False
+    assert client.report(token, 3, data)
+    delta = broker.sent[-1][1]["data"]["status"]
+    assert delta["box_extras"]["loaded_slot"] is None
+    assert delta["multi_color_controller"]["box_count"] == 0
+    assert delta["box_stepper slot2"]["runout_button"] is None
+    assert "private" not in json.dumps(broker.sent)
+
+
+def test_box_focus_never_forwards_an_unverified_client_object(session):
+    client, broker = session
+    token = client.focus(
+        "focus.start", {"expireAt": 1235000, "objects": {"multi_color_controller": []}}
+    )
+    assert not client.report(
+        token, 0, {"status": {"multi_color_controller": {"box": {"private": 1}}}, "eventtime": 4}
+    )
+    assert not broker.sent

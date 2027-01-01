@@ -1187,6 +1187,8 @@ class Server(ThreadingHTTPServer):
             if path == "/printer/gcode/help":
                 require(not params)
                 commands = self.console.help(self.control)
+                if self.control and type(box_view.reload_setting(report["status"])) is bool:
+                    commands[box_view.RELOAD] = "Allow commissioned spare lanes for this profile"
                 if self.control and self.box_view.presets:
                     commands[box_view.COMMAND] = (
                         "Label a stationary Box or external spool for display"
@@ -1465,6 +1467,30 @@ class Server(ThreadingHTTPServer):
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
+                if params["script"].upper().startswith(box_view.RELOAD):
+                    match = re.fullmatch(
+                        box_view.RELOAD + r'[ \t]+ENABLE=("?)([01])\1',
+                        params["script"],
+                        re.IGNORECASE | re.ASCII,
+                    )
+                    require(match)
+                    if type(box_view.reload_setting(report["status"])) is not bool:
+                        raise Failure(409, "No commissioned spare lanes")
+                    enable = match[2]
+                    with self.exclusive():
+                        result = printctl.request(
+                            self.work,
+                            "plus4/colour",
+                            action="auto-reload",
+                            enable=enable,
+                            instance=self.instance,
+                            sample=report["eventtime"],
+                            timeout=3,
+                        )
+                        if result.get("auto_reload") is not (enable == "1"):
+                            raise Failure(409, "Automatic reload was not confirmed")
+                    self.console.record(box_view.RELOAD + " ENABLE=" + enable)
+                    return "ok"
                 if params["script"].upper().startswith(box_view.COMMAND):
                     self.box_view.observe(report, params["script"])
                     self.console.record(box_view.COMMAND)

@@ -10,6 +10,8 @@ User=mks
 UMask=0077
 RuntimeDirectory=plus4-diagnostics
 RuntimeDirectoryMode=0700
+StateDirectory=plus4-box
+StateDirectoryMode=0700
 WorkingDirectory=/run/plus4-diagnostics
 Environment=HOME=/run/plus4-diagnostics
 Environment=PYTHONHOME=/usr/local/lib/plus4-handover/payload/runtime/usr

@@ -101,12 +101,17 @@ def read(path):
 
 
 def sample(work=printctl.WORK):
-    fields = {name: list(keys) for name, keys in reporting.PUBLIC.items()}
+    fields = {
+        name: list(keys)
+        for name, keys in reporting.PUBLIC.items()
+        if name not in reporting.BOX_FIELDS
+    }
+    fields["plus4_box box1"].append("lane_changes")
     # The job route uses the supplied ID, never the local filename. Keep
     # this identifier out of the user-selectable focus fields.
     fields["print_stats"].append("uid")
     del fields["fan_generic cooling_fan"]
-    fields["plus4_handover"] = ["instance", "job_uid"]
+    fields["plus4_handover"] = ["instance", "job_uid", "slot", "box_activity"]
     report = printctl.request(work, "objects/query", objects=fields, timeout=3)
     status = report["status"]
     if "fan" in status:

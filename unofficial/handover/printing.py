@@ -173,6 +173,7 @@ def check_colours(profile, machine, box, slot):
             and set(auto)
             - {
                 "spares",
+                "auto_reload",
                 "motion_distance",
                 "runout",
                 "transit",
@@ -192,6 +193,10 @@ def check_colours(profile, machine, box, slot):
                     type(auto["motion_distance"]) in (int, float)
                     and 0 < auto["motion_distance"] <= 30
                 )
+            )
+            and (
+                "auto_reload" not in auto
+                or (type(auto["auto_reload"]) is bool and auto.get("spares"))
             )
             and type(profile["service"].get("purge_mm")) in (int, float),
             "expected measured engagement and release limits",

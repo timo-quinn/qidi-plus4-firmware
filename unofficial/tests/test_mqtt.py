@@ -100,7 +100,9 @@ def test_focus_has_no_control_channel_or_retained_replay():
 def test_sample_never_queries_arbitrary_fields(monkeypatch):
     def query(work, method, *, objects, timeout):
         assert method == "objects/query" and timeout <= 3
-        assert objects["plus4_handover"] == ["instance", "job_uid"]
+        assert objects["plus4_handover"] == ["instance", "job_uid", "slot", "box_activity"]
+        assert "lane_changes" in objects["plus4_box box1"]
+        assert not {"box_extras", "multi_color_controller", "box_stepper slot0"} & objects.keys()
         assert "filename" not in objects["print_stats"]
         assert "temperature" in objects["extruder"]
         assert objects["display_status"] == ["progress"]
@@ -163,6 +165,35 @@ def test_authenticated_tls_broker_round_trip(broker):
         assert topic == "u/example" and msg["data"]["status"] == {"extruder": {"temperature": 211}}
         focus("focus.full")
         assert inbox.get(timeout=4)[1]["data"] == msg["data"]
+        state["plus4_handover"].update(
+            slot="slot0",
+            box_activity={"colour": {"automatic": True, "phase": "idle", "auto_reload": False}},
+        )
+        state["plus4_box box1"] = {
+            "online": True,
+            "path_occupied": False,
+            "lane_changes": [0] * 4,
+            "present": [True, True, False, False],
+            "motion_edges": 7,
+        }
+        focus(
+            "focus.start",
+            objects={
+                "multi_color_controller": ["auto_reload_detect", "box"],
+                "box_stepper slot0": [],
+            },
+            expireAt=int(time.time() * 1000) + 20000,
+        )
+        topic, msg, qos = inbox.get(timeout=4)
+        assert topic == "u/example" and "private" not in str(msg)
+        view = msg["data"]["status"]
+        assert view["multi_color_controller"]["auto_reload_detect"] == 0
+        assert view["multi_color_controller"]["box"]["box0_hall_pulses"] == 7
+        assert view["box_stepper slot0"]["runout_button"] == 0
+        state["plus4_handover"]["box_activity"]["colour"]["auto_reload"] = True
+        assert inbox.get(timeout=4)[1]["data"]["status"] == {
+            "multi_color_controller": {"auto_reload_detect": 1}
+        }
         stop.set()
         assert inbox.get(timeout=4) == ("up/test", {"server": "offline"}, 0)
     finally:

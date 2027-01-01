@@ -117,6 +117,10 @@ unsupported.
   `/var/lib/plus4-handover` on the persistent journaled ext4 root device.
   The parent and directory must already be durable. Overlays, separate
   state volumes and volatile filesystems are outside this setup.
+- The resident unit creates `/var/lib/plus4-box` as a private mode 0700
+  systemd state directory for the print service user. This directory
+  holds the [automatic reload preference](#automatic-spare-lanes) only.
+  Keep the root recovery directory and the commission read-only to this user.
 - A reviewed initramfs-tools image needs `initramfs-hook.sh` as an
   executable build hook and `premount.sh` as an executable
   `scripts/local-premount` script, for example under the names
@@ -807,7 +811,18 @@ between primaries and spares. An omitted assignment disables substitution
 for that tool. Check the material, colour and temperature compatibility
 yourself. A presence switch cannot identify the material.
 
-The service chooses the primary when available. If it is empty during
+With spares configured, `automatic.auto_reload` sets the initial policy.
+It defaults to `true` to preserve existing commissioned plans. Use
+`"auto_reload": false` alongside `"spares"` to start with substitution
+disabled. Without a spare plan, omit this option. Check
+`plus4_handover.colour.auto_reload` for the current policy. A null value
+means no spare plan. [QIDIStudio can change the setting](SLICER.md#automatic-reload)
+before a job. Disabling it keeps ordinary tool changes between available
+primaries. A missing required primary stops preflight before feeding.
+Losing a destination before cutting or exhausting the active spool
+stops the job for inspection instead of selecting a replacement.
+
+With reload enabled, the service chooses the primary when available. If it is empty during
 preflight, the service can use the first available spare, including for
 `T0`. If a parked lane goes empty during printing, the service checks the
 destination again **before cutting**. Substitution requires a spare that

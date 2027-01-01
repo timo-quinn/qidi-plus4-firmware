@@ -16,6 +16,7 @@ else:
 
 
 FILE = "filament-0.4.json"
+RELOAD = "SET_ENABLE_AUTO_RELOAD"
 COMMAND = "UPDATE_FILAMENT_INFORMATION"
 ENDPOINT = "multi_color_controller/set_filament_info"
 MONITOR = "plus4_box box1"
@@ -174,6 +175,11 @@ def inlet(status):
     switch = status.get("filament_switch_sensor filament", {})
     value = switch.get("filament_detected")
     return value if switch.get("enabled") is True and type(value) is bool else None
+
+
+def reload_setting(status):
+    colour = status["plus4_handover"].get("colour") or {}
+    return colour.get("auto_reload") if colour.get("automatic") is True else None
 
 
 def busy(service):
@@ -411,7 +417,7 @@ class BoxView:
             "extruder_limit_state": detected,
             "auto_init_detect": 0,
             "auto_read_rfid": 0,
-            "auto_reload_detect": 0,
+            "auto_reload_detect": int(reload_setting(status) is True),
             "load_retry_num": 0,
         }
         if external:

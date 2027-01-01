@@ -535,6 +535,27 @@ as an online Box. Warning codes, live RFID data and the stock scheduler
 are incomplete. Use `plus4_box_guard` for faults and the local service
 status for recovery.
 
+#### Automatic reload
+
+With `--control` and [commissioned spare lanes](README.md#automatic-spare-lanes),
+the bridge accepts [QIDIStudio's automatic filament switch](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/PrinterTaskDispatcher.cpp#L125-L135)
+through `printer.gcode.script` or `POST /printer/gcode/script`.
+Send `SET_ENABLE_AUTO_RELOAD ENABLE="0"` to disable spare substitution
+or `SET_ENABLE_AUTO_RELOAD ENABLE="1"` to allow it. Queries and
+subscriptions report [the integer flag](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1159-L1161)
+as `multi_color_controller.auto_reload_detect`. It is zero without a
+spare plan. The switch cannot assign lanes or enable an uncommissioned
+active runout route. It issues no feed, heat or motion commands.
+
+Use a cold, stationary printer with no job selected, a disarmed guard,
+a clear path and stable Box inputs for at least two seconds. The
+resident service saves the preference under `/var/lib/plus4-box` using
+the commission digest. A new commission uses its own initial policy.
+Restoring an earlier commission also restores its saved choice. A
+malformed record disables substitution. After a storage failure,
+check the directory and reapply the setting successfully before a
+restart. A previous value may still be on disk.
+
 #### Import and label a spool
 
 Pass `--filament-presets /path/to/filament-0.4.json` to expose a validated

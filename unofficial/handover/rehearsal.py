@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import accessories, candidate, printctl, printing
+from . import accessories, candidate, printctl, printing, reload_store
 from .feed_rehearsal import BOX as MONITOR
 from .feed_rehearsal import SWITCH, Feed
 from .printctl import request as api
@@ -54,6 +54,10 @@ def load_config(config):
         raise config.error("Simulation requires file output")
     printing.register(printer, config.get("profile"))
     devices = accessories.Accessories(config)
+    if devices.colours:
+        directory = Path.cwd() / "box-preferences"
+        directory.mkdir(mode=0o700)
+        devices.colours.restore_reload(config.get("profile"), directory)
     sensor = printer.lookup_object("aht10 box1", None)
     if sensor is not None:
         # Keep the pinned sensor decoder and its periodic callback intact.
@@ -1237,6 +1241,46 @@ def exercise(work, process, guarded):
         return
     if guarded in AUTOMATIC:
         time.sleep(2.5)
+        if guarded == "spare":
+
+            def reload_state():
+                from . import mqtt_report, reporting
+
+                path = "/printer/objects/query?multi_color_controller=auto_reload_detect"
+                view = slicer_request(work, path)["result"]["status"]
+                value = view["multi_color_controller"]["auto_reload_detect"]
+                report = mqtt_report.sample(work)
+                service = report["status"]["plus4_handover"]
+                assert set(service) == {"instance", "job_uid", "box_activity", "slot"}
+                assert "ticket" not in service["box_activity"]["colour"]
+                session = reporting.Session(None, serial="sim", version="sim", ver="sim")
+                controller = session.project_box(report)["multi_color_controller"]
+                assert controller["auto_reload_detect"] == value
+                assert controller["box_count"] == 1 and len(controller["box"]) == 441
+                return value
+
+            assert reload_state() == 1
+            disabled = (work / "reload-off").exists()
+            for value in (0,) if disabled else (0, 1):
+                body = {"script": f'SET_ENABLE_AUTO_RELOAD ENABLE="{value}"'}
+                assert slicer_request(work, "/printer/gcode/script", body)["result"] == "ok"
+                assert reload_state() == value
+                assert reload_store.Preference(work / "box-preferences", SHA).read() is bool(value)
+            if disabled:
+                try:
+                    printctl.operate(work, "start-auto", work / "test.gcode")
+                except RuntimeError:
+                    state = status()
+                    colour = state["plus4_handover"]["colour"]
+                    assert colour["phase"] == "fault" and "reload disabled" in colour["reason"], (
+                        colour
+                    )
+                    assert not colour["using_spares"]
+                    assert state["extruder"]["target"] == state["heater_bed"]["target"] == 0
+                    print("Verified reload off refuses absent primary before feed", flush=True)
+                    return
+                raise AssertionError("Missing primary accepted with automatic reload disabled")
+            print("Verified QIDIStudio reload setting across bridge restarts", flush=True)
         if (work / "prepare").exists():
             from .slicer import Server as Bridge
 
@@ -1976,6 +2020,9 @@ MATERIAL_CASES = {
 
 
 def simulate(payload, work, guarded):
+    if guarded == "reload-off":
+        (work / guarded).touch()
+        guarded = "spare"
     if guarded in MATERIAL_CASES:
         (work / "materials").touch()
         (work / guarded).touch()
@@ -2318,6 +2365,8 @@ def simulate(payload, work, guarded):
             expected.update({("PC14", 1): 472, ("PB9", 0): 176, ("PC12", 1): 236, ("PC8", 1): 236})
         if guarded in ("active-loss", "blocked-tail", "change-blocked", "spare-bounce", "outside"):
             expected = {("PC14", 1): 236}
+        if (work / "reload-off").exists():
+            expected = {}
         assert steps == expected, steps
     elif guarded == "colour":
         assert steps == {(pin, d): n for pin in ("PC14", "PB9") for d, n in ((0, 176), (1, 118))}, (
@@ -2334,6 +2383,7 @@ if __name__ == "__main__":
     for guarded in (
         *AUTOMATIC,
         *MATERIAL_CASES,
+        "reload-off",
         "colour",
         False,
         "cancel",

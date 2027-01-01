@@ -155,6 +155,7 @@ def prepare(
             "panel_images.py",
             "feed.py",
             "colours.py",
+            "reload_store.py",
             "runout.py",
             "control.py",
             "resident.py",

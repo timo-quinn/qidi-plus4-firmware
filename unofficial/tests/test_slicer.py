@@ -3176,3 +3176,67 @@ def test_late_success_cannot_republish_status_after_service_replacement(client, 
         thread.join(5)
     assert results == [None]
     assert not calls
+
+
+def test_stock_auto_reload_is_a_guarded_setting_and_live_integer(material_client, monkeypatch):
+    request, calls, status, server = material_client
+    colour = {"phase": "idle", "automatic": True, "auto_reload": True}
+    status["plus4_handover"]["colour"] = colour
+    original = printctl.request
+
+    def dispatch(work, method, **params):
+        if method != "plus4/colour":
+            return original(work, method, **params)
+        calls.append(params)
+        colour["auto_reload"] = params["enable"] == "1"
+        return colour
+
+    monkeypatch.setattr(printctl, "request", dispatch)
+
+    def detected():
+        value = request(BOX_QUERY)[1]["result"]["status"]["multi_color_controller"][
+            "auto_reload_detect"
+        ]
+        assert type(value) is int
+        return value
+
+    assert detected() == 1
+    assert "SET_ENABLE_AUTO_RELOAD" in request("/printer/gcode/help")[1]["result"]
+    path = "/printer/gcode/script"
+    payload = {"script": 'SET_ENABLE_AUTO_RELOAD ENABLE="0"'}
+    assert request(path, payload, key="bad")[0] == 401
+    server.control = False
+    assert request(path, payload)[0] == 403
+    assert "SET_ENABLE_AUTO_RELOAD" not in request("/printer/gcode/help")[1]["result"]
+    server.control = True
+    assert request(path, payload) == (200, {"result": "ok"})
+    assert detected() == 0
+    assert (
+        request(
+            "/server/jsonrpc",
+            rpc("printer.gcode.script", {"script": "SET_ENABLE_AUTO_RELOAD ENABLE=1"}),
+        )[1]["result"]
+        == "ok"
+    )
+    assert detected() == 1
+    assert calls == [
+        {
+            "action": "auto-reload",
+            "instance": "session",
+            "sample": 42,
+            "enable": value,
+            "timeout": 3,
+        }
+        for value in ("0", "1")
+    ]
+
+
+def test_stock_auto_reload_rejects_extra_code_and_missing_commission(material_client):
+    request, calls, status, _ = material_client
+    path = "/printer/gcode/script"
+    script = "SET_ENABLE_AUTO_RELOAD ENABLE="
+    assert request(path, {"script": script + "1"})[0] == 409
+    status["plus4_handover"]["colour"] = {"phase": "idle", "automatic": True, "auto_reload": False}
+    for suffix in ("", "2", "01", "True", '"1', '1"', "1 ENABLE=0", "1\nM112", "1;G28", "1\n"):
+        assert request(path, {"script": script + suffix})[0] == 400
+    assert not calls

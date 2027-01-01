@@ -9,8 +9,46 @@ import json
 import re
 import time
 
+if __package__:
+    from . import box_view
+else:
+    import box_view
+
+# Only these synthetic objects may carry the nested Box dictionaries.
+# They are rebuilt from our bounded sensor view, never copied from Klippy.
+BOX_FIELDS = {
+    "multi_color_controller": (
+        "task",
+        "operation",
+        "extra",
+        "filament_dry_extra",
+        "box_warning_info",
+        "box",
+        "box_count",
+        "enable_box",
+        "extruder_limit_state",
+        "auto_init_detect",
+        "auto_read_rfid",
+        "auto_reload_detect",
+        "load_retry_num",
+    ),
+    "box_extras": (
+        "boxes",
+        "buffer",
+        "loaded_slot",
+        "last_load_slot",
+        "box_button_state",
+        "auto_refill",
+        "b_endstop_state",
+        "e_endstop_state",
+    ),
+    **{key: ("runout_button",) for key in box_view.STEPPERS},
+}
+
 # Restrict even an all-fields subscription to public process values.
 PUBLIC = {
+    **BOX_FIELDS,
+    "aht10 box1": ("temperature", "humidity"),
     "print_stats": ("state", "total_duration", "print_duration", "filament_used", "info"),
     "virtual_sdcard": ("progress", "is_active", "file_position", "file_size"),
     "display_status": ("progress",),
@@ -89,6 +127,7 @@ class Session:
         self.up = self.user = ""
         self.last = self.current = self.pending = self.due = self.deadline = None
         self.instance = self.observed = None
+        self.box = box_view.BoxView()
         self.token = None
         self.objects = {}
         self.previous = {}
@@ -230,6 +269,20 @@ class Session:
             raise ValueError("Unsupported focus action")
         return self.token
 
+    def project_box(self, sample):
+        status = sample["status"]
+        service = status.get("plus4_handover", {})
+        if "webhooks" not in status or not service.get("instance"):
+            return {}
+        activity = service.get("box_activity") or {}
+        inputs = {
+            "slot": service.get("slot"),
+            "colour": activity.get("colour"),
+            "feed": activity.get("feed"),
+            "preparation": activity.get("preparation", {}),
+        }
+        return self.box.observe(dict(sample, status=dict(status, plus4_handover=inputs)))
+
     def report(self, token, now, sample):
         """Publish only the latest authorised selection, including on a quiet printer."""
         if token is None or token is not self.token or not self.user:
@@ -243,8 +296,10 @@ class Session:
             return False
         full = self.full or (self.period and now - self.last_full >= self.period)
         current = {}
+        derived = self.project_box(sample) if self.objects.keys() & BOX_FIELDS.keys() else {}
         for name, fields in self.objects.items():
-            values = sample["status"].get(name, {})
+            source = derived if name in BOX_FIELDS else sample["status"]
+            values = source.get(name, {})
             chosen = {k: values[k] for k in fields if k in values}
             if chosen:
                 current[name] = chosen

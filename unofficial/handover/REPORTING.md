@@ -173,6 +173,31 @@ send changed fields, periodic full snapshots and explicit full requests.
 Renewal can adjust expiry, interval and full sync period together without
 resetting the selected objects or the last reported values.
 
+## Box subscriptions
+
+A bound client can select the [stock Box objects](SLICER.md#box-status-and-material-labels)
+with a `focus.start` request. For example, use this `objects` map with
+a future `expireAt` in milliseconds.
+
+```json
+{
+  "multi_color_controller": ["box_count", "operation", "auto_reload_detect"],
+  "box_extras": ["loaded_slot", "e_endstop_state"],
+  "box_stepper slot0": ["runout_button"],
+  "aht10 box1": ["temperature", "humidity"]
+}
+```
+
+Select `multi_color_controller.box` for the complete 441-field dictionary.
+Allow room for the full response on the broker. The 16 KiB input limit
+applies only to inbound requests. The reporter builds the client objects
+from native sensor readings and a summary of the current operation. It
+reports the [reload setting](SLICER.md#automatic-reload) but cannot change
+it. `last_load_slot` reflects verified loads observed during reporting.
+Manually assigned bridge labels, fault descriptions, service tickets and
+commissioned material definitions stay local. As on the HTTP bridge,
+a missing or invalid lane sample cannot establish a load.
+
 ## Agent broadcasts
 
 On the [local bridge](SLICER.md#agent-events-and-service-status), use

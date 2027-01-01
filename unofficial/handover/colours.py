@@ -10,9 +10,10 @@ from typing import NamedTuple
 from unofficial.printer.service import ServicePath
 
 if __package__:
-    from . import printing, runout
+    from . import printing, reload_store, runout
 else:
     import printing
+    import reload_store
     import runout
 
 BOX = "plus4_box box1"
@@ -271,6 +272,8 @@ class Colours:
     finishing = False
     unloaded_slot = None
     recoveries = 0
+    reload_override = None
+    preference = None
     resuming = False
     fault_id = fault_phase = None
 
@@ -349,9 +352,55 @@ class Colours:
             return self.dest
         return None
 
+    def restore_reload(self, profile, directory=reload_store.DIRECTORY):
+        if self.auto_reload is not None:
+            self.preference = reload_store.Preference(directory, profile)
+            self.reload_override = self.preference.read()
+
+    @property
+    def auto_reload(self):
+        if not self.automatic or not self.automatic.get("spares"):
+            return None
+        if self.reload_override is not None:
+            return self.reload_override
+        return self.automatic.get("auto_reload", True)
+
+    def select_lane(self, tool, mapping, initial, current):
+        selected = route(tool, self.profile, mapping, initial, current)
+        require(
+            self.auto_reload is True or selected == self.profile["tools"][tool],
+            "Primary lane unavailable with automatic reload disabled",
+        )
+        return selected
+
+    def set_reload(self, value, now):
+        require(
+            self.auto_reload is not None and value in ("0", "1"),
+            "Expected a commissioned spare plan and ENABLE=0 or 1",
+        )
+        require(
+            self.phase in ("idle", "ended")
+            and self.sd.current_file is None
+            and not self.tools.pending
+            and not self.guard.pause.pause_command_sent
+            and self.devices.preparation["phase"] not in ("running", "dispatching")
+            and printing.idle(self.printer),
+            "Expected a cold idle printer with no selected print",
+        )
+        self.clear_supply(now)
+        require(self.preference is not None, "Box preferences unavailable")
+        enabled = value == "1"
+        try:
+            self.preference.write(enabled)
+        except OSError as exc:
+            self.reload_override = False
+            raise ValueError("Check Box preference storage before restarting") from exc
+        self.reload_override = enabled
+
     def status(self):
         return {
             "phase": self.phase,
+            "auto_reload": self.auto_reload,
             "operation_slot": self.operation_slot(),
             "automatic": bool(self.automatic),
             "materials": {
@@ -397,7 +446,12 @@ class Colours:
         if mutex.test():
             raise req.error("Command in progress")
         with mutex:
-            if action == "reset-colour":
+            if action == "auto-reload":
+                try:
+                    self.set_reload(req.get_str("enable"), now)
+                except ValueError as exc:
+                    raise req.error(str(exc)) from exc
+            elif action == "reset-colour":
                 if (
                     self.phase != "fault"
                     or not self.fault_id
@@ -499,7 +553,7 @@ class Colours:
         lanes = []
         # Preserve first-use order even when the initial tool needs a spare.
         for tool in required:
-            mapping[tool] = route(tool, self.profile, mapping, initial, initial)
+            mapping[tool] = self.select_lane(tool, mapping, initial, initial)
             lanes.append(mapping[tool])
         return FeedPlan(
             terminal, initial, mapping, lanes, data["path_changes"], list(data["lane_changes"])
@@ -882,7 +936,8 @@ class Colours:
     def detect_runout(self, now):
         g = self.guard
         require(
-            "runout" in self.automatic
+            self.auto_reload is True
+            and "runout" in self.automatic
             and g.reason == "changed"
             and g.epoch is self.active_epoch
             and self.devices.slot == g.lost_slot,
@@ -897,7 +952,7 @@ class Colours:
         tool = tools[0]
         box = self.lookup(BOX).get_status(now)
         current = inventory(box)
-        dest = route(tool, self.profile, self.tools.mapping, self.initial, current)
+        dest = self.select_lane(tool, self.tools.mapping, self.initial, current)
         require(
             dest != source
             and box["path_changes"] == self.active_path
@@ -922,7 +977,7 @@ class Colours:
                 "Unrelated tool pause during runout",
             )
             tool = self.tools.pending
-            dest = route(tool, self.profile, self.tools.mapping, self.initial, current)
+            dest = self.select_lane(tool, self.tools.mapping, self.initial, current)
             require(
                 dest == self.tools.mapping[tool] and dest != source, "Requested lane unavailable"
             )
@@ -962,7 +1017,7 @@ class Colours:
             and not current[self.dest][0],
             "Unexpected lane change during runout pause",
         )
-        dest = route(r.tool, self.profile, self.tools.mapping, self.initial, current)
+        dest = self.select_lane(r.tool, self.tools.mapping, self.initial, current)
         require(dest not in (self.origin, self.dest), "Invalid runout spare")
         self.counters = counters
         self.dest = r.destination = dest
@@ -987,7 +1042,7 @@ class Colours:
         tool = self.tools.pending
         self.dest = self.tools.mapping[tool]
         if self.automatic:
-            self.dest = route(tool, self.profile, self.tools.mapping, self.initial, inventory(box))
+            self.dest = self.select_lane(tool, self.tools.mapping, self.initial, inventory(box))
             require(self.origin != self.dest, "Cannot feed from active lane")
             self.tools.mapping[tool] = self.dest
         self.counters = list(box["lane_changes"])
@@ -1201,7 +1256,7 @@ class Colours:
         counters[int(self.dest[-1])] += 1
         require(box["lane_changes"] == counters, "Ambiguous parked lane loss")
         tool = self.transit.tool
-        spare = route(tool, self.profile, self.tools.mapping, self.initial, inventory(box))
+        spare = self.select_lane(tool, self.tools.mapping, self.initial, inventory(box))
         require(spare not in (self.origin, self.dest), "Invalid parked spare")
         self.tools.mapping[tool] = self.dest = spare
         self.counters = counters

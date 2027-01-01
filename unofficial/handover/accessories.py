@@ -95,8 +95,23 @@ class Accessories:
             if tools
             else ([int(self.slot[-1])] if self.slot else [])
         )
+        feed = self.loader.status() if self.loader else None
+        colour = self.colours.status() if self.colours else None
+        # A separate Klippy query field keeps fault text, material definitions
+        # and service tickets out of the reporter's inputs.
+        activity = {
+            "preparation": {"phase": self.preparation["phase"]},
+            "feed": {"phase": feed["phase"]} if feed else None,
+            "colour": {
+                name: colour[name]
+                for name in ("automatic", "phase", "operation_slot", "auto_reload")
+            }
+            if colour
+            else None,
+        }
         return {
             "job_uid": uid,
+            "box_activity": activity,
             "lanes": lanes,
             "slot": self.slot,
             "trace_source": self.source,
@@ -105,8 +120,8 @@ class Accessories:
             "timelapse": self.timelapse.copy(),
             "preparation": self.preparation.copy(),
             "thermal_wait": self.thermal_wait,
-            "feed": self.loader.status() if self.loader else None,
-            "colour": self.colours.status() if self.colours else None,
+            "feed": feed,
+            "colour": colour,
             "resume": self.resume.status(eventtime) if self.resume else None,
         }
 
