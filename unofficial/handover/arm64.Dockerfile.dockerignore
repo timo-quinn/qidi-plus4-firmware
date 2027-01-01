@@ -33,6 +33,7 @@
 !unofficial/handover/announcements.py
 !unofficial/handover/device_report.py
 !unofficial/handover/notifier.py
+!unofficial/handover/lighting.py
 !unofficial/handover/manual.py
 !unofficial/handover/print_status.py
 !unofficial/handover/bridge_rpc.py

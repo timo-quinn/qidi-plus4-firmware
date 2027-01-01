@@ -1141,6 +1141,45 @@ inverts the current value (111732–111745). The renderer (105569–105608)
 uses `b5.picc` and `b5.picc2` with picture 403 for enabled and 402 for
 disabled. Only the existing panel resources supply these images.
 
+### Case light and WLED
+
+The optional [Moonraker device interfaces](https://moonraker.readthedocs.io/en/latest/external_api/devices/)
+start with empty device and strip lists. Enable `--power-caselight` to
+expose the printer's `caselight` output. Changes also need `--control`
+and `--manual`, which grant the wider set of [manual controls](#manual-controls).
+Only the existing case-light gesture is reachable through this power
+interface. The bridge checks the resulting Klipper value before reporting
+a change with `notify_power_changed`. It cannot switch the printer supply,
+heaters, motors or other pins.
+
+| HTTP under `/machine/` | JSON-RPC | Parameters |
+| --- | --- | --- |
+| `GET device_power/devices` | `machine.device_power.devices` | None |
+| `GET device_power/device` | `machine.device_power.get_device` | `device=caselight` |
+| `POST device_power/device` | `machine.device_power.post_device` | `device` and `action` of `on`, `off` or `toggle` |
+| `GET device_power/status`, `POST device_power/on` or `off` | `machine.device_power.status`, `.on`, `.off` | Device names as keys, such as `{"caselight":null}` |
+| `GET wled/strips` | `machine.wled.strips` | None |
+| `GET wled/strip` | `machine.wled.get_strip` | `strip` |
+| `POST wled/strip` | `machine.wled.post_strip` | `strip`, `action` and optional settings |
+| `GET wled/status`, `POST wled/on`, `off` or `toggle` | `machine.wled.status`, `.on`, `.off`, `.toggle` | Strip names as keys |
+
+For separate lighting, add up to four trusted origins with
+`--wled-strip bench=https://lights.example.org` and optionally
+`--wled-ca /private/lighting-ca.pem`. Use a trusted HTTPS proxy if
+your strip supports only HTTP. The bridge uses the
+[WLED JSON API](https://kno.wled.ge/interfaces/json-api/) at `/json`
+and `/json/state`. It sends no printer credentials and follows no
+redirects. Writes require `--control`. In addition to `on`, `off`
+and `toggle`, the single-strip route accepts `control` to turn on
+and adjust a strip. With `on` or `control`, use preset 1–250,
+brightness 1–255 and segment zero speed and intensity 0–255.
+The result reports the subsequent device reading. Check the latest
+state before repeating an uncertain command, especially a toggle.
+
+The [packaged manual replay](rehearsal.py) checks the case-light
+output with synthetic controllers. The [WLED test](../tests/test_cloud.py)
+uses a loopback TLS server. Neither verifies a physical lamp or strip.
+
 ### Local accounts
 
 Enable `--accounts --control` only on a trusted loopback bridge with

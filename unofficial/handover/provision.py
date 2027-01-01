@@ -44,6 +44,7 @@ RUNTIME = (
     "dashboard.py",
     "peripherals.py",
     "announcements.py",
+    "lighting.py",
     "manual.py",
     "print_status.py",
     "bridge_rpc.py",

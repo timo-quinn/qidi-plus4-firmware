@@ -660,6 +660,7 @@ def slicer_request(work, path, body=None, *, studio=False):
         control=True,
         studio_profile=studio,
         library=library,
+        power_caselight=(work / "dashboard-manual").exists(),
         manual_controls=(work / "dashboard-manual").exists()
         or (work / "dashboard-tune").exists()
         or (work / "standalone").exists(),
@@ -1545,7 +1546,13 @@ def exercise(work, process, guarded):
         assert abs(view()["fan_generic auxiliary_cooling_fan"]["speed"] - 0.5) < 0.01
         for pin in (0, 2, 3):
             gesture(f"M107 P{pin}")
-        gesture("SET_PIN PIN=caselight VALUE=0")
+        assert slicer_request(work, "/machine/device_power/device?device=caselight")["result"] == {
+            "caselight": "on"
+        }
+        assert slicer_request(work, "/machine/device_power/off", {"caselight": None})["result"] == {
+            "caselight": "off"
+        }
+        assert view()["output_pin caselight"]["value"] == 0
         print("Verified dashboard outputs", flush=True)
         for heater, target in (("extruder", 205), ("heater_bed", 60), ("chamber", 42)):
             gesture(f"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={target}")

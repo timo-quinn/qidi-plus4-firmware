@@ -531,6 +531,67 @@ def test_old_cancel_cannot_cross_transfer_publication(source, bench, monkeypatch
         assert len(bench.called) == 2
 
 
+def test_wled_explicit_strip_over_https(bench, source):
+    opts = {"wled_strips": ["bench=" + source.origin], "wled_ca": source.ca}
+    state = {"on": True, "ps": 4, "bri": 125, "seg": [{"id": 0, "ix": 45, "sx": 60}]}
+    source.body = json.dumps({"info": {"leds": {"count": 27}}, "state": state}).encode()
+    with bench.server(None, **opts) as server:
+        call = bridge_rpc.Session(server).call
+        expected = {
+            "strip": "bench",
+            "status": "on",
+            "preset": 4,
+            "brightness": 125,
+            "intensity": 45,
+            "speed": 60,
+            "chain_count": 27,
+            "error": None,
+        }
+        assert call("machine.wled.strips", {}) == {"strips": {"bench": expected}}
+        assert call("machine.wled.get_strip", {"strip": "bench"}) == {"bench": expected}
+        assert call("machine.wled.status", {"bench": None, "other": None}) == {
+            "bench": expected,
+            "other": {"error": "strip_not_found"},
+        }
+        assert source.requests == [("/json", None)] * 3
+        for action, value in (("on", True), ("off", False), ("toggle", "t")):
+            assert call("machine.wled." + action, {"bench": None}) == {"bench": expected}
+            post, read = source.requests[-2:]
+            assert post[:2] == ("/json/state", {"on": value}) and read == ("/json", None)
+            assert "X-Api-Key" not in post[2]
+        params = {
+            "strip": "bench",
+            "action": "control",
+            "brightness": 60,
+            "intensity": 15,
+            "speed": 80,
+        }
+        assert call("machine.wled.post_strip", params) == {"bench": expected}
+        assert source.requests[-2][1] == {
+            "on": True,
+            "bri": 60,
+            "seg": [{"id": 0, "ix": 15, "sx": 80}],
+        }
+        for change in (
+            {"url": "https://example.invalid"},
+            {"brightness": True},
+            {"speed": -9},
+            {"preset": 2000},
+            {"strip": "missing"},
+        ):
+            with pytest.raises((Failure, ValueError)):
+                call("machine.wled.post_strip", dict(params, **change))
+        count = len(source.requests)
+        server.control = False
+        with pytest.raises(Failure) as exc:
+            call("machine.wled.off", {"bench": None})
+        assert exc.value.status == 403 and len(source.requests) == count
+        source.status = 302
+        with pytest.raises(Failure):
+            call("machine.wled.get_strip", {"strip": "bench"})
+        assert len(source.requests) == count + 1 and not bench.called
+
+
 def test_remote_announcement_feeds_survive_restart_and_bad_updates(bench, source):
     options = {"announcement_origin": source.origin, "announcement_ca": source.ca}
     source.body = b"""<rss><channel><item><guid>updates/new</guid>

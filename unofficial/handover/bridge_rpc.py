@@ -24,6 +24,10 @@ LEVELLING = {
 LIMIT = 64 * 1024
 AGENT_TIMEOUT = 5
 READ = {
+    "machine.device_power.devices",
+    "machine.device_power.status",
+    "machine.wled.strips",
+    "machine.wled.status",
     "server.info",
     "server.extensions.list",
     "server.notifiers.list",
@@ -72,6 +76,11 @@ MQTT_CONTROL = {
     "server.mqtt.server_change",
 }
 CONTROL = {
+    "machine.device_power.on",
+    "machine.device_power.off",
+    "machine.wled.on",
+    "machine.wled.off",
+    "machine.wled.toggle",
     "server.extensions.request",
     *MQTT_CONTROL,
     "server.announcements.update",
@@ -105,6 +114,10 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "machine.device_power.get_device": ("GET", "/machine/device_power/device"),
+    "machine.device_power.post_device": ("POST", "/machine/device_power/device"),
+    "machine.wled.get_strip": ("GET", "/machine/wled/strip"),
+    "machine.wled.post_strip": ("POST", "/machine/wled/strip"),
     "access.get_user": ("GET", "/access/user"),
     "access.post_user": ("POST", "/access/user"),
     "access.delete_user": ("DELETE", "/access/user"),
@@ -413,6 +426,13 @@ class Session:
             and (
                 payload.get("method")
                 in (
+                    "machine.wled.on",
+                    "machine.wled.off",
+                    "machine.wled.toggle",
+                    "machine.wled.get_strip",
+                    "machine.wled.post_strip",
+                    "machine.wled.status",
+                    "machine.wled.strips",
                     "server.announcements.post_feed",
                     "server.announcements.update",
                     "printer.print.start",
@@ -550,7 +570,7 @@ class Session:
             verb, path = SPECIAL[method]
         else:
             raise Failure(-32601, "Method not found")
-        if method not in (
+        if not method.startswith(("machine.device_power.", "machine.wled.")) and method not in (
             *MQTT_CONTROL,
             "access.get_user",
             "access.post_user",

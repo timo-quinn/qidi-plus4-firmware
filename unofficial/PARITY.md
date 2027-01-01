@@ -22,7 +22,7 @@ No row here certifies physical operation or endorsement by QIDI.
 The 2.1.3 xindi export lists 100 distinct method names in
 `decompiled.c` lines 15916–16216, counting `machine.update.status`
 once. With a simulated service behind the [bridge](handover/bridge_rpc.py),
-73 names reach a recognised route. This check counts a permission or
+85 names reach a recognised route. This check counts a permission or
 parameter error as recognition. It cannot measure client compatibility
 or establish that the stock configuration enables every listed module.
 
@@ -32,10 +32,10 @@ or establish that the stock configuration enables every listed module.
 | [Extension requests](handover/SLICER.md#agent-events-and-service-status) | Target an agent over a WebSocket, match replies by connection and ID, reject forged responses and expire pending calls. |
 | [Announcement feeds](handover/SLICER.md#printer-announcements) | Add, remove and refresh HTTPS subscriptions, recover the cache and retain local incidents independently. |
 | [Local accounts](handover/SLICER.md#local-accounts) | Create, list, identify, reset, change passwords and delete accounts. Exercise login, refresh, logout and revocation over HTTP, WebSockets and the camera stream. |
+| [Optional power and WLED controls](handover/SLICER.md#case-light-and-wled) | Case-light output through a Klipper device and WLED status and commands through a loopback HTTPS fixture. |
 
-The remaining 27 names cover printer and host service lifecycle (8),
-component updates (7), device power (6)
-and WLED (6). A stock client still needs testing with each supported
+The remaining 15 names cover printer and host service lifecycle (8)
+and component updates (7). A stock client still needs testing with each supported
 operation and its actual parameters.
 
 ## Stock dashboard check

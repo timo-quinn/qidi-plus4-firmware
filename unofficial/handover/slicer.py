@@ -32,6 +32,7 @@ if __package__:
         camera,
         cloud,
         dashboard,
+        lighting,
         manual,
         octoprint,
         panel_images,
@@ -64,6 +65,7 @@ else:
     import camera
     import cloud
     import dashboard
+    import lighting
     import manual
     import octoprint
     import panel_files as catalog
@@ -566,6 +568,9 @@ class Server(ThreadingHTTPServer):
         filament_catalog=None,
         filament_presets=None,
         manual_controls=False,
+        power_caselight=False,
+        wled_strips=(),
+        wled_ca=None,
         dashboard_levelling=False,
         network_interfaces=(),
         peripheral_groups=(),
@@ -584,6 +589,8 @@ class Server(ThreadingHTTPServer):
                 raise ValueError("Use control and a specific AGENT:METHOD for agent requests")
             self.agent_requests.add(match.groups())
         self.manual_controls = manual_controls
+        self.power_caselight = power_caselight
+        self.lights = lighting.Lights(self, wled_strips, wled_ca)
         self.peripheral_groups = frozenset(peripheral_groups)
         if not self.peripheral_groups.issubset(peripherals.GROUPS):
             raise ValueError("Unknown peripheral group")
@@ -1717,6 +1724,8 @@ class Server(ThreadingHTTPServer):
             ]
             + (["notifier"] if self.notifier else [])
             + (["authorization"] if self.accounts else [])
+            + (["power"] if self.power_caselight else [])
+            + (["wled"] if self.lights.strips else [])
             + (["webcam"] if self.camera else [])
             + (["timelapse"] if self.recorder else []),
             "failed_components": [],
@@ -1742,6 +1751,8 @@ class Server(ThreadingHTTPServer):
     def invoke(self, method, path, params, *, studio=False, caller=None):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
+        if path.startswith(("/machine/device_power/", "/machine/wled/")):
+            return self.lights.request(method, path, params)
         if path.startswith("/access/") and path != "/access/oneshot_token":
             if not self.accounts or not self.control:
                 raise Failure(403, "Local accounts disabled")
@@ -3000,6 +3011,19 @@ def main():
     )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
+        "--power-caselight",
+        action="store_true",
+        help="Expose the case light as a Klipper power device",
+    )
+    parser.add_argument(
+        "--wled-strip",
+        action="append",
+        default=[],
+        metavar="NAME=HTTPS_ORIGIN",
+        help="Trusted WLED JSON endpoint",
+    )
+    parser.add_argument("--wled-ca", type=Path, help="Trusted CA for WLED")
+    parser.add_argument(
         "--accounts",
         action="store_true",
         help="Enable local Moonraker accounts with control and PyJWT",
@@ -3140,6 +3164,9 @@ def main():
         filament_catalog=args.filament_catalog,
         filament_presets=args.filament_presets,
         manual_controls=args.manual,
+        power_caselight=args.power_caselight,
+        wled_strips=args.wled_strip,
+        wled_ca=args.wled_ca,
         dashboard_levelling=args.dashboard_levelling,
         levelling_bed=args.levelling_bed,
         network_interfaces=args.network_interface,

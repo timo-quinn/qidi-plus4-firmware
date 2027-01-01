@@ -561,6 +561,62 @@ def test_mqtt_controls_are_local_and_opt_in(client):
     assert not calls
 
 
+def test_device_power_uses_only_the_existing_case_light(client, monkeypatch):
+    request, calls, status, server = client
+    path = "/machine/device_power/"
+    assert request(path + "devices")[1]["result"] == {"devices": []}
+    assert request(path + "device", {"device": "caselight", "action": "on"})[0] == 404
+    server.power_caselight = True
+    status["output_pin caselight"] = {"value": 0}
+    status["toolhead"] = {"print_time": 1.0}
+    original = printctl.request
+    sent = []
+
+    def endpoint(work, method, **params):
+        if method != "plus4/manual":
+            return original(work, method, **params)
+        sent.append(params["command"])
+        status["output_pin caselight"]["value"] = int(params["command"][-1])
+        return {"accepted": True}
+
+    monkeypatch.setattr(printctl, "request", endpoint)
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    server.events.connect(stream)
+    call = stream.call
+    assert call("machine.device_power.devices", {})["devices"] == [
+        {
+            "device": "caselight",
+            "type": "klipper_device",
+            "status": "off",
+            "locked_while_printing": False,
+        }
+    ]
+    assert call("machine.device_power.get_device", {"device": "caselight"}) == {"caselight": "off"}
+    assert call("machine.device_power.status", {"caselight": None, "other": None}) == {
+        "caselight": "off",
+        "other": "device_not_found",
+    }
+    assert request(path + "on?caselight", {})[0] == 403
+    server.manual_controls = True
+    assert call("machine.device_power.on", {"caselight": None}) == {"caselight": "on"}
+    assert call(
+        "machine.device_power.post_device", {"device": "caselight", "action": "toggle"}
+    ) == {"caselight": "off"}
+    assert call("machine.device_power.off", {"caselight": None}) == {"caselight": "off"}
+    assert sent == ["SET_PIN PIN=caselight VALUE=1", "SET_PIN PIN=caselight VALUE=0"]
+    assert [
+        e["params"][0]["status"]
+        for e in stream.notifications()
+        if e["method"] == "notify_power_changed"
+    ] == ["on", "off"]
+    assert request(path + "device", {"device": "heater_bed", "action": "on"})[0] == 404
+    assert request(path + "on", {"heater_bed": None})[1]["result"] == {
+        "heater_bed": "device_not_found"
+    }
+    assert not calls and len(sent) == 2
+    server.events.disconnect(stream)
+
+
 def test_account_routes_require_explicit_enablement(client):
     request, calls, _, _ = client
     assert request("/access/info")[0] == 403
