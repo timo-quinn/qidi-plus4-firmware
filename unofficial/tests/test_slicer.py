@@ -758,9 +758,12 @@ def test_camera_discovery_snapshot_and_stream(client):
     ]
     assert request(cam["snapshot_url"], key="wrong")[0] == 401
     assert request(cam["snapshot_url"]) == (200, jpeg)
+    assert request(cam["snapshot_url"] + "&cacheBust=1798818509162") == (200, jpeg)
+    for value in ("", "abc", "1&cacheBust=2", "123456789012345678901", "1&url=x"):
+        assert request(cam["snapshot_url"] + "&cacheBust=" + value)[0] == 400
     assert request("/webcam/?action=snapshot&url=other")[0] == 400
     ticket = request("/access/oneshot_token")[1]["result"]
-    path = cam["stream_url"] + "&token=" + ticket
+    path = cam["stream_url"] + "&cacheBust=1798818509163&token=" + ticket
     conn = http.client.HTTPConnection(*server.server_address, timeout=3)
     try:
         conn.request("GET", path)

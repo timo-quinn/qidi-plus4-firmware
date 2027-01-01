@@ -32,6 +32,13 @@ for both the excluded and remaining parts.
 In Chromium the stock History tab showed a corrected filename and
 `100.0 kB` for a simulated 102,400-byte SD job. The client displayed
 `0.1 kB` for a legacy entry with a null size.
+With the stock dashboard served by the authenticated loopback bridge,
+Chromium decoded 160 × 90 synthetic MJPEG frames in both the configured
+camera and a saved view. This check exposed Fluidd's numeric `cacheBust`
+parameter on stream requests. Both Sensors and Thermals updated from
+24.6 to 31.4 °C without a page refresh when the synthetic extruder
+reading changed. This did not use a physical camera or heat a nozzle.
+
 The stock Exclude Object dialog in Chromium listed both synthetic parts.
 After confirmation the bridge received `EXCLUDE_OBJECT NAME=LID.STL_1`.
 The simulated status update disabled that row and left the current

@@ -340,6 +340,9 @@ class Camera:
         return dict(result, snapshot_reachable=ok)
 
     def serve(self, handler, params):
+        # Fluidd appends Date.now() when reconnecting a camera. Keep it local.
+        if "cacheBust" in params and re.fullmatch("[0-9]{1,16}", params["cacheBust"]):
+            params = {k: v for k, v in params.items() if k != "cacheBust"}
         if params not in ({"action": "stream"}, {"action": "snapshot"}):
             raise Failure(400, "Expected snapshot or stream")
         if not self.streams.acquire(False):

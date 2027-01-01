@@ -1234,7 +1234,9 @@ are preserved. A test checks for a fresh JPEG envelope, without decoding
 the pixels or certifying the physical camera.
 
 Use `GET /webcam/?action=snapshot` for a JPEG or `?action=stream` for
-multipart MJPEG. Up to two requests can share the reader. It releases the
+multipart MJPEG. The bridge accepts Fluidd's numeric `cacheBust`
+timestamp on either request and discards it locally. Up to two requests
+can share the reader. It releases the
 source after three idle seconds during normal frame delivery. A stalled
 source times out. The bridge serves no cached image older than half a
 second. An independent camera server may have its own buffering and access
