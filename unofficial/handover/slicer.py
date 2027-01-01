@@ -680,6 +680,8 @@ class Server(ThreadingHTTPServer):
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance, self.events)
             self.history.observe(initial, force=True)
+            self.logs = dashboard.ServiceLogs()
+            self.logs.observe(self, initial["status"])
             if reconnect_job:
                 self.cloud.reconnect(initial["status"])
             if self.panel_socket:
@@ -960,6 +962,7 @@ class Server(ThreadingHTTPServer):
                     self.notifier.observe(sample)
                 self.announcements.observe(sample)
                 self.history.observe(sample)
+                self.logs.observe(self, sample["status"])
                 self.temperatures.observe(sample)
                 self.host.observe()
                 self.box_view.observe(sample, monitor=True)
@@ -974,6 +977,7 @@ class Server(ThreadingHTTPServer):
                     except (Failure, OSError, ValueError, KeyError, RuntimeError):
                         self.recorder.error = "Capture unavailable. Check camera and storage."
             except bridge_rpc.KlippyUnavailable as exc:
+                self.logs.observe(self, None)
                 if exc.status == 409:
                     return
             except Failure:
@@ -2180,6 +2184,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def plain_text(self, data, filename=None):
+        self.send_response(200)
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Type", "text/plain; charset=ascii")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
     def download(self, name, *, active=None):
         library = self.server.source(name)
         with contextlib.ExitStack() as stack:
@@ -2278,6 +2294,7 @@ class Handler(BaseHTTPRequestHandler):
         archive = config_name in server.exports
         public_config = archive or config_name in (dashboard.FILE, dashboard.CATALOG, box_view.FILE)
         active_plate = ACTIVE_PLATE.fullmatch(path)
+        log = dashboard.ServiceLogs.PATHS.get(path)
         if (
             self.command == "GET"
             and "token" in params
@@ -2288,6 +2305,7 @@ class Handler(BaseHTTPRequestHandler):
                 or path.startswith(MEDIA)
                 or active_plate
                 or public_config
+                or log
             )
         ):
             if keys and not authorized:
@@ -2317,8 +2335,13 @@ class Handler(BaseHTTPRequestHandler):
             if asset in server.dashboard.assets and "Service-Worker" not in self.headers:
                 return server.dashboard.serve(self, asset, hosts[0])
         if self.command == "GET":
-            if "date" in params and (path.startswith(FILES) or active_plate or public_config):
+            if "date" in params and (
+                path.startswith(FILES) or active_plate or public_config or log
+            ):
                 require(re.fullmatch("[0-9]{1,16}", params.pop("date")))
+            if log:
+                require(not params)
+                return self.plain_text(server.logs.read(log), filename=log + ".log")
             if active_plate:
                 require(not params)
                 return self.download(path, active=active_plate.group(1))
@@ -2337,16 +2360,7 @@ class Handler(BaseHTTPRequestHandler):
                 }[config_name]
                 if not view:
                     raise Failure(404, "No active profile")
-                data = view.data
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=ascii")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(data)
-                return None
+                return self.plain_text(view.data)
             if server.recorder and path.startswith(MEDIA):
                 require(not params)
                 server.snapshot()

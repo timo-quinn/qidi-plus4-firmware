@@ -1029,6 +1029,24 @@ started a fresh copy. The packaged Klippy replay below the HTTP layer
 uses file output and no physical heat. Restart and configuration editing
 remain unavailable.
 
+### System log downloads
+
+The stock Fluidd **System** page has two download buttons. Each produces
+a filtered text log of up to 256 observed state changes since bridge
+startup. The first line identifies the independent service. Times are UTC.
+
+| Download | Recorded fields |
+| --- | --- |
+| `GET /server/files/klippy.log` | Klippy service state, print state and whether a Box feed or colour fault was observed |
+| `GET /server/files/moonraker.log` | Klippy connectivity, MQTT status and print history storage state |
+
+Both require normal bridge authentication or a fresh one-use download
+ticket. Neither endpoint reads a host log or accepts a filesystem path.
+No raw console messages, job names, credentials, addresses or fault IDs
+are collected. Polling can miss short transitions. Repeated identical
+samples add no lines. A restart discards both logs. Keep the downloaded
+files private because they can reveal when a job ran.
+
 ### Print event notifications
 
 On Linux add `--notifier-profile /private/print-events.json` to the bridge.

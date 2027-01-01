@@ -4825,3 +4825,54 @@ def test_notifier_queue_stays_bounded_and_drops_expired_events(monkeypatch):
     messages.pending.put_nowait((notifier.time.monotonic(), "complete"))
     messages.run(stop)
     assert posted == ["complete"]
+
+
+@pytest.mark.parametrize("name", ["klippy", "moonraker"])
+def test_fluidd_system_log_download_is_filtered_and_single_use(client, name):
+    request, calls, status, server = client
+    path = f"/server/files/{name}.log"
+    assert request(path, key="wrong")[0] == 401
+    assert request(path + "?date=invalid")[0] == 400
+    assert request(path + "?path=/private/path")[0] == 400
+    ticket = request("/access/oneshot_token")[1]["result"]
+    target = path + "?date=1700000000000&token=" + ticket
+    status["print_stats"].update(state="paused", message="private.gcode")
+    status["webhooks"]["state_message"] = "private error"
+    status["plus4_handover"]["colour"] = {"phase": "fault", "fault_id": "private"}
+    server.logs.observe(server, status)
+    conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+    try:
+        conn.request("GET", target)
+        reply = conn.getresponse()
+        assert reply.status == 200
+        assert reply.getheader("Content-Disposition") == f'attachment; filename="{name}.log"'
+        assert reply.getheader("Cache-Control") == "no-store"
+        text = reply.read().decode("ascii")
+    finally:
+        conn.close()
+    assert "filtered" in text and "private" not in text and KEY not in text
+    if name == "klippy":
+        assert "print=printing" in text and "print=paused" in text and "box_fault=yes" in text
+    else:
+        assert "mqtt=disabled" in text and "service=ready" in text and "history=unknown" in text
+    assert request(target)[0] == 401
+    assert request(path)[0] == 200
+    assert request("/server/files/other.log")[0] != 200
+    assert request(path, method="DELETE")[0] != 200
+    assert not calls
+
+
+def test_service_log_caps_changes_and_records_loss_without_raw_details(client):
+    _, _, status, server = client
+    for n in range(600):
+        status["print_stats"]["state"] = "paused" if n % 2 else "printing"
+        server.logs.observe(server, status)
+    server.logs.observe(server, None)
+    server.logs.observe(server, None)
+    status["print_stats"]["state"] = "private\nunsafe"
+    server.logs.observe(server, status)
+    klippy = server.logs.read("klippy")
+    assert (
+        len(klippy.splitlines()) == 257 and b"private" not in klippy and b"print=unknown" in klippy
+    )
+    assert server.logs.read("moonraker").count(b"service=disconnected") == 1

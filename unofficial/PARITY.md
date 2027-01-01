@@ -161,6 +161,12 @@ rates, counter resets, HTTP, JSON-RPC and live statistics. An isolated
 Python 3.7 container supplied real loopback counters. No printer network
 interfaces or Wi-Fi credentials were used.
 
+In the stock Fluidd **System** view, Chromium displayed the selected
+Ethernet fixture and omitted an unselected Wi-Fi interface. Both
+[log downloads](handover/SLICER.md#system-log-downloads) used a fresh
+ticket and a date parameter. The downloads contained separate filtered
+state logs for Klippy and the bridge.
+
 In Chromium the notification bell in the original 2.1.3 Fluidd build
 listed a simulated Box fault. **Clear all** sent
 `server.announcements.dismiss` with the incident ID and the panel showed

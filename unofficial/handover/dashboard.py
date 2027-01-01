@@ -439,6 +439,55 @@ def system_info(network):
     }
 
 
+class ServiceLogs:
+    """Record public state transitions without accepting any free-text log messages."""
+
+    PATHS: ClassVar = {
+        "/server/files/klippy.log": "klippy",
+        "/server/files/moonraker.log": "moonraker",
+    }
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.lines = {name: deque(maxlen=256) for name in self.PATHS.values()}
+        self.previous = {}
+
+    def observe(self, server, status):
+        if status is None:
+            service = "disconnected"
+            printer = "service=disconnected"
+        else:
+            service = status.get("webhooks", {}).get("state")
+            if service not in ("ready", "startup", "shutdown", "error"):
+                service = "unknown"
+            stats = status.get("print_stats")
+            job = stats.get("state") if isinstance(stats, dict) else None
+            if job not in ("standby", "printing", "paused", "complete", "cancelled", "error"):
+                job = "unknown"
+            handover = status.get("plus4_handover", {})
+            fault = any(
+                isinstance(handover.get(key), dict) and handover[key].get("phase") == "fault"
+                for key in ("colour", "feed")
+            )
+            printer = f"service={service} print={job} box_fault={'yes' if fault else 'no'}"
+        mqtt = ("online" if server.broker.online else "offline") if server.broker else "disabled"
+        history = server.history.storage
+        if history not in ("ready", "memory", "fault"):
+            history = "unknown"
+        bridge = f"service={service} mqtt={mqtt} history={history}"
+        with self.lock:
+            for name, message in (("klippy", printer), ("moonraker", bridge)):
+                if self.previous.get(name) != message:
+                    self.previous[name] = message
+                    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    self.lines[name].append(f"{now} {message}\n")
+
+    def read(self, name):
+        with self.lock:
+            header = f"# Plus4 independent {name} filtered state transitions (UTC)\n"
+            return (header + "".join(self.lines[name])).encode("ascii")
+
+
 class Host:
     """Measure this process and the Linux host once per second."""
 
