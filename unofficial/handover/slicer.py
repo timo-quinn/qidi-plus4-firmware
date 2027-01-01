@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import bridge_rpc, camera, cloud, dashboard, printctl, studio, timelapse, usb
+    from . import bridge_rpc, camera, cloud, dashboard, manual, printctl, studio, timelapse, usb
     from . import panel_files as catalog
     from .job_history import History
     from .job_library import (
@@ -44,6 +44,7 @@ else:
     import camera
     import cloud
     import dashboard
+    import manual
     import panel_files as catalog
     import printctl
     import studio
@@ -91,6 +92,9 @@ OBJECTS = (
         "display_status",
         "gcode_move",
         "fan",
+        "fan_generic auxiliary_cooling_fan",
+        "fan_generic chamber_circulation_fan",
+        "output_pin caselight",
         "heaters",
         "motion_report",
         "exclude_object",
@@ -328,7 +332,11 @@ class Server(ThreadingHTTPServer):
         mqtt_profile=None,
         mqtt_jobs=False,
         dashboard_zip=None,
+        manual_controls=False,
     ):
+        if manual_controls and not control:
+            raise ValueError("Manual gestures require control mode")
+        self.manual_controls = manual_controls
         if mqtt_jobs and not mqtt_profile:
             raise ValueError("Broker job requests require a private MQTT profile")
         if job_origin is not None and (not control or library is None):
@@ -361,7 +369,7 @@ class Server(ThreadingHTTPServer):
         self.connections = threading.BoundedSemaphore(12)
         self.sockets = threading.BoundedSemaphore(4)
         self.events = bridge_rpc.Notifications()
-        self.console = dashboard.Console(self.events)
+        self.console = dashboard.Console(self.events, manual.HELP if manual_controls else None)
         self.camera = camera.configured(camera_source)
         self.tickets = camera.Tickets()
         self.closing = threading.Event()
@@ -1192,6 +1200,25 @@ class Server(ThreadingHTTPServer):
                     self.console.record("SDCARD_RESET_FILE")
                     return "ok"
                 action = ACTIONS.get(params["script"].strip().upper())
+                if not action and self.manual_controls:
+                    script = params["script"]
+                    op = manual.decode(script)
+                    stats = report["status"]["print_stats"]
+                    result = printctl.request(
+                        self.work,
+                        "plus4/manual",
+                        command=script,
+                        instance=self.instance,
+                        state=stats["state"],
+                        filename=stats["filename"],
+                        sample=report["eventtime"],
+                        print_time=report["status"]["toolhead"]["print_time"],
+                        timeout=180 if op.kind == "home" else 5,
+                    )
+                    if result.get("accepted") is not True:
+                        raise Failure(409, "Manual gesture rejected")
+                    self.console.record(script)
+                    return "ok"
                 require(action)
             elif path in ("/printer/print/pause", "/printer/print/resume", "/printer/print/cancel"):
                 require(not params)
@@ -1506,6 +1533,11 @@ def main():
     parser.add_argument(
         "--dashboard", type=Path, help="Serve a trusted Fluidd web build from a local ZIP"
     )
+    parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="Allow bounded attended dashboard controls with --control",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-jobs",
@@ -1513,6 +1545,8 @@ def main():
         help="Also accept fresh remote job requests on the assigned topic",
     )
     args = parser.parse_args()
+    if args.manual and not args.control:
+        parser.error("--manual requires --control")
     if args.panel_start and not args.control:
         parser.error("--panel-start requires --control")
     work = printctl.WORK
@@ -1537,6 +1571,7 @@ def main():
         mqtt_profile=args.mqtt_profile,
         mqtt_jobs=args.mqtt_jobs,
         dashboard_zip=args.dashboard,
+        manual_controls=args.manual,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")

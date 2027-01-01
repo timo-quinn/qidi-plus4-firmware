@@ -252,8 +252,8 @@ for file and queue changes. Refresh the catalog and resubscribe after
 a disconnect. Four live connections may run at once. A slow consumer
 can be disconnected when its notification buffer fills.
 
-For a single live `printer.print.start` request the connection remains
-available for stop requests during loading. A second start on that session
+For single live print starts and homing requests the connection remains
+available for emergency stop. Another start or home on that session
 is refused while the first is pending. Batch requests remain sequential.
 Identified Fluidd and QIDI Tech sessions get a follow-up status update
 after an isolated change so the client redraws even when the printer is quiet.
@@ -294,11 +294,46 @@ Add `--control` only for an attended, commissioned bench.
 In an offline Chromium session, the unmodified QIDI Tech Fluidd
 `v1.30.4-0e2802f` from Plus4 2.1.3 opened the dashboard, uploaded a job
 with **Upload & Print**, displayed progress and sent pause, resume,
-cancel, both interrupts, clear file and confirmed emergency stop to a synthetic
-printer. The packaged Klippy replay below the HTTP layer uses file output
-and no physical heat. Other controls visible in the stock UI, including
-restart, manual motion and heater editing, are outside this test and
-remain unsupported.
+cancel, both interrupts, clear file and confirmed emergency stop to a
+synthetic printer. The **Re-Print** tab displayed the cancelled job and
+started a fresh copy. The packaged Klippy replay below the HTTP layer
+uses file output and no physical heat. Restart and configuration editing
+remain unavailable.
+
+### Manual controls
+
+`--control --manual` enables attended dashboard controls on a commissioned
+bench. This grants **every authenticated bridge client** the same access
+through `printer.gcode.script` and `POST /printer/gcode/script`. The ZIP
+is optional. Leave `--manual` off for ordinary upload and job control.
+Keep the machine in sight. Closing the browser does not turn off heaters
+or cancel a move. Check all targets and actual state before leaving.
+
+The [command handler](manual.py) recognises complete gestures from the
+2.1.3 dashboard. Klipper checks the service, job, sample age, pause and
+accessory state under its command lock. It rejects unrelated commands,
+extra lines, stale selections and repeated samples. A rejected or timed-out
+request may need local inspection. Do not replay it automatically.
+
+| Control | Accepted behaviour |
+| --- | --- |
+| Home | `G28` for all axes or an individual axis, with no SD selection, cooled heaters and stationary toolhead. The commissioned homing routine still applies. |
+| Jog | One absolute or relative X, Y or Z move after homing. Relative travel is limited to 100 mm. Position checks account for the current G-code origin. Moves stay at or above zero within the configured limits. XY speed is capped at 100 mm/s and Z at 10 mm/s. Chamber heating requires Z below 270 mm. |
+| Extrude and retract | Relative E only on an idle external-spool profile. Both the target and the measured temperature must be in the configured extrusion range and Klipper must permit extrusion. Maximum 100 mm at up to 10 mm/s. |
+| Temperatures | Set hotend, bed and installed chamber targets on calibrated PID heaters. Hotend and bed must stay below the configured maximum and below 370 °C and 125 °C respectively. Chamber requests use `M141` with a 65 °C limit and the homing and clearance checks. While printing, only verified external-spool jobs accept positive changes and hotend targets must stay in the extrusion range. Use `TURN_OFF_HEATERS` when idle. |
+| Fans and light | Part, auxiliary and circulation fan settings use the printer's existing `M106` routing. Only the binary `caselight` output is addressable. |
+| Speed and flow | During a verified running print, speed accepts 50–100% and flow accepts 90–100%, matching the paired panel. Pause, faults and active Box changes prevent tuning. |
+
+Manual moves preserve the G-code modes and overrides, and bound nominal
+travel to 30 seconds per request. Tuning may wait for the current SD line
+to finish. The command must still belong to the same job and be less than
+two seconds old when applied. Jogging and homing never queue behind an
+active command. An emergency shutdown is separate from normal cancellation.
+
+Offline Chromium checks used the stock controls for XYZ, home, extrude,
+retract, three heater targets, three fan outputs, case light and speed
+and flow overrides. The packaged replays separately exercise the controller
+against synthetic endstops, temperature readings and SD traffic.
 
 ### Dashboard preferences
 

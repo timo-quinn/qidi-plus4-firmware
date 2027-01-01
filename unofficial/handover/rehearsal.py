@@ -190,7 +190,20 @@ def load_config(config):
                 set_temp(temp)
 
             hotend.set_temp = record
-        preparing = (Path.cwd() / "prepare").exists()
+        if (Path.cwd() / "dashboard-tune").exists():
+            # File-output MCUs don't throttle buffered moves. Simulate short
+            # stalls inside native SD dispatch, as on a full motion queue.
+            dispatcher = printer.lookup_object("gcode")
+            dwell = dispatcher.register_command("G4", None)
+
+            def slow_dwell(gcmd):
+                dwell(gcmd)
+                reactor = printer.get_reactor()
+                reactor.pause(reactor.monotonic() + 0.25)
+
+            dispatcher.register_command("G4", slow_dwell)
+        manual = (Path.cwd() / "dashboard-manual").exists()
+        preparing = manual or (Path.cwd() / "prepare").exists()
         if preparing:
             # Replace only the missing endstop inputs. Exercise the real safe
             # Z home, probe sessions, dual Z adjustment and mesh interpolation.
@@ -388,10 +401,13 @@ def load_config(config):
             gcode.register_command("G4", lose_lane)
         else:
             status(SWITCH, enabled=True, filament_detected=True)
-        status("temperature_sensor chamber_probe", temperature=22.0)
+        if manual:
+            status("heater_generic chamber", temperature=22.0)
+        else:
+            status("temperature_sensor chamber_probe", temperature=22.0)
         for name in ("heater_bed", "extruder"):
             status(name, temperature=22.0)
-        if devices.colours:
+        if devices.colours or manual:
             hotend = printer.lookup_object("extruder")
             original = hotend.get_status
 
@@ -436,7 +452,15 @@ def slicer_request(work, path, body=None, *, studio=False):
     library = work / "library" if studio else None
     if library:
         library.mkdir(mode=0o700, exist_ok=True)
-    with Server(work, key, port=0, control=True, studio_profile=studio, library=library) as server:
+    with Server(
+        work,
+        key,
+        port=0,
+        control=True,
+        studio_profile=studio,
+        library=library,
+        manual_controls=(work / "dashboard-manual").exists() or (work / "dashboard-tune").exists(),
+    ) as server:
         thread = threading.Thread(target=server.handle_request)
         thread.start()
         conn = http.client.HTTPConnection(*server.server_address, timeout=30)
@@ -785,6 +809,115 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "dashboard-tune").exists():
+        printctl.operate(work, "start", work / "test.gcode")
+        wait(
+            lambda: (
+                status()["print_stats"]["state"] == "printing"
+                and status()["extruder"]["target"] == 205
+            )
+        )
+        for script in (
+            "M220 S95",
+            "M221 S98",
+            "M106 S179",
+            "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210",
+        ):
+            reply = slicer_request(work, "/printer/gcode/script", {"script": script})
+            assert reply["result"] == "ok", reply
+        report = api(
+            work,
+            "objects/query",
+            objects=dict.fromkeys(["gcode_move", "fan", "extruder", "print_stats"]),
+        )["status"]
+        assert report["print_stats"]["state"] == "printing"
+        assert abs(report["gcode_move"]["speed_factor"] - 0.95) < 0.001
+        assert abs(report["gcode_move"]["extrude_factor"] - 0.98) < 0.001
+        assert abs(report["fan"]["speed"] - 179 / 255) < 0.01
+        assert report["extruder"]["target"] == 210
+        wait(lambda: status()["print_stats"]["state"] == "complete")
+        assert status()["extruder"]["target"] == 0
+        print(
+            "Verified dashboard tuning during buffered SD dispatch through job completion",
+            flush=True,
+        )
+        return
+    if (work / "dashboard-manual").exists():
+
+        def gesture(script):
+            reply = slicer_request(work, "/printer/gcode/script", {"script": script})
+            assert reply["result"] == "ok", reply
+
+        def view():
+            return api(
+                work,
+                "objects/query",
+                objects=dict.fromkeys(
+                    [
+                        "toolhead",
+                        "gcode_move",
+                        "idle_timeout",
+                        "fan",
+                        "fan_generic auxiliary_cooling_fan",
+                        "fan_generic chamber_circulation_fan",
+                        "output_pin caselight",
+                    ]
+                ),
+            )["status"]
+
+        def ready():
+            return api(work, "plus4/ownership", action="inspect")["idle"]
+
+        gesture("G28")
+        wait(ready)
+        assert view()["toolhead"]["homed_axes"] == "xyz"
+        print("Verified dashboard cold home", flush=True)
+        gesture("G90\nG1 X12 F7800")
+        wait(ready)
+        assert view()["toolhead"]["position"][0] == 12
+        home_y = view()["toolhead"]["position"][1]
+        gesture("G91\nG1 Y1 F7800\nG90")
+        wait(ready)
+        assert view()["toolhead"]["position"][1] == home_y + 1
+        print("Verified dashboard absolute and relative jog", flush=True)
+        gesture("SET_PIN PIN=caselight VALUE=1")
+        gesture("M106 S179")
+        gesture("SET_FAN_SPEED FAN=auxiliary_cooling_fan SPEED=0.5")
+        gesture("SET_FAN_SPEED FAN=chamber_circulation_fan SPEED=1")
+        wait(lambda: view()["output_pin caselight"]["value"] == 1)
+        wait(lambda: view()["fan_generic chamber_circulation_fan"]["speed"] == 1)
+        assert abs(view()["fan"]["speed"] - 179 / 255) < 0.01
+        assert abs(view()["fan_generic auxiliary_cooling_fan"]["speed"] - 0.5) < 0.01
+        for pin in (0, 2, 3):
+            gesture(f"M107 P{pin}")
+        gesture("SET_PIN PIN=caselight VALUE=0")
+        print("Verified dashboard outputs", flush=True)
+        for heater, target in (("extruder", 205), ("heater_bed", 60), ("chamber", 42)):
+            gesture(f"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={target}")
+        heated = status()
+        assert heated["extruder"]["target"] == 205 and heated["heater_bed"]["target"] == 60
+        assert heated["heater_generic chamber"]["target"] == 42
+        print("Verified dashboard PID heater targets", flush=True)
+        wait(lambda: view()["idle_timeout"]["state"] == "Ready")
+        before = view()["gcode_move"]
+        gesture("M83\nG1 E10 F300")
+        wait(lambda: view()["idle_timeout"]["state"] == "Ready")
+        after = view()["gcode_move"]
+        assert after["position"][3] == before["position"][3] + 10
+        for field in (
+            "absolute_coordinates",
+            "absolute_extrude",
+            "speed_factor",
+            "extrude_factor",
+            "gcode_position",
+        ):
+            assert after[field] == before[field], (field, before, after)
+        gesture("M83\nG1 E-10 F300")
+        gesture("TURN_OFF_HEATERS")
+        wait(ready)
+        assert view()["gcode_move"]["position"][3] == before["position"][3]
+        print("Verified dashboard extrusion, retract, mode restoration and cooldown", flush=True)
+        return
     if (work / "prepare").exists():
         assert status()["toolhead"]["homed_axes"] == ""
         invalid = work / "unmapped.gcode"
@@ -1298,7 +1431,15 @@ def exercise(work, process, guarded):
                     if (work / "dashboard-cancel").exists()
                     else "/printer/breakheater"
                 )
-                assert slicer_request(work, stop, {})["result"] == "ok"
+                if (work / "panel-warmup").exists():
+                    session = accessories.panel_session()
+                    assert panel_cycle(work, session, 17)["properties"] >= 7
+                    assert panel_cycle(work, session, 17, 0, 53)["page"] == 53
+                    assert status()["heater_bed"]["target"] == 50
+                    assert panel_cycle(work, session, 53, 0)["action"] == "cancel"
+                    print("Verified paired panel interrupted an SD heater wait", flush=True)
+                else:
+                    assert slicer_request(work, stop, {})["result"] == "ok"
                 wait(lambda: status()["print_stats"]["state"] in ("error", "cancelled"), 5)
                 state = status()
                 assert state["plus4_handover"]["thermal_wait"] is None
@@ -1440,7 +1581,7 @@ def exercise(work, process, guarded):
 
 
 def simulate(payload, work, guarded):
-    if guarded == "dashboard-cancel":
+    if guarded in ("dashboard-cancel", "panel-warmup"):
         (work / guarded).touch()
         guarded = "dashboard-break"
     if guarded in ("dashboard-stop", "dashboard-break"):
@@ -1470,7 +1611,17 @@ def simulate(payload, work, guarded):
             "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
         },
     }
+    if guarded == "dashboard-tune":
+        (work / guarded).touch()
+        guarded = False
+    if guarded == "dashboard-manual":
+        (work / guarded).touch()
+        guarded = False
+        profile["chamber"] = True
+        profile["calibration"]["heater_generic chamber"] = {"pid_kp": 12, "pid_ki": 1, "pid_kd": 40}
     options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
+    if (work / "panel-warmup").exists():
+        options["panel"] = "2.1.3"
     if guarded == "recover":
         options["feed"] = {
             "slot": "slot0",
@@ -1595,6 +1746,12 @@ def simulate(payload, work, guarded):
         + ("G4 P600\n" if guarded else "M600\n")
         + "G1 X24 E0.2 F600\nPRINT_END\n"
     )
+    if (work / "dashboard-tune").exists():
+        job.write_text(
+            "PRINT_START BED=50 HOTEND=205\nG90\nM83\nG1 X20 Y20 E0.1 F600\n"
+            + "G4 P10\n" * 32
+            + "G1 X24 E0.2 F600\nPRINT_END\n"
+        )
     if guarded in (*AUTOMATIC, "colour"):
         job.write_text(
             "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X10 Y10 E0.1 F600\nT1\nT1\nG1 X10 Y10 E0.2 F600\nT0\nG1 X24 Y10 E0.3 F600\nPRINT_END\n"
@@ -1743,6 +1900,9 @@ if __name__ == "__main__":
         "dashboard-stop",
         "dashboard-break",
         "dashboard-cancel",
+        "dashboard-manual",
+        "dashboard-tune",
+        "panel-warmup",
         "remote-auto",
     ):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1530,3 +1530,49 @@ def test_clear_finished_file_rechecks_selection_and_session_under_lock(gate, cha
             handler(request)
         assert not replies and not commands and device.remote_job
     assert bool(gate.locked) == (change == "locked")
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["ok", "wrong_job", "wrong_panel", "early", "stale", "repeated", "off", "pause", "bad_type"],
+)
+def test_touchscreen_warmup_cancel_binds_current_panel_job_and_wait(gate, change):
+    panel = SimpleNamespace(last=0.2, get_status=lambda t: {"job": 7, "instance": "screen"})
+    gate.device.panel = None if change == "off" else "2.1.3"
+    gate.device.thermal_wait = 0.6
+    gate.obj["print_stats"]["state"] = "printing"
+    native = gate.printer.lookup_object
+    sd = SimpleNamespace(current_file=object(), is_active=lambda: True, is_cmd_from_sd=lambda: True)
+    gate.printer.lookup_object = lambda name: {"virtual_sdcard": sd, "plus4_panel": panel}.get(
+        name, native(name)
+    )
+    stopped = []
+    native("heaters").turn_off_all_heaters = lambda: stopped.append(True)
+    gate.handlers["klippy:ready"]()
+    params = {"action": "cancel", "value": 1, "instance": "screen", "sample": 0.9, "job": 7}
+    if change == "wrong_job":
+        params["job"] = 8
+    if change == "wrong_panel":
+        params["instance"] = "old"
+    if change == "early":
+        params["sample"] = 0.4
+    if change == "stale":
+        params["sample"] = -4
+    if change == "repeated":
+        panel.last = 0.9
+    if change == "pause":
+        params["action"] = "pause"
+    if change == "bad_type":
+        params["value"] = True
+    replies = []
+    req = SimpleNamespace(get_dict=lambda _: params, error=ValueError, send=replies.append)
+    handle = gate.handlers["plus4/panel_interrupt"]
+    if change == "ok":
+        handle(req)
+        assert replies == [{"wait_interrupted": True}] and stopped == [True]
+        with pytest.raises(ValueError):
+            handle(req)
+    else:
+        with pytest.raises(ValueError):
+            handle(req)
+        assert not replies and not stopped

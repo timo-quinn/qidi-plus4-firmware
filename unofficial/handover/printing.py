@@ -663,6 +663,36 @@ class Interrupts:
             self.heaters.turn_off_all_heaters()
         return True
 
+    def panel_interrupt(self, req):
+        # The paired endpoint normally acquires the G-code mutex. A waiting
+        # SD command owns that mutex, so validate the same event here first.
+        if self.device.panel != "2.1.3" or self.printer.get_state_message()[1] != "ready":
+            raise req.error("No active paired display")
+        event = req.get_dict("event")
+        panel = self.printer.lookup_object("plus4_panel")
+        now = self.printer.get_reactor().monotonic()
+        current = panel.get_status(now)
+        if (
+            event.keys() != {"action", "value", "job", "sample", "instance"}
+            or event["action"] != "cancel"
+            or type(event["value"]) is not int
+            or event["value"] != 1
+            or event["instance"] != current["instance"]
+            or type(event["job"]) is not int
+            or not event["job"] == current["job"] > 0
+            or type(event["sample"]) not in (int, float)
+            or not panel.last < event["sample"] <= now
+            or now - event["sample"] >= 2
+            or self.sd.current_file is None
+            or not self.sd.is_active()
+            or self.printer.lookup_object("print_stats").get_status(now)["state"] != "printing"
+        ):
+            raise req.error("Stale panel cancellation")
+        interrupted = self.stop_wait(req, event["sample"])
+        if interrupted:
+            panel.last = event["sample"]
+        req.send({"wait_interrupted": interrupted})
+
     def handle(self, req):
         device = self.device
         action = req.get_str("action")
@@ -693,6 +723,11 @@ class Interrupts:
 
 
 def register(printer, profile):
+    if __package__:
+        from .manual import Manual
+    else:
+        from manual import Manual
+
     # Hold the same mutex as virtual SD and gcode/script from the final idle
     # observation until process exit. Never wait behind an in-flight command.
     mutex = printer.lookup_object("gcode").get_mutex()
@@ -897,6 +932,7 @@ def register(printer, profile):
 
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
+    printer.lookup_object("webhooks").register_endpoint("plus4/manual", Manual(printer).handle)
     printer.lookup_object("webhooks").register_endpoint("plus4/clear_finished", clear_finished)
     printer.lookup_object("webhooks").register_endpoint("plus4/emergency_stop", emergency_stop)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_start", remote_start)
@@ -904,3 +940,6 @@ def register(printer, profile):
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_barrier", remote_barrier)
     printer.lookup_object("webhooks").register_endpoint("plus4/prepare", preparation.handle)
     printer.lookup_object("webhooks").register_endpoint("plus4/interrupt", interrupts.handle)
+    printer.lookup_object("webhooks").register_endpoint(
+        "plus4/panel_interrupt", interrupts.panel_interrupt
+    )

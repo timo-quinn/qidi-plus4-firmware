@@ -141,6 +141,9 @@ VISIBLE = {
     "heater_bed": HEAT,
     "heater_generic chamber": HEAT,
     "fan": ("max_power", "off_below"),
+    "fan_generic auxiliary_cooling_fan": ("max_power", "off_below"),
+    "fan_generic chamber_circulation_fan": ("max_power", "off_below"),
+    "output_pin caselight": ("scale",),
     "probe": ("x_offset", "y_offset", "z_offset"),
     "idle_timeout": ("timeout",),
 }
@@ -360,13 +363,14 @@ class Console:
         "HELP": "List available commands",
     }
 
-    def __init__(self, events):
+    def __init__(self, events, manual=None):
+        self.manual = manual or {}
         self.lock = threading.Lock()
         self.events = events
         self.entries = deque(maxlen=self.limit)
 
     def help(self, control):
-        return dict(self.queries, **self.commands) if control else self.queries.copy()
+        return {**self.queries, **self.commands, **self.manual} if control else self.queries.copy()
 
     def history(self, params):
         count = str(params.get("count", 0))

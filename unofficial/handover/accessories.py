@@ -343,6 +343,10 @@ def cycle(session, port, work, stop):
     def dispatch(event):
         if port.in_waiting or stop.is_set():
             raise ValueError("Panel event interrupted")
+        if event["action"] == "cancel" and data.get("thermal_wait") is not None:
+            reply = printctl.request(work, "plus4/panel_interrupt", timeout=1.5, event=event)
+            if reply["wait_interrupted"]:
+                return
         if (
             event["action"] == "cancel"
             and data.get("colour")

@@ -295,7 +295,7 @@ history, live WebSocket status, an optional [local dashboard](SLICER.md#local-da
 [layer and timed recordings](SLICER.md#timelapse-recording),
 [panel file browsing and opt-in starts](SLICER.md#browse-on-the-213-panel),
 [remote starts from a trusted HTTPS origin](SLICER.md#remote-start)
-and limited controls in commissioned mode.
+and [opt-in manual controls](SLICER.md#manual-controls) in commissioned mode.
 The operator starts it separately. It never changes the resident unit's
 Unix-only socket restriction. Keep the stock network services stopped.
 
@@ -991,13 +991,19 @@ rejection of an old cancellation on the next local job. The third checks
 automatic changes and decoded Box packets using the requested primary
 lanes. The replay requires OpenSSL.
 
-Four dashboard cases use file-first HTTP uploads. They check native start,
-status, selected settings, temperature queries and job controls. Clearing
-the cancelled job must preserve its saved file and history. The stop
-case verifies Klipper shutdown. The two warmup cases exercise the native heater
-loop with a cold simulated bed and verify that cancel and breakheater clear the
-targets before the hotend receives a nonzero target. These cases run
-without a browser or a vendor web build.
+Five cases use file-first HTTP uploads. They check native start, status,
+selected settings, temperature queries, live history and job controls.
+Clearing a cancelled job must preserve its saved file and history.
+One case verifies Klipper shutdown. Three interrupt the native bed heater
+wait through dashboard cancel, `breakheater` and the paired panel cancel
+dialog. Opening the dialog alone must not cancel the job. Confirmation
+must clear targets before the hotend receives a nonzero target.
+
+Two further cases exercise cold homing, absolute and relative jogging,
+fan and light outputs, three PID targets, extrusion, retraction, state
+restoration, cooldown and speed, flow, fan and temperature changes during
+buffered SD dispatch. All these cases use synthetic inputs and run without
+a browser or vendor web build.
 
 The automatic cases start from an empty path without any confirmation
 requests. They check both drives' step packets and the paired touchscreen

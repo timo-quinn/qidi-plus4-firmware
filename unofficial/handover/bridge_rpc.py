@@ -192,10 +192,14 @@ class Session:
             submit
             and self.authorized
             and isinstance(payload, dict)
-            and payload.get("method")
-            in (
-                "printer.print.start",
-                "server.job_queue.start",
+            and (
+                payload.get("method") in ("printer.print.start", "server.job_queue.start")
+                or (
+                    payload.get("method") == "printer.gcode.script"
+                    and isinstance(payload.get("params"), dict)
+                    and isinstance(payload["params"].get("script"), str)
+                    and payload["params"]["script"].lstrip().startswith("G28")
+                )
             )
         ):
             return submit(payload)
@@ -357,11 +361,11 @@ def websocket(handler, authorized):
 
     def start(payload):
         # Keep the WebSocket available for stop and cancellation during
-        # an initial Box feed. Never enqueue a second start.
+        # an initial Box feed or home. Never enqueue a second operation.
         nonlocal pending
         if pending is not None:
             if "id" in payload:
-                return error(409, "Start in progress", payload.get("id"))
+                return error(409, "Operation in progress", payload.get("id"))
             return None
         pending = worker.submit(client.respond, payload)
         return None

@@ -1644,10 +1644,13 @@ def test_host_sampling_and_live_opt_in(client, monkeypatch):
     assert session.stats_update() is None
 
 
-def test_stock_dashboard_shutdown_never_queues_behind_file_or_job(client, monkeypatch):
+@pytest.mark.parametrize("home", [False, True])
+def test_stock_dashboard_shutdown_never_queues_behind_file_or_job(client, monkeypatch, home):
     from websockets.sync.client import connect
 
-    request, calls, _, server = client
+    request, calls, status, server = client
+    server.manual_controls = home
+    status["toolhead"] = {"print_time": 1}
     entered, release = threading.Event(), threading.Event()
     method = "printer.emergency_stop"
     url = "/printer/emergency_stop"
@@ -1655,6 +1658,9 @@ def test_stock_dashboard_shutdown_never_queues_behind_file_or_job(client, monkey
     original = printctl.request
 
     def query(work, endpoint, **params):
+        if endpoint == "plus4/manual":
+            busy()
+            return {"accepted": True}
         if endpoint == "plus4/emergency_stop":
             stopped.append(params)
             return {"shutdown": True}
@@ -1677,7 +1683,12 @@ def test_stock_dashboard_shutdown_never_queues_behind_file_or_job(client, monkey
         additional_headers={"X-Api-Key": KEY},
         proxy=None,
     ) as ws:
-        ws.send(json.dumps(rpc("printer.print.start", {"filename": "demo.gcode"}, 1)))
+        operation = (
+            rpc("printer.gcode.script", {"script": "G28"}, 1)
+            if home
+            else rpc("printer.print.start", {"filename": "demo.gcode"}, 1)
+        )
+        ws.send(json.dumps(operation))
         try:
             assert entered.wait(2)
             ws.send(json.dumps(rpc(method, {}, 2)))
@@ -1890,3 +1901,47 @@ def test_live_history_notifies_added_finished_and_interrupted_once(client):
         expect("finished", interrupted)
         expect("added", new)
         expect("finished", observe("", "standby")[0])
+
+
+def test_dashboard_manual_requires_explicit_opt_in_and_binds_sample(client, monkeypatch):
+    request, calls, status, server = client
+    status["toolhead"] = {"print_time": 7.25}
+    status["print_stats"].update(state="standby", filename="")
+    path = "/printer/gcode/script"
+    script = "G91\nG1 X1 F7800\nG90"
+    assert request(path, {"script": script})[0] == 400
+    with pytest.raises(ValueError, match="control"):
+        slicer.Server(server.work, KEY, port=0, manual_controls=True)
+    server.manual_controls = True
+    original = printctl.request
+    seen = []
+
+    def query(work, method, **params):
+        if method == "plus4/manual":
+            seen.append(params)
+            return {"accepted": True}
+        return original(work, method, **params)
+
+    monkeypatch.setattr(printctl, "request", query)
+    server.control = False
+    assert request(path, {"script": script})[0] == 403
+    server.control = True
+    assert request(path, {"script": script + "\nM104 S200"})[0] == 400
+    assert request(path, {"script": script}, key="bad")[0] == 401
+    assert not seen
+    assert (
+        request("/server/jsonrpc", rpc("printer.gcode.script", {"script": script}, 2))[1]["result"]
+        == "ok"
+    )
+    assert seen == [
+        {
+            "command": script,
+            "instance": "session",
+            "state": "standby",
+            "filename": "",
+            "sample": 42,
+            "print_time": 7.25,
+            "timeout": 5,
+        }
+    ]
+    assert not calls

@@ -165,6 +165,7 @@ def prepare(
             "job_history.py",
             "preferences.py",
             "dashboard.py",
+            "manual.py",
             "bridge_rpc.py",
             "camera.py",
             "timelapse.py",
