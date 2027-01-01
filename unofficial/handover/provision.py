@@ -15,6 +15,49 @@ from . import control, printing
 HERE = Path(__file__).resolve().parent
 EXTRA = "host/klipper/klippy/extras/plus4_handover.py"
 
+RUNTIME = (
+    "candidate.py",
+    "accessories.py",
+    "panel_files.py",
+    "panel_images.py",
+    "feed.py",
+    "colours.py",
+    "reload_store.py",
+    "runout.py",
+    "station.py",
+    "control.py",
+    "resident.py",
+    "printing.py",
+    "printctl.py",
+    "slicer.py",
+    "octoprint.py",
+    "box_view.py",
+    "job_library.py",
+    "cloud.py",
+    "usb.py",
+    "job_history.py",
+    "run_log.py",
+    "power_loss.py",
+    "preferences.py",
+    "dashboard.py",
+    "announcements.py",
+    "manual.py",
+    "print_status.py",
+    "bridge_rpc.py",
+    "camera.py",
+    "timelapse.py",
+    "reporting.py",
+    "mqtt_bridge.py",
+    "mqtt_report.py",
+    "device_report.py",
+    "studio.py",
+    "premount.sh",
+    "initramfs-hook.sh",
+    control.UNIT,
+    control.resident.BOOT,
+    control.resident.UNIT,
+)
+
 
 def qualify(calibration, trace, machine, box, slot):
     from ..box.inventory import unique_keys
@@ -164,48 +207,7 @@ def prepare(
                 if name.startswith("host/klipper/klippy/"):
                     stamp = 946684802 if name == agent.HELPER else 946684800
                     os.utime(target, (stamp, stamp))
-        for name in (
-            "candidate.py",
-            "accessories.py",
-            "panel_files.py",
-            "panel_images.py",
-            "feed.py",
-            "colours.py",
-            "reload_store.py",
-            "runout.py",
-            "station.py",
-            "control.py",
-            "resident.py",
-            "printing.py",
-            "printctl.py",
-            "slicer.py",
-            "octoprint.py",
-            "box_view.py",
-            "job_library.py",
-            "cloud.py",
-            "usb.py",
-            "job_history.py",
-            "run_log.py",
-            "power_loss.py",
-            "preferences.py",
-            "dashboard.py",
-            "announcements.py",
-            "manual.py",
-            "print_status.py",
-            "bridge_rpc.py",
-            "camera.py",
-            "timelapse.py",
-            "reporting.py",
-            "mqtt_bridge.py",
-            "mqtt_report.py",
-            "device_report.py",
-            "studio.py",
-            "premount.sh",
-            "initramfs-hook.sh",
-            control.UNIT,
-            control.resident.BOOT,
-            control.resident.UNIT,
-        ):
+        for name in RUNTIME:
             shutil.copyfile(HERE / name, root / name)
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)

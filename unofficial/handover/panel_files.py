@@ -32,6 +32,7 @@ class Catalog(NamedTuple):
     levelling: bool = False
     box_route: str = ""
     reload_route: str = ""
+    diagnostics_route: str = ""
 
 
 def publish(
@@ -47,6 +48,7 @@ def publish(
     levelling=False,
     box_route="",
     reload_route="",
+    diagnostics_route="",
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -84,6 +86,7 @@ def publish(
                 levelling,
                 box_route,
                 reload_route,
+                diagnostics_route,
             ),
         ],
         ensure_ascii=False,
@@ -138,6 +141,7 @@ def read(work, status):
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.pictures)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.box_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.reload_route)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.diagnostics_route)
             or type(catalog.levelling) is not bool
             or not isinstance(catalog.response, list)
             or catalog.recording is not None
@@ -649,7 +653,18 @@ def box_lines(status, materials, notice=None):
 
 
 def browse(
-    session, port, status, deadline, stop, report, catalog, opening, work=None, *, box_page=False
+    session,
+    port,
+    status,
+    deadline,
+    stop,
+    report,
+    catalog,
+    opening,
+    work=None,
+    *,
+    box_page=False,
+    diagnostics=False,
 ):
     from unofficial.screen import actions, bench
     from unofficial.screen.protocol import END, PAGE_QUERY
@@ -663,14 +678,20 @@ def browse(
     materials_page = material_page(status) if box_page else None
     if opening:
         session.browser = Browser()
-        write(f"page {materials_page if box_page else 4}".encode("ascii") + END)
+        if diagnostics:
+            session.browser.route = catalog.diagnostics_route
+            session.browser.panel = status["plus4_panel"]["instance"]
+        destination = 29 if diagnostics else materials_page if box_page else 4
+        write(f"page {destination}".encode("ascii") + END)
 
     def confirm(page):
         write(PAGE_QUERY)
         if port.read(5) != bytes([102, page]) + END:
             raise ValueError("Unconfirmed library page")
 
-    if box_page:
+    if diagnostics:
+        source = 29 if opening else session.page
+    elif box_page:
         source = materials_page if opening else session.page
     else:
         source = 5 if session.browser.selection else 4
@@ -678,6 +699,13 @@ def browse(
     if (
         not catalog
         or report.get("widget") == 33
+        or diagnostics
+        and (
+            catalog.diagnostics_route != session.browser.route
+            or session.browser.panel != status["plus4_panel"]["instance"]
+            or source in (51, 52)
+            and report.get("widget") == 0
+        )
         or box_page
         and (report.get("widget") == 1 or materials_page != (114 if source == 133 else source))
     ):
@@ -710,6 +738,34 @@ def browse(
             navigate=destination,
         )
         session.browser = None
+    elif diagnostics:
+        page = source
+        browser = session.browser
+        if source == 29:
+            if browser.request:
+                if catalog.response[:1] == [browser.request]:
+                    page = 51 if catalog.response[1:] == ["accepted"] else 52
+                elif session.stamp >= browser.until:
+                    page = 52
+            elif report.get("widget") == 6 and status["plus4_handover"].get("panel") == "connected":
+                browser.request = uuid.uuid4().hex
+                browser.until = session.stamp + 10
+                send_box(
+                    work,
+                    browser.route,
+                    [
+                        browser.request,
+                        session.stamp,
+                        status["plus4_panel"]["instance"],
+                        "panel-diagnostics",
+                        True,
+                    ],
+                )
+        if source != page:
+            write(f"page {page}".encode("ascii") + END)
+            confirm(page)
+        session.page = page
+        count = 0
     elif box_page:
         page = source
         widget = report.get("widget")
@@ -808,6 +864,9 @@ def refresh(session, port, work, stop, sample):
         if (
             (session.page, packet)
             in (
+                (29, bytes([101, 3, 37, 0]) + END),
+                (51, bytes([101, 29, 6, 0]) + END),
+                (52, bytes([101, 29, 6, 0]) + END),
                 (113, bytes([101, 35, 13, 0]) + END),
                 (114, bytes([101, 35, 13, 0]) + END),
                 (133, bytes([101, 114, 20, 0]) + END),
@@ -821,7 +880,7 @@ def refresh(session, port, work, stop, sample):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page not in (113, 114, 133)
+                session.page not in (29, 51, 52, 113, 114, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
@@ -870,4 +929,5 @@ def refresh(session, port, work, stop, sample):
         False,
         work,
         box_page=session.page in (113, 114, 133),
+        diagnostics=session.page in (29, 51, 52),
     )

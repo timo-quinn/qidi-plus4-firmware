@@ -1507,6 +1507,37 @@ channel. No stock encoder or conversion script is distributed.
 replay check host output. Physical rendering, transfer timing and panel
 buffer capacity remain unverified.
 
+### USB diagnostics from the 2.1.3 panel
+
+To enable export, add `--control --panel-diagnostics /media/PLUS4`
+to the bridge on a commissioned panel host. Replace the path with the
+absolute root of a dedicated writable mounted volume. Use a different
+mount from the read-only job directory. The bridge never mounts or
+ejects a drive. The operator must provide write permission for the
+service user. The panel request cannot select a path.
+
+From Home on an idle printer, open Settings and press the log export
+button once. The bridge checks the paired panel, sample age, current job
+and mount boundary. On success, page 51 confirms a new
+`QD_Log/plus4-<random>.json` file. Page 52 indicates failure or no
+confirmation within ten seconds. Check the drive before trying again.
+A timeout does not cancel a write already under way. A failed write can
+leave a partial file. Use the return button to go Home.
+
+Each report includes UTC time, uptime, print state, temperature samples,
+aggregate job outcomes, storage, Box, recording and MQTT status, local
+notice titles and any enabled network counters. Review reports before
+sharing them. The export excludes filenames, raw logs, account data,
+network addresses and credentials. It performs no external network test.
+The stock reset, restart and other settings buttons on that page remain
+inactive. This export does not require `--panel-start` or `--manual`.
+
+The 2.1.3 `xindi` click handler dispatches widget 6 on pages 29 and 30
+to `print_log` and widget 0 on pages 51 and 52 to Home.
+`go_to_reset` at ELF address `0x628650` selects page 30 for shutdown or
+error. The independent bridge opens only the ready page 29. See the
+[stock export analysis](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md#usb-log-export).
+
 ### Mounted USB jobs
 
 Add `--usb /media/plus4/reviewed` with the absolute path of a dedicated

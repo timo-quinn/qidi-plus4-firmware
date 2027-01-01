@@ -3,17 +3,22 @@
 import contextlib
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import stat
 import tempfile
+import time
 import zipfile
 import zlib
+from collections import Counter
 from pathlib import Path
 
 if __package__:
+    from . import run_log
     from .job_library import MAX_JOB, RESERVE, Failure, Library, validate_parts
 else:
+    import run_log
     from job_library import MAX_JOB, RESERVE, Failure, Library, validate_parts
 
 
@@ -40,6 +45,79 @@ def directory(path):
         yield fd
     finally:
         os.close(fd)
+
+
+def mounted(fd):
+    # Refuse to write to the underlying host directory if media is absent.
+    return os.fstat(fd).st_dev != os.stat("..", dir_fd=fd).st_dev
+
+
+def diagnostics(server):
+    status = server.snapshot(history=True)["status"]
+    state = status["print_stats"]["state"]
+    if state not in ("standby", "complete", "cancelled") or status["webhooks"]["state"] != "ready":
+        raise ValueError("Printer is no longer idle")
+    log = status.get("plus4_run_log") or {}
+    seen = Counter(row.outcome for row in run_log.decode(log.get("recent", [])))
+    temps = {}
+    for name in (
+        "extruder",
+        "heater_bed",
+        "heater_generic chamber",
+        "temperature_sensor chamber_probe",
+    ):
+        value = status.get(name, {}).get("temperature")
+        if type(value) in (int, float) and -100 <= value <= 1000:
+            temps[name] = value
+    stats = server.host.stats(server.events.count())
+    # Project only fixed keys and numeric values. No raw logs or filenames.
+    return {
+        "format": "plus4-diagnostics-v1",
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "uptime_s": stats["system_uptime"],
+        "print_state": state,
+        "temperatures": temps,
+        "outcomes": dict(seen),
+        "storage_ready": log.get("storage") == "ready",
+        "mqtt": ("online" if server.broker.online else "offline") if server.broker else "disabled",
+        "recording_enabled": bool(server.recorder and server.recorder.settings["enabled"]),
+        "box_online": status.get("plus4_box box1", {}).get("online") is True,
+        "active_notices": [e["title"] for e in server.announcements.entries()],
+        "network_counters": list(stats.get("network", {}).values()),
+    }
+
+
+def write_diagnostics(fd, content):
+    name = "plus4-" + secrets.token_hex(12) + ".json"
+    out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    with os.fdopen(out, "wb") as f:
+        f.write(json.dumps(content, allow_nan=False, indent=2).encode() + b"\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.fsync(fd)
+
+
+def export_diagnostics(server):
+    path = server.panel_diagnostics
+    with directory(path) as root:
+        if not mounted(root):
+            raise ValueError("Missing diagnostic mount")
+        content = diagnostics(server)
+        try:
+            os.mkdir("QD_Log", 0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        fd = os.open("QD_Log", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+        try:
+            if os.fstat(fd).st_dev != os.fstat(root).st_dev:
+                raise ValueError("Unexpected log mount")
+            write_diagnostics(fd, content)
+            os.fsync(root)
+            with directory(path) as current:
+                if not os.path.samestat(os.fstat(root), os.fstat(current)) or not mounted(current):
+                    raise ValueError("Diagnostic mount changed")
+        finally:
+            os.close(fd)
 
 
 class Media:

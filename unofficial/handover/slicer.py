@@ -519,6 +519,7 @@ class Server(ThreadingHTTPServer):
         panel_levelling=False,
         panel_box_service=False,
         panel_reload=False,
+        panel_diagnostics=None,
         usb_directory=None,
         job_origin=None,
         job_ca=None,
@@ -557,7 +558,18 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Panel Box service requires manual controls")
         self.panel_box_service = panel_box_service
         self.panel_reload = panel_reload
-        self.panel_socket = panel_start or panel_box_service or panel_reload
+        if panel_diagnostics is not None and (
+            not panel_diagnostics.is_absolute()
+            or panel_diagnostics.resolve() != panel_diagnostics
+            or panel_diagnostics == Path("/")
+            or panel_diagnostics == work.resolve()
+            or panel_diagnostics in work.resolve().parents
+        ):
+            raise ValueError("Expected a dedicated diagnostic mount")
+        self.panel_diagnostics = panel_diagnostics
+        self.panel_socket = (
+            panel_start or panel_box_service or panel_reload or panel_diagnostics is not None
+        )
         if self.panel_socket and (
             not control
             or os.name != "posix"
@@ -686,6 +698,7 @@ class Server(ThreadingHTTPServer):
                 levelling=self.panel_levelling,
                 box_route=Path(self.inbox.name).name if self.panel_box_service else "",
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",
+                diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
             )
             if self.pictures:
                 self.pictures.refresh(self.library, self.usb)
@@ -737,6 +750,14 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action == "panel-diagnostics":
+            require(args == [True] and type(args[0]) is bool)
+            with self.exclusive():
+                require(stamp > self.panel_stamp)
+                self.check_panel(panel, stamp, permission=self.panel_diagnostics is not None)
+                self.panel_stamp = stamp
+            usb.export_diagnostics(self)
+            return
         if action in ("panel-tag-boot", "panel-tag-insert"):
             require(len(args) == 1 and type(args[0]) is bool)
             name = action.split("-")[-1]
@@ -2506,7 +2527,15 @@ def main():
         action="store_true",
         help="Retain and reattach to a matching active remote job after bridge restart",
     )
+    parser.add_argument(
+        "--panel-diagnostics",
+        type=Path,
+        metavar="MOUNT",
+        help="Allow the confirmed idle panel to export a filtered report on this mounted volume",
+    )
     args = parser.parse_args()
+    if args.panel_diagnostics and not args.control:
+        parser.error("--panel-diagnostics requires --control")
     if args.panel_reload and not args.control:
         parser.error("--panel-reload requires --control")
     if args.panel_box_service and not args.manual:
@@ -2536,6 +2565,7 @@ def main():
         panel_start=args.panel_start,
         panel_box_service=args.panel_box_service,
         panel_reload=args.panel_reload,
+        panel_diagnostics=args.panel_diagnostics,
         panel_levelling=args.panel_levelling,
         usb_directory=args.usb,
         job_origin=args.job_origin,

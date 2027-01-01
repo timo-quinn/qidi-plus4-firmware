@@ -2252,3 +2252,17 @@ def test_uart_only_manifest_and_render(profile, tmp_path):
 def test_uart_only_refuses_box_options(profile, option):
     with pytest.raises(ValueError, match="without a Box"):
         printing.accessories(dict(json.loads(profile), box="none", **option))
+
+
+def test_replay_builds_include_all_provisioned_runtime_files():
+    from fnmatch import fnmatchcase
+
+    from unofficial.handover import provision
+
+    files = set(provision.RUNTIME) | {"provision.py"}
+    arm = (provision.HERE / "arm64.Dockerfile.dockerignore").read_text().splitlines()
+    copy = (provision.HERE / "print.Dockerfile").read_text().split()
+    assert not {f for f in files if "!unofficial/handover/" + f not in arm}
+    assert not {
+        f for f in files if not any(fnmatchcase("handover/" + f, pattern) for pattern in copy)
+    }

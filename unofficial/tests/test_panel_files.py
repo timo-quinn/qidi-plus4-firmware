@@ -69,6 +69,7 @@ def replay(tmp_path, monkeypatch, request):
         assert report["action"] is None
         return report["page"], frames
 
+    logs = getattr(request, "param", False) == "logs"
     level = getattr(request, "param", False) == "level"
     control = level or getattr(request, "param", False) is True
     box = getattr(request, "param", False) == "box"
@@ -82,7 +83,8 @@ def replay(tmp_path, monkeypatch, request):
         port=0,
         panel_files=True,
         panel_thumbnails=pictures,
-        control=control or box or reload_control,
+        control=control or box or reload_control or logs,
+        panel_diagnostics=tmp_path / "media" if logs else None,
         panel_reload=reload_control,
         panel_start=control,
         manual_controls=box,
@@ -947,3 +949,78 @@ def test_external_spool_page_requires_confirmed_topology_and_switch(slots):
     assert b't1.txt="Empty"' in tick(113, bytes([101, 35, 13, 0]) + END)[1]
     switch["enabled"] = False
     assert tick(113, None, 3)[0] == 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux media and panel socket")
+@pytest.mark.parametrize("replay", ["logs"], indirect=True)
+@pytest.mark.parametrize("fault", ["ok", "absent", "link", "mismatch", "storage", "stale"])
+def test_export_diagnostics_from_confirmed_settings_page(replay, tmp_path, monkeypatch, fault):
+    tick, server, status = replay
+    media = tmp_path / "media"
+    media.mkdir()
+    status["plus4_handover"]["panel"] = "connected"
+    status["print_stats"]["filename"] = "sensitive.gcode"
+    status["webhooks"]["state_message"] = "sensitive"
+    status["plus4_run_log"] = {
+        "version": 1,
+        "storage": "ready",
+        "recent": [["d" * 32, "tmpabcde123.gcode", "completed", 1720000000, 15, 10, 22]],
+    }
+    if fault != "absent":
+        monkeypatch.setattr(slicer.usb, "mounted", lambda fd: True)
+    if fault == "link":
+        (media / "QD_Log").symlink_to(tmp_path, target_is_directory=True)
+    if fault == "storage":
+
+        def fail(fd, content):
+            raise OSError("Disk full")
+
+        monkeypatch.setattr(slicer.usb, "write_diagnostics", fail)
+    page, frames = tick(3, 37, 29)
+    assert page == 29 and b"page 29" in frames
+    assert tick(29, 7)[0] == 29 and tick(29, 8)[0] == 29 and not server.panel_response
+    if fault == "mismatch":
+        status["plus4_panel"]["instance"] = "f" * 32
+        assert tick(29, 6, 3)[0] == 3 and not server.panel_response
+        return
+    if fault == "stale":
+        server.panel_stamp = 999
+    assert tick(29, 6)[0] == 29
+    assert reply(server) == ("accepted" if fault == "ok" else "declined")
+    server.refresh_panel()
+    expected = 51 if fault == "ok" else 52
+    assert tick(29, 6, expected)[0] == expected
+    assert tick(expected, 0, 3)[0] == 3
+    files = list(tmp_path.rglob("plus4-*.json"))
+    if fault != "ok":
+        assert not files
+        return
+    [report] = files
+    assert report.parent == media / "QD_Log"
+    text = report.read_text()
+    for token in ("sensitive", "tmpabcde123", "d" * 32, "a" * 32, "c" * 32):
+        assert token not in text
+    data = json.loads(text)
+    assert data["outcomes"] == {"completed": 1}
+    assert data["temperatures"]["extruder"] == 22 and data["mqtt"] == "disabled"
+    assert data["print_state"] == "standby"
+
+
+def test_diagnostics_unavailable_by_default(replay):
+    tick, _, _ = replay
+    assert tick(3, 37)[0] == 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux media and panel socket")
+@pytest.mark.parametrize("replay", ["logs"], indirect=True)
+def test_diagnostic_ack_timeout_does_not_resubmit(replay, monkeypatch):
+    tick, _, status = replay
+    status["plus4_handover"]["panel"] = "connected"
+    sent = []
+    monkeypatch.setattr(accessories.panel_files, "send_box", lambda *args: sent.append(args[-1]))
+    assert tick(3, 37, 29)[0] == 29
+    assert tick(29, 6)[0] == 29
+    for _ in range(9):
+        assert tick(29, 6)[0] == 29
+    assert tick(29, 6, 52)[0] == 52
+    assert len(sent) == 1 and sent[0][3:] == ["panel-diagnostics", True]
