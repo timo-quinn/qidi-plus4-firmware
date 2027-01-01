@@ -234,6 +234,33 @@ def panel_session():
 
     class PairedSession(_Session):
         def _events(self, port, events, prefix=b""):
+            # The pinned session predates Control's Box button. Pass all
+            # other complete or partial events back to its normal decoder.
+            if self.page == 35 and not prefix and port.in_waiting:
+                from unofficial.screen.protocol import END
+
+                prefix = port.read(1)
+                if prefix == bytes([0x65]):
+                    prefix += port.read(6)
+                    if (
+                        prefix[:3] == bytes([101, 35, 13])
+                        and prefix[3:4] in (b"\x00", b"\x01")
+                        and prefix[4:] == END
+                    ):
+                        events.append(
+                            {
+                                "kind": "touch",
+                                "page": 35,
+                                "widget": 13,
+                                "type_id": prefix[3],
+                                "intent": "box.open",
+                            }
+                        )
+                        if port.in_waiting:
+                            if port.read(7) != bytes([101, 35, 13, 0]) + END or port.in_waiting:
+                                raise ValueError("Ambiguous Box page request")
+                            events.append(dict(events[0], type_id=0))
+                        prefix = b""
             super()._events(port, events, prefix)
             self.gestures = events
 
@@ -367,16 +394,23 @@ def cycle(session, port, work, stop):
     confirmed = session.confirmed
     report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
     if (
-        report["page"] == 3
+        report["page"] in (3, 35)
         and report["properties"]
         and confirmed
         and confirmed == session.confirmed
         and 0 < session.stamp - before <= 2
     ):
-        press = {"kind": "touch", "page": 3, "widget": 35, "type_id": 1, "intent": "files.open"}
+        box_page = report["page"] == 35
+        press = {
+            "kind": "touch",
+            "page": report["page"],
+            "widget": 13 if box_page else 35,
+            "type_id": 1,
+            "intent": "box.open" if box_page else "files.open",
+        }
         if getattr(session, "gestures", []) in ([press], [press, dict(press, type_id=0)]):
             catalog = panel_files.read(work, current["status"])
-            if catalog:
+            if catalog and (not box_page or panel_files.box_available(current["status"])):
                 return panel_files.browse(
                     session,
                     display,
@@ -386,6 +420,7 @@ def cycle(session, port, work, stop):
                     report,
                     catalog,
                     True,
+                    box_page=box_page,
                 )
     # Only a fresh, isolated press between two confirmed print-page samples.
     # A permission issued after the touch cannot cause motion.

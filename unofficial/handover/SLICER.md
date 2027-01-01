@@ -352,6 +352,89 @@ The three GET handlers delegate to the stock display agent. Its
 routines establish the field names and types. Virtual paths, selected
 plate handling and missing values here are local conventions.
 
+### Box status and material labels
+
+A commissioned printer with Box 1 supplies the following views through
+`printer.objects.list`, `printer.objects.query` and WebSocket subscriptions.
+For example, request
+`GET /printer/objects/query?box_extras&multi_color_controller&box_stepper%20slot1`.
+
+| Object | Source and interpretation |
+| --- | --- |
+| `box_stepper slot0` through `box_stepper slot3` | Active-low `runout_button`. Zero indicates a present spool. An unavailable sample is null. |
+| `box_extras` | Four Box records, of which only the first can be online. Includes independent inlet and path switch readings, motion edge counts and the slot labels. The inlet uses the enabled switch as a presence sensor. |
+| `multi_color_controller` | The [13 controller fields](../../docs/firmware/FIRMWARE-2.1.3-CONTROLLER.md#what-a-status-client-sees), including a flattened Box dictionary. For instance, `box0_filament_info_1_color_rgb_str` holds the colour list for lane B. |
+
+With [`--box-environment`](README.md#box-and-panel-options), the bridge also
+reports `aht20_temp` and `aht20_humidity` from `aht10 box1`. Both fields
+are null when either reading is missing or invalid or the pinned driver
+reports its two-zero initial or failure state. The two thermistors are
+available as `temperature_sensor heater_temp_a_box1` and
+`temperature_sensor heater_temp_b_box1`. Raw sensor queries and graphs
+can retain old or zero values. Do not rely on them for dryer control.
+
+A feed or withdrawal can select an `operation.active_slot` before a
+load is verified. The idle operation uses `slot16`. A `loaded_slot`
+requires an armed, unlatched guard, presence on that lane and both
+path switches occupied. Otherwise it is null. `last_load_slot` records
+the last verified observation in this bridge session. These distinctions
+follow the [observed stock schemas](../../docs/firmware/FIRMWARE-2.1.1-LIVE-REVIEW.md#exact-live-box-schemas-and-a-slot-state-distinction).
+
+The views are generated only for clients. The independent guard and
+panel continue to read the native sensors. This is partial status coverage.
+The bridge does not reproduce all 441 flattened vendor fields, warning codes,
+dryer details, RFID state, buffer measurements or the stock task scheduler.
+Use `plus4_box_guard` for faults and the local service status for recovery.
+Missing or invalid input never counts as an online Box.
+
+#### Import and label a spool
+
+Pass `--filament-presets /path/to/filament-0.4.json` to expose a validated
+local JSON snapshot under `/server/files/config/filament-0.4.json`.
+The file can contain up to 256 entries and 256 KiB. Vendor, type,
+unique five-character ID and temperature ranges are required. Supported
+drying fields are retained for clients. The file stays outside the build.
+The older INI catalogue is independent of this option.
+
+In `--control` mode, use `printer.gcode.script` to assign a display label
+to a present lane on a stationary, disarmed Box with clear path and inlet.
+For example, with a matching local entry named `Example Sample PLA` use
+
+```text
+UPDATE_FILAMENT_INFORMATION SLOT=1 VENDOR=Example FILAMENT="Sample PLA" COLOR=123ABC
+```
+
+Slot numbers are zero-based. Supply six hexadecimal digits and the exact
+vendor and filament names. A vendor prefix on the filament name is optional.
+The bridge handles this command locally. It never writes printer variables
+or changes heater targets, drying, routing or spare selection. A label
+expires when the lane count changes, the spool disappears, the Box goes
+offline or the bridge restarts. An unobserved spool swap that leaves the
+switch unchanged cannot be detected. Check the spool independently.
+
+The command fields follow the 2.1.3 controller's
+`cmd_UPDATE_FILAMENT_INFORMATION` and `_get_v2_filament_id`. The
+`BaseAdapter._flatten_into` convention uses underscore separators
+and preserves `color_rgb_str` as a list. See the
+[controller index](../../analysis/firmware/2.1.3/controller-wrappers.csv).
+
+#### Box page on the 2.1.3 panel
+
+With `--panel-files` and one connected Box, open Controls and tap the
+Box button. The read-only view hides empty lanes and marks present spools
+without a current label with `?`. It checks the label against fresh sensor
+counters independently of the bridge. Tap Back to return to Controls.
+The page cannot load, unload, eject or read tags. A missing catalogue or
+lost Box ends the view.
+
+In the 2.1.3 display decompilation, Control page 35 widget 13 opens
+`SlotParamsSetConfirm` (lines 158648–158651). Lines 93440–93448 choose
+page 114 when a Box is present. Lines 99046–99061 and 103907–104475
+in `RefreshSlot` assign `t5`, `t6`, `t13` and `t14` to the four lanes
+after the external spool. Widget 1 goes back to page 35 (160986–160990).
+The independent renderer converts RGB to RGB565 and chooses contrasting
+text locally. Physical appearance and touch timing still need bench checks.
+
 ### Local dashboard
 
 The optional server reads a trusted web build from a local ZIP with

@@ -432,3 +432,79 @@ def test_thumbnail_never_forwards_corrupt_or_stale_serial_text(replay):
         _, frames = tick(5)
         assert not any(b"cp0.write" in f or b"page 7" in f or b"vis cp0,1" in f for f in frames)
     assert tick(5, 0, 4)[0] == 4
+
+
+@pytest.fixture
+def slots(replay, tmp_path):
+    tick, server, status = replay
+    status["extruder"]["target"] = status["heater_bed"]["target"] = 0
+    status.update(
+        {
+            "fan": {"speed": 0},
+            "fan_generic auxiliary_cooling_fan": {"speed": 0},
+            "fan_generic chamber_circulation_fan": {"speed": 0},
+            "plus4_box box1": {
+                "online": True,
+                "present": [False, True, True, False],
+                "lane_changes": [0, 1, 3, 0],
+                "path_occupied": False,
+                "motion_edges": 9,
+            },
+            "plus4_box_guard": {"state": "disarmed", "slot": None, "latched": False},
+            "idle_timeout": {"state": "Ready"},
+            "filament_switch_sensor filament": {"enabled": True, "filament_detected": False},
+        }
+    )
+    status["virtual_sdcard"]["file_path"] = None
+    status["plus4_handover"]["slot"] = "slot1"
+    path = tmp_path / "synthetic.json"
+    path.write_text(
+        '{"Example Green":{"type":"PLA","filament_vendor":"Example","filament_id":"PLA01","nozzle_temperature":[180,230],"box_temperature_range_high":["0"],"box_temperature_range_low":["0"]}}'
+    )
+    server.box_view = slicer.box_view.BoxView(path)
+    server.control = True
+    assert (
+        server.invoke(
+            "POST",
+            "/printer/gcode/script",
+            {
+                "script": "UPDATE_FILAMENT_INFORMATION FILAMENT=Green COLOR=00FF00 SLOT=1 VENDOR=Example"
+            },
+        )
+        == "ok"
+    )
+    server.refresh_panel()
+    assert tick(3, 34, 35)[0] == 35
+    return tick, status
+
+
+def test_box_panel_view_discards_old_labels_and_returns_to_controls(slots):
+    tick, status = slots
+    page, frames = tick(35, 13, 114)
+    assert page == 114 and b"page 114" in frames
+    assert b't6.txt="PLA"' in frames and b"t6.bco=2016" in frames
+    assert b"vis t5,0" in frames and b"vis t6,1" in frames and b't13.txt="?"' in frames
+    status["plus4_box box1"]["lane_changes"][1] += 2
+    page, frames = tick(114, 3)
+    assert page == 114 and b't6.txt="?"' in frames and b't6.txt="PLA"' not in frames
+    assert tick(114, 1, 35)[0] == 35
+
+
+def test_box_panel_refuses_wrong_destination_and_mixed_sources(slots):
+    tick, status = slots
+    status["box_extras"] = {"boxes": []}
+    assert tick(35, 13)[0] == 35
+    del status["box_extras"]
+    with pytest.raises(ValueError, match="Unconfirmed"):
+        tick(35, 13, 113)
+
+
+def test_box_panel_hides_stale_catalog_and_ignores_unsafe_labels(slots, tmp_path):
+    from unofficial.handover import panel_files
+
+    tick, status = slots
+    view = panel_files.box_lines(status, {"1": [1, 'PLA" bad', "#FFFFFF"]})
+    assert 't6.txt="?"' in view and not any("bad" in frame for frame in view)
+    assert tick(35, 13, 114)[0] == 114
+    (tmp_path / panel_files.CATALOG).unlink()
+    assert tick(114, None, 3)[0] == 3

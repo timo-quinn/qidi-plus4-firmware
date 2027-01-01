@@ -47,6 +47,7 @@ def test_exact_profile_and_passive_box(profile, tmp_path):
     assert sha in path.read_text()
     assert "[plus4_job]" in (path.parent / "printer/operations.cfg").read_text()
     monitor = (path.parent / "box.cfg").read_text()
+    assert "temperature_sensor" not in monitor
     assert BOX in monitor and "plus4_tools" not in monitor and "manual_stepper" not in monitor
     assert not list((tmp_path / "printer_data/gcodes").iterdir())
 
@@ -230,6 +231,9 @@ def test_accessory_profile_is_explicit_and_digest_bound(profile, tmp_path):
     [
         ("panel", "2.1.1"),
         ("panel", True),
+        ("box_environment", 1),
+        ("box_environment", False),
+        ("box_environment", "True"),
         ("slot", "slot4"),
         ("slot", 1),
         ("slot", "slot0\n[extra]"),
@@ -1719,3 +1723,21 @@ def test_prepare_auto_requires_unchanged_clear_supply_and_measured_travel(
             else:
                 assert not moves
         assert not gate.locked and "M24" not in gate.commands
+
+
+def test_commission_box_environment_is_explicit_and_passive(profile, tmp_path):
+    printing.provision(tmp_path, tmp_path / "profile", HOST, MACHINE, BOX, box_environment=True)
+    data = (tmp_path / printing.MANIFEST).read_bytes()
+    sha = printing.digest(data)
+    assert sha != printing.digest(profile)
+    settings = printing.validate(data, sha, HOST, MACHINE, BOX)
+    options = printing.accessories(json.loads(data))
+    path = candidate.print_config(tmp_path, settings, BOX, sha, **options)
+    box = (path.parent / "box.cfg").read_text()
+    assert "[temperature_sensor box1]" in box and "sensor_type: AHT2X" in box
+    assert "i2c_bus: i2c3" in box and "i2c_address: 56" in box
+    for side, pin in (("a", "PC1"), ("b", "PC2")):
+        assert f"[temperature_sensor heater_temp_{side}_box1]" in box
+        assert f"sensor_pin: mcu_box1:{pin}" in box
+    assert not any(t in box for t in ("step_pin", "heater_pin", "output_pin", "plus4_box_air"))
+    assert "[plus4_box_guard]" not in path.read_text()

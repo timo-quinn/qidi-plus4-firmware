@@ -117,6 +117,7 @@ def prepare(
     calibration=None,
     trace=None,
     colours=None,
+    box_environment=False,
 ):
     if out.exists() or out.is_symlink():
         raise FileExistsError("Use a new output directory")
@@ -161,6 +162,7 @@ def prepare(
             "printctl.py",
             "slicer.py",
             "octoprint.py",
+            "box_view.py",
             "job_library.py",
             "cloud.py",
             "usb.py",
@@ -184,7 +186,7 @@ def prepare(
             shutil.copyfile(HERE / name, root / name)
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)
-        if any(
+        if box_environment or any(
             item is not None
             for item in (profile, machine, box, panel, slot, calibration, trace, colours)
         ):
@@ -200,6 +202,7 @@ def prepare(
                 machine,
                 box,
                 panel=panel,
+                box_environment=box_environment,
                 slot=slot,
                 feed=feed,
                 colours=colours_from(colours, machine, box, slot) if colours else None,
@@ -222,6 +225,9 @@ if __name__ == "__main__":
     parser.add_argument("--commissioned-profile", type=Path)
     parser.add_argument("--machine-id")
     parser.add_argument("--box")
+    parser.add_argument(
+        "--box-environment", action="store_true", help="Read Box climate and both thermistors"
+    )
     parser.add_argument("--panel", choices=["2.1.3"])
     parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])
     parser.add_argument("--feed-calibration", type=Path)
@@ -236,6 +242,7 @@ if __name__ == "__main__":
         machine=args.machine_id,
         box=args.box,
         panel=args.panel,
+        box_environment=args.box_environment,
         slot=args.box_slot,
         calibration=args.feed_calibration,
         trace=args.feed_trace,

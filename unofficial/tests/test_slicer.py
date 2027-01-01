@@ -2449,3 +2449,225 @@ def test_client_endpoint_listing_only_advertises_public_bridge_capabilities(clie
     server.control = False
     assert "emergency_stop" not in request(path)[1]["result"]["endpoints"]
     assert not calls
+
+
+PRESETS = {
+    "Example Sample PLA": {
+        "filament_vendor": "Example",
+        "filament_id": "PLA01",
+        "type": "PLA",
+        "nozzle_temperature": [180, 220],
+        "box_temperature_range_low": ["0"],
+        "box_temperature_range_high": ["45"],
+        "filament_dev_ams_drying_time": ["6"] * 4,
+    }
+}
+LABEL = 'UPDATE_FILAMENT_INFORMATION SLOT=1 COLOR=123abc VENDOR=Example FILAMENT="Sample PLA"'
+BOX_QUERY = "/printer/objects/query?box_extras&multi_color_controller&box_stepper%20slot1"
+
+
+@pytest.fixture
+def material_client(client, tmp_path):
+    _, _, status, server = client
+    source = tmp_path / "presets.json"
+    source.write_text(json.dumps(PRESETS))
+    with slicer.Server(tmp_path, KEY, port=0, filament_presets=source) as configured:
+        server.box_view = configured.box_view
+    status.update(
+        {
+            "print_stats": {"state": "standby", "filename": ""},
+            "virtual_sdcard": {"is_active": False, "file_path": None},
+            "idle_timeout": {"state": "Ready"},
+            "pause_resume": {"is_paused": False},
+            "plus4_box box1": {
+                "online": True,
+                "present": [False, True, True, False],
+                "lane_changes": [0, 1, 3, 0],
+                "path_occupied": False,
+                "motion_edges": 9,
+            },
+            "plus4_box_guard": {"state": "disarmed", "slot": None, "latched": False},
+            "filament_switch_sensor filament": {"enabled": True, "filament_detected": False},
+        }
+    )
+    status["plus4_handover"].update(slot="slot1", preparation={"phase": "idle"})
+    return client
+
+
+def test_stock_box_projection_follows_sensors_without_mixing_operation_and_load(material_client):
+    request, calls, status, server = material_client
+    from unofficial.box import status_report
+
+    status["plus4_box_guard"].update(state="armed", slot="slot1")
+    status["plus4_box box1"]["path_occupied"] = True
+    status["filament_switch_sensor filament"]["filament_detected"] = True
+    status["aht10 box1"] = {"temperature": 26.1, "humidity": 37.8}
+    names = request("/printer/objects/list")[1]["result"]["objects"]
+    assert {"multi_color_controller", "box_extras", "box_stepper slot1"} <= set(names)
+    view = request(BOX_QUERY)[1]["result"]["status"]
+    controller = view["multi_color_controller"]
+    assert len(controller) == 13 and controller["box_count"] == 1
+    assert controller["operation"]["active_slot"] == "slot16"
+    assert controller["box"]["box0_box_inserted_1"] == 1
+    assert view["box_stepper slot1"]["runout_button"] == 0
+    extras = view["box_extras"]
+    assert extras["loaded_slot"] == "slot1" and extras["b_endstop_state"] == 0
+    assert [x["is_online"] for x in extras["boxes"]] == [1, 0, 0, 0]
+    report = status_report(view)
+    assert report["adapter"] == {
+        "loaded_slot": "slot1",
+        "active_slot": "slot16",
+        "busy": False,
+        "extruder_present": True,
+    }
+    assert report["boxes"][0]["temperature"] == 26.1
+    assert report["slots"][1]["present"] is True and report["slots"][1]["loaded"]
+    status["plus4_box_guard"].update(state="runout", latched=True)
+    status["plus4_box box1"]["present"][1] = False
+    extras = request(BOX_QUERY)[1]["result"]["status"]["box_extras"]
+    assert extras["loaded_slot"] is None and extras["last_load_slot"] == "slot1"
+    assert not calls and "box_extras" not in server.snapshot()["status"]
+
+
+def test_stock_material_command_and_subscription_invalidate_on_hidden_replacement(material_client):
+    request, calls, status, server = material_client
+    cfg = "/server/files/config/filament-0.4.json"
+    assert json.loads(request(cfg)[1]) == PRESETS
+    assert request(cfg, key="wrong")[0] == 401
+    assert request(cfg, method="DELETE")[0] == 404
+    sub = slicer.bridge_rpc.Session(server, live=True)
+    payload = rpc(
+        "printer.objects.subscribe",
+        {"objects": {"multi_color_controller": ["box"], "box_extras": ["boxes"]}},
+    )
+    initial = sub.message(json.dumps(payload).encode())["result"]["status"]
+    assert initial["box_extras"]["boxes"][0]["filament_info"][1]["filament_id"] == ""
+    assert (
+        request("/server/jsonrpc", rpc("printer.gcode.script", {"script": LABEL}))[1]["result"]
+        == "ok"
+    )
+    change = sub.update()["params"][0]
+    slot = change["box_extras"]["boxes"][0]["filament_info"][1]
+    assert slot["filament_id"] == "PLA01" and slot["vendor_str"] == "Example"
+    assert slot["min_temp"] == 180 and slot["box_max_temp"] == 45
+    flat = change["multi_color_controller"]["box"]
+    assert flat["box0_filament_info_1_color_rgb_str"] == ["#123ABC"]
+    assert flat["box0_slots_1_color_rgb"] == 0x123ABC
+    assert not sub.update()
+    status["plus4_box box1"]["lane_changes"][1] += 2
+    cleared = sub.update()["params"][0]
+    assert cleared["multi_color_controller"]["box"]["box0_filament_info_1_filament_id"] == ""
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "offline",
+        "counter",
+        "read-only",
+        "present",
+        "path",
+        "busy",
+        "paused",
+        "guard",
+        "slot",
+        "unknown",
+        "vendor",
+        "duplicate",
+        "multiline",
+        "color",
+    ],
+)
+def test_stock_material_command_refusals(material_client, fault):
+    request, calls, status, server = material_client
+    box = status["plus4_box box1"]
+    command = LABEL
+    if fault == "offline":
+        box["online"] = False
+    if fault == "counter":
+        box["lane_changes"][1] = True
+    if fault == "read-only":
+        server.control = False
+    if fault == "present":
+        box["present"][1] = False
+    if fault == "path":
+        box["path_occupied"] = True
+    if fault == "busy":
+        status["plus4_handover"]["preparation"]["phase"] = "running"
+    if fault == "paused":
+        status["pause_resume"]["is_paused"] = True
+    if fault == "guard":
+        status["plus4_box_guard"]["latched"] = True
+    if fault == "slot":
+        command = command.replace("SLOT=1", "SLOT=16")
+    if fault == "unknown":
+        command = command.replace("PLA", "ABS")
+    if fault == "vendor":
+        command = command.replace("Example", "Unlisted")
+    if fault == "duplicate":
+        command += " SLOT=1"
+    if fault == "multiline":
+        command += "\nM112"
+    if fault == "color":
+        command = command.replace("123abc", "abc")
+    assert request("/printer/gcode/script", {"script": command})[0] in (400, 403, 409)
+    assert "PLA01" not in json.dumps(request(BOX_QUERY)[1])
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "field,bad",
+    [
+        ("type", "PLA\nM112"),
+        ("filament_id", ""),
+        ("nozzle_temperature", [190, 150]),
+        ("box_temperature_range_high", [80]),
+        ("filament_vendor", "Bad"),
+        ("private", "hidden"),
+    ],
+)
+def test_invalid_stock_material_preset_rejected(tmp_path, field, bad):
+    source = tmp_path / "presets.json"
+    source.write_text(
+        json.dumps({"Example Sample PLA": dict(PRESETS["Example Sample PLA"], **{field: bad})})
+    )
+    with pytest.raises(ValueError):
+        slicer.box_view.Presets(source)
+
+
+def test_box_operation_slot_never_establishes_a_load(material_client):
+    request, _, status, _ = material_client
+    status["plus4_handover"]["colour"] = {"phase": "loading", "operation_slot": "slot2"}
+    result = request(BOX_QUERY)[1]["result"]["status"]
+    assert result["box_extras"]["loaded_slot"] is None
+    assert result["multi_color_controller"]["operation"]["active_slot"] == "slot2"
+    assert result["multi_color_controller"]["operation"]["box_button_state"] == 1
+
+
+def test_box_label_cleared_by_offline_sample_even_if_input_reappears(material_client):
+    request, _, status, _ = material_client
+    assert request("/printer/gcode/script", {"script": LABEL})[0] == 200
+    assert "PLA01" in json.dumps(request(BOX_QUERY)[1])
+    status["plus4_box box1"]["online"] = False
+    result = request(BOX_QUERY)[1]["result"]["status"]
+    assert result["multi_color_controller"]["box_count"] == 0
+    assert result["box_stepper slot1"]["runout_button"] is None
+    status["plus4_box box1"]["online"] = True
+    assert "PLA01" not in json.dumps(request(BOX_QUERY)[1])
+
+
+def test_external_spool_does_not_announce_box(client):
+    request, _, status, _ = client
+    status["plus4_box box1"] = {}
+    assert request(BOX_QUERY)[1]["result"]["status"] == {}
+    assert "box_extras" not in request("/printer/objects/list")[1]["result"]["objects"]
+
+
+@pytest.mark.parametrize("temperature,humidity", [(0.0, 0.0), (False, 23), (25, 101), (None, 50)])
+def test_box_omits_unconfirmed_climate_sample(material_client, temperature, humidity):
+    request, _, status, _ = material_client
+    status["aht10 box1"] = {"temperature": temperature, "humidity": humidity}
+    view = request(BOX_QUERY)[1]["result"]["status"]
+    assert view["box_extras"]["boxes"][0]["aht20_temp"] is None
+    assert view["multi_color_controller"]["box"]["box0_aht20_humidity"] is None

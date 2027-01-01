@@ -87,7 +87,17 @@ def load_config(config):
 
 
 def print_config(
-    work, settings, device, profile, *, panel=None, slot=None, feed=None, source=None, colours=None
+    work,
+    settings,
+    device,
+    profile,
+    *,
+    panel=None,
+    slot=None,
+    feed=None,
+    source=None,
+    colours=None,
+    box_environment=False,
 ):
     from unofficial import printer
     from unofficial.stack import prepare, verify
@@ -99,7 +109,9 @@ def print_config(
     printer.render(measured, **settings)
     prepare(config, commission_from=measured, operations=True, panel_controls=bool(panel))
     verify(config)
-    prepare(monitor, devices=[device], probe="beacon", retained_box=True)
+    prepare(
+        monitor, devices=[device], probe="beacon", retained_box=True, environment=box_environment
+    )
     verify(monitor)
     (config / "box.cfg").write_bytes((monitor / "box.cfg").read_bytes())
     with (config / "printer.cfg").open("a") as f:

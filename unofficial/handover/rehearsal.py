@@ -53,6 +53,15 @@ def load_config(config):
         raise config.error("Simulation requires file output")
     printing.register(printer, config.get("profile"))
     devices = accessories.Accessories(config)
+    sensor = printer.lookup_object("aht10 box1", None)
+    if sensor is not None:
+        # Keep the pinned sensor decoder and its periodic callback intact.
+        def sample(register, size):
+            assert register == [] and size == 6
+            packed = (round(0.385 * 2**20) << 20) | round((24.5 + 50) * 2**20 / 200)
+            return {"response": bytes([8]) + packed.to_bytes(5, "big")}
+
+        sensor.i2c.i2c_read = sample
     if devices.panel:
         devices.state = "connected"
     if devices.colours:
@@ -1003,7 +1012,52 @@ def exercise(work, process, guarded):
     if guarded in AUTOMATIC:
         time.sleep(2.5)
         if (work / "prepare").exists():
-            result = printctl.operate(work, "prepare-auto", work / "test.gcode")
+            from .slicer import Server as Bridge
+
+            presets = work / "example-materials.json"
+            presets.write_text(
+                '{"Example PLA":{"type":"PLA","filament_id":"PLA01","filament_vendor":"Example",'
+                '"nozzle_temperature":[190,220],"box_temperature_range_low":["0"],'
+                '"box_temperature_range_high":["40"]}}',
+                encoding="ascii",
+            )
+            with Bridge(
+                work, "a" * 64, control=True, port=0, panel_files=True, filament_presets=presets
+            ) as bridge:
+                assert (
+                    bridge.invoke(
+                        "POST",
+                        "/printer/gcode/script",
+                        {
+                            "script": "UPDATE_FILAMENT_INFORMATION SLOT=0 VENDOR=Example FILAMENT=PLA COLOR=123ABC"
+                        },
+                    )
+                    == "ok"
+                )
+                bridge.refresh_panel()
+                panel = accessories.panel_session()
+                assert panel_cycle(work, panel, 3)["page"] == 3
+                assert panel_cycle(work, panel, 3, 34, 35)["page"] == 35
+                slots = panel_cycle(work, panel, 35, 13, 114)
+                assert b't5.txt="PLA"\xff\xff\xff' in slots["frames"]
+                assert panel_cycle(work, panel, 114, 3)["action"] is None
+                assert panel_cycle(work, panel, 114, 1, 35)["page"] == 35
+                print("Verified stock Box page and return with no feed", flush=True)
+                result = printctl.operate(work, "prepare-auto", work / "test.gcode")
+                view = bridge.invoke(
+                    "GET",
+                    "/printer/objects/query",
+                    {"multi_color_controller": "box,operation", "box_extras": "loaded_slot"},
+                )["status"]
+                assert view["box_extras"]["loaded_slot"] is None
+                controller = view["multi_color_controller"]
+                assert controller["box"]["box0_aht20_temp"] == 24.5, bridge.snapshot()[
+                    "status"
+                ].get("aht10 box1")
+                assert controller["box"]["box0_aht20_humidity"] == 38
+                assert controller["operation"]["active_slot"] == "slot0"
+                assert controller["box"]["box0_filament_info_0_filament_id"] == "PLA01"
+                print("Verified stock Box label and active feed before guard arming", flush=True)
             assert result == {"phase": "started", "step": None}
             assert status()["plus4_handover"]["colour"]["phase"] == "initial_stable"
             assert len(status()["bed_mesh"]["mesh_matrix"]) == 25
@@ -1669,6 +1723,8 @@ def simulate(payload, work, guarded):
         profile["chamber"] = True
         profile["calibration"]["heater_generic chamber"] = {"pid_kp": 12, "pid_ki": 1, "pid_kd": 40}
     options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
+    if guarded and (work / "prepare").exists():
+        options["box_environment"] = True
     if (work / "panel-warmup").exists():
         options["panel"] = "2.1.3"
     if guarded == "recover":

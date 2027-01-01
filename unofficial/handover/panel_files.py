@@ -27,10 +27,19 @@ class Catalog(NamedTuple):
     response: list
     usb: object
     pictures: str = ""
+    materials: object = None
 
 
 def publish(
-    work, instance, library, route="", recording=None, response=None, media=None, pictures=""
+    work,
+    instance,
+    library,
+    route="",
+    recording=None,
+    response=None,
+    media=None,
+    pictures="",
+    materials=None,
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -56,7 +65,7 @@ def publish(
         [
             instance,
             time.monotonic(),
-            Catalog(jobs, folders, route, recording, response or [], online, pictures),
+            Catalog(jobs, folders, route, recording, response or [], online, pictures, materials),
         ],
         ensure_ascii=False,
     ).encode()
@@ -278,7 +287,65 @@ class Browser:
         return lines
 
 
-def browse(session, port, status, deadline, stop, report, catalog, opening, work=None):
+def box_available(status):
+    box = status.get("plus4_box box1", {})
+    return (
+        not any(
+            name in status
+            for name in (
+                "box_extras",
+                "multi_color_controller",
+                "plus4_box box2",
+                "plus4_box box3",
+                "plus4_box box4",
+            )
+        )
+        and box.get("online") is True
+        and isinstance(box.get("present"), list)
+        and isinstance(box.get("lane_changes"), list)
+        and len(box["present"]) == len(box["lane_changes"]) == 4
+        and all(type(bit) is bool for bit in box["present"])
+        and all(type(n) is int and n >= 0 for n in box["lane_changes"])
+    )
+
+
+def box_lines(status, materials):
+    """Page 114. Only the four verified Box fields, excluding the external spool."""
+    box = status["plus4_box box1"]
+    lines = []
+    for lane, field in enumerate(("t5", "t6", "t13", "t14")):
+        label = "?"
+        background, foreground = 16904, 65535
+        value = materials.get(str(lane)) if isinstance(materials, dict) else None
+        if (
+            box["present"][lane]
+            and isinstance(value, list)
+            and len(value) == 3
+            and type(value[0]) is int
+            and value[0] == box["lane_changes"][lane]
+            and isinstance(value[1], str)
+            and re.fullmatch("[A-Za-z0-9][A-Za-z0-9 .+_/-]{0,15}", value[1])
+            and isinstance(value[2], str)
+            and re.fullmatch("#[0-9a-fA-F]{6}", value[2])
+        ):
+            label = value[1]
+            r, g, b = bytes.fromhex(value[2][1:])
+            background = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+            foreground = 0 if 299 * r + 587 * g + 114 * b >= 128000 else 65535
+        lines.extend(
+            (
+                f"{field}.bco={background}",
+                f"{field}.pco={foreground}",
+                f'{field}.txt="{label}"',
+                f"vis {field},{int(box['present'][lane])}",
+            )
+        )
+    return lines
+
+
+def browse(
+    session, port, status, deadline, stop, report, catalog, opening, work=None, *, box_page=False
+):
     from unofficial.screen import actions, bench
     from unofficial.screen.protocol import END, PAGE_QUERY
 
@@ -290,18 +357,25 @@ def browse(session, port, status, deadline, stop, report, catalog, opening, work
 
     if opening:
         session.browser = Browser()
-        write(b"page 4" + END)
+        write((b"page 114" if box_page else b"page 4") + END)
 
     def confirm(page):
         write(PAGE_QUERY)
         if port.read(5) != bytes([102, page]) + END:
             raise ValueError("Unconfirmed library page")
 
-    source = 5 if session.browser.selection else 4
+    source = 114 if box_page else 5 if session.browser.selection else 4
     confirm(source)
-    if not catalog or report.get("widget") == 33:
+    if (
+        not catalog
+        or report.get("widget") == 33
+        or box_page
+        and (report.get("widget") == 1 or not box_available(status))
+    ):
         # Reuse the home page's paired idle-to-print checks before leaving the browser.
-        destination = actions.follow_job(session.confirmed, 3, status) or 3
+        destination = actions.follow_job(session.confirmed, 3, status) or (
+            35 if box_page and catalog and report.get("widget") == 1 else 3
+        )
         # A runout can pause the SD worker before the first printing sample.
         panel = status["plus4_panel"]
         if (
@@ -327,6 +401,12 @@ def browse(session, port, status, deadline, stop, report, catalog, opening, work
             navigate=destination,
         )
         session.browser = None
+    elif box_page:
+        lines = box_lines(status, catalog.materials)
+        for line in lines:
+            write(line.encode("ascii") + END)
+        session.page = page = 114
+        count = len(lines)
     else:
         browser = session.browser
         widget = report.get("widget")
@@ -388,10 +468,22 @@ def refresh(session, port, work, stop, sample):
         if len(touches) >= 2:
             raise ValueError("Ambiguous file selection")
         packet = port.read(7)
+        # A release can arrive on the next poll after the confirmed page change.
+        if (
+            session.page == 114
+            and packet == bytes([101, 35, 13, 0]) + END
+            and not touches
+            and not port.in_waiting
+        ):
+            break
         if (
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
-            or packet[2] not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
+            or (
+                session.page != 114
+                and packet[2]
+                not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
+            )
             or packet[3] not in (0, 1)
             or packet[4:] != END
         ):
@@ -415,4 +507,15 @@ def refresh(session, port, work, stop, sample):
         and 0 < session.stamp - previous <= 2
     ):
         report["widget"] = touches[0][0]
-    return browse(session, port, status, deadline, stop, report, catalog, False, work)
+    return browse(
+        session,
+        port,
+        status,
+        deadline,
+        stop,
+        report,
+        catalog,
+        False,
+        work,
+        box_page=session.page == 114,
+    )

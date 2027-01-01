@@ -239,6 +239,7 @@ class FeedPlan(NamedTuple):
 
 class Colours:
     automatic = recovery = transit = None
+    origin = dest = None
     finishing = False
     unloaded_slot = None
     recoveries = 0
@@ -293,9 +294,33 @@ class Colours:
             raise gcmd.error("Automatic recovery owns the paused job")
         self.native_resume(gcmd)
 
+    def operation_slot(self):
+        # A motor operation and an armed, loaded path have separate lifetimes.
+        if self.phase in (
+            "cutting",
+            "check_cut",
+            "unloading",
+            "end_cutting",
+            "end_withdrawing",
+            "draining",
+        ):
+            return self.origin
+        if self.phase in (
+            "initial_feed",
+            "initial_stable",
+            "priming",
+            "loading",
+            "stabilizing",
+            "check_load",
+            "purging",
+        ):
+            return self.dest
+        return None
+
     def status(self):
         return {
             "phase": self.phase,
+            "operation_slot": self.operation_slot(),
             "automatic": bool(self.automatic),
             "ticket": self.ticket,
             "changes": self.completed,

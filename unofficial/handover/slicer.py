@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
     from . import (
+        box_view,
         bridge_rpc,
         camera,
         cloud,
@@ -53,6 +54,7 @@ if __package__:
     from .preferences import Preferences
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import box_view
     import bridge_rpc
     import camera
     import cloud
@@ -106,6 +108,7 @@ OBJECTS = (
     + SENSORS
     + (
         "display_status",
+        "aht10 box1",
         "gcode_move",
         "fan",
         "fan_generic auxiliary_cooling_fan",
@@ -392,6 +395,7 @@ class Server(ThreadingHTTPServer):
         mqtt_agent_events=(),
         dashboard_zip=None,
         filament_catalog=None,
+        filament_presets=None,
         manual_controls=False,
     ):
         if manual_controls and not control:
@@ -423,6 +427,7 @@ class Server(ThreadingHTTPServer):
         self.instance = None
         self.config_view = None
         self.catalog = dashboard.Catalog(filament_catalog) if filament_catalog else None
+        self.box_view = box_view.BoxView(filament_presets)
         initial = self.snapshot()
         self.host = dashboard.Host()
         self.host.observe()
@@ -504,6 +509,7 @@ class Server(ThreadingHTTPServer):
                 self.panel_response,
                 self.usb,
                 self.pictures.folder.name if self.pictures else "",
+                self.box_view.panel_labels(),
             )
             if self.pictures:
                 self.pictures.refresh(self.library, self.usb)
@@ -610,6 +616,7 @@ class Server(ThreadingHTTPServer):
                     timeout=3,
                     objects={
                         **dict.fromkeys(TEMPERATURES),
+                        box_view.MONITOR: None,
                         "heaters": ["available_sensors", "available_monitors"],
                         "print_stats": None,
                         "webhooks": ["state"],
@@ -619,6 +626,9 @@ class Server(ThreadingHTTPServer):
                 self.history.observe(sample)
                 self.temperatures.observe(sample)
                 self.host.observe()
+                if sample["status"]["plus4_handover"]["instance"] != self.instance:
+                    return
+                self.box_view.observe(sample, monitor=True)
                 try:
                     self.refresh_panel()
                 except (OSError, ValueError, sqlite3.Error):
@@ -682,7 +692,9 @@ class Server(ThreadingHTTPServer):
             self.connections.release()
 
     def config_items(self):
-        return [view.item for view in (self.config_view, self.catalog) if view]
+        return [
+            view.item for view in (self.config_view, self.catalog, self.box_view.presets) if view
+        ]
 
     def snapshot(self):
         report = printctl.request(
@@ -995,7 +1007,10 @@ class Server(ThreadingHTTPServer):
                 return self.console.history(params)
             if path == "/printer/gcode/help":
                 require(not params)
-                return self.console.help(self.control)
+                commands = self.console.help(self.control)
+                if self.control and self.box_view.presets:
+                    commands[box_view.COMMAND] = "Label a stationary Box spool for display"
+                return commands
             if path == "/access/oneshot_token":
                 require(not params)
                 return self.tickets.issue()
@@ -1077,7 +1092,10 @@ class Server(ThreadingHTTPServer):
                     "klippy_state": state,
                 }
             if path in ("/printer/objects/list", "/printer/objects/query"):
-                result = query(report, params if path.endswith("/query") else None)
+                projected = {}
+                if path.endswith("/list") or params.keys() & set(box_view.OBJECTS):
+                    projected = self.box_view.observe(report)
+                result = query(report, params if path.endswith("/query") else None, projected)
                 stats = result.get("status", {}).get("print_stats", {})
                 if stats.get("filename"):
                     result["status"]["print_stats"] = dict(
@@ -1287,6 +1305,10 @@ class Server(ThreadingHTTPServer):
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
+                if params["script"].upper().startswith(box_view.COMMAND):
+                    self.box_view.observe(report, params["script"])
+                    self.console.record(box_view.COMMAND)
+                    return "ok"
                 if params["script"].strip().upper() == "SDCARD_RESET_FILE":
                     stats = report["status"]["print_stats"]
                     if stats["state"] not in ("cancelled", "complete") or not stats.get("filename"):
@@ -1338,11 +1360,12 @@ class Server(ThreadingHTTPServer):
         return "ok"
 
 
-def query(report, params):
+def query(report, params, projected=None):
     status = report["status"]
     allowed = {
         k: status[k] for k in (*OBJECTS, "configfile") if k in status and k != "plus4_handover"
     }
+    allowed.update(projected or {})
     sd = allowed.get("virtual_sdcard", {})
     allowed["virtual_sdcard"] = {k: v for k, v in sd.items() if k != "file_path"}
     allowed["display_status"] = status.get("display_status") or {"progress": sd.get("progress", 0)}
@@ -1478,7 +1501,7 @@ class Handler(BaseHTTPRequestHandler):
         config_name = (
             path[len("/server/files/config/") :] if path.startswith("/server/files/config/") else ""
         )
-        public_config = config_name in (dashboard.FILE, dashboard.CATALOG)
+        public_config = config_name in (dashboard.FILE, dashboard.CATALOG, box_view.FILE)
         if (
             self.command == "GET"
             and "token" in params
@@ -1521,7 +1544,11 @@ class Handler(BaseHTTPRequestHandler):
             if public_config:
                 require(not params)
                 server.snapshot()
-                view = server.config_view if config_name == dashboard.FILE else server.catalog
+                view = {
+                    dashboard.FILE: server.config_view,
+                    dashboard.CATALOG: server.catalog,
+                    box_view.FILE: server.box_view.presets,
+                }[config_name]
                 if not view:
                     raise Failure(404, "No active profile")
                 data = view.data
@@ -1693,6 +1720,11 @@ def main():
         type=Path,
         help="Display a local material list to authenticated clients",
     )
+    parser.add_argument(
+        "--filament-presets",
+        type=Path,
+        help="Display local 0.4 mm JSON presets and enable supervised Box labels in control mode",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-agent-event",
@@ -1737,6 +1769,7 @@ def main():
         mqtt_agent_events=args.mqtt_agent_events,
         dashboard_zip=args.dashboard,
         filament_catalog=args.filament_catalog,
+        filament_presets=args.filament_presets,
         manual_controls=args.manual,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"

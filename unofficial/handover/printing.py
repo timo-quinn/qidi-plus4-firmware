@@ -265,9 +265,22 @@ def accessories(doc):
     require(
         isinstance(doc, dict)
         and not set(doc)
-        - {"mode", "host", "machine", "box", "settings", "panel", "slot", "feed", "colours"},
+        - {
+            "mode",
+            "host",
+            "machine",
+            "box",
+            "settings",
+            "panel",
+            "slot",
+            "feed",
+            "colours",
+            "box_environment",
+        },
         "unknown commissioning field",
     )
+    if "box_environment" in doc:
+        require(doc["box_environment"] is True, "expected explicit Box sensors")
     if "panel" in doc:
         require(doc["panel"] == "2.1.3", "expected a confirmed 2.1.3 panel")
     if "slot" in doc:
@@ -279,7 +292,11 @@ def accessories(doc):
     if "colours" in doc:
         require("feed" not in doc, "choose a single-lane or colour profile")
         check_colours(doc["colours"], doc["machine"], doc["box"], doc.get("slot"))
-    options = {key: doc[key] for key in ("panel", "slot", "feed", "colours") if key in doc}
+    options = {
+        key: doc[key]
+        for key in ("panel", "slot", "feed", "colours", "box_environment")
+        if key in doc
+    }
     if "slot" in doc:
         options["source"] = trace_source(doc["machine"], doc["box"], doc["slot"])
     return options
@@ -314,7 +331,19 @@ def validate(data, profile, host, machine, box):
     return settings
 
 
-def provision(root, source, host, machine, box, *, panel=None, slot=None, feed=None, colours=None):
+def provision(
+    root,
+    source,
+    host,
+    machine,
+    box,
+    *,
+    panel=None,
+    slot=None,
+    feed=None,
+    colours=None,
+    box_environment=False,
+):
     from .. import printer, remote_agent
 
     require(remote_agent.BOX.fullmatch(box), "unknown retained Box")
@@ -327,6 +356,9 @@ def provision(root, source, host, machine, box, *, panel=None, slot=None, feed=N
         "box": box,
         "settings": settings,
     }
+    require(type(box_environment) is bool, "expected boolean Box sensor option")
+    if box_environment:
+        doc["box_environment"] = True
     if panel is not None:
         doc["panel"] = panel
     if slot is not None:

@@ -243,11 +243,18 @@ a fresh virtual SD directory under `/run/plus4-diagnostics`.
 
 ### Box and panel options
 
-The offline provisioner accepts either or both of the following flags
+The offline provisioner accepts the following optional flags
 with a commissioned print profile. Each changes `profile_sha256`. Review
 the new digest before any promotion. Plain diagnostics ignore these
 features. Older profiles keep their original behaviour.
 
+* `--box-environment` enables the Box 1 AHT2X temperature and humidity
+  sensor on I²C3 (address 56) and the two MGB18 temperature inputs on PC1
+  and PC2. It does not enable heater, fan or drive outputs. Verify that the
+  retained controller supports the bus and pin mapping on a dedicated bench
+  before commissioning. The [client fields](SLICER.md#box-status-and-material-labels)
+  are for observation only. A failed AHT2X read can stop sampling until
+  Klippy restarts.
 * `--box-slot slot0` selects lane A on the retained Box. Slots 1 through 3
   select B through D. The independent host uses the existing polled inputs
   and [runout guard](../box/README.md#supervised-runout-pause). This flag

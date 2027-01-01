@@ -1,0 +1,360 @@
+"""Client-only 2.1.3 Box views. Never supply these objects to Klippy."""
+
+import json
+import math
+import os
+import re
+import shlex
+import stat
+import threading
+import time
+
+if __package__:
+    from .job_library import Failure
+else:
+    from job_library import Failure
+
+
+FILE = "filament-0.4.json"
+COMMAND = "UPDATE_FILAMENT_INFORMATION"
+MONITOR = "plus4_box box1"
+STEPPERS = tuple(f"box_stepper slot{i}" for i in range(4))
+OBJECTS = ("box_extras", "multi_color_controller", *STEPPERS)
+CORE = {
+    "filament_vendor",
+    "filament_id",
+    "type",
+    "nozzle_temperature",
+    "box_temperature_range_high",
+    "box_temperature_range_low",
+}
+SCALARS = {"filament_is_support", "chamber_temperatures"}
+LENGTHS = {
+    "box_temperature_range_high": 1,
+    "box_temperature_range_low": 1,
+    "filament_dev_ams_drying_ams_limitations": 2,
+    "filament_dev_ams_drying_temperature": 4,
+    "filament_dev_ams_drying_time": 4,
+    "filament_dev_drying_softening_temperature": 1,
+    "filament_dev_ams_drying_heat_distortion_temperature": 1,
+    "filament_dev_drying_cooling_temperature": 1,
+    "filament_dev_chamber_drying_bed_temperature": 1,
+    "filament_dev_chamber_drying_time": 1,
+}
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("Invalid material preset")
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result))
+    return result
+
+
+def validate(name, row):
+    require(isinstance(row, dict) and CORE <= row.keys() <= CORE | SCALARS | set(LENGTHS))
+    for text in (name, row["type"], row["filament_vendor"]):
+        require(
+            isinstance(text, str)
+            and text == text.strip()
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 .+_/-]{0,95}", text)
+        )
+    require(name.startswith(row["filament_vendor"] + " "))
+    code = row["filament_id"]
+    require(isinstance(code, str) and re.fullmatch("[A-Z0-9]{5}", code))
+    temps = row["nozzle_temperature"]
+    require(
+        isinstance(temps, list)
+        and len(temps) == 2
+        and all(type(t) is int for t in temps)
+        and 0 <= temps[0] <= temps[1] <= 999
+    )
+    for key in SCALARS & row.keys():
+        require(isinstance(row[key], str) and re.fullmatch("[0-9]{1,3}", row[key]))
+    for key in LENGTHS.keys() & row.keys():
+        values = row[key]
+        require(
+            isinstance(values, list)
+            and len(values) == LENGTHS[key]
+            and all(
+                isinstance(v, str) and re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?", v)
+                for v in values
+            )
+        )
+    require(int(row["box_temperature_range_low"][0]) <= int(row["box_temperature_range_high"][0]))
+
+
+class Presets:
+    def __init__(self, path):
+        try:
+            flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as source:
+                require(stat.S_ISREG(os.fstat(source.fileno()).st_mode))
+                raw = source.read(262145)
+            require(len(raw) <= 262144)
+            rows = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique)
+            require(isinstance(rows, dict) and 1 <= len(rows) <= 256)
+            for name, row in rows.items():
+                validate(name, row)
+            require(len({row["filament_id"] for row in rows.values()}) == len(rows))
+        except (OSError, ValueError, RecursionError):
+            raise ValueError("Invalid filament presets") from None
+        self.rows = rows
+        self.data = json.dumps(rows, ensure_ascii=True).encode("ascii")
+        self.item = {
+            "path": FILE,
+            "size": len(self.data),
+            "modified": time.time(),
+            "permissions": "r",
+        }
+
+    def parse(self, script):
+        if not script.isprintable() or len(script) > 320:
+            raise Failure(400, "Expected one material command")
+        words = shlex.split(script)
+        args = {}
+        for field in words[1:]:
+            key, sep, value = field.partition("=")
+            if not sep or key.upper() in args:
+                raise Failure(400, "Invalid material field")
+            args[key.upper()] = value
+        if (
+            words[0].upper() != COMMAND
+            or set(args) != {"SLOT", "COLOR", "VENDOR", "FILAMENT"}
+            or args["SLOT"] not in ("0", "1", "2", "3")
+            or not re.fullmatch("[A-Fa-f0-9]{6}", args["COLOR"])
+        ):
+            raise Failure(400, "Invalid Box label")
+        vendor = args["VENDOR"]
+        name = args["FILAMENT"]
+        if not name.startswith(vendor + " "):
+            name = vendor + " " + name
+        row = self.rows.get(name)
+        if not row or vendor != row["filament_vendor"]:
+            raise Failure(400, "Unknown material")
+        return int(args["SLOT"]), {
+            "filament_id": row["filament_id"],
+            "filament_str": name,
+            "filament_type": row["type"],
+            "vendor_str": vendor,
+            "color_rgb_str": ["#" + args["COLOR"].upper()],
+            "min_temp": row["nozzle_temperature"][0],
+            "max_temp": row["nozzle_temperature"][1],
+            "box_min_temp": int(row["box_temperature_range_low"][0]),
+            "box_max_temp": int(row["box_temperature_range_high"][0]),
+        }
+
+
+def online(box):
+    lanes = box.get("present")
+    counters = box.get("lane_changes")
+    return (
+        box.get("online") is True
+        and type(box.get("path_occupied")) is bool
+        and isinstance(lanes, list)
+        and isinstance(counters, list)
+        and len(lanes) == len(counters) == 4
+        and all(type(x) is bool for x in lanes)
+        and all(type(n) is int and n >= 0 for n in (*counters, box.get("motion_edges")))
+    )
+
+
+def inlet(status):
+    switch = status.get("filament_switch_sensor filament", {})
+    value = switch.get("filament_detected")
+    return value if switch.get("enabled") is True and type(value) is bool else None
+
+
+def busy(service):
+    return (
+        service.get("preparation", {}).get("phase") in ("running", "dispatching")
+        or (service.get("feed") or {}).get("phase") not in (None, "idle", "confirmed")
+        or (service.get("colour") or {}).get("phase") not in (None, "idle", "ended", "printing")
+    )
+
+
+def record(index, box, labels, climate):
+    connected = bool(box)
+    result = {
+        "is_online": int(connected),
+        "slots": [],
+        "filament_info": [],
+        "hall_pulses": box.get("motion_edges"),
+        "aht20_temp": None,
+        "aht20_humidity": None,
+    }
+    if connected:
+        temp = climate.get("temperature")
+        humidity = climate.get("humidity")
+        # Pinned aht10.py resets both fields to zero on a failed read.
+        if (
+            type(temp) in (int, float)
+            and math.isfinite(temp)
+            and type(humidity) in (int, float)
+            and 0 <= humidity <= 100
+            and (temp, humidity) != (0, 0)
+        ):
+            result["aht20_temp"] = temp
+            result["aht20_humidity"] = int(humidity)
+    for lane in range(4):
+        result[f"box_inserted_{lane}"] = int(box["present"][lane]) if connected else None
+        slot = 4 * index + lane
+        shared = {"index": slot, "info_from_rfid": 0, "read_rfid_state": 0}
+        info = dict(
+            shared,
+            filament_id="",
+            filament_str="",
+            filament_type="",
+            vendor_str="",
+            min_temp=0,
+            max_temp=0,
+            box_min_temp=0,
+            box_max_temp=0,
+            color_rgb_str=[],
+            filament_per=None,
+        )
+        rgb = None
+        if connected and lane in labels:
+            info.update(labels[lane][1])
+            rgb = int(info["color_rgb_str"][0][1:], 16)
+        result["slots"].append(dict(shared, color_rgb=rgb))
+        result["filament_info"].append(info)
+    return result
+
+
+def flatten(extras):
+    result = {k: v for k, v in extras.items() if k not in ("boxes", "auto_refill")}
+    for i, box in enumerate(extras["boxes"]):
+        for name, value in box.items():
+            key = f"box{i}_{name}"
+            if name in ("slots", "filament_info"):
+                for lane, row in enumerate(value):
+                    for field, entry in row.items():
+                        result[f"{key}_{lane}_{field}"] = entry
+            else:
+                result[key] = value
+    return result
+
+
+class BoxView:
+    """Remember human labels only for the current service and unchanged lane counters."""
+
+    def __init__(self, path=None):
+        self.presets = Presets(path) if path else None
+        self.lock = threading.Lock()
+        self.labels = {}
+        self.last_load = None
+        self.last = -1
+        self.seen = False
+
+    def panel_labels(self):
+        with self.lock:
+            return {
+                str(lane): [counter, info["filament_type"], info["color_rgb_str"][0]]
+                for lane, (counter, info) in self.labels.items()
+            }
+
+    def observe(self, report, script=None, *, monitor=False):
+        status = report["status"]
+        service = status["plus4_handover"]
+        box = status.get(MONITOR, {})
+        guard = status.get("plus4_box_guard", {})
+        with self.lock:
+            if report["eventtime"] < self.last:
+                if monitor:
+                    return None
+                raise Failure(409, "Box sample superseded")
+            self.last = report["eventtime"]
+            self.seen = self.seen or bool(box)
+            if status["webhooks"]["state"] != "ready" or not online(box):
+                self.labels.clear()
+                self.last_load = None
+                box = {}
+            else:
+                for lane, (counter, _) in list(self.labels.items()):
+                    if not box["present"][lane] or box["lane_changes"][lane] != counter:
+                        del self.labels[lane]
+            if monitor:
+                return None
+            if script is not None:
+                if not self.presets:
+                    raise Failure(409, "Load material presets first")
+                lane, info = self.presets.parse(script)
+                sd = status.get("virtual_sdcard", {})
+                if (
+                    not box
+                    or not box["present"][lane]
+                    or box["path_occupied"]
+                    or inlet(status) is not False
+                    or busy(service)
+                    or service.get("slot") not in ("slot0", "slot1", "slot2", "slot3")
+                    or guard.get("state") != "disarmed"
+                    or guard.get("latched") is not False
+                    or status["print_stats"]["state"] not in ("standby", "cancelled", "complete")
+                    or status.get("idle_timeout", {}).get("state") not in ("Idle", "Ready")
+                    or status.get("pause_resume", {}).get("is_paused") is not False
+                    or sd.get("is_active") is not False
+                    or sd.get("file_path", True) is not None
+                ):
+                    raise Failure(409, "Check stationary Box, spool and clear path")
+                self.labels[lane] = (box["lane_changes"][lane], info)
+                return None
+            if not self.seen:
+                return {}
+            slot = guard.get("slot")
+            loaded = None
+            if (
+                box
+                and guard.get("state") == "armed"
+                and guard.get("latched") is False
+                and slot in ("slot0", "slot1", "slot2", "slot3")
+                and box["present"][int(slot[-1])]
+                and box["path_occupied"]
+                and inlet(status) is True
+            ):
+                loaded = self.last_load = slot
+            return self.project(status, box, loaded)
+
+    def project(self, status, box, loaded):
+        service = status["plus4_handover"]
+        moving = int(busy(service))
+        detected = inlet(status)
+        boxes = [record(0, box, self.labels, status.get("aht10 box1", {}))]
+        boxes.extend(record(i, {}, {}, {}) for i in range(1, 4))
+        extras = {
+            "boxes": boxes,
+            "loaded_slot": loaded,
+            "last_load_slot": self.last_load,
+            "box_button_state": moving,
+            "auto_refill": [],
+            "b_endstop_state": int(not box["path_occupied"]) if box else None,
+            "e_endstop_state": int(detected) if detected is not None else None,
+        }
+        operating = (service.get("colour") or {}).get("operation_slot")
+        if (service.get("feed") or {}).get("phase") in ("to_path", "to_inlet"):
+            operating = service.get("slot")
+        if not moving or not box or operating not in ("slot0", "slot1", "slot2", "slot3"):
+            operating = "slot16"
+        operation = {"active_slot": operating, "box_button_state": moving, "operate_state": moving}
+        controller = {
+            "task": {},
+            "operation": operation,
+            "extra": {},
+            "filament_dry_extra": {},
+            "box_warning_info": [],
+            "box": flatten(extras),
+            "box_count": int(bool(box)),
+            "enable_box": int(bool(service.get("slot"))),
+            "extruder_limit_state": detected,
+            "auto_init_detect": 0,
+            "auto_read_rfid": 0,
+            "auto_reload_detect": 0,
+            "load_retry_num": 0,
+        }
+        view = {"box_extras": extras, "multi_color_controller": controller}
+        for lane, key in enumerate(STEPPERS):
+            view[key] = {"runout_button": int(not box["present"][lane]) if box else None}
+        return view
