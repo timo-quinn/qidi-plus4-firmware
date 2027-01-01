@@ -2908,3 +2908,33 @@ def test_heated_levelling_uses_only_the_commissioned_bed_and_always_releases(pre
     else:
         assert writes[0] == 60 and writes[-1] == 0 and bed["target"] == 0
     assert not gate.locked
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"box_air_test": True},
+        {"box_air_test": 1, "box_environment": True},
+        {"box_air_test": False, "box_environment": True},
+        {"box_air_test": True, "box_environment": True, "slot": "slot0"},
+        {"box_air_test": True, "box_environment": True, "box": "none"},
+    ],
+)
+def test_air_test_requires_dedicated_monitored_box(invalid):
+    with pytest.raises(ValueError):
+        printing.accessories(invalid)
+
+
+def test_retained_air_test_bound_to_manifest(profile, tmp_path):
+    printing.provision(
+        tmp_path, tmp_path / "profile", HOST, MACHINE, BOX, box_environment=True, box_air_test=True
+    )
+    data = (tmp_path / printing.MANIFEST).read_bytes()
+    sha = printing.digest(data)
+    settings = printing.validate(data, sha, HOST, MACHINE, BOX)
+    opts = printing.accessories(json.loads(data))
+    assert opts == {"box_environment": True, "box_air_test": True}
+    path = candidate.print_config(tmp_path, settings, BOX, sha, **opts)
+    assert "box_air_test: True" in path.read_text()
+    assert "box_environment: True" in path.read_text()
+    assert "PA3" not in (path.parent / "box.cfg").read_text()

@@ -381,6 +381,16 @@ class Temperatures:
         self.monitors = set()
         self.data = {}
         self.climate = {}
+        self.clock = time.monotonic
+        self.received = None
+
+    def expire(self):
+        # Even if Klippy stops answering, clients must not keep seeing
+        # the last good thermometer sample indefinitely.
+        if self.received is not None and self.clock() - self.received >= 3:
+            self.climate.clear()
+            self.data.clear()
+            self.received = None
 
     def observe(self, report):
         stamp = report["eventtime"]
@@ -395,6 +405,8 @@ class Temperatures:
                 if stamp - self.latest >= 1.8:
                     self.data.clear()
                     self.climate.clear()
+            self.expire()
+            self.received = self.clock()
             self.latest = stamp
             self.monitors = set(heaters.get("available_monitors", []))
             selected = self.monitors.union(heaters.get("available_sensors", []))
@@ -431,6 +443,7 @@ class Temperatures:
                 self.climate.clear()
 
     def _series(self):
+        self.expire()
         # Caller holds the sampling lock. Drop unavailable monitor readings.
         for name, series in self.data.items():
             if series["temperatures"][-1] is not None:
@@ -492,6 +505,7 @@ class Temperatures:
         include = params.get("include_monitors", "false")
         require(set(params) <= {"include_monitors"} and include in ("true", "false"))
         with self.lock:
+            self.expire()
             return {
                 name: {field: list(values) for field, values in series.items()}
                 for name, series in self.data.items()
@@ -1068,6 +1082,7 @@ class Server(ThreadingHTTPServer):
                             "colour",
                             "feed",
                             "reader_labels",
+                            "box_environment",
                         ],
                     },
                 )

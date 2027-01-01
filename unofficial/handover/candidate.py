@@ -113,6 +113,7 @@ def print_config(
     source=None,
     colours=None,
     box_environment=False,
+    box_air_test=False,
     reader_map=None,
     automatic_tags=False,
     power_loss=False,
@@ -120,6 +121,8 @@ def print_config(
     from unofficial import printer
     from unofficial.stack import prepare, verify
 
+    if box_air_test and (not box_environment or slot or device == "none"):
+        raise ValueError("Expected an isolated monitored Box")
     # Verify the passive profile before adding calibrated drives.
     measured = work / "measured"
     monitor = work / "monitor"
@@ -177,6 +180,10 @@ def print_config(
         f.write("[plus4_handover]\nprofile: " + profile + "\n")
         if device == "none":
             f.write("uart_only: True\n")
+        if box_environment:
+            f.write("box_environment: True\n")
+        if box_air_test:
+            f.write("box_air_test: True\n")
         if power_loss:
             if __package__:
                 from .printing import recovery_capable

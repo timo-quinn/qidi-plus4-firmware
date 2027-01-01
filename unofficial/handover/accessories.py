@@ -26,6 +26,15 @@ class Accessories:
         self.slot = config.get("slot", None)
         self.uart_only = config.get("uart_only", "False") == "True"
         self.tags = None
+        self.environment = None
+        if config.get("box_environment", "False") == "True":
+            if __package__:
+                from .box_environment import Environment
+            else:
+                from box_environment import Environment
+            self.environment = Environment(
+                self.printer, self, config.get("box_air_test", "False") == "True"
+            )
         self.reader_map = config.get("reader_map", None)
         self.source = config.get("trace_source", None)
         self.panel = config.get("panel", None)
@@ -127,6 +136,7 @@ class Accessories:
         return {
             "job_uid": uid,
             "box_activity": activity,
+            "box_environment": self.environment.status(eventtime) if self.environment else None,
             "lanes": lanes,
             "slot": self.slot,
             "uart_only": self.uart_only,

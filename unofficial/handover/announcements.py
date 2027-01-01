@@ -22,6 +22,10 @@ MESSAGES = {
         "Box service stopped",
         "Inspect the filament path and check the controller fault before continuing.",
     ),
+    "climate": (
+        "Box sensor unavailable",
+        "Check Box 1 temperature and humidity readings and both heater probes before using the Box.",
+    ),
     "storage": (
         "Print history unavailable",
         "Check persistent storage and the print service before relying on recovery records.",
@@ -35,6 +39,16 @@ def active(status):
     feed = service.get("feed") or {}
     if colour.get("phase") == "fault" or feed.get("phase") == "fault":
         yield "box", colour.get("fault_id")
+    environment = service.get("box_environment")
+    if environment:
+        sensors = environment.get("sensors", {})
+        faults = tuple(
+            (k, sensors.get(k))
+            for k in ("air", "a", "b")
+            if sensors.get(k) not in ("pending", "ok")
+        )
+        if faults:
+            yield "climate", faults
     log = status.get("plus4_run_log") or {}
     if log.get("storage") == "fault":
         yield "storage", None
@@ -97,7 +111,7 @@ class Announcements:
             return True
 
     def studio_changes(self, previous):
-        # Reconcile our own three codes on connection, including stale errors
+        # Reconcile our own codes on connection, including stale errors
         # that cleared while the desktop was offline. Dismissals are local to Fluidd.
         with self.lock:
             current = {kind: row["entry_id"] for kind, (_, row) in self.current.items()}

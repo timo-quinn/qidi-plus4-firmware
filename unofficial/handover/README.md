@@ -286,6 +286,8 @@ features. Older profiles keep their original behaviour.
   before commissioning. The [client fields](SLICER.md#box-status-and-material-labels)
   are for observation only. A failed AHT2X read can stop sampling until
   Klippy restarts.
+* `--box-air-test` enables the [cold fan checks](#retained-box-fan-checks).
+  It requires `--box-environment` and excludes `--box-slot` and all Box drives.
 * `--box-reader-map` enables [stationary RFID reads](SLICER.md#read-a-stationary-spool)
   on a retained Box with `--box-slot`. Supply four digits in physical
   lane order A through D. Each digit selects reader 1 (SPI2 PC6) or 2
@@ -337,6 +339,30 @@ request for the same job can enable this return to full speed. Selecting
 Both actions require matching consecutive panel samples and an active
 print. Pauses, heater waits, Box faults, tool changes and stale requests
 prevent switching. No fan, driver or Z setting changes with this button.
+
+### Retained Box fan checks
+
+**Bench use only.** The retained V1.1.1 controller can run a one-second
+pulse on a single output. Check board identity, wiring and safe clearance
+first. Leave the printer idle with no file selected, all heaters cold and
+off, all four Box lanes empty and the shared path clear. The Box inputs
+must be stable for two seconds. The air and both probe readings must be
+above 0 and below 35 °C. A difference over 8 °C between the two probes
+blocks a test.
+
+Run one [operator command](#local-operator-controls) at a time with
+`--yes`. Use `box-fan-a` for PA4, `box-fan-b` for PA5 and `box-fan-board`
+for PA6. The controller queues both edges and configures a two-second
+MCU output limit, with low startup and shutdown values. Wait for
+`plus4_handover.box_environment.cooldown` to clear before another test.
+The `last_fan` field identifies the last request. Neither that field nor
+the command reply establishes that a fan spun. Confirm direction, airflow
+and stop in person. No network or touchscreen command starts the test.
+
+The `box-air` packaged rehearsal decodes all three pulses and checks for
+the absence of PA3 configuration and Box motor steps. It interrupts the
+two simulated ADC streams and checks refusal of a fourth pulse. There is
+no physical airflow measurement. The Box heater remains unassigned.
 
 ### Print keypad
 
@@ -415,6 +441,7 @@ They accept raw Klipper commands beyond this helper's checks.
 | `prepare` | Run the [attended cold preparation](#attended-cold-preparation) cycle using the commissioned stock probe. |
 | `abort-prepare` | Request a stop at a probe sample or command boundary from a second local session. |
 | `home`, `tram`, `home-z`, `mesh` | Separate attended preparation steps. Verify each result before continuing. |
+| `box-fan-a`, `box-fan-b`, `box-fan-board` | Request one [cold fan pulse](#retained-box-fan-checks) on an empty Box. |
 | `trace-load` | Record manual loading as JSONL, without arming or moving anything. |
 | `feed` | Begin a calibrated, cold feed to the inlet. Keep this client connected. |
 | `abort-feed` | Request a stop between increments from a second local session. |

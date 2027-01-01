@@ -545,6 +545,18 @@ class BoxView:
             if not self.seen:
                 return {"multi_color_controller": controller}
         boxes = [record(0, box, self.labels, status.get("aht10 box1", {}))]
+        # Only explicit, consistent timer readings can replace unknown
+        # dryer fields. An ordinary climate sample never implies drying.
+        drying = (service.get("box_activity") or {}).get("drying")
+        if box and isinstance(drying, dict):
+            active, target, minutes = (
+                drying.get(k) for k in ("dry_state", "box_target_temp", "end_time")
+            )
+            if all(type(n) is int for n in (active, target, minutes)) and (
+                (active, target, minutes) == (0, 0, 0)
+                or (active == 1 and 30 <= target <= 50 and 1 <= minutes <= 1440)
+            ):
+                boxes[0].update(dry_state=active, box_target_temp=target, end_time=minutes)
         boxes.extend(record(i, {}, {}, {}) for i in range(1, 4))
         extras = {
             "boxes": boxes,

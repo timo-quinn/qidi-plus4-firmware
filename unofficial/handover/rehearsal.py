@@ -243,6 +243,22 @@ def load_config(config):
         for _, board in printer.lookup_objects("mcu"):
             board.estimated_print_time = lambda eventtime: eventtime - epoch
         tool = printer.lookup_object("toolhead")
+        if Path("box-air").exists():
+            printer.lookup_object(MONITOR).on_sample(epoch, 0x3F)
+
+            # Exercise the actual ADC decoder, then interrupt it while keeping
+            # the native temperature object alive with its last good reading.
+            def probes(now):
+                if not Path("hold-probes").exists():
+                    for side in "ab":
+                        adc = printer.lookup_object(
+                            "temperature_sensor heater_temp_" + side + "_box1"
+                        ).sensor
+                        adc.adc_callback([(now - epoch - 0.01, adc.adc_convert.calc_adc(22.0))])
+                return now + 0.3
+
+            reactor = printer.get_reactor()
+            reactor.register_timer(probes, reactor.NOW)
         if (Path.cwd() / "dashboard-break").exists():
             # File output normally skips all waits. Exercise the pinned
             # heater loop with cold synthetic inputs, still writing packets.
@@ -346,6 +362,10 @@ def load_config(config):
                 now = printer.get_reactor().monotonic()
                 end, clock, _ = tool.check_busy(now)
                 epoch -= max(0, end - clock + 0.01)
+                # The simulated boards skipped time but the host polling timer
+                # did not. Take a fresh synthetic I2C reading if one fell due.
+                if sensor is not None and devices.environment.condition("air", now) == "stale":
+                    sensor._sample_aht(now)
 
             tool.wait_moves = drain
 
@@ -1326,6 +1346,33 @@ def exercise(work, process, guarded):
             "Verified dashboard tuning during buffered SD dispatch through job completion",
             flush=True,
         )
+        return
+    if (work / "box-air").exists():
+
+        def environment():
+            return status()["plus4_handover"]["box_environment"]
+
+        wait(lambda: all(v == "ok" for v in environment()["sensors"].values()))
+        time.sleep(2.1)
+        assert environment()["air_test"]
+        for name in ("a", "b", "board"):
+            wait(lambda: not environment()["cooldown"])
+            assert printctl.operate(work, "box-fan-" + name) == {"queued": name.upper()}
+            assert environment()["last_fan"] == name.upper()
+        (work / "hold-probes").touch()
+        wait(lambda: not environment()["cooldown"])
+        assert environment()["sensors"] == {"air": "ok", "a": "stale", "b": "stale"}
+        readings = api(
+            work, "objects/query", objects={"temperature_sensor heater_temp_a_box1": None}
+        )
+        assert readings["status"]["temperature_sensor heater_temp_a_box1"]["temperature"] is None
+        try:
+            printctl.operate(work, "box-fan-a")
+        except RuntimeError as e:
+            assert "Klippy rejected" in str(e)
+        else:
+            raise AssertionError("Accepted stale thermistors")
+        print("Verified retained fan checks and stale sensor rejection", flush=True)
         return
     if (work / "dashboard-level").exists():
         from . import bridge_rpc, slicer
@@ -3193,7 +3240,12 @@ def simulate(payload, work, guarded):
         guarded = False
         profile["chamber"] = True
         profile["calibration"]["heater_generic chamber"] = {"pid_kp": 12, "pid_ki": 1, "pid_kd": 40}
+    if guarded == "box-air":
+        (work / guarded).touch()
+        guarded = False
     options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
+    if (work / "box-air").exists():
+        options.update(box_environment=True, box_air_test=True)
     if guarded and (work / "prepare").exists():
         options["box_environment"] = True
     if any(
@@ -3517,7 +3569,17 @@ def simulate(payload, work, guarded):
 
     protocol, parser = box_parser(work / "packets", payload / "replay")
     drives, directions, steps = {}, {}, {}
+    fans = {}
+    pulses = {key: [] for key in ("PA4", "PA5", "PA6")}
     for name, params in _box_messages(protocol, parser, (work / "packets-mcu_box1").read_bytes()):
+        if (work / "box-air").exists():
+            assert params.get("pin") != "PA3"
+            if name == "config_digital_out" and params["pin"] in pulses:
+                assert params["value"] == params["default_value"] == 0
+                assert params["max_duration"] == 2 * 84000000
+                fans[params["oid"]] = params["pin"]
+            if name == "queue_digital_out" and params["oid"] in fans:
+                pulses[fans[params["oid"]]].append((params["clock"], params["on_ticks"]))
         if name == "config_stepper":
             drives[params["oid"]] = params["step_pin"]
         elif name == "set_next_step_dir":
@@ -3526,6 +3588,13 @@ def simulate(payload, work, guarded):
             oid = params["oid"]
             key = drives[oid], directions.get(oid, 0)
             steps[key] = steps.get(key, 0) + params["count"]
+    if (work / "box-air").exists():
+        assert not steps
+        for ticks in pulses.values():
+            assert [v for _, v in ticks] == [1, 0], pulses
+            assert (ticks[1][0] - ticks[0][0]) % 2**32 == 84000000, ticks
+        print("Verified retained Box fan packets without heater assignment", flush=True)
+        return
     if guarded in AUTOMATIC:
         expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PB9", 1): 236}
         if guarded in END_UNLOAD:
@@ -3613,6 +3682,7 @@ if __name__ == "__main__":
         "prepare",
         "prepare-auto",
         "panel-adjust",
+        "box-air",
         "panel-heated",
         "panel-level",
         "panel-level-auto",

@@ -391,6 +391,7 @@ def accessories(doc):
             "feed",
             "colours",
             "box_environment",
+            "box_air_test",
             "reader_map",
             "automatic_tags",
             "power_loss",
@@ -420,6 +421,13 @@ def accessories(doc):
         require(
             "slot" in doc and valid_readers(doc["reader_map"]), "Expected commissioned reader pairs"
         )
+    if "box_air_test" in doc:
+        require(
+            doc["box_air_test"] is True
+            and doc.get("box_environment") is True
+            and "slot" not in doc,
+            "Cold air tests need a passive monitored Box without a commissioned lane",
+        )
     if "box_environment" in doc:
         require(doc["box_environment"] is True, "expected explicit Box sensors")
     if "panel" in doc:
@@ -441,6 +449,7 @@ def accessories(doc):
             "feed",
             "colours",
             "box_environment",
+            "box_air_test",
             "reader_map",
             "automatic_tags",
             "power_loss",
@@ -493,6 +502,7 @@ def provision(
     feed=None,
     colours=None,
     box_environment=False,
+    box_air_test=False,
     reader_map=None,
     automatic_tags=False,
     power_loss=False,
@@ -515,6 +525,9 @@ def provision(
         doc["power_loss"] = True
     if box_environment:
         doc["box_environment"] = True
+    require(type(box_air_test) is bool, "Expected boolean Box air test permission")
+    if box_air_test:
+        doc["box_air_test"] = True
     require(type(automatic_tags) is bool, "Expected a boolean tag permission")
     if automatic_tags:
         doc["automatic_tags"] = True

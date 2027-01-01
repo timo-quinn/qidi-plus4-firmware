@@ -204,7 +204,30 @@ def checked_stage(work, source, staged):
     return name
 
 
+AIR_TESTS = {"box-fan-a": "A", "box-fan-b": "B", "box-fan-board": "BOARD"}
+
+
 def operate(work, action, source=None, *, staged=None, remote=None, panel=None):
+    if action in AIR_TESTS:
+        if remote is not None or panel is not None or source is not None or staged is not None:
+            raise ValueError("Box fan checks are local only")
+        sample = request(
+            work,
+            "objects/query",
+            objects={"plus4_handover": ["instance", "box_environment"]},
+            timeout=3,
+        )
+        service = sample["status"]["plus4_handover"]
+        if (service.get("box_environment") or {}).get("air_test") is not True:
+            raise ValueError("Commission the isolated fan test first")
+        return request(
+            work,
+            "plus4/box_air",
+            fan=AIR_TESTS[action],
+            instance=service["instance"],
+            sample=sample["eventtime"],
+            timeout=4,
+        )
     if action in ("prepare", "prepare-start", "prepare-auto", "abort-prepare"):
         if remote is not None:
             raise ValueError("Cold preparation is local only")
@@ -478,6 +501,7 @@ def main():
         choices=[
             "status",
             "trace-load",
+            *AIR_TESTS,
             "power-loss-status",
             "power-loss-resume",
             "prepare",

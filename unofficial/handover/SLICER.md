@@ -657,8 +657,20 @@ reports `aht20_temp` and `aht20_humidity` from `aht10 box1`. Both fields
 are null when either reading is missing or invalid or the pinned driver
 reports its two-zero initial or failure state. The two thermistors are
 available as `temperature_sensor heater_temp_a_box1` and
-`temperature_sensor heater_temp_b_box1`. Raw sensor queries and graphs
-can retain old or zero values. Do not rely on them for dryer control.
+`temperature_sensor heater_temp_b_box1`. The native sensor callbacks
+supply the measurement times. A probe reading expires after 1.5 seconds.
+The AHT2X reading expires two seconds after its reporting interval
+(normally 30 seconds). A failed or uncalibrated AHT2X reading clears
+both air measurements. Status queries then return null readings.
+
+Check `plus4_handover.box_environment.sensors` on the local operator
+socket. The keys `air`, `a` and `b` report `pending`, `ok`, `invalid`,
+`stale` or `offline`. Repeated queries do not renew the sample.
+These checks do not qualify the sensors for dryer control.
+
+The remaining drying fields are unknown on live hardware. See the
+[stock dryer request replay](#stock-dryer-request-replay) for the two
+command formats and their simulated status.
 
 A feed or withdrawal can select an `operation.active_slot` before a
 load is verified. The idle operation uses `slot16`. A `loaded_slot`
@@ -761,7 +773,52 @@ malformed record disables substitution. After a storage failure,
 check the directory and reapply the setting successfully before a
 restart. A previous value may still be on disk.
 
-#### Standalone Box controls
+#### Stock dryer request replay
+
+**Offline only.** Run `python -m unofficial.handover.drying < samples.jsonl`
+from the repository root. The [session controller](drying.py) accepts one
+stationary Box 1 cycle. No line is sent to G-code, the printer or a broker.
+The live bridge does not accept dryer starts. The retained setup can
+[check fan outputs](README.md#retained-box-fan-checks) but has no verified
+airflow signal or qualified thermal cutoff.
+
+Use the [dryer replay format](../box/README.md#dryer-replay) with a
+`script` string in place of `action` on the first and stop samples.
+Include `plus4_handover.instance`, the four `lane_changes` counters,
+`motion_edges`, the independent Box and climate readings, both probes
+and the job, pause and virtual SD state. Supply fresh feedback at least
+once every two seconds. A separate `{"now":5}` checks an elapsed deadline.
+`{"action":"power_lost"}` ends the cycle. Start a new process for a new
+cycle. The [executable examples](../tests/test_drying_session.py) use
+synthetic samples and exercise both formats.
+
+| Source | Start script in JSON | Stop script in JSON |
+| --- | --- | --- |
+| Panel | `"ENABLE_BOX_DRY BOX=1 END_TIME=2 TEMP=40"` | `"DISABLE_BOX_DRY BOX=1"` |
+| QIDIStudio | `"SAVE_VARIABLE VARIABLE=BOX_DRYING_ROLL_ENABLE VALUE=0\nBOX_START_DRYING BOX=1 TIME=2 TEMP=40"` | `"BOX_STOP_DRYING BOX=1"` |
+
+The stock 2.1.3 `xindi` export builds an absolute display deadline from
+whole hours and sends the hour count to the controller (95092–95129).
+It checks the deadline at 94972–95059 and sends stop at 95138–95157.
+The [desktop event](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/DeviceCore/DevDryer.cpp#L280-L291)
+uses a one-based Box number. The
+[dispatcher](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/PrinterTaskDispatcher.cpp#L95-L111)
+sends a single two-line start. Replay accepts only rotation off and
+never interprets the first line as a general variable write.
+
+The simulation accepts 1–24 hours at 30–50 °C. These are model bounds.
+Timing starts at submission and includes warm-up. The public
+[desktop fields](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1082-L1088)
+include `dry_state`, `box_target_temp` and `end_time`. Despite its name,
+`end_time` carries [minutes remaining](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/DeviceCore/QDSMachineBridge.cpp#L498-L516).
+Replay rounds a partial minute up and clears all three values when
+heating ends. The separate `phase` and `fans` fields distinguish cooldown
+from completion. A repeated start, changed printer or spool, intervening
+movement, missing feedback or a thermal fault prevents automatic restart.
+Tests compare nested and flattened client fields through the same
+projection used by MQTT. No physical heating or rotation is exercised.
+
+### Standalone Box controls
 
 With `--control --manual` and the [standalone route](README.md#standalone-box-loading-and-unloading),
 all authenticated bridge clients can use [QIDIStudio's local Box commands](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/PrinterTaskDispatcher.cpp#L196-L213)
@@ -1186,8 +1243,9 @@ its own receiver independently of the MQTT and cloud job options.
 
 ### Printer announcements
 
-The local `plus4` feed reports a stopped Box operation, a print history
-storage fault or an interrupted last job. Inspect the machine locally.
+The local `plus4` feed reports a stopped Box operation, loss of a configured
+Box climate sensor or heater probe, a print history storage fault or an
+interrupted last job. Inspect the machine locally.
 An interruption notice alone cannot establish that a recovery checkpoint
 exists or that continuation is possible. No job names, private service
 tickets or raw device errors are included.
@@ -1201,7 +1259,7 @@ each inactive one at connection, then sends only changes. This clears
 old notices on reconnect. Dismissing a Fluidd notice leaves the desktop
 alert active until the condition clears.
 
-The independent codes are `PLUS4-BOX`, `PLUS4-STORAGE` and
+The independent codes are `PLUS4-BOX`, `PLUS4-CLIMATE`, `PLUS4-STORAGE` and
 `PLUS4-INTERRUPTED`. Each message uses type and weight 1, no popup
 and a local description in `prossess_message`. These local messages
 stay off MQTT. Tests exercise the event format and state changes.
@@ -1524,7 +1582,10 @@ through `server.temperature_store` retain the original null samples.
 Calling `server.sensors.list` over an authenticated WebSocket also
 enables `notify_sensor_update` on that connection. The first argument
 maps changed sensor IDs to their current values. Unchanged samples are
-silent. Refresh the list to detect sensors that disappeared.
+silent. When a reading disappears, the bridge sends null once for the
+lost fields. A restored sensor sends fresh values even if they match its
+last reading. Three seconds without a new Klippy sample clears the
+bridge's cached sensor values and graphs.
 
 ### Live camera
 

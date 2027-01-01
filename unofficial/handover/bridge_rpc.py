@@ -530,6 +530,12 @@ class Session:
             return None
         current = self.server.temperatures.sensor_values()
         changes = {name: v for name, v in current.items() if v != self.sensor_sample.get(name)}
+        # Omission means unchanged. Clear each lost field exactly once,
+        # including when an entire probe drops out of the current snapshot.
+        for name, previous in self.sensor_sample.items():
+            missing = previous.keys() - current.get(name, {}).keys()
+            if missing:
+                changes[name] = {**current.get(name, {}), **dict.fromkeys(missing)}
         self.sensor_sample = current
         if changes:
             return {"jsonrpc": "2.0", "method": "notify_sensor_update", "params": [changes]}

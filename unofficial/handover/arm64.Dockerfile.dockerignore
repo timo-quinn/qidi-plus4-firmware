@@ -3,6 +3,7 @@
 !unofficial/handover/control.py
 !unofficial/handover/candidate.py
 !unofficial/handover/accessories.py
+!unofficial/handover/box_environment.py
 !unofficial/handover/panel_files.py
 !unofficial/handover/panel_images.py
 !unofficial/handover/feed.py

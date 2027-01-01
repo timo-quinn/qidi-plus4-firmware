@@ -18,6 +18,7 @@ EXTRA = "host/klipper/klippy/extras/plus4_handover.py"
 RUNTIME = (
     "candidate.py",
     "accessories.py",
+    "box_environment.py",
     "panel_files.py",
     "panel_images.py",
     "feed.py",
@@ -164,6 +165,7 @@ def prepare(
     trace=None,
     colours=None,
     box_environment=False,
+    box_air_test=False,
     reader_map=None,
     automatic_tags=False,
     power_loss=False,
@@ -175,6 +177,7 @@ def prepare(
         and (
             box is not None
             or box_environment
+            or box_air_test
             or automatic_tags
             or any(value is not None for value in (reader_map, slot, calibration, trace, colours))
         )
@@ -217,6 +220,7 @@ def prepare(
             (root / "uart-only").write_bytes(b"v1\n")
         if (
             box_environment
+            or box_air_test
             or automatic_tags
             or power_loss
             or reader_map is not None
@@ -240,6 +244,7 @@ def prepare(
                 box,
                 panel=panel,
                 box_environment=box_environment,
+                box_air_test=box_air_test,
                 reader_map=reader_map,
                 automatic_tags=automatic_tags,
                 power_loss=power_loss,
@@ -273,6 +278,11 @@ if __name__ == "__main__":
         "--box-environment", action="store_true", help="Read Box climate and both thermistors"
     )
     parser.add_argument(
+        "--box-air-test",
+        action="store_true",
+        help="Enable bounded cold fan checks with --box-environment and no commissioned lane",
+    )
+    parser.add_argument(
         "--box-reader-map",
         help="Measured reader number for each lane A through D, two lanes per reader",
     )
@@ -302,6 +312,7 @@ if __name__ == "__main__":
         no_box=args.no_box,
         panel=args.panel,
         box_environment=args.box_environment,
+        box_air_test=args.box_air_test,
         reader_map=args.box_reader_map,
         automatic_tags=args.box_auto_tags,
         power_loss=args.power_loss,

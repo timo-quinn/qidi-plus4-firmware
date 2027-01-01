@@ -4992,10 +4992,13 @@ def test_studio_desktop_live_config_tracks_updates_and_reset(client):
         ws.send(json.dumps(rpc("server.connection.identify", dict(args, api_key=KEY))))
         assert "connection_id" in json.loads(ws.recv(timeout=3))["result"]
 
-        for _ in range(3):
+        stale = {"PLUS4-INTERRUPTED", "PLUS4-BOX", "PLUS4-CLIMATE", "PLUS4-STORAGE"}
+        while stale:
             initial = json.loads(ws.recv(timeout=4))
             assert initial["method"] == "notify_agent_event"
-            assert initial["params"][0]["data"]["event"] == "remove"
+            detail = initial["params"][0]["data"]
+            assert detail["event"] == "remove"
+            stale.remove(detail["results"]["error_code"])
 
         def check(expected):
             for _ in range(4):
@@ -5095,6 +5098,7 @@ def test_studio_incidents_reconcile_on_connect_change_and_clear(client):
     stream = desktop()
     assert changes(stream) == {
         "PLUS4-BOX": "update",
+        "PLUS4-CLIMATE": "remove",
         "PLUS4-STORAGE": "remove",
         "PLUS4-INTERRUPTED": "remove",
     }
@@ -5117,6 +5121,23 @@ def test_studio_incidents_reconcile_on_connect_change_and_clear(client):
     status["plus4_run_log"] = {"storage": "ready", "recent": []}
     stream.call("server.announcements.update", {})
     assert changes(stream) == {"PLUS4-STORAGE": "remove", "PLUS4-INTERRUPTED": "remove"}
+    health = {"air": "ok", "a": "pending", "b": "ok"}
+    status["plus4_handover"]["box_environment"] = {"sensors": health}
+    assert stream.call("server.announcements.update", {})["entries"] == []
+    health["a"] = "stale"
+    [notice] = stream.call("server.announcements.update", {})["entries"]
+    assert notice["title"] == "Box sensor unavailable"
+    assert changes(stream) == {"PLUS4-CLIMATE": "update"}
+    assert changes(desktop())["PLUS4-CLIMATE"] == "update"
+    stream.call("server.announcements.dismiss", {"entry_id": notice["entry_id"]})
+    assert not changes(stream)
+    health.update(a="ok", air="invalid")
+    [replacement] = stream.call("server.announcements.update", {})["entries"]
+    assert replacement["entry_id"] != notice["entry_id"]
+    assert changes(stream) == {"PLUS4-CLIMATE": "update"}
+    health["air"] = "ok"
+    assert not stream.call("server.announcements.update", {})["entries"]
+    assert changes(stream) == {"PLUS4-CLIMATE": "remove"}
     assert not calls
 
 
@@ -5627,3 +5648,44 @@ def test_heated_dashboard_mesh_only(client, monkeypatch):
     assert [c.get("bed_target") for c in calls] == [None, "60", None]
     assert calls[1]["timeout"] == 2110
     assert request("/printer/gcode/script", {"script": "BED_MESH_CALIBRATE TARGET=100"})[0] == 400
+
+
+def test_climate_subscription_clears_lost_readings_and_restores_the_same_values(
+    material_client, monkeypatch
+):
+    _, _, status, server = material_client
+    probe = "temperature_sensor heater_temp_a_box1"
+    status["heaters"] = {"available_sensors": [probe]}
+    status[probe] = {"temperature": 24}
+    status["aht10 box1"] = {"temperature": 23, "humidity": 40}
+    values = {probe: {"temperature": 24}, "box1_climate": {"temperature": 23, "humidity": 40}}
+    cleared = {
+        probe: {"temperature": None},
+        "box1_climate": {"temperature": None, "humidity": None},
+    }
+    observer = slicer.bridge_rpc.Session(server, live=True)
+    now = [1.0]
+    monkeypatch.setattr(server.temperatures, "clock", lambda: now[0])
+
+    def sample(t):
+        server.temperatures.observe({"eventtime": t, "status": status})
+
+    sample(51)
+    assert observer.call("server.sensors.list", {})["sensors"][probe]["values"] == values[probe]
+    assert observer.sensor_update() is None
+    status[probe] = {"temperature": None}
+    status["aht10 box1"] = dict.fromkeys(("temperature", "humidity"))
+    sample(52)
+    assert observer.sensor_update()["params"] == [cleared]
+    assert observer.sensor_update() is None
+    status[probe] = values[probe]
+    status["aht10 box1"] = values["box1_climate"]
+    sample(53)
+    assert observer.sensor_update()["params"] == [values]
+    now[0] += 4
+    assert observer.sensor_update()["params"] == [cleared]
+    assert not server.temperatures.sensors("measurements", {})
+    assert server.temperatures.read({}) == {}
+    sample(54)
+    assert observer.sensor_update()["params"] == [values]
+    assert server.temperatures.read({})[probe] == {"temperatures": [24]}

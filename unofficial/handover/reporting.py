@@ -292,6 +292,7 @@ class Session:
         activity = service.get("box_activity") or {}
         inputs = {
             "slot": service.get("slot"),
+            "box_activity": {"drying": activity.get("drying")},
             "colour": activity.get("colour"),
             "reader_settings": activity.get("reader_settings"),
             "feed": activity.get("feed"),
