@@ -687,10 +687,11 @@ class Server(ThreadingHTTPServer):
                     objects={
                         **dict.fromkeys(TEMPERATURES),
                         box_view.MONITOR: None,
+                        "filament_switch_sensor filament": None,
                         "heaters": ["available_sensors", "available_monitors"],
                         "print_stats": None,
                         "webhooks": ["state"],
-                        "plus4_handover": ["instance", "timelapse"],
+                        "plus4_handover": ["instance", "timelapse", "slot", "colour"],
                     },
                 )
                 self.history.observe(sample)
@@ -1096,7 +1097,9 @@ class Server(ThreadingHTTPServer):
                 require(not params)
                 commands = self.console.help(self.control)
                 if self.control and self.box_view.presets:
-                    commands[box_view.COMMAND] = "Label a stationary Box spool for display"
+                    commands[box_view.COMMAND] = (
+                        "Label a stationary Box or external spool for display"
+                    )
                 return commands
             if path == "/access/oneshot_token":
                 require(not params)

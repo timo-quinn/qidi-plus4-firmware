@@ -428,6 +428,8 @@ def load_config(config):
             gcode.register_command("G4", lose_lane)
         else:
             status(SWITCH, enabled=True, filament_detected=True)
+            if (Path.cwd() / "panel-level").exists():
+                printer.lookup_object(MONITOR).on_sample(epoch, 0x3F)
         if manual:
             status("heater_generic chamber", temperature=22.0)
         else:
@@ -1035,6 +1037,13 @@ def exercise(work, process, guarded):
     if panel_level:
         from .slicer import Server as PanelBridge
     if (work / "prepare").exists():
+        presets = work / "example-materials.json"
+        presets.write_text(
+            '{"Example PLA":{"type":"PLA","filament_id":"PLA01","filament_vendor":"Example",'
+            '"nozzle_temperature":[190,220],"box_temperature_range_low":["0"],'
+            '"box_temperature_range_high":["40"]}}',
+            encoding="ascii",
+        )
         action = "prepare-auto" if guarded else "prepare-start"
         if guarded:
             time.sleep(2.5)
@@ -1102,8 +1111,38 @@ def exercise(work, process, guarded):
     if (work / "prepare").exists() and not guarded:
         if panel_level:
             with PanelBridge(
-                work, "b" * 64, control=True, port=0, panel_start=True, panel_levelling=True
+                work,
+                "b" * 64,
+                control=True,
+                port=0,
+                panel_start=True,
+                panel_levelling=True,
+                filament_presets=presets,
             ) as bridge:
+                assert (
+                    bridge.invoke(
+                        "POST",
+                        "/printer/gcode/script",
+                        {
+                            "script": "UPDATE_FILAMENT_INFORMATION SLOT=16 VENDOR=Example FILAMENT=PLA COLOR=123ABC"
+                        },
+                    )
+                    == "ok"
+                )
+                view = bridge.invoke(
+                    "GET",
+                    "/printer/objects/query",
+                    {
+                        "multi_color_controller": "extra,box_count,enable_box",
+                        "box_extras": "loaded_slot",
+                    },
+                )["status"]
+                assert view["box_extras"]["loaded_slot"] is None
+                controller = view["multi_color_controller"]
+                assert controller["extra"]["filament_info"]["filament_id"] == "PLA01"
+                assert controller["box_count"] == 1 and controller["enable_box"] == 0
+                assert status()["extruder"]["target"] == 0
+                print("Verified external label with passive Box and no heat", flush=True)
                 panel_prepare(bridge)
         else:
             assert (
@@ -1125,13 +1164,6 @@ def exercise(work, process, guarded):
         if (work / "prepare").exists():
             from .slicer import Server as Bridge
 
-            presets = work / "example-materials.json"
-            presets.write_text(
-                '{"Example PLA":{"type":"PLA","filament_id":"PLA01","filament_vendor":"Example",'
-                '"nozzle_temperature":[190,220],"box_temperature_range_low":["0"],'
-                '"box_temperature_range_high":["40"]}}',
-                encoding="ascii",
-            )
             with Bridge(
                 work,
                 "a" * 64,
@@ -1173,6 +1205,7 @@ def exercise(work, process, guarded):
                 )["status"]
                 assert view["box_extras"]["loaded_slot"] is None
                 controller = view["multi_color_controller"]
+                assert len(controller["box"]) == 441 and controller["box"]["identity"] == "box_v1"
                 assert controller["box"]["box0_aht20_temp"] == 24.5, bridge.snapshot()[
                     "status"
                 ].get("aht10 box1")

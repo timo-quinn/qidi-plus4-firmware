@@ -2788,3 +2788,116 @@ def test_malformed_material_lists_have_no_partial_total(tmp_path, weight):
     path = tmp_path / "pair.gcode"
     path.write_text("; total filament used [g] = " + weight + "\n")
     assert "filament_weight_total" not in slicer.inspect_job(path)[0]
+
+
+def test_box_adapter_preserves_stock_schema_and_unknown_measurements(material_client):
+    request, _, status, _ = material_client
+    for online in (True, False):
+        status["plus4_box box1"]["online"] = online
+        view = request(BOX_QUERY)[1]["result"]["status"]
+        extras = view["box_extras"]
+        flat = view["multi_color_controller"]["box"]
+        assert len(flat) == 441
+        assert flat["identity"] == "box_v1" and flat["box_count"] == int(online)
+        assert flat["auto_refill"] == []
+        assert set(extras["buffer"]) == {"hall0_adc", "hall1_adc", "photo0", "photo1", "version"}
+        for key, value in extras["buffer"].items():
+            assert flat["buffer_" + key] is value is None
+        for i, box in enumerate(extras["boxes"]):
+            prefix = f"box{i}_"
+            assert len([k for k in flat if k.startswith(prefix)]) == 107
+            assert flat[prefix + "is_online"] == int(i == 0 and online)
+            assert flat[prefix + "test_date_box_instert_change_count"] is None
+            assert flat[prefix + "box_target_temp"] is None
+            for lane in range(4):
+                assert box["limit_4in1_change_count"][lane] is None
+                assert flat[prefix + f"limit_4in1_change_count_{lane}"] is None
+                assert flat[prefix + f"filament_inserted_{lane}"] is None
+                assert flat[prefix + f"slots_{lane}_index"] == 4 * i + lane
+                assert flat[prefix + f"slots_{lane}_vendor"] is None
+                assert flat[prefix + f"slots_{lane}_type"] is None
+                assert flat[prefix + f"slots_{lane}_temp"] is None
+                assert flat[prefix + f"filament_info_{lane}_color_rgb_str"] == []
+        assert flat["box0_box_inserted_1"] == (1 if online else None)
+        assert flat["box0_hall_pulses"] == (9 if online else None)
+
+
+def test_external_spool_preset_is_visible_without_announcing_box(material_client):
+    request, calls, status, server = material_client
+    status.pop("plus4_box box1")
+    status.pop("plus4_box_guard")
+    status["plus4_handover"]["slot"] = None
+    status["filament_switch_sensor filament"]["filament_detected"] = True
+    command = LABEL.replace("SLOT=1", "SLOT=16")
+    assert request("/printer/gcode/script", {"script": command})[0] == 200
+    view = request(BOX_QUERY)[1]["result"]["status"]
+    assert set(view) == {"multi_color_controller"}
+    adapter = view["multi_color_controller"]
+    assert adapter["box"] == {} and adapter["enable_box"] == adapter["box_count"] == 0
+    assert adapter["extra"]["identity"] == "external"
+    label = adapter["extra"]["filament_info"]
+    assert label["filament_id"] == "PLA01" and label["color_rgb_str"] == ["#123ABC"]
+    assert label["min_temp"] == 180 and label["box_max_temp"] == 45
+    assert set(label) == {
+        "filament_id",
+        "filament_str",
+        "filament_type",
+        "color_rgb_str",
+        "vendor_str",
+        "min_temp",
+        "max_temp",
+        "box_min_temp",
+        "box_max_temp",
+        "filament_per",
+    }
+    assert label["filament_per"] is None
+    assert not calls and server.box_view.panel_labels() == {}
+    status["filament_switch_sensor filament"]["filament_detected"] = False
+    server.box_view.observe(server.snapshot(), monitor=True)
+    assert request("/printer/gcode/script", {"script": command})[0] == 409
+    status["filament_switch_sensor filament"]["filament_detected"] = True
+    assert "PLA01" not in json.dumps(request(BOX_QUERY)[1])
+
+
+@pytest.mark.parametrize(
+    "fault", ["paused", "unknown", "disabled", "slot", "box", "offline", "running"]
+)
+def test_external_spool_label_requires_stationary_confirmed_supply(material_client, fault):
+    request, calls, status, _ = material_client
+    if fault != "box":
+        status.pop("plus4_box box1")
+    else:
+        status["plus4_box box1"]["path_occupied"] = True
+    status["plus4_handover"]["slot"] = "slot0" if fault == "slot" else None
+    status["filament_switch_sensor filament"].update(
+        enabled=fault != "disabled", filament_detected=True
+    )
+    if fault == "unknown":
+        del status["plus4_handover"]["slot"]
+    if fault == "paused":
+        status["pause_resume"]["is_paused"] = True
+    if fault == "offline":
+        status["webhooks"]["state"] = "shutdown"
+    if fault == "running":
+        status["plus4_handover"]["preparation"]["phase"] = "running"
+    command = LABEL.replace("SLOT=1", "SLOT=16")
+    assert request("/printer/gcode/script", {"script": command})[0] == 409
+    assert not calls
+
+
+def test_external_spool_on_passively_monitored_box_expires_on_path_change(material_client):
+    request, calls, status, server = material_client
+    status.pop("plus4_box_guard")
+    status["plus4_handover"]["slot"] = None
+    status["filament_switch_sensor filament"]["filament_detected"] = True
+    command = LABEL.replace("SLOT=1", "SLOT=16")
+    assert request("/printer/gcode/script", {"script": command})[0] == 200
+    controller = request(BOX_QUERY)[1]["result"]["status"]["multi_color_controller"]
+    assert controller["extra"]["filament_info"]["filament_id"] == "PLA01"
+    assert controller["box_count"] == 1 and controller["enable_box"] == 0
+    assert controller["box"]["loaded_slot"] is None
+    status["plus4_box box1"]["path_occupied"] = True
+    server.box_view.observe(server.snapshot(), monitor=True)
+    status["plus4_box box1"]["path_occupied"] = False
+    assert "PLA01" not in json.dumps(request(BOX_QUERY)[1])
+    assert not calls

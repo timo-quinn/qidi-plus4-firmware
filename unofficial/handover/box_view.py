@@ -124,7 +124,7 @@ class Presets:
         if (
             words[0].upper() != COMMAND
             or set(args) != {"SLOT", "COLOR", "VENDOR", "FILAMENT"}
-            or args["SLOT"] not in ("0", "1", "2", "3")
+            or args["SLOT"] not in ("0", "1", "2", "3", "16")
             or not re.fullmatch("[A-Fa-f0-9]{6}", args["COLOR"])
         ):
             raise Failure(400, "Invalid Box label")
@@ -185,6 +185,20 @@ def record(index, box, labels, climate):
         "hall_pulses": box.get("motion_edges"),
         "aht20_temp": None,
         "aht20_humidity": None,
+        # No buffer ADCs, per-lane 4-in-1 switches or heater telemetry in
+        # this profile. Never turn unavailable measurements into zeroes.
+        "box_target_temp": None,
+        "dry_state": None,
+        "end_time": None,
+        "limit_load_change_count": [None] * 4,
+        "limit_4in1_change_count": [None] * 4,
+        # The spelling is part of the BoxExtras wire format.
+        "test_date": {
+            "box_instert_state": None,
+            "filament_instert_state": None,
+            "box_instert_change_count": None,
+            "filament_instert_change_count": None,
+        },
     }
     if connected:
         temp = climate.get("temperature")
@@ -201,6 +215,7 @@ def record(index, box, labels, climate):
             result["aht20_humidity"] = int(humidity)
     for lane in range(4):
         result[f"box_inserted_{lane}"] = int(box["present"][lane]) if connected else None
+        result[f"filament_inserted_{lane}"] = None
         slot = 4 * index + lane
         shared = {"index": slot, "info_from_rfid": 0, "read_rfid_state": 0}
         info = dict(
@@ -220,22 +235,37 @@ def record(index, box, labels, climate):
         if connected and lane in labels:
             info.update(labels[lane][1])
             rgb = int(info["color_rgb_str"][0][1:], 16)
-        result["slots"].append(dict(shared, color_rgb=rgb))
+        result["slots"].append(dict(shared, color_rgb=rgb, vendor=None, type=None, temp=None))
         result["filament_info"].append(info)
     return result
 
 
-def flatten(extras):
-    result = {k: v for k, v in extras.items() if k not in ("boxes", "auto_refill")}
-    for i, box in enumerate(extras["boxes"]):
-        for name, value in box.items():
-            key = f"box{i}_{name}"
-            if name in ("slots", "filament_info"):
-                for lane, row in enumerate(value):
-                    for field, entry in row.items():
-                        result[f"{key}_{lane}_{field}"] = entry
-            else:
-                result[key] = value
+def flatten(extras, count):
+    """Project the V1 client schema from our fixed, bounded Box records."""
+    result = {"identity": "box_v1", "box_count": count}
+
+    def emit(prefix, value):
+        if isinstance(value, dict):
+            for field, item in value.items():
+                key = f"{prefix}_{field}"
+                if field == "color_rgb_str":
+                    result[key] = item
+                else:
+                    emit(key, item)
+        elif isinstance(value, list):
+            for lane, item in enumerate(value):
+                emit(f"{prefix}_{lane}", item)
+        else:
+            result[prefix] = value
+
+    for key, value in extras.items():
+        if key == "boxes":
+            for i, box in enumerate(value):
+                emit(f"box{i}", box)
+        elif key == "buffer":
+            emit(key, value)
+        else:
+            result[key] = value
     return result
 
 
@@ -246,6 +276,7 @@ class BoxView:
         self.presets = Presets(path) if path else None
         self.lock = threading.Lock()
         self.labels = {}
+        self.external = None
         self.last_load = None
         self.last = -1
         self.seen = False
@@ -269,7 +300,24 @@ class BoxView:
                 raise Failure(409, "Box sample superseded")
             self.last = report["eventtime"]
             self.seen = self.seen or bool(box)
-            if status["webhooks"]["state"] != "ready" or not online(box):
+            ready = status["webhooks"]["state"] == "ready"
+            external = (
+                self.presets is not None
+                and "slot" in service
+                and service["slot"] is None
+                and service.get("colour") is None
+            )
+            # External profiles can retain a passive Box monitor. Its
+            # shared path must be known clear before attributing the inlet.
+            supplied = (
+                ready
+                and external
+                and inlet(status) is True
+                and (not self.seen or online(box) and box["path_occupied"] is False)
+            )
+            if not supplied:
+                self.external = None
+            if not ready or not online(box):
                 self.labels.clear()
                 self.last_load = None
                 box = {}
@@ -285,23 +333,34 @@ class BoxView:
                 lane, info = self.presets.parse(script)
                 sd = status.get("virtual_sdcard", {})
                 if (
-                    not box
-                    or not box["present"][lane]
-                    or box["path_occupied"]
-                    or inlet(status) is not False
+                    not ready
                     or busy(service)
-                    or service.get("slot") not in ("slot0", "slot1", "slot2", "slot3")
-                    or guard.get("state") != "disarmed"
-                    or guard.get("latched") is not False
                     or status["print_stats"]["state"] not in ("standby", "cancelled", "complete")
                     or status.get("idle_timeout", {}).get("state") not in ("Idle", "Ready")
                     or status.get("pause_resume", {}).get("is_paused") is not False
                     or sd.get("is_active") is not False
                     or sd.get("file_path", True) is not None
                 ):
+                    raise Failure(409, "Expected a stationary printer with no job selected")
+                if lane == 16:
+                    if not supplied:
+                        raise Failure(409, "Check external spool and inlet switch")
+                    self.external = dict(info, filament_per=None)
+                    return None
+                if (
+                    not box
+                    or not box["present"][lane]
+                    or box["path_occupied"]
+                    or inlet(status) is not False
+                    or service.get("slot") not in ("slot0", "slot1", "slot2", "slot3")
+                    or guard.get("state") != "disarmed"
+                    or guard.get("latched") is not False
+                ):
                     raise Failure(409, "Check stationary Box, spool and clear path")
                 self.labels[lane] = (box["lane_changes"][lane], info)
                 return None
+            if external:
+                return self.project(status, box, None, external=True)
             if not self.seen:
                 return {}
             slot = guard.get("slot")
@@ -318,21 +377,10 @@ class BoxView:
                 loaded = self.last_load = slot
             return self.project(status, box, loaded)
 
-    def project(self, status, box, loaded):
+    def project(self, status, box, loaded, *, external=False):
         service = status["plus4_handover"]
         moving = int(busy(service))
         detected = inlet(status)
-        boxes = [record(0, box, self.labels, status.get("aht10 box1", {}))]
-        boxes.extend(record(i, {}, {}, {}) for i in range(1, 4))
-        extras = {
-            "boxes": boxes,
-            "loaded_slot": loaded,
-            "last_load_slot": self.last_load,
-            "box_button_state": moving,
-            "auto_refill": [],
-            "b_endstop_state": int(not box["path_occupied"]) if box else None,
-            "e_endstop_state": int(detected) if detected is not None else None,
-        }
         operating = (service.get("colour") or {}).get("operation_slot")
         if (service.get("feed") or {}).get("phase") in ("to_path", "to_inlet"):
             operating = service.get("slot")
@@ -345,7 +393,7 @@ class BoxView:
             "extra": {},
             "filament_dry_extra": {},
             "box_warning_info": [],
-            "box": flatten(extras),
+            "box": {},
             "box_count": int(bool(box)),
             "enable_box": int(bool(service.get("slot"))),
             "extruder_limit_state": detected,
@@ -354,6 +402,23 @@ class BoxView:
             "auto_reload_detect": 0,
             "load_retry_num": 0,
         }
+        if external:
+            controller["extra"] = {"identity": "external", "filament_info": self.external or {}}
+            if not self.seen:
+                return {"multi_color_controller": controller}
+        boxes = [record(0, box, self.labels, status.get("aht10 box1", {}))]
+        boxes.extend(record(i, {}, {}, {}) for i in range(1, 4))
+        extras = {
+            "boxes": boxes,
+            "buffer": dict.fromkeys(("hall0_adc", "hall1_adc", "photo0", "photo1", "version")),
+            "loaded_slot": loaded,
+            "last_load_slot": self.last_load,
+            "box_button_state": moving,
+            "auto_refill": [],
+            "b_endstop_state": int(not box["path_occupied"]) if box else None,
+            "e_endstop_state": int(detected) if detected is not None else None,
+        }
+        controller["box"] = flatten(extras, controller["box_count"])
         view = {"box_extras": extras, "multi_color_controller": controller}
         for lane, key in enumerate(STEPPERS):
             view[key] = {"runout_button": int(not box["present"][lane]) if box else None}

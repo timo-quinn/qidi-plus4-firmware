@@ -394,11 +394,23 @@ the last verified observation in this bridge session. These distinctions
 follow the [observed stock schemas](../../docs/firmware/FIRMWARE-2.1.1-LIVE-REVIEW.md#exact-live-box-schemas-and-a-slot-state-distinction).
 
 The views are generated only for clients. The independent guard and
-panel continue to read the native sensors. This is partial status coverage.
-The bridge does not reproduce all 441 flattened vendor fields, warning codes,
-dryer details, RFID state, buffer measurements or the stock task scheduler.
-Use `plus4_box_guard` for faults and the local service status for recovery.
-Missing or invalid input never counts as an online Box.
+panel continue to read the native sensors. The `box_v1` adapter exposes
+441 keys in `multi_color_controller.box`. Each Box contributes 107,
+including the original `test_date` spellings and indexed counter arrays.
+Five `buffer_*` keys and eight shared fields complete the dictionary.
+Colour lists stay intact. This layout follows the
+[captured nested schema and field count](../../analysis/firmware/2.1.1/live-runtime-summary.json)
+and the 2.1.3 `BoxAdapterV1.get_status`, `_flatten_boxes_and_buffer`
+and `_flatten_into` routines.
+
+Field coverage does not mean all measurements exist. Buffer readings,
+per-lane secondary switches, vendor counters, numerical slot presets,
+diagnostic strings, dryer targets and timers are null. The shared path
+switch cannot identify an individual lane. Native `lane_changes` remain
+available from `plus4_box box1`. Missing or invalid input never counts
+as an online Box. Warning codes, live RFID data and the stock scheduler
+are incomplete. Use `plus4_box_guard` for faults and the local service
+status for recovery.
 
 #### Import and label a spool
 
@@ -417,7 +429,7 @@ For example, with a matching local entry named `Example Sample PLA` use
 UPDATE_FILAMENT_INFORMATION SLOT=1 VENDOR=Example FILAMENT="Sample PLA" COLOR=123ABC
 ```
 
-Slot numbers are zero-based. Supply six hexadecimal digits and the exact
+Box slot numbers are zero-based. Supply six hexadecimal digits and the exact
 vendor and filament names. A vendor prefix on the filament name is optional.
 The bridge handles this command locally. It never writes printer variables
 or changes heater targets, drying, routing or spare selection. A label
@@ -425,8 +437,21 @@ expires when the lane count changes, the spool disappears, the Box goes
 offline or the bridge restarts. An unobserved spool swap that leaves the
 switch unchanged cannot be detected. Check the spool independently.
 
+On an external-spool profile with presets, use `SLOT=16` for the
+external label. The enabled inlet switch must detect filament. If a Box
+is monitored, the shared path must also be clear. The controller's
+`extra.identity` is `external` and `extra.filament_info` holds the
+current label. No Box objects are invented for a printer without a
+monitor. A passively connected Box can report `box_count=1` with
+`enable_box=0`. The external label is independent of the operation slot
+and never establishes a loaded Box lane. A sampled loss of supply,
+a disabled sensor, an occupied or unavailable monitored path, or a
+service restart clears the label. A change between samples can go unseen.
+The command never writes saved variables or estimates remaining filament.
+
 The command fields follow the 2.1.3 controller's
-`cmd_UPDATE_FILAMENT_INFORMATION` and `_get_v2_filament_id`. The
+`cmd_UPDATE_FILAMENT_INFORMATION`, `ExternalAdapter.get_status` and
+`_get_v2_filament_id`. The
 `BaseAdapter._flatten_into` convention uses underscore separators
 and preserves `color_rgb_str` as a list. See the
 [controller index](../../analysis/firmware/2.1.3/controller-wrappers.csv).
