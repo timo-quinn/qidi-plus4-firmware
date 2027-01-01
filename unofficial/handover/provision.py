@@ -163,6 +163,7 @@ def prepare(
             "cloud.py",
             "usb.py",
             "job_history.py",
+            "preferences.py",
             "bridge_rpc.py",
             "camera.py",
             "timelapse.py",

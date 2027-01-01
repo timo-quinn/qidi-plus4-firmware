@@ -1379,3 +1379,68 @@ def test_batch_cannot_remove_selected_job(client):
     route = "/server/files/delete_batch_file"
     assert request(route, {"path": ["gcodes/A.gcode"]}, method="DELETE")[0] == 409
     assert len(request("/server/files/list")[1]["result"]) == 1
+
+
+def test_fluidd_preference_roundtrip(client):
+    request, calls, _, server = client
+    url = "/server/database/item"
+    path = "/server/jsonrpc"
+    section = {"namespace": "fluidd"}
+    args = dict(section, key=["uiSettings", "theme.name"])
+    theme = {"dark": True, "custom": ["a", 0, None]}
+    assert "database" in request("/server/info")[1]["result"]["components"]
+    assert request("/server/database/list")[1]["result"] == {"namespaces": [], "backups": []}
+    saved = dict(args, value=theme)
+    assert request(path, rpc("server.database.post_item", saved))[1]["result"] == saved
+    assert request(path, rpc("server.database.get_item", args))[1]["result"] == saved
+    assert request(path, rpc("server.database.list"))[1]["result"]["namespaces"] == ["fluidd"]
+    assert request(url, dict(section, key="uiSettings.lang", value="en"))[0] == 200
+    query = url + "?namespace=fluidd"
+    expected = {"theme.name": theme, "lang": "en"}
+    assert request(query)[1]["result"] == dict(section, key=None, value={"uiSettings": expected})
+    assert request(query + "&key=uiSettings")[1]["result"]["value"] == expected
+    server.control = False
+    assert request(query + "&key=uiSettings.lang", method="DELETE")[0] == 403
+    assert request(url, saved)[0] == 403
+    assert request(query + "&key=uiSettings.lang")[1]["result"]["value"] == "en"
+    server.control = True
+    assert request(path, rpc("server.database.delete_item", args))[1]["result"] == saved
+    assert request(query + "&key=uiSettings.lang", method="DELETE")[1]["result"]["value"] == "en"
+    assert request(query + "&key=uiSettings.lang")[0] == 404
+    assert request("/server/database/list")[1]["result"]["namespaces"] == []
+    assert not calls
+
+
+def test_preferences_isolated_and_bounded(client):
+    request, calls, _, _ = client
+    url = "/server/database/item"
+    item = {"namespace": "fluidd", "key": "settings", "value": "theme"}
+    for namespace in ("moonraker", "mqtt", "config", "user", "history", "jobs"):
+        assert request(url, dict(item, namespace=namespace))[0] == 403
+        assert request(url + "?namespace=" + namespace)[0] == 403
+    for key in ("", "x..y", [], [1], None, ["a"] * 33, "__proto__.bad"):
+        assert request(url, dict(item, key=key))[0] == 400
+    assert request(url, dict(item, value={"nested": {"constructor": True}}))[0] == 400
+    assert request(url, dict(item, value=float("nan")))[0] == 400
+    assert request(url, item)[0] == 200
+    assert request(url, dict(item, key="settings.child"))[0] == 409
+    assert request(url + "?namespace=fluidd&key=settings")[1]["result"] == item
+    assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Persistent storage requires POSIX ownership")
+def test_dashboard_preferences_survive_restart_and_failed_write(client, tmp_path):
+    request, calls, _, _ = client
+    root = tmp_path / "dashboard"
+    root.mkdir(mode=0o700)
+    url = "/server/database/item"
+    key = {"namespace": "fluidd", "key": "uiSettings.layout"}
+    with slicer.Server(tmp_path, KEY, port=0, library=root, control=True) as server:
+        server.invoke("POST", url, dict(key, value=["printer", "camera"]))
+        with pytest.raises(slicer.Failure) as exc:
+            server.invoke("POST", url, dict(key, value="x" * 65536))
+        assert exc.value.status == 413
+    with slicer.Server(tmp_path, "0" * 64, port=0, library=root) as server:
+        assert server.invoke("GET", url, key)["value"] == ["printer", "camera"]
+    assert request(url + "?namespace=fluidd")[1]["result"]["value"] == {}
+    assert not calls

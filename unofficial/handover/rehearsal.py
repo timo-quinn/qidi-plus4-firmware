@@ -456,6 +456,26 @@ def slicer_cancel(work):
                 f"ws://127.0.0.1:{server.server_port}/websocket",
                 additional_headers={"X-Api-Key": key},
             ) as ws:
+                prefs = {"namespace": "fluidd", "key": "uiSettings.layout"}
+                for number, (verb, params) in enumerate(
+                    (("post", dict(prefs, value=["printer"])), ("get", prefs), ("delete", prefs)),
+                    10,
+                ):
+                    ws.send(
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": number,
+                                "method": "server.database." + verb + "_item",
+                                "params": params,
+                            }
+                        )
+                    )
+                    reply = json.loads(ws.recv(timeout=5))
+                    assert reply["id"] == number and reply["result"] == dict(
+                        prefs, value=["printer"]
+                    )
+                print("Verified live Fluidd preferences", flush=True)
                 ws.send(
                     json.dumps(
                         {

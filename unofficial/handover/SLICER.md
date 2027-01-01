@@ -225,6 +225,31 @@ Only the documented subset is available. There is no raw Klippy bridge,
 unrestricted script execution, access-token service or hosted dashboard.
 The bridge does not offer full Fluidd or QIDIStudio device sessions.
 
+### Dashboard preferences
+
+The [Fluidd version bundled with Plus4](../../docs/firmware/FIRMWARE-2.1.1-INSTALLED-FILES.md)
+uses Moonraker's item API. The 2.1.3 package still calls the get, post and
+delete methods with the `fluidd` namespace. The authenticated loopback
+bridge stores this namespace in the independent job library.
+
+| HTTP | JSON-RPC | Operation |
+| --- | --- | --- |
+| `GET /server/database/list` | `server.database.list` | List populated client namespaces. There are no database backups on this route. |
+| `GET /server/database/item` | `server.database.get_item` | Read a single key, or omit it to read the namespace. |
+| `POST /server/database/item` | `server.database.post_item` | Store a JSON `value` at a required `key` in control mode. |
+| `DELETE /server/database/item` | `server.database.delete_item` | Remove a key and return the previous value in control mode. |
+
+Pass `namespace=fluidd` for every item operation. For nested settings use
+a dotted key like `uiSettings.layout` or an array of keys in JSON-RPC to
+keep literal dots. The combined settings limit is 64 KiB of encoded JSON.
+Changes persist across sessions only with `--library`. All clients sharing
+that library can read the settings. Keep credentials out of them.
+
+Dashboard values have no authority over printer settings, broker binding
+or camera sources. The vendor configuration database and its account
+records are unavailable here. The packaged WebSocket replay exercises
+these methods during a paused job. A full browser session remains unverified.
+
 ### Heater and fan graphs
 
 Request [cached temperatures](https://moonraker.readthedocs.io/en/latest/external_api/server/#request-cached-temperature-data)

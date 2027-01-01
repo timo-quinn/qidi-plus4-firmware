@@ -16,6 +16,7 @@ else:
 LIMIT = 64 * 1024
 READ = {
     "server.info",
+    "server.database.list",
     "server.cloud.job",
     "server.mqtt.mqtt_status",
     "server.temperature_store",
@@ -51,6 +52,9 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "server.database.get_item": ("GET", "/server/database/item"),
+    "server.database.post_item": ("POST", "/server/database/item"),
+    "server.database.delete_item": ("DELETE", "/server/database/item"),
     "server.files.delete_batch_file": ("DELETE", "/server/files/delete_batch_file"),
     "machine.timelapse.get_settings": ("GET", "/machine/timelapse/settings"),
     "machine.timelapse.post_settings": ("POST", "/machine/timelapse/settings"),
@@ -251,6 +255,9 @@ class Session:
             "server.job_queue.post_job",
             "printer.print.start",
             "server.files.delete_batch_file",
+            "server.database.get_item",
+            "server.database.post_item",
+            "server.database.delete_item",
         ):
             require(all(type(value) in (str, int, float, bool) for value in args.values()))
             args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}

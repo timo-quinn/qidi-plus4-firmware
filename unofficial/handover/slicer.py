@@ -37,6 +37,7 @@ if __package__:
         relative,
         validate_parts,
     )
+    from .preferences import Preferences
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bridge_rpc
@@ -58,6 +59,7 @@ else:
         relative,
         validate_parts,
     )
+    from preferences import Preferences
 
 CHUNK = 65536
 MAX_FIELDS = 8192
@@ -355,6 +357,7 @@ class Server(ThreadingHTTPServer):
                 else:
                     from mqtt_bridge import Broker
                 self.broker = Broker(self, mqtt_profile, mqtt_jobs)
+            self.preferences = Preferences(self.library)
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance)
             self.history.observe(initial, force=True)
@@ -780,6 +783,13 @@ class Server(ThreadingHTTPServer):
         ):
             return "ok"
         report = self.snapshot()
+        if path == "/server/database/list" and method == "GET":
+            require(not params)
+            return self.preferences.listing()
+        if path == "/server/database/item":
+            if method != "GET" and not self.control:
+                raise Failure(403, "Read-only bridge")
+            return self.preferences.item(method, params)
         if path.startswith(LAPSE) and self.recorder:
             if method == "GET" and path in (LAPSE + "settings", LAPSE + "lastframeinfo"):
                 require(not params)
@@ -830,7 +840,13 @@ class Server(ThreadingHTTPServer):
                 state = report["status"]["webhooks"]["state"]
                 return {
                     "moonraker_version": VERSION,
-                    "components": ["klippy_apis", "file_manager", "history", "job_queue"]
+                    "components": [
+                        "klippy_apis",
+                        "file_manager",
+                        "history",
+                        "job_queue",
+                        "database",
+                    ]
                     + (["webcam"] if self.camera else [])
                     + (["timelapse"] if self.recorder else []),
                     "failed_components": [],
@@ -1248,7 +1264,7 @@ class Handler(BaseHTTPRequestHandler):
         if length:
             require(
                 (self.command == "POST" or (self.command == "DELETE" and path == BATCH_DELETE))
-                and length <= MAX_FIELDS
+                and length <= (bridge_rpc.LIMIT if path == "/server/database/item" else MAX_FIELDS)
                 and self.headers.get_content_type() == "application/json"
             )
             data = self.rfile.read(length)

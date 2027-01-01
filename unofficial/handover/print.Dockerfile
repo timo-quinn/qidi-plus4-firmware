@@ -7,7 +7,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /src
 COPY --from=archive / /zip/
-COPY handover/runout.py handover/colours.py handover/feed.py handover/feed_rehearsal.py handover/accessories.py handover/panel_files.py handover/provision.py handover/control.py handover/resident.py handover/candidate.py handover/printing.py handover/printctl.py handover/slicer.py handover/job_library.py handover/cloud.py handover/usb.py handover/job_history.py handover/bridge_rpc.py handover/camera.py handover/timelapse.py handover/reporting.py handover/mqtt_bridge.py handover/mqtt_report.py handover/studio.py handover/*.service handover/*.sh handover/rehearsal.py ./unofficial/handover/
+COPY handover/runout.py handover/colours.py handover/feed.py handover/feed_rehearsal.py handover/accessories.py handover/panel_files.py handover/provision.py handover/control.py handover/resident.py handover/candidate.py handover/printing.py handover/printctl.py handover/slicer.py handover/job_library.py handover/cloud.py handover/usb.py handover/job_history.py handover/preferences.py handover/bridge_rpc.py handover/camera.py handover/timelapse.py handover/reporting.py handover/mqtt_bridge.py handover/mqtt_report.py handover/studio.py handover/*.service handover/*.sh handover/rehearsal.py ./unofficial/handover/
 COPY remote_agent.py ./unofficial/
 RUN --network=none <<'SH'
 set -eu
