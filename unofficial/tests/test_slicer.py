@@ -73,6 +73,11 @@ def client(tmp_path, monkeypatch):
                 conn.request(method or ("GET" if data is None else "POST"), path, data, headers)
                 response = conn.getresponse()
                 body = response.read()
+                if response.status == 201 and path == "/api/files/local":
+                    assert (
+                        response.getheader("Location")
+                        == json.loads(body)["files"]["local"]["refs"]["resource"]
+                    )
                 return response.status, json.loads(body) if response.getheader(
                     "Content-Type"
                 ) == "application/json" else body
@@ -2328,4 +2333,119 @@ def test_rejected_post_discards_late_body_before_socket_close(client, monkeypatc
         assert json.loads(data.split(b"\r\n\r\n", 1)[1])["error"]["code"] == 401
     assert finished.wait(1)
     assert unread == [b""]
+    assert not calls
+
+
+def test_octoprint_compatibility_probes_and_api_key(client):
+    request, calls, status, _ = client
+    version = request("/api/version")[1]
+    assert version["server"] == request("/api/server")[1]["server"] == "1.5.0"
+    assert "plus4-independent" in version["text"]
+    assert request("/api/server")[1]["safemode"] is None
+    assert request("/api/currentuser", key="wrong")[0] == 401
+    assert request("/api/login", {"passive": True}, key="wrong")[0] == 401
+    code, user = request("/api/login", {"passive": True})
+    assert code == 200 and user == request("/api/currentuser")[1]
+    assert user["name"] == "_api" and user["apikey"] is None and user["active"]
+    assert not user["admin"] and KEY not in json.dumps(user)
+    assert request("/api/login", {"user": "foo", "pass": "x"})[0] == 400
+    assert not request("/api/settings")[1]["webcam"]["webcamEnabled"]
+    status["heater_bed"] = {"temperature": 50.127, "target": 55}
+    status["extruder"] = {"temperature": 199.96, "target": 200}
+    status["heater_generic chamber"] = {"temperature": 25, "target": 0}
+    profile = request("/api/printerprofiles")[1]["profiles"]["_default"]
+    assert profile["heatedBed"] and profile["heatedChamber"] and profile["current"]
+    printer = request("/api/printer")[1]
+    assert printer["temperature"] == {
+        "tool0": {"actual": 199.96, "target": 200, "offset": 0},
+        "bed": {"actual": 50.13, "target": 55, "offset": 0},
+    }
+    assert printer["state"]["flags"]["printing"] and not printer["state"]["flags"]["ready"]
+    status["webhooks"]["state"] = "shutdown"
+    assert request("/api/server")[1]["safemode"] == "settings"
+    assert request("/api/printer")[1]["state"]["flags"]["closedOrError"]
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "state,label",
+    [
+        ("standby", "Operational"),
+        ("printing", "Printing"),
+        ("paused", "Paused"),
+        ("error", "Error"),
+        ("complete", "Operational"),
+    ],
+)
+def test_octoprint_job_and_status(client, state, label):
+    request, _, status, _ = client
+    status["print_stats"].update(state=state, print_duration=40)
+    job = request("/api/job")[1]
+    assert job["state"] == label == request("/api/printer")[1]["state"]["text"]
+    assert job["progress"]["completion"] == (35 if state in ("printing", "paused") else None)
+    assert "/private" not in json.dumps(job)
+
+
+def test_octoprint_upload_select_and_controls(client):
+    request, calls, status, server = client
+    status["print_stats"] = {"state": "standby", "filename": ""}
+    code, result = request("/api/files/local", upload(path="shelf", select="true", print="false"))
+    assert code == 201 and result["done"] and not calls
+    assert not result["print_started"] and result["item"]["path"] == "shelf/Cube 1.gcode"
+    entry = result["files"]["local"]
+    assert entry["name"] == "Cube 1.gcode" and entry["path"] == "shelf/Cube 1.gcode"
+    assert request(entry["refs"]["download"]) == (200, JOB)
+    url = entry["refs"]["resource"]
+    assert url == "/api/files/moonraker/gcodes/shelf/Cube%201.gcode"
+    assert request(url, {"command": "select"})[0] in (200, 204)
+    assert not calls
+    assert request(
+        url, {"command": "select", "print": True, "uid": "native", "need_extract": False}
+    )[0] in (200, 204)
+    assert calls == [("start", JOB)]
+    assert request("/api/printer/command", {"commands": ["PAUSE"]}) == (200, {})
+    assert calls[-1] == ("pause", None)
+    assert request("/api/files/local", upload(name="other.gcode", print="true"))[0] == 201
+    assert calls[-1] == ("start", JOB)
+    server.control = False
+    assert request(url, {"command": "select", "print": True})[0] == 403
+    assert request("/api/files/local", upload())[0] == 403
+    assert request("/api/printer/command", {"commands": ["PAUSE"]})[0] == 403
+    assert len(calls) == 3
+
+
+def test_octoprint_rejects_ambiguous_requests_before_dispatch(client):
+    request, calls, _, _ = client
+    assert request("/api/files/local", upload(select="maybe"))[0] == 400
+    assert request("/server/files/upload", upload(select="true"))[0] == 400
+    assert request("/api/files/local", upload())[0] == 201
+    url = "/api/files/moonraker/gcodes/Cube%201.gcode"
+    for payload in (
+        {"command": "cancel"},
+        {"command": "select", "uid": "other", "print": True},
+        {"command": "select", "print": 1},
+        {"command": "select", "fileurl": "remote", "print": True},
+    ):
+        assert request(url, payload)[0] == 400
+    for path in ("config/x", "gcodes/..%2Fx", "gcodes/missing.gcode"):
+        assert request("/api/files/moonraker/" + path, {"command": "select", "print": True})[0] in (
+            400,
+            404,
+        )
+    for commands in (["PAUSE", "M112"], ["G28"], ["M112"], "PAUSE", [], ["PAUSE\nG28"]):
+        assert request("/api/printer/command", {"commands": commands})[0] == 400
+    assert not calls
+
+
+def test_client_endpoint_listing_only_advertises_public_bridge_capabilities(client):
+    request, calls, _, server = client
+    path = "/printer/list_endpoints"
+    assert request(path, key="wrong")[0] == 401
+    assert request(path + "?debug=true")[0] == 400
+    view = request(path)[1]["result"]
+    assert request("/server/jsonrpc", rpc("printer.list_endpoints"))[1]["result"] == view
+    assert {"objects/subscribe", "gcode/script", "info", "emergency_stop"} <= set(view["endpoints"])
+    assert not any("plus4/" in name or "restart" in name for name in view["endpoints"])
+    server.control = False
+    assert "emergency_stop" not in request(path)[1]["result"]["endpoints"]
     assert not calls

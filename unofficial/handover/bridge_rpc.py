@@ -34,6 +34,7 @@ READ = {
     "access.oneshot_token",
     "server.config",
     "printer.info",
+    "printer.list_endpoints",
     "printer.objects.list",
     "printer.objects.query",
     "server.files.list",

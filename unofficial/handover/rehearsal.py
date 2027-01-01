@@ -617,7 +617,7 @@ def slicer_cancel(work):
             worker.join()
 
 
-def slicer_start(work, *, studio=False):
+def slicer_start(work, *, studio=False, octo=False):
     job = (work / "test.gcode").read_bytes()
     if studio:
         job = job.replace(b"M600\n", b"TIMELAPSE_TAKE_FRAME\nM0\n")
@@ -639,6 +639,16 @@ def slicer_start(work, *, studio=False):
     )
     if studio:
         body = body.replace(b"\r\ntrue\r\n", b"\r\nfalse\r\n")
+        if octo:
+            receipt = slicer_request(work, "/api/files/local", body, studio=True)
+            assert receipt["done"] and not receipt["print_started"]
+            resource = receipt["files"]["local"]["refs"]["resource"]
+            assert (
+                slicer_request(work, resource, {"command": "select", "print": True}, studio=True)
+                == {}
+            )
+            print("Verified OctoPrint local upload and saved Studio job selection", flush=True)
+            return
         assert not slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
         info = slicer_request(work, "/server/files/metadata?filename=test.gcode", studio=True)
         assert info["result"]["size"] > 0
@@ -1397,7 +1407,7 @@ def exercise(work, process, guarded):
     for end in (guarded,) if guarded else ("resume", "cancel"):
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         if not guarded and end == "cancel":
-            slicer_start(work, studio=True)
+            slicer_start(work, studio=True, octo=(work / "octoprint").exists())
         elif guarded in ("cancel", "recover"):
             media = None
             if guarded == "recover":
@@ -1566,7 +1576,16 @@ def exercise(work, process, guarded):
                 },
             )
             assert result["result"]["status"]["print_stats"] == {"state": "paused"}
-            slicer_cancel(work)
+            if (work / "octoprint").exists():
+                assert slicer_request(work, "/api/printer")["state"]["flags"]["paused"]
+                assert slicer_request(work, "/api/job")["state"] == "Paused"
+                assert (
+                    slicer_request(work, "/api/printer/command", {"commands": ["CANCEL_PRINT"]})
+                    == {}
+                )
+                print("Verified OctoPrint paused job and cancellation", flush=True)
+            else:
+                slicer_cancel(work)
             print("Verified slicer upload, paused progress and cancellation", flush=True)
         elif (work / "remote-controls").exists():
             remote_control("resume", True)
@@ -1617,8 +1636,8 @@ def simulate(payload, work, guarded):
     if guarded in ("dashboard-stop", "dashboard-break"):
         (work / guarded).touch()
         guarded = "dashboard"
-    if guarded == "dashboard":
-        (work / "dashboard").touch()
+    if guarded in ("dashboard", "octoprint"):
+        (work / guarded).touch()
         guarded = False
     if guarded == "remote-controls":
         (work / "remote-controls").touch()
@@ -1933,6 +1952,7 @@ if __name__ == "__main__":
         "remote",
         "remote-controls",
         "dashboard",
+        "octoprint",
         "dashboard-stop",
         "dashboard-break",
         "dashboard-cancel",

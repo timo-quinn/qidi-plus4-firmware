@@ -15,6 +15,7 @@
 !unofficial/handover/printing.py
 !unofficial/handover/printctl.py
 !unofficial/handover/slicer.py
+!unofficial/handover/octoprint.py
 !unofficial/handover/job_library.py
 !unofficial/handover/cloud.py
 !unofficial/handover/usb.py

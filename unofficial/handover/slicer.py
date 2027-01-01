@@ -30,6 +30,7 @@ if __package__:
         cloud,
         dashboard,
         manual,
+        octoprint,
         panel_images,
         printctl,
         studio,
@@ -57,6 +58,7 @@ else:
     import cloud
     import dashboard
     import manual
+    import octoprint
     import panel_files as catalog
     import panel_images
     import printctl
@@ -129,7 +131,7 @@ def unique(pairs):
     return result
 
 
-def fields(stream, length, boundary, target):
+def fields(stream, length, boundary, target, *, local=False):
     """Read bounded form parts, streaming file bytes without line assumptions."""
     require(boundary and re.fullmatch(r"[A-Za-z0-9_.-]{1,70}", boundary))
     marker = b"--" + boundary.encode()
@@ -191,7 +193,13 @@ def fields(stream, length, boundary, target):
         require(len(keys) == len(set(keys)))
         require(headers.get_content_disposition() == "form-data")
         name = headers.get_param("name", header="content-disposition")
-        require(name in ("root", "path", "print", "plateindex", "file") and name not in result)
+        require(
+            (
+                name in ("root", "path", "print", "plateindex", "file")
+                or (local and name == "select")
+            )
+            and name not in result
+        )
         if name == "file":
             filename = headers.get_filename()
             require(filename and isinstance(filename, str))
@@ -251,13 +259,14 @@ def select_plate(source, plate, out, *, preview=False):
         return plate_preview(archive, plate) if preview else None
 
 
-def receive(stream, size, boundary, directory):
+def receive(stream, size, boundary, directory, *, local=False):
     if shutil.disk_usage(directory).free < size + RESERVE:
         raise Failure(507, "Insufficient runtime storage")
     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
         path = Path(f.name)
         try:
-            info = fields(stream, size, boundary, f)
+            info = fields(stream, size, boundary, f, local=local)
+            require(info.get("select", "false") in ("true", "false"))
             require(info.get("root", "gcodes") == "gcodes")
             require(info.get("print", "false") in ("true", "false"))
             name = info["file"]
@@ -848,9 +857,11 @@ class Server(ThreadingHTTPServer):
             raise Failure(507, "Media cache full")
         return library.publish(name, path, self.profile(mode), metadata)
 
-    def store(self, stream, length, boundary):
+    def store(self, stream, length, boundary, *, local=False):
         with self.exclusive(), tempfile.TemporaryDirectory(dir=self.inbox.name) as tmp:
-            name, path, start, plate, preview = receive(stream, length, boundary, Path(tmp))
+            name, path, start, plate, preview = receive(
+                stream, length, boundary, Path(tmp), local=local
+            )
             self.writable(name)
             old, identity = self.prepare_upload(self.library, name, path, plate, preview)
             path.unlink()
@@ -993,6 +1004,22 @@ class Server(ThreadingHTTPServer):
                 return {"webcams": [camera.INFO] if self.camera else []}
             if path == "/server/webcams/item" and self.camera:
                 return self.camera.describe(params)
+            if path == "/printer/list_endpoints":
+                require(not params)
+                # Only the Klippy interfaces projected by this bridge. Query
+                # scripts remain available even in read-only mode.
+                endpoints = [
+                    "list_endpoints",
+                    "info",
+                    "gcode/help",
+                    "gcode/script",
+                    "objects/list",
+                    "objects/query",
+                    "objects/subscribe",
+                ]
+                if self.control:
+                    endpoints.append("emergency_stop")
+                return {"endpoints": endpoints}
             if path == "/printer/info":
                 state = report["status"]["webhooks"]
                 return {
@@ -1023,6 +1050,7 @@ class Server(ThreadingHTTPServer):
                     "moonraker_version": VERSION,
                     "components": [
                         "klippy_apis",
+                        "octoprint_compat",
                         "extensions",
                         "file_manager",
                         "history",
@@ -1347,7 +1375,12 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.send_header("WWW-Authenticate", 'Basic realm="Plus4"')
         if code == 201:
-            self.send_header("Location", FILES + quote(result["item"]["path"]))
+            location = (
+                FILES + quote(result["item"]["path"])
+                if "files" not in result
+                else result["files"]["local"]["refs"]["resource"]
+            )
+            self.send_header("Location", location)
         self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json")
@@ -1511,13 +1544,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise Failure(404, "Camera disabled")
                 server.snapshot()
                 return server.camera.serve(self, params)
-            if path == "/api/version":
-                server.snapshot()
-                return 200, {
-                    "api": "0.1",
-                    "server": VERSION,
-                    "text": "OctoPrint compatibility / " + VERSION,
-                }
+            if path in octoprint.PROBES:
+                return 200, octoprint.probe(server, path, params, VERSION)
             if path.startswith(FILES):
                 require(not params)
                 server.snapshot()
@@ -1541,14 +1569,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return None
             return 200, response
-        if self.command == "POST" and path == "/server/files/upload":
+        if self.command == "POST" and path in ("/server/files/upload", "/api/files/local"):
             if not server.control:
                 raise Failure(403, "Read-only bridge")
             server.snapshot()
             require(
                 not params and length and self.headers.get_content_type() == "multipart/form-data"
             )
-            return 201, server.store(self.rfile, length, self.headers.get_boundary())
+            local = path == "/api/files/local"
+            change = server.store(self.rfile, length, self.headers.get_boundary(), local=local)
+            return 201, octoprint.uploaded(change, FILES) if local else change
         if length:
             require(
                 (self.command == "POST" or (self.command == "DELETE" and path == BATCH_DELETE))
@@ -1560,6 +1590,11 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(data, object_pairs_hook=unique)
             require(isinstance(body, dict) and not params.keys() & body.keys())
             params.update(body)
+        if self.command == "POST":
+            if path == "/api/login":
+                return 200, octoprint.probe(server, path, params, VERSION)
+            if path == "/api/printer/command" or path.startswith(octoprint.RESOURCE):
+                return 200, octoprint.control(server, path, params)
         return 200, {"result": server.invoke(self.command, path, params)}
 
     def do_GET(self):

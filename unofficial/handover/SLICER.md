@@ -1,7 +1,7 @@
 # Connecting a slicer on a commissioned bench
 
 The [handover companion](README.md#commissioned-single-spool-printing)
-includes `slicer.py`, `job_library.py` and `studio.py`. The bridge uses
+includes `slicer.py`, `octoprint.py`, `job_library.py` and `studio.py`. The bridge uses
 the host Python standard library including `sqlite3`. It requires no
 QIDI software. The bridge runs as a separate process and never
 starts Klippy, changes the printer profile or controls stock services.
@@ -29,6 +29,35 @@ device web views, cloud connections and real printing remain unverified.
 | `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. An explicit `plateindex` must match the stored selection. |
 | `POST /printer/multi_color_controller/flow_stop` | Request interruption of an active Box feed or colour operation. No parameters. |
 | `POST /printer/print/pause`, `resume`, `cancel` | The corresponding local controls. The script equivalents are `PAUSE`, `RESUME` and `CANCEL_PRINT`. Manual change confirmation stays local. |
+
+### OctoPrint compatibility
+
+The stock 2.1.3 Moonraker configuration enables `octoprint_compat`.
+The independent bridge implements the following HTTP requests with the
+same loopback and authentication requirements as its Moonraker API.
+These responses use top-level fields without a JSON-RPC `result` wrapper.
+
+| Request | Response or action |
+| --- | --- |
+| `GET /api/version`, `GET /api/server` | Stock compatibility version `1.5.0`, with `plus4-independent` in the version text. This describes the protocol. The host does not install OctoPrint. |
+| `GET /api/currentuser`, `POST /api/login` | Acknowledge an already authenticated request. Login accepts an empty request or JSON `{"passive":true}`. No session, admin rights or credentials are issued. |
+| `GET /api/settings`, `GET /api/printerprofiles` | Camera availability and the current Plus4 heater profile. No UFP plugin is advertised. |
+| `GET /api/printer`, `GET /api/job` | State flags, bed and nozzle readings, and available progress for an active job. The bridge omits private filenames and paths. |
+| `POST /api/files/local` | The same multipart upload and preflight as `/server/files/upload`, with optional `select=true` or `false`. Only `print=true` requests an immediate start. |
+| `POST /api/files/moonraker/gcodes/{path}` | Send `{"command":"select","print":true}` to start that saved job. Without `print` the bridge checks that the file exists. Optional `uid` must be `native` and `need_extract` must be a JSON boolean. |
+| `POST /api/printer/command` | Submit one script in `commands`, for example `{"commands":["PAUSE"]}`. The existing G-code allowlist and manual control settings apply. |
+
+Uploads, selections and commands require `--control`. Uploads return HTTP
+201 with a relative `Location` for selection. The body includes the
+Moonraker file change, `print_started` and `print_queued`, plus local
+resource and download references. A packaged Klippy replay tests a
+stored Studio job across bridge restarts, checks its paused state and
+cancels it through this interface. No external client application was
+involved in that replay.
+
+Moonraker clients can also use `GET /printer/list_endpoints` or
+`printer.list_endpoints` to discover the exposed Klippy interfaces.
+Subscriptions require WebSocket. Private handover commands remain local.
 
 ### Interrupting a job
 
