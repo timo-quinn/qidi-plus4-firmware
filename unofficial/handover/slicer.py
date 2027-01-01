@@ -529,6 +529,7 @@ class Server(ThreadingHTTPServer):
         filament_catalog=None,
         filament_presets=None,
         manual_controls=False,
+        network_interfaces=(),
     ):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
@@ -576,7 +577,7 @@ class Server(ThreadingHTTPServer):
         self.events = bridge_rpc.Notifications()
         self.status_queries = itertools.count()
         initial = self.snapshot(history=True)
-        self.host = dashboard.Host()
+        self.host = dashboard.Host(network_interfaces)
         self.host.observe()
         self.temperatures = Temperatures()
         self.temperatures.observe(initial)
@@ -1510,7 +1511,7 @@ class Server(ThreadingHTTPServer):
         if method == "GET":
             if path == "/machine/system_info":
                 require(not params)
-                return dashboard.system_info()
+                return self.host.system_info()
             if path == "/machine/proc_stats":
                 require(not params)
                 return self.host.stats(self.events.count())
@@ -2418,6 +2419,13 @@ def main():
         type=Path,
         help="Display local 0.4 mm JSON presets and enable supervised Box labels in control mode",
     )
+    parser.add_argument(
+        "--network-interface",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Share addresses and traffic counters for this Linux interface with authenticated dashboard clients. Repeat for another interface.",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-agent-event",
@@ -2485,6 +2493,7 @@ def main():
         filament_catalog=args.filament_catalog,
         filament_presets=args.filament_presets,
         manual_controls=args.manual,
+        network_interfaces=args.network_interface,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")

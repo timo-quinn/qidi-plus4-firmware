@@ -4491,3 +4491,128 @@ def test_saved_webcam_settings_persist_but_never_enable_capture(client, tmp_path
         assert server.invoke("GET", path + "list", {}) == {"webcams": []}
     with slicer.Server(tmp_path, KEY, port=0, library=folder, camera_source="mjpeg") as server:
         assert server.invoke("GET", path + "item", {"name": "Mirror"}) == saved
+
+
+def test_dashboard_network_opt_in_http_rpc_and_live(client, monkeypatch):
+    request, _, _, server = client
+    dash = slicer.dashboard
+    device = {
+        "ifname": "wlan0",
+        "operstate": "UP",
+        "link_type": "ether",
+        "address": "02:00:00:00:00:01",
+        "addr_info": [
+            {"family": "inet", "local": "192.0.2.7", "scope": "global"},
+            {"family": "inet6", "local": "fe80::b", "scope": "link"},
+        ],
+    }
+    other = dict(device, ifname="other", address="02:00:00:00:00:02")
+    calls = []
+
+    def probe(*args, **kwargs):
+        calls.append(args)
+        return json.dumps([device, other])
+
+    monkeypatch.setattr(dash, "ip_snapshot", probe)
+
+    def info():
+        status, body = request("/machine/system_info")
+        assert status == 200
+        return body["result"]["system_info"]["network"]
+
+    assert info() == {} and not calls
+    host = server.host = dash.Host(["wlan0"])
+    fields = {
+        "mac_address": device["address"],
+        "ip_addresses": [
+            {"family": "ipv4", "address": "192.0.2.7", "is_link_local": False},
+            {"family": "ipv6", "address": "fe80::b", "is_link_local": True},
+        ],
+    }
+    assert info() == {"wlan0": fields}
+    device["operstate"] = "DOWN"
+    assert request("/server/jsonrpc", rpc("machine.system_info"))[1]["result"]["system_info"][
+        "network"
+    ] == {"wlan0": fields}
+    assert len(calls) == 1
+    host.network_due = 0
+    assert info() == {}
+    traffic = "wlan0: 100 4 1 2 0 0 0 0 200 5 3 4 0 0 0 0"
+    fixture = {"/proc/net/dev": traffic + "\n" + traffic.replace("wlan0", "other")}
+    monkeypatch.setattr(dash, "read", lambda name: fixture.get(name, ""))
+    host.observe()
+    session = slicer.bridge_rpc.Session(server, live=True)
+    assert session.call("machine.proc_stats", {})["network"] == {
+        "wlan0": {
+            "rx_bytes": 100,
+            "rx_packets": 4,
+            "rx_errs": 1,
+            "rx_drop": 2,
+            "tx_bytes": 200,
+            "tx_packets": 5,
+            "tx_errs": 3,
+            "tx_drop": 4,
+            "bandwidth": 0.0,
+        }
+    }
+    fixture["/proc/net/dev"] = traffic.replace("100", "130").replace("200", "250")
+    host.last -= 2
+    before = host.last
+    host.observe()
+    result = session.stats_update()["params"][0]["network"]
+    assert result["wlan0"]["bandwidth"] == round(80 / (host.last - before), 2)
+    fixture["/proc/net/dev"] = traffic
+    host.last -= 1
+    host.observe()
+    assert session.stats_update()["params"][0]["network"]["wlan0"]["bandwidth"] == 0.0
+
+
+@pytest.mark.parametrize("bad", ["", "../wlan0", "eth0:", "*", "-j", "a" * 16, "wlan 0"])
+def test_network_reporting_expects_exact_interfaces(bad):
+    with pytest.raises(ValueError):
+        slicer.dashboard.Host([bad])
+
+
+@pytest.mark.parametrize("fault", ["missing", "timeout", "invalid", "empty"])
+def test_interface_lookup_failure_forgets_previous_addresses(monkeypatch, fault):
+    dash = slicer.dashboard
+    host = dash.Host(["wlan0"])
+    host.network = {"wlan0": {"mac_address": "02:00:00:00:00:01"}}
+    monkeypatch.setattr(
+        dash.shutil, "which", lambda *a, **kw: None if fault == "missing" else "/sbin/ip"
+    )
+
+    def output(cmd, **kw):
+        assert cmd == ["/sbin/ip", "-json", "-det", "address"] and kw["timeout"] == 1
+        if fault == "timeout":
+            raise dash.subprocess.TimeoutExpired(cmd, 1)
+        return b"{" if fault == "invalid" else b"[]"
+
+    monkeypatch.setattr(dash.subprocess, "check_output", output)
+    assert host.system_info()["system_info"]["network"] == {}
+
+
+def test_network_partial_and_malformed_samples(monkeypatch):
+    dash = slicer.dashboard
+    entries = [
+        {"family": "inet6", "local": "192.0.2.1"},
+        {"family": "inet6", "local": "fe80::1%eth0"},
+        {"family": "inet", "local": "bad"},
+        None,
+        {"local": "192.0.2.3"},
+    ]
+    device = {
+        "ifname": "eth0",
+        "link_type": "ether",
+        "operstate": "UP",
+        "address": "02:00:00:00:00:01",
+        "addr_info": entries,
+    }
+    monkeypatch.setattr(
+        dash,
+        "ip_snapshot",
+        lambda: json.dumps([device, None, {"ifname": []}, {"ifname": "eth0", "operstate": "DOWN"}]),
+    )
+    assert not dash.links({"eth0"})
+    monkeypatch.setattr(dash, "read", lambda p: "eth0: 100 20 30\neth0: bad " + "0 " * 15)
+    assert not dash.traffic({"eth0"}, {}, 1)

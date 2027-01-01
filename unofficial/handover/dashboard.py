@@ -4,6 +4,8 @@ import base64
 import configparser
 import hmac
 import io
+import ipaddress
+import json
 import math
 import os
 import platform
@@ -12,6 +14,7 @@ import secrets
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -316,7 +319,84 @@ def cpu_times(text):
     return result
 
 
-def system_info():
+def ip_snapshot():
+    ip = shutil.which("ip", path="/usr/sbin:/sbin:/usr/bin:/bin")
+    if not ip:
+        raise OSError("Missing iproute2")
+    return subprocess.check_output(
+        [ip, "-json", "-det", "address"], timeout=1, stderr=subprocess.DEVNULL
+    )
+
+
+def links(interfaces):
+    data = json.loads(ip_snapshot())
+    result = {}
+    if not isinstance(data, list):
+        return result
+    for link in data:
+        if not isinstance(link, dict):
+            continue
+        name = link.get("ifname")
+        mac = link.get("address")
+        addresses = link.get("addr_info")
+        if (
+            not isinstance(name, str)
+            or name not in interfaces
+            or link.get("operstate") != "UP"
+            or link.get("link_type") != "ether"
+            or not isinstance(mac, str)
+            or not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac)
+            or not isinstance(addresses, list)
+        ):
+            continue
+        ips = []
+        for entry in addresses:
+            if not isinstance(entry, dict) or not isinstance(entry.get("local"), str):
+                continue
+            value = entry["local"]
+            if "%" in value:
+                continue
+            try:
+                version = ipaddress.ip_address(value).version
+            except ValueError:
+                continue
+            if entry.get("family") == ("inet" if version == 4 else "inet6"):
+                ips.append(
+                    {
+                        "family": "ipv" + str(version),
+                        "address": value,
+                        "is_link_local": entry.get("scope") == "link",
+                    }
+                )
+        if ips:
+            result[name] = {"mac_address": mac, "ip_addresses": ips}
+    return result
+
+
+def traffic(interfaces, previous, elapsed):
+    result = {}
+    for line in read("/proc/net/dev").splitlines():
+        name, _, text = line.strip().partition(":")
+        if name not in interfaces:
+            continue
+        tokens = text.split()
+        if len(tokens) != 16 or not all(re.fullmatch("[0-9]{1,20}", v) for v in tokens):
+            continue
+        row = {
+            prefix + "_" + field: int(tokens[offset + i])
+            for prefix, offset in (("rx", 0), ("tx", 8))
+            for i, field in enumerate(("bytes", "packets", "errs", "drop"))
+        }
+        row["bandwidth"] = 0.0
+        if name in previous and elapsed > 0:
+            delta = [row[k] - previous[name][k] for k in ("rx_bytes", "tx_bytes")]
+            if min(delta) >= 0:
+                row["bandwidth"] = round(sum(delta) / elapsed, 2)
+        result[name] = row
+    return result
+
+
+def system_info(network):
     values = memory(read("/proc/meminfo"))
     distro = {
         k: v.strip('"')
@@ -353,7 +433,7 @@ def system_info():
             "available_services": [],
             "service_state": {},
             "sd_info": {},
-            "network": {},
+            "network": network,
             "canbus": {},
         }
     }
@@ -362,13 +442,36 @@ def system_info():
 class Host:
     """Measure this process and the Linux host once per second."""
 
-    def __init__(self):
+    def __init__(self, interfaces=()):
+        if isinstance(interfaces, str) or not all(
+            isinstance(s, str) and re.fullmatch("[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", s)
+            for s in interfaces
+        ):
+            raise ValueError("Expected exact Linux interface names")
+        self.interfaces = frozenset(interfaces)
+        self.network_lock = threading.Lock()
+        self.network_due = 0
+        self.network = {}
         self.lock = threading.Lock()
         self.samples = deque(maxlen=30)
         self.last = time.monotonic()
         self.process = time.process_time()
         self.cpus = cpu_times(read("/proc/stat"))
         self.current = {}
+
+    def system_info(self):
+        # Fetch only on demand. The addresses and the independent process
+        # counters have different cadences and never share a sampling lock.
+        with self.network_lock:
+            now = time.monotonic()
+            if self.interfaces and now >= self.network_due:
+                try:
+                    self.network = links(self.interfaces)
+                except (ValueError, OSError, subprocess.SubprocessError, RecursionError):
+                    self.network = {}
+                self.network_due = now + 10
+            snapshot = self.network
+        return system_info(snapshot)
 
     def observe(self):
         now = time.monotonic()
@@ -402,12 +505,17 @@ class Host:
             "mem_units": "kB",
             "memory": memory(read("/proc/self/status")).get("VmRSS"),
         }
+        network = (
+            traffic(self.interfaces, self.current.get("network", {}), elapsed)
+            if self.interfaces
+            else {}
+        )
         with self.lock:
             self.samples.append(sample)
             self.current = {
                 "system_memory": system,
                 "system_cpu_usage": rates,
-                "network": {},
+                "network": network,
                 "cpu_temp": int(temp) / 1000 if re.fullmatch("-?[0-9]{1,6}", temp) else None,
             }
 

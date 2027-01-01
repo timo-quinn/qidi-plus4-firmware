@@ -1029,6 +1029,27 @@ started a fresh copy. The packaged Klippy replay below the HTTP layer
 uses file output and no physical heat. Restart and configuration editing
 remain unavailable.
 
+### Network interface reporting
+
+By default, both network maps are empty. Add `--network-interface eth0`
+to the slicer bridge to share that interface with authenticated clients.
+Repeat with `--network-interface wlan0` to include a second interface.
+Use the actual Linux names on the bridge host. Only enable this where
+those clients may see MAC addresses, IP addresses and traffic volumes.
+
+* `GET /machine/system_info` and `machine.system_info` report active
+  Ethernet and Wi-Fi interfaces with their IPv4 and IPv6 addresses and
+  link-local flags. The bridge reads `ip -json -det address` on demand
+  and caches the filtered result for ten seconds. Install `iproute2`
+  for this view. A failed refresh clears the addresses.
+* `GET /machine/proc_stats`, `machine.proc_stats` and the existing live
+  statistics feed include receive and transmit bytes, packets, errors
+  and drops from `/proc/net/dev`. `bandwidth` is the combined change
+  in bytes per second. The first sample and counter resets report zero.
+
+This read-only view works without `--control`. It does not select a
+network, scan for access points, advertise a service or change routes.
+
 ### Manual controls
 
 `--control --manual` enables attended dashboard controls on a commissioned
