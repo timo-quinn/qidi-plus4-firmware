@@ -104,6 +104,8 @@ def test_sample_never_queries_arbitrary_fields(monkeypatch):
         assert "lane_changes" in objects["plus4_box box1"]
         assert not {"box_extras", "multi_color_controller", "box_stepper slot0"} & objects.keys()
         assert "filename" not in objects["print_stats"]
+        assert "plateindex" not in objects["print_stats"]
+        assert objects["output_pin caselight"] == ["value"]
         assert "temperature" in objects["extruder"]
         assert objects["display_status"] == ["progress"]
         assert objects["temperature_sensor chamber_guard"] == ["temperature"]
@@ -680,7 +682,7 @@ def object_channel(monkeypatch):
 
     monkeypatch.setattr(bridge, "read", lambda _: profile())
     server = SimpleNamespace(
-        work=None, control=False, instance="fixture", closing=threading.Event()
+        work=None, control=False, instance="fixture", cloud=None, closing=threading.Event()
     )
     broker = mqtt_bridge.Broker(server, None, False, queries=True)
     broker.online = True
@@ -796,3 +798,69 @@ def test_no_queries_without_bound_device(monkeypatch):
     monkeypatch.setattr(bridge, "read", lambda _: record)
     with pytest.raises(ValueError, match="bound device topic"):
         mqtt_bridge.Broker(SimpleNamespace(), None, False, queries=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "printing",
+        "paused",
+        "finished",
+        "pending",
+        "other",
+        "unbound",
+        "malformed",
+        "native",
+        "stale",
+    ],
+)
+def test_studio_remote_plate_and_light_are_public_without_file_details(monkeypatch, case):
+    from unofficial.handover import mqtt_bridge, reporting
+
+    monkeypatch.setattr(bridge, "read", lambda _: profile())
+    state = "paused" if case == "paused" else "complete" if case == "finished" else "printing"
+    job = {
+        "uid": "remote-9",
+        "plateIndex": "2",
+        "jobState": "started",
+        "filename": "private.gcode.3mf",
+    }
+    if case == "other":
+        job["uid"] = "another"
+    if case == "pending":
+        job["jobState"] = "downloading"
+    if case == "malformed":
+        job["plateIndex"] = "private"
+    if case == "native":
+        job["uid"] = "native"
+    service = {"instance": "fixture", "job_uid": "remote-9"}
+    if case == "stale":
+        service["job_uid"] = None
+    if case == "native":
+        service["job_uid"] = "native"
+    data = {
+        "print_stats": {
+            "state": state,
+            "uid": "remote-9",
+            "plateindex": "private",
+            "filename": "private",
+            "info": {"total_layer": 25, "current_layer": 2, "private": "secret"},
+        },
+        "plus4_handover": service,
+        "output_pin caselight": {"value": 1, "private": "secret"},
+    }
+    cloud = None if case == "unbound" else SimpleNamespace(status=lambda: job)
+    s = SimpleNamespace(work=None, instance="fixture", cloud=cloud)
+    monkeypatch.setattr(
+        bridge.printctl, "request", lambda *args, **kw: {"eventtime": 2, "status": data}
+    )
+    broker = mqtt_bridge.Broker(s, None, False)
+    snap = broker.sample()
+    session = reporting.Session(None, serial="fixture", version="1", ver="1")
+    selected = reporting.selection({"print_stats": None, "output_pin caselight": None})
+    values = session.snapshot(snap, selected)
+    expected = {"state": state, "info": {"total_layer": 25, "current_layer": 2}}
+    if case in ("paused", "printing"):
+        expected["plateindex"] = "2"
+    assert values == {"print_stats": expected, "output_pin caselight": {"value": 1}}
+    assert "private" not in str(values) and "remote-9" not in str(values)

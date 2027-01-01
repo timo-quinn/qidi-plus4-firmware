@@ -301,8 +301,20 @@ reporter itself has no authority to start or download a job.
 The `u/<userId>` route receives focused `printer_subscribe_status`
 updates. A client may select printing speed and extrusion factors, fan
 speeds, printer and Box temperatures and display progress. The
-`fan_generic cooling_fan` speed mirrors `fan`. The `print_stats_manager`
-selection exposes `main_status` and the [macro step counter](SLICER.md#live-print-phases)
+`fan_generic cooling_fan` speed mirrors `fan`. The bridge also reports
+[QIDIStudio's case light](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L989-L995)
+as `output_pin caselight.value`. Only the current and total layer counts
+are public within `print_stats.info`.
+
+The bridge can include [the plate number](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L938-L945)
+as a string in `print_stats.plateindex`. It requires a printing or paused
+remote job whose active Klippy UID matches the bridge's started transfer.
+The field is omitted for local jobs, missing transfers and the standalone
+reporter. A TLS query test checks this after reconnecting to a paused
+job. The field checks use the public device view source. The desktop
+application's WebSocket handshake remains unverified.
+
+The `print_stats_manager` selection exposes `main_status` and the [macro step counter](SLICER.md#live-print-phases)
 `current_step`. Free-form macro
 messages and saved status stacks stay local. The reporter
 uses virtual SD progress when the display object is absent. Neither the

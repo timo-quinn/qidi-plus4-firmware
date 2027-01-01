@@ -124,6 +124,8 @@ def sample(work=printctl.WORK):
     # The job route uses the supplied ID, never the local filename. Keep
     # this identifier out of the user-selectable focus fields.
     fields["print_stats"].append("uid")
+    # Plate numbers come from the matching bridge transfer, never a filename.
+    fields["print_stats"].remove("plateindex")
     del fields["fan_generic cooling_fan"]
     fields["plus4_handover"] = ["instance", "job_uid", "slot", "box_activity"]
     report = printctl.request(work, "objects/query", objects=fields, timeout=3)
@@ -131,8 +133,12 @@ def sample(work=printctl.WORK):
     if "fan" in status:
         status["fan_generic cooling_fan"] = status["fan"]
     uid = status.get("plus4_handover", {}).get("job_uid")
-    if uid and "print_stats" in status:
-        status["print_stats"]["uid"] = uid
+    if "print_stats" in status:
+        stats = status["print_stats"].copy()
+        stats.pop("plateindex", None)
+        if uid:
+            stats["uid"] = uid
+        status["print_stats"] = stats
     return report
 
 

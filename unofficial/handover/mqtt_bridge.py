@@ -92,8 +92,27 @@ class Broker:
 
     def sample(self):
         sample = mqtt_report.sample(self.server.work)
-        if sample["status"]["plus4_handover"]["instance"] != self.server.instance:
+        status = sample["status"]
+        service = status["plus4_handover"]
+        if service["instance"] != self.server.instance:
             raise ValueError("Print service changed")
+        stats = status.get("print_stats", {})
+        uid = service.get("job_uid")
+        if (
+            uid
+            and uid != "native"
+            and stats.get("state") in ("paused", "printing")
+            and self.server.cloud
+        ):
+            transfer = self.server.cloud.status()
+            plate = transfer.get("plateIndex")
+            if (
+                transfer.get("uid") == uid
+                and transfer.get("jobState") == "started"
+                and isinstance(plate, str)
+                and re.fullmatch("[1-9][0-9]{0,3}", plate)
+            ):
+                stats["plateindex"] = plate
         return sample
 
     def run(self, stop):

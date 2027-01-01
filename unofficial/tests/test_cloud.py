@@ -478,6 +478,11 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
                 deadline = time.monotonic() + 5
                 while inbox.get(timeout=5) != {"server": "online"}:
                     assert time.monotonic() < deadline
+                bench.state["output_pin caselight"] = {"value": 1}
+                fields = {"print_stats": ["plateindex"], "output_pin caselight": ["value"]}
+                assert request("printer.objects.query", {"objects": fields}, 17)["result"][
+                    "status"
+                ] == {"print_stats": {"plateindex": "1"}, "output_pin caselight": {"value": 1}}
                 restored = request("server.cloud.job", {}, 10)["result"]
                 assert restored["uid"] == "job-71" and "filename" not in restored
                 assert request("printer.print.pause", scope, 7)["error"]

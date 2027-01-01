@@ -49,7 +49,15 @@ BOX_FIELDS = {
 PUBLIC = {
     **BOX_FIELDS,
     "aht10 box1": ("temperature", "humidity"),
-    "print_stats": ("state", "total_duration", "print_duration", "filament_used", "info"),
+    "print_stats": (
+        "state",
+        "total_duration",
+        "print_duration",
+        "filament_used",
+        "info",
+        "plateindex",
+    ),
+    "output_pin caselight": ("value",),
     "virtual_sdcard": ("progress", "is_active", "file_position", "file_size"),
     "display_status": ("progress",),
     "gcode_move": ("speed_factor", "extrude_factor"),
@@ -303,6 +311,14 @@ class Session:
             source = derived if name in BOX_FIELDS else status
             values = source.get(name, {})
             chosen = {k: values[k] for k in fields if k in values}
+            if name == "print_stats" and "info" in chosen:
+                info = chosen.pop("info")
+                if isinstance(info, dict):
+                    chosen["info"] = {
+                        k: info[k]
+                        for k in ("total_layer", "current_layer")
+                        if k in info and (info[k] is None or type(info[k]) is int)
+                    }
             if chosen:
                 current[name] = chosen
         return current
