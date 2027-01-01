@@ -166,7 +166,7 @@ def colour_request(work, action, filename=None):
     )
 
 
-def operate(work, action, source=None):
+def operate(work, action, source=None, *, staged=None):
     if action in ("cancel", "cooldown"):
         # The G-code mutex may belong to a long-running exchange. Interrupt
         # the private operation first instead of waiting behind all moves.
@@ -255,6 +255,8 @@ def operate(work, action, source=None):
         if bool(colour) != (action != "start"):
             raise ValueError("Use start-colour only with a commissioned colour profile")
         name = stage(work, source)
+        if staged is not None:
+            staged(name)
         if action != "start":
             return colour_request(work, action, name)
         command = "SDCARD_PRINT_FILE FILENAME=" + name

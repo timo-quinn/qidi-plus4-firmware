@@ -65,8 +65,8 @@ mkdir -m 700 "$HOME/plus4-jobs"
 python3 -I -B /usr/local/lib/plus4-handover/slicer.py --library "$HOME/plus4-jobs"
 ```
 
-Use the same `--library` path each session. Prepared jobs, metadata and the queue
-persist. Restarting always issues a fresh API key and never
+Use the same `--library` path each session. Prepared jobs, metadata, history and
+the queue persist. Restarting always issues a fresh API key and never
 initiates printing. Starting a saved job checks the commissioned profile
 digest, native or Studio import setting, print mode and stored byte digest.
 Reimport after a profile change. Recheck the actual filament, tooling,
@@ -135,6 +135,39 @@ marked `start_uncertain` and blocks further bridge starts even across
 restarts with `--library`. Inspect the actual printer and current job
 before clearing that ticket. Never retry blindly. An accepted start
 does not establish that loading succeeded or the print finished.
+
+## Print history
+
+The bridge follows the [Moonraker history API](https://moonraker.readthedocs.io/en/latest/external_api/history/).
+Run one bridge per library. A second process cannot open the same
+persistent directory. While serving, the bridge reads Klippy every two
+seconds, independently of connected clients. Ongoing print statistics
+are saved every 30 seconds and refreshed on history queries. The bridge
+also samples on startup and before starting a new job.
+
+| Request | Behaviour |
+| --- | --- |
+| `GET /server/history/list` | Query `start`, `limit` (default 50, maximum 1000), `order=asc` or `desc`, and exclusive `since` and `before` Unix timestamps. |
+| `GET /server/history/job?uid=ID` | Get one job, its print times, reported filament use and original metadata. |
+| `DELETE /server/history/job?uid=ID` | Delete one finished record. Use `?all=true` for all finished jobs. Active jobs and totals remain. |
+| `GET /server/history/totals` | Count finished and interrupted jobs and report cumulative durations, longest times and filament use. |
+| `POST /server/history/reset_totals` | Return previous totals and reset the counters. History entries remain. |
+
+Control mode is required for changes. The bridge records the original
+library revision before sending the start command. An upload or a feed
+request alone creates no visible print. Paused jobs stay `in_progress`.
+After a replacement or deletion, `exists` is false for the old revision.
+Local prints started outside the bridge have Klippy's filename and no
+library metadata. Start times are estimated from the first observation
+and Klippy's elapsed seconds. A job first seen after completion can have
+a late estimated finish.
+
+Use `--library` to retain history across restarts. If Klippy still reports
+the same active file in the same service instance, observation continues.
+A lost active job is `interrupted` with an unknown end time. A reported
+shutdown is distinct from a normal completion. A job that appears and
+disappears between samples can be missed. History cannot resume jobs or
+verify physical extrusion.
 
 ## Import a Plus4 preset
 

@@ -875,6 +875,11 @@ def exercise(work, process, guarded):
                 and 0 <= view["display_status"]["progress"] <= 1
             )
             reporting_check(work)
+            history = slicer_request(work, "/server/history/list", studio=True)["result"]["jobs"]
+            active = [record for record in history if record["status"] == "in_progress"]
+            assert (
+                len(active) == 1 and active[0]["filename"] == "test.gcode" and active[0]["exists"]
+            )
             assert slicer_request(work, "/printer/print/cancel", b"")["result"] == "ok"
             print("Verified slicer upload, paused progress and cancellation", flush=True)
         else:
@@ -884,6 +889,13 @@ def exercise(work, process, guarded):
         state = status()
         assert not state["virtual_sdcard"]["is_active"] and not state["pause_resume"]["is_paused"]
         assert state["extruder"]["target"] == state["heater_bed"]["target"] == 0
+        if not guarded and end == "cancel":
+            result = slicer_request(
+                work, "/server/history/job?uid=" + active[0]["job_id"], studio=True
+            )["result"]["job"]
+            assert result["status"] == "cancelled" and result["end_time"] is not None
+            assert result["total_duration"] >= active[0]["total_duration"]
+            print("Verified retained Studio history after a native cancellation", flush=True)
         if end != "cancel":
             assert state["toolhead"]["position"][0] == 24
         print("SD preflight, start, extrusion, pause and", expected, flush=True)

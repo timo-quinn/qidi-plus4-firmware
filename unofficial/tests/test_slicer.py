@@ -49,7 +49,9 @@ def client(tmp_path, monkeypatch):
         assert method == "objects/query"
         return {"eventtime": 42, "status": status}
 
-    def operate(work, action, source=None):
+    def operate(work, action, source=None, *, staged=None):
+        if staged:
+            staged(f"tmp{len(calls)}.gcode")
         calls.append((action, source.read_bytes() if source else None))
         return {"accepted": action}
 
@@ -366,7 +368,7 @@ def test_interrupted_queue_start_cannot_dispatch_twice(client, monkeypatch):
     assert request(path + "job?filenames=Cube%201.gcode", {})[0] == 200
     attempts = []
 
-    def interrupted(*args):
+    def interrupted(*args, **kwargs):
         attempts.append(True)
         assert request(path + "status")[1]["result"]["queue_state"] == "starting"
         raise OSError("lost reply")
@@ -405,3 +407,130 @@ def test_uncertain_claim_survives_restart(client, tmp_path):
         server.queue.remove([ticket])
         assert server.queue_request("start", {})["queued_jobs"] == []
         assert calls == [("start", JOB)]
+
+
+def test_history_tracks_real_print_state_and_upload_revision(client):
+    request, calls, status, server = client
+    base = "/server/history/"
+    assert request("/server/files/upload", upload(print="true"))[0] == 201
+    assert request(base + "list")[1]["result"] == {"count": 0, "jobs": []}
+    stats = status["print_stats"]
+    stats.update(
+        filename="tmp0.gcode",
+        state="printing",
+        total_duration=5.5,
+        print_duration=3,
+        filament_used=11,
+    )
+    [entry] = request(base + "list")[1]["result"]["jobs"]
+    assert (
+        entry["filename"] == "Cube 1.gcode"
+        and entry["exists"]
+        and entry["metadata"]["size"] == len(JOB)
+    )
+    assert entry["status"] == "in_progress" and entry["end_time"] is None
+    route = base + "job?uid=" + entry["job_id"]
+    assert request(route, method="DELETE")[0] == 409
+    stats.update(state="paused", total_duration=7)
+    assert request(route)[1]["result"]["job"]["status"] == "in_progress"
+    assert (
+        request("/printer/objects/query?print_stats=filename")[1]["result"]["status"][
+            "print_stats"
+        ]["filename"]
+        == "Cube 1.gcode"
+    )
+    assert request("/server/files/upload", upload(JOB * 2))[0] == 201
+    stats.update(state="complete", total_duration=10, print_duration=6, filament_used=33)
+    result = request(route)[1]["result"]["job"]
+    assert result["status"] == "completed" and not result["exists"]
+    assert result["metadata"] == entry["metadata"]
+    assert result["end_time"] == pytest.approx(entry["start_time"] + 10, abs=0.01, rel=0)
+    totals = request(base + "totals")[1]["result"]["job_totals"]
+    assert totals == {
+        "total_jobs": 1,
+        "total_time": 10,
+        "total_print_time": 6,
+        "total_filament_used": 33,
+        "longest_job": 10,
+        "longest_print": 6,
+    }
+    assert request(route, method="DELETE")[1]["result"]["deleted_jobs"] == [entry["job_id"]]
+    assert request(route)[0] == 404
+    assert request(base + "list")[1]["result"]["count"] == 0
+    assert request(base + "totals")[1]["result"]["job_totals"] == totals
+    server.control = False
+    assert request(base + "reset_totals", {})[0] == 403
+    server.control = True
+    assert request(base + "reset_totals", {})[1]["result"]["last_totals"] == totals
+    assert request(base + "totals")[1]["result"]["job_totals"]["total_jobs"] == 0
+    assert len(calls) == 1
+
+
+def test_history_observes_local_interruption_and_terminal_states(client):
+    request, _, status, _ = client
+    path = "/server/history/"
+    stats = status["print_stats"]
+    stats.update(
+        filename="local.gcode",
+        state="printing",
+        total_duration=87,
+        print_duration=60,
+        filament_used=10,
+    )
+    [first] = request(path + "list")[1]["result"]["jobs"]
+    assert not first["exists"]
+    stats.update(filename="", state="standby")
+    [lost] = request(path + "list")[1]["result"]["jobs"]
+    assert lost["status"] == "interrupted" and lost["end_time"] is None
+    stats.update(filename="fault.gcode", state="error", total_duration=12, print_duration=10)
+    assert (
+        request(path + "list?order=asc&limit=1&start=1")[1]["result"]["jobs"][0]["status"]
+        == "error"
+    )
+    since = first["start_time"]
+    assert request(f"{path}list?since={since}")[1]["result"]["count"] == 1
+    assert request(f"{path}list?before={since}")[1]["result"]["count"] == 0
+    for q in ("limit=-1", "start=-1", "order=drop", "since=NaN", "before=inf"):
+        assert request(path + "list?" + q)[0] == 400
+    stats.update(filename="shutdown.gcode", state="printing")
+    status["webhooks"]["state"] = "shutdown"
+    records = request(path + "list")[1]["result"]["jobs"]
+    assert records[0]["status"] == "klippy_shutdown"
+    assert len(request(path + "job?all=true", method="DELETE")[1]["result"]["deleted_jobs"]) == 3
+    assert request(path + "list")[1]["result"]["jobs"] == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Persistent storage requires POSIX ownership")
+def test_history_reconnect_and_service_change(client, tmp_path):
+    _, _, status, _ = client
+    root = tmp_path / "retained"
+    root.mkdir(mode=0o700)
+    stats = status["print_stats"]
+    stats.update(
+        filename="tmp1.gcode",
+        state="printing",
+        total_duration=55,
+        print_duration=50,
+        filament_used=20,
+    )
+
+    def reopen():
+        return slicer.Server(tmp_path, KEY, port=0, library=root)
+
+    with reopen() as server:
+        [record] = server.history.jobs({})["jobs"]
+        with pytest.raises(BlockingIOError), reopen():
+            pass
+    stats.update(state="paused", total_duration=60)
+    with reopen() as server:
+        [resumed] = server.history.jobs({})["jobs"]
+        assert resumed["job_id"] == record["job_id"] and resumed["total_duration"] == 60
+        status["plus4_handover"]["instance"] = "new"
+        with pytest.raises(slicer.Failure):
+            server.snapshot()
+    with reopen() as server:
+        jobs = server.history.jobs({})["jobs"]
+        assert len(jobs) == 2
+        [lost] = [j for j in jobs if j["job_id"] == record["job_id"]]
+        assert lost["status"] == "interrupted" and lost["end_time"] is None
+        assert server.history.totals()["job_totals"]["total_jobs"] == 1

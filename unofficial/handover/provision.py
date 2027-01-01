@@ -159,6 +159,7 @@ def prepare(
             "printctl.py",
             "slicer.py",
             "job_library.py",
+            "job_history.py",
             "reporting.py",
             "studio.py",
             "premount.sh",

@@ -21,11 +21,13 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
     from . import printctl, studio
+    from .job_history import History
     from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import printctl
     import studio
+    from job_history import History
     from job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 
 CHUNK = 65536
@@ -169,21 +171,63 @@ class Server(ThreadingHTTPServer):
         self.key, self.work, self.control = key, work, control
         self.studio_profile = studio_profile
         self.instance = None
-        self.snapshot()
+        initial = self.snapshot()
         self.lock = threading.Lock()
         self.connections = threading.BoundedSemaphore(12)
-        self.inbox = tempfile.TemporaryDirectory(dir=work)
+        self.resources = contextlib.ExitStack()
         try:
+            self.inbox = tempfile.TemporaryDirectory(dir=work)
+            self.resources.callback(self.inbox.cleanup)
             self.library = Library(Path(self.inbox.name), library)
+            if library is not None:
+                # Only one process may reconcile a library with Klippy.
+                import fcntl
+
+                fd = os.open(library, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                self.resources.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.queue = Queue(self.library)
+            self.history = History(self.library, self.instance)
+            self.history.observe(initial, force=True)
             super().__init__(("127.0.0.1", port), Handler)
         except Exception:
-            self.inbox.cleanup()
+            self.resources.close()
             raise
+
+    def _monitor(self, stop):
+        # Observe local and panel controls even with no HTTP clients. Keep
+        # polling and disk I/O off the accept and emergency control paths.
+        while not stop.wait(2):
+            try:
+                sample = printctl.request(
+                    self.work,
+                    "objects/query",
+                    timeout=3,
+                    objects={
+                        "print_stats": None,
+                        "webhooks": ["state"],
+                        "plus4_handover": ["instance"],
+                    },
+                )
+                self.history.observe(sample)
+            except Failure:
+                return
+            except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
+                continue
+
+    def serve_forever(self, poll_interval=0.5):
+        stop = threading.Event()
+        monitor = threading.Thread(target=self._monitor, args=(stop,), daemon=True)
+        monitor.start()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            stop.set()
+            monitor.join()
 
     def server_close(self):
         super().server_close()
-        self.inbox.cleanup()
+        self.resources.close()
 
     def process_request(self, request, address):
         if not self.connections.acquire(False):
@@ -226,15 +270,20 @@ class Server(ThreadingHTTPServer):
 
     def start(self, name, expected=None, ticket=None):
         self.queue.check_claims()
+        self.history.observe(self.snapshot(), force=True)
         mode = self.mode()
-        with self.library.select(name, self.profile(mode), expected) as path:
+        metadata = self.library.metadata(name)
+        if expected is not None and expected != metadata["uuid"]:
+            raise Failure(409, "Upload changed")
+
+        def staged(source):
+            self.history.stage(source, metadata)
+
+        with self.library.select(name, self.profile(mode), metadata["uuid"]) as path:
             if mode != self.mode():
                 raise Failure(409, "Print mode changed")
-            if ticket is None:
-                printctl.operate(self.work, mode, path)
-            else:
-                with self.queue.dispatch(ticket):
-                    printctl.operate(self.work, mode, path)
+            with self.queue.dispatch(ticket) if ticket else contextlib.nullcontext():
+                printctl.operate(self.work, mode, path, staged=staged)
 
     def queue_request(self, action, params):
         with self.exclusive():
@@ -402,7 +451,19 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 }
             if path in ("/printer/objects/list", "/printer/objects/query"):
-                return 200, {"result": query(report, params if path.endswith("/query") else None)}
+                result = query(report, params if path.endswith("/query") else None)
+                stats = result.get("status", {}).get("print_stats", {})
+                if stats.get("filename"):
+                    result["status"]["print_stats"] = dict(
+                        stats, filename=server.history.label(stats["filename"])
+                    )
+                return 200, {"result": result}
+            if path in ("/server/history/list", "/server/history/job", "/server/history/totals"):
+                server.history.observe(report, force=True)
+                if path.endswith("/totals"):
+                    require(not params)
+                    return 200, {"result": server.history.totals()}
+                return 200, {"result": server.history.jobs(params, single=path.endswith("/job"))}
             if path in ("/server/files/metadata", "/server/files/thumbnails"):
                 require(set(params) == {"filename"})
                 return 200, {
@@ -442,6 +503,10 @@ class Handler(BaseHTTPRequestHandler):
         length = int(lengths[0]) if lengths else 0
         require(0 <= length <= MAX_JOB + MAX_FIELDS * 12)
         if self.command == "DELETE":
+            if path == "/server/history/job":
+                require(not length)
+                server.history.observe(report, force=True)
+                return 200, {"result": server.history.delete(params)}
             if path == QUEUE + "job":
                 require(not length and (params == {"all": "true"} or set(params) == {"job_ids"}))
                 tickets = None if "all" in params else params["job_ids"].split(",")
@@ -468,6 +533,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(data, object_pairs_hook=unique)
             require(isinstance(body, dict) and not params.keys() & body.keys())
             params.update(body)
+        if path == "/server/history/reset_totals":
+            require(not params)
+            server.history.observe(report, force=True)
+            return 200, {"result": server.history.totals(reset=True)}
         if path.startswith(QUEUE):
             return 200, {"result": server.queue_request(path[len(QUEUE) :], params)}
         if path == "/printer/print/start":

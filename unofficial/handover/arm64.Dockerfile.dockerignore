@@ -14,6 +14,7 @@
 !unofficial/handover/printctl.py
 !unofficial/handover/slicer.py
 !unofficial/handover/job_library.py
+!unofficial/handover/job_history.py
 !unofficial/handover/reporting.py
 !unofficial/handover/studio.py
 !unofficial/handover/resident.py
