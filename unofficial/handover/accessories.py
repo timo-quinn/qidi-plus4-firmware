@@ -253,6 +253,10 @@ class AutomaticTitle:
             phase = "settling"
         if phase in self.LABELS:
             suffix = f" - {tool}" if tool in ("T0", "T1", "T2", "T3") else ""
+            if phase == "runout_wait" and not suffix:
+                spare = colour.get("pending_spare")
+                if spare in ("slot0", "slot1", "slot2", "slot3"):
+                    suffix = " - " + spare
             self.label = ("Auto " + self.LABELS[phase] + suffix).encode("ascii")
 
     def write(self, frame):

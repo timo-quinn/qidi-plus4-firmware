@@ -5,9 +5,9 @@ import math
 from itertools import pairwise
 
 if __package__:
-    from .printing import require
+    from .printing import mm, require
 else:
-    from printing import require
+    from printing import mm, require
 
 
 def at(tool, point):
@@ -49,12 +49,13 @@ def clear_tail(plan, limits, observe, advance):
     require(path and inlet, "Missing tail at runout")
     travel_mm = last_edge = 0
     edges = baseline
+    step = mm(limits["step_mm"])
+    gap = mm(limits["gap_mm"])
     while path:
-        step = limits["step_mm"]
         travel_mm += step
-        require(travel_mm <= plan["path_max_mm"], "Shared path did not clear")
-        require(travel_mm - last_edge <= limits["gap_mm"], "Runout encoder stalled")
-        advance(step)
+        require(travel_mm <= mm(plan["path_max_mm"]), "Shared path did not clear")
+        require(travel_mm - last_edge <= gap, "Runout encoder stalled")
+        advance(float(step))
         path, inlet, count = observe()
         require(inlet, "Inlet cleared before or with shared path")
         require(count >= edges, "Runout encoder reset")
@@ -65,12 +66,12 @@ def clear_tail(plan, limits, observe, advance):
     tail = 0
     while inlet:
         tail += step
-        require(tail <= plan["tail_max_mm"], "Tail did not clear inlet")
-        advance(step)
+        require(tail <= mm(plan["tail_max_mm"]), "Tail did not clear inlet")
+        advance(float(step))
         path, inlet, count = observe()
         require(not path and count == edges, "Unexpected motion at cleared Box")
-    require(tail >= plan["tail_min_mm"], "Inlet cleared too early")
-    return travel_mm + tail
+    require(tail >= mm(plan["tail_min_mm"]), "Inlet cleared too early")
+    return float(travel_mm + tail)
 
 
 class PauseRoute:
@@ -187,6 +188,7 @@ class Recovery(PauseRoute):
         super().__init__(change, tool, change.automatic["runout"])
         self.source = source
         self.destination = destination
+        self.reselected_at = None
         self.commanded = change.transit is not None
         if self.commanded:
             self.pin()
@@ -235,8 +237,11 @@ class Recovery(PauseRoute):
                 return False
         require(g.last is not None and 0 <= now - g.last <= 1, "Stale runout guard")
         self.pin()
+        if not self.commanded:
+            c.recheck_spare(now)
         return (
-            g._mode(now) == "paused"
+            (self.reselected_at is None or now - self.reselected_at >= 2)
+            and g._mode(now) == "paused"
             and now - g.stable_since >= 2
             and g.signature
             == (

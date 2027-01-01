@@ -5,6 +5,7 @@ import json
 import re
 import socket
 import struct
+from decimal import Decimal
 from pathlib import Path
 
 SOCKET = "/run/plus4-diagnostics/klippy.sock"
@@ -22,6 +23,11 @@ def require(value, message):
 
 def trace_source(machine, box, slot):
     return digest(json.dumps([machine, box, slot], separators=(",", ":")).encode())
+
+
+def mm(value):
+    """Keep decimal step sums and measured limits in the same units until dispatch."""
+    return Decimal(str(value))
 
 
 def check_feed(feed, machine, box, slot):
@@ -56,7 +62,8 @@ def check_feed(feed, machine, box, slot):
         and 0.25 <= feed["step_mm"] <= 2
         and feed["step_mm"] <= feed["gap_mm"] <= 30
         and feed["step_mm"] <= feed["path_max_mm"] <= 250
-        and feed["path_max_mm"] + feed["step_mm"] <= feed["total_max_mm"] <= 1600,
+        and feed["total_max_mm"] <= 1600
+        and mm(feed["path_max_mm"]) + mm(feed["step_mm"]) <= mm(feed["total_max_mm"]),
         "invalid feed calibration or travel limits",
     )
 
@@ -162,7 +169,7 @@ def check_colours(profile, machine, box, slot):
         auto = profile["automatic"]
         require(
             isinstance(auto, dict)
-            and set(auto) - {"spares", "motion_distance", "runout", "transit"}
+            and set(auto) - {"spares", "motion_distance", "runout", "transit", "purge_by_tool_mm"}
             == {"engage_mm", "release_mm"}
             and all(
                 type(auto[k]) in (int, float) and 0.25 <= auto[k] <= 50
@@ -200,21 +207,41 @@ def check_colours(profile, machine, box, slot):
                 require(
                     limits["step_mm"] <= plan["path_max_mm"]
                     and plan["tail_max_mm"] <= limits["total_max_mm"]
-                    and plan["tail_max_mm"] - plan["tail_min_mm"] >= limits["step_mm"],
+                    and mm(plan["tail_max_mm"]) - mm(plan["tail_min_mm"]) >= mm(limits["step_mm"]),
                     "runout bounds incompatible with lane calibration",
                 )
             require(
                 limits["step_mm"] <= min(1, auto["release_mm"])
                 and limits["gap_mm"] <= auto["engage_mm"]
-                and limits["path_max_mm"] + limits["step_mm"] + auto["engage_mm"]
-                <= limits["total_max_mm"]
+                and mm(limits["path_max_mm"]) + mm(limits["step_mm"]) + mm(auto["engage_mm"])
+                <= mm(limits["total_max_mm"])
                 and 2 * limits["gap_mm"] <= profile["service"]["purge_mm"] <= 100,
                 "insufficient automatic travel or purge evidence budget",
             )
         require(
-            2 * limits["step_mm"] + profile["park_mm"] <= limits["total_max_mm"],
+            2 * mm(limits["step_mm"]) + mm(profile["park_mm"]) <= mm(limits["total_max_mm"]),
             "insufficient travel for two switches and parking",
         )
+
+    if "purge_by_tool_mm" in profile.get("automatic", {}):
+        check_purges(profile)
+
+
+def check_purges(profile):
+    table = profile["automatic"]["purge_by_tool_mm"]
+    tools = profile["tools"]
+    require(isinstance(table, dict) and table and set(table) <= set(tools), "Invalid purge sources")
+    for source, row in table.items():
+        require(
+            isinstance(row, dict) and row and set(row) <= set(tools) - {source},
+            "Invalid purge destinations",
+        )
+        for target, amount in row.items():
+            gap = max(profile["lanes"][slot]["gap_mm"] for slot in lane_order(profile, target))
+            require(
+                type(amount) in (int, float) and 2 * gap <= amount <= 100,
+                "Insufficient or excessive purge for destination lanes",
+            )
 
 
 def colour_mode(profile):

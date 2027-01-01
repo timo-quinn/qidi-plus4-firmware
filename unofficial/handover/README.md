@@ -514,6 +514,36 @@ and purge separately. Include both in the waste and clearance assessment.
    The final strand stays loaded. Before another automatic job, restore
    the cold, disarmed, clear starting condition.
 
+### Purge length by colour transition
+
+For different purge lengths in each direction, add a `purge_by_tool_mm`
+object to `automatic`. Each row names the outgoing logical tool and each
+entry names the incoming tool. This layout illustrates the units and
+direction only. Measure the lengths for the actual filament pair and
+verify chute capacity before commissioning.
+
+```json
+{
+  "purge_by_tool_mm": {
+    "T0": {"T1": 18},
+    "T1": {"T0": 32}
+  }
+}
+```
+
+The values are millimetres of filament, excluding the paired engagement
+stroke. An entry must cover at least twice the largest encoder gap among
+all primary and spare lanes of its destination and cannot exceed 100 mm.
+The controller rejects unknown tools, empty rows and same-tool entries.
+Use `service.purge_mm` for initial priming, same-colour runout recovery
+and any omitted direction. Spares inherit the logical tool's colour.
+A runout during a pending colour change uses the requested direction.
+
+The feeder tracks calibrated travel and encoder gaps in decimal
+millimetres until it sends each move to Klipper. This keeps increments
+such as 0.3 mm from accumulating rounding errors at a travel limit.
+The encoder must still provide independent evidence after engagement.
+
 ### Automatic parking for slicer changes
 
 **Experimental and simulation-tested only.** To let a bare `T1` or `T0`
@@ -612,7 +642,7 @@ of its passage is the inlet switch. Neither switch measures nozzle flow.
 
 1. The guard pauses SD playback. Recovery requires exactly one loss on
    the active lane, no other lane change since arming, an unchanged
-   spare, the original occupied path and two stable seconds. The
+   spare at detection, the original occupied path and two stable seconds. The
    controller records the native pause state and rejects changes to
    the file position, job, paused coordinates or saved state. A manual
    pause cannot authorize recovery.
@@ -632,6 +662,23 @@ of its passage is the inlet switch. Neither switch measures nozzle flow.
    recovery increments `runouts_recovered` separately from commanded
    tool `changes`. `using_spares` shows the selected route before recovery completes.
    Use `abort-change --yes` to interrupt recovery. Queued moves can finish.
+
+### If the selected spare goes empty during the pause
+
+During `runout_wait`, the paired panel and
+`plus4_handover.colour.pending_spare` show the proposed lane for a
+same-colour replacement. The tool mapping stays unchanged until the
+controller starts recovery.
+
+If the selected spare goes empty in a separate sensor sample after the
+original runout, the controller can advance once to the next verified
+spare before any station travel. Both downstream switches must remain
+occupied. Only the selected spare's lane counter may increase, by exactly
+one. The controller waits for at least two more stable seconds within
+the original pause deadline. A returning spool, another lane change,
+an empty list or interrupted supervision stops recovery. A simultaneous
+loss of both lanes cannot qualify. Once travel begins, the controller
+will not substitute another lane.
 
 ### Runout during a slicer colour change
 
@@ -825,8 +872,14 @@ lane during the lift and checks the touchscreen, return position and
 motor packets. The missing lane must emit no steps. A separate
 out-of-area request must cancel before travel.
 
+The `spare-loss` replay removes the selected spare during a runout
+pause. It checks both touchscreen proposals and confirms that only the
+original drive and the second spare emit steps. The `spare-bounce`
+case restores the first spare's switch and must cancel before travel.
+
 The `change-loss` replay exhausts `T0` during the pending `T1` pause,
-checks the panel title and both return positions, then verifies the
+checks the panel title, raw extrusion and restored slicer coordinates
+after different purge lengths in each direction, then verifies the
 step packets for `T1` and the subsequent `T0` spare. The `change-blocked`
 case holds the inlet occupied during the same pause. Only the original
 cold feed may produce Box steps, and the heater targets must return to zero.

@@ -33,6 +33,10 @@ def paired_move(motor, tool, target, amount):
 def exchange(motor, tool, reactor, observe, limits, park, loading, automatic=None):
     """One drive at a time. Require a separate encoder-backed transition at each switch."""
     direction = 1 if loading else -1
+    increment = printing.mm(limits["step_mm"])
+    gap = printing.mm(limits["gap_mm"])
+    maximum = printing.mm(limits["total_max_mm"])
+    reserve = printing.mm((automatic["engage_mm"] if automatic else 0) if loading else park)
     last_edge = travel = 0
     second = False
     previous = reactor.monotonic()
@@ -40,10 +44,12 @@ def exchange(motor, tool, reactor, observe, limits, park, loading, automatic=Non
     def advance(target):
         nonlocal previous
         if automatic and not loading and not second:
-            require(target <= automatic["release_mm"], "Inlet did not release after cut")
-            paired_move(motor, tool, -target, travel - target)
+            require(
+                target <= printing.mm(automatic["release_mm"]), "Inlet did not release after cut"
+            )
+            paired_move(motor, tool, -float(target), float(travel - target))
         else:
-            motor.do_move(direction * target, speed=4.0, accel=20.0, sync=True)
+            motor.do_move(direction * float(target), speed=4.0, accel=20.0, sync=True)
         tool.wait_moves()
         reactor.pause(reactor.monotonic() + 0.15)
         now = reactor.monotonic()
@@ -57,12 +63,11 @@ def exchange(motor, tool, reactor, observe, limits, park, loading, automatic=Non
         require(path == inlet == (not loading), "Unexpected initial path")
         edges = baseline
         while True:
-            target = travel + limits["step_mm"]
-            reserve = (automatic["engage_mm"] if automatic else 0) if loading else park
-            require(target + reserve <= limits["total_max_mm"], "Exceeded total lane travel")
+            target = travel + increment
+            require(target + reserve <= maximum, "Exceeded total lane travel")
             if loading and not second:
-                require(target <= limits["path_max_mm"], "Exceeded shared path travel")
-            require(target - last_edge <= limits["gap_mm"], "Encoder stalled")
+                require(target <= printing.mm(limits["path_max_mm"]), "Exceeded shared path travel")
+            require(target - last_edge <= gap, "Encoder stalled")
             path, inlet, count = advance(target)
             travel = target
             require(count >= edges, "Encoder reset")
@@ -80,9 +85,9 @@ def exchange(motor, tool, reactor, observe, limits, park, loading, automatic=Non
         if not loading:
             # Once clear of the path the encoder may no longer see the tip.
             # Use only the independently measured parking stroke.
-            remaining = park
+            remaining = reserve
             while remaining > 0:
-                step = min(remaining, limits["step_mm"])
+                step = min(remaining, increment)
                 travel += step
                 path, inlet, count = advance(travel)
                 require(count >= edges, "Encoder reset")
@@ -100,11 +105,14 @@ def engage(motor, tool, reactor, observe, limits, distance):
         motor.do_set_position(0)
         previous = reactor.monotonic()
         baseline = edges = observe()[2]
+        distance = printing.mm(distance)
+        increment = printing.mm(limits["step_mm"])
+        gap = printing.mm(limits["gap_mm"])
         while travel < distance:
-            step = min(distance - travel, limits["step_mm"])
+            step = min(distance - travel, increment)
             travel += step
-            require(travel - last_edge <= limits["gap_mm"], "Engagement stalled")
-            paired_move(motor, tool, travel, step)
+            require(travel - last_edge <= gap, "Engagement stalled")
+            paired_move(motor, tool, float(travel), float(step))
             tool.wait_moves()
             reactor.pause(reactor.monotonic() + 0.15)
             now = reactor.monotonic()
@@ -189,6 +197,9 @@ class Colours:
         self.profile = json.loads(config.get("colours"))
         self.path = ServicePath(self.profile["service"])
         self.automatic = self.profile.get("automatic")
+        if self.automatic and "purge_by_tool_mm" in self.automatic:
+            printing.colour_lanes(self.profile)
+            printing.check_purges(self.profile)
         self.printer = config.get_printer()
         self.lookup = self.printer.lookup_object
         self.reactor = self.printer.get_reactor()
@@ -231,6 +242,9 @@ class Colours:
             "ticket": self.ticket,
             "changes": self.completed,
             "runouts_recovered": self.recoveries,
+            "pending_spare": self.recovery.destination
+            if self.phase == "runout_wait" and self.recovery and not self.recovery.commanded
+            else None,
             "reason": self.reason,
             "fault_id": self.fault_id,
             "fault_phase": self.fault_phase,
@@ -662,6 +676,40 @@ class Colours:
         self.transit = None
         self.phase = "runout_wait"
 
+    def recheck_spare(self, now):
+        """Allow one isolated loss of the unused spare before runout travel."""
+        r = self.recovery
+        box = self.lookup(BOX).get_status(now)
+        current = inventory(box)
+        require(
+            self.phase == "runout_wait"
+            and not r.commanded
+            and self.tools.mapping == r.mapping
+            and self.tools.mapping.get(r.tool) == self.origin == r.source
+            and self.dest == r.destination
+            and not current[self.origin][0]
+            and box["path_changes"] == self.before
+            and box["path_occupied"] is True
+            and self.lookup(SWITCH).get_status(now)["filament_detected"] is True,
+            "Runout path or mapping changed before travel",
+        )
+        if box["lane_changes"] == self.counters:
+            require(current[self.dest][0], "Missing spare without a lane change")
+            return
+        counters = self.counters.copy()
+        counters[int(self.dest[-1])] += 1
+        require(
+            r.reselected_at is None
+            and counters == box["lane_changes"]
+            and not current[self.dest][0],
+            "Unexpected lane change during runout pause",
+        )
+        dest = route(r.tool, self.profile, self.tools.mapping, self.initial, current)
+        require(dest not in (self.origin, self.dest), "Invalid runout spare")
+        self.counters = counters
+        self.dest = r.destination = dest
+        r.reselected_at = now
+
     def prompt(self, phase):
         self.phase = phase
         self.ticket = uuid.uuid4().hex
@@ -884,13 +932,25 @@ class Colours:
             "Expected the measured service position",
         )
 
+    def purge_length(self, default):
+        table = self.automatic.get("purge_by_tool_mm")
+        if not table:
+            return default
+        # A spent source may already have been remapped to its replacement.
+        owners = {
+            slot: tool
+            for tool in self.profile["tools"]
+            for slot in printing.lane_order(self.profile, tool)
+        }
+        return table.get(owners[self.origin], {}).get(owners[self.dest], default)
+
     def stroke(self, stage):
         previous = self.path.points["entry"]
         for point, amount in self.path.route(stage):
             self.check()
             self.at(previous)
             if amount and self.automatic:
-                self.pull(point, amount)
+                self.pull(point, self.purge_length(amount))
                 previous = point
                 continue
             while True:
@@ -935,11 +995,15 @@ class Colours:
         edges = baseline
         windows = 0
         travel = last = 0
+        gap = printing.mm(limits["gap_mm"])
+        amount = printing.mm(amount)
         while travel < amount:
-            step = min(1.0, limits["gap_mm"], amount - travel)
-            require(travel + step - last <= limits["gap_mm"], "Extruder pull stalled")
+            step = min(1, gap, amount - travel)
+            require(travel + step - last <= gap, "Extruder pull stalled")
             started = self.reactor.monotonic()
-            self.tool.manual_move([*point, self.path.z, self.tool.get_position()[3] + step], 1.0)
+            self.tool.manual_move(
+                [*point, self.path.z, self.tool.get_position()[3] + float(step)], 1.0
+            )
             self.tool.wait_moves()
             self.reactor.pause(self.reactor.monotonic() + 0.15)
             require(0 <= self.reactor.monotonic() - started < 2, "Lost supervision during pull")

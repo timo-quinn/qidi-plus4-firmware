@@ -162,6 +162,11 @@ class Loader:
 
     def advance(self, client, reactor, initial, start):
         limits = self.limits
+        increment = printing.mm(limits["step_mm"])
+        gap = printing.mm(limits["gap_mm"])
+        total = printing.mm(limits["total_max_mm"])
+        path_max = printing.mm(limits["path_max_mm"])
+        travel = 0
         tool = self.printer.lookup_object("toolhead")
         baseline = edges = initial["motion_edges"]
         last_edge = 0
@@ -186,7 +191,7 @@ class Loader:
                 raise ValueError("Unexpected path or encoder activity")
             if box["motion_edges"] > edges:
                 edges = box["motion_edges"]
-                last_edge = self.travel
+                last_edge = travel
             if self.phase == "to_path":
                 if inlet:
                     raise ValueError("Early inlet switch")
@@ -201,15 +206,14 @@ class Loader:
                 if edges == baseline:
                     raise ValueError("No encoder evidence at inlet")
                 return
-            target = self.travel + limits["step_mm"]
-            if target > limits["total_max_mm"] or (
-                self.phase == "to_path" and target > limits["path_max_mm"]
-            ):
+            target = travel + increment
+            if target > total or (self.phase == "to_path" and target > path_max):
                 raise ValueError("Feed travel limit")
-            if target - last_edge > limits["gap_mm"]:
+            if target - last_edge > gap:
                 raise ValueError("Encoder gap limit")
-            self.motor.do_move(target, speed=4.0, accel=20.0, sync=True)
-            self.travel = target
+            self.motor.do_move(float(target), speed=4.0, accel=20.0, sync=True)
+            travel = target
+            self.travel = float(target)
             tool.wait_moves()
             # Allow input polling between increments. Never queue the next
             # increment before the previous motion and this sample gap finish.

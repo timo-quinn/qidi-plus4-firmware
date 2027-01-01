@@ -872,3 +872,137 @@ def test_runout_routes_by_logical_tool_with_nondefault_lanes(changing, depleted)
         colours.route("T1", c.profile, c.tools.mapping, c.initial, colours.inventory(c.box))
         == "slot0"
     )
+
+
+@pytest.fixture
+def spare_loss(active):
+    c = active
+    c.automatic = c.profile["automatic"] = {**AUTO, "spares": {"T0": ["slot2", "slot3"]}}
+    c.initial["slot3"] = (True, 0)
+    c.box["present"][3] = True
+    c.detect_runout(20)
+    assert c.dest == "slot2" and not c.recovery.ready(20)
+    c.guard.last = 21
+    c.box.update(present=[False, True, False, True], lane_changes=[1, 0, 1, 0])
+    return c
+
+
+def test_lost_first_spare_while_paused_waits_for_verified_second(spare_loss):
+    c = spare_loss
+    assert not c.recovery.ready(21)
+    assert c.recovery.destination == c.dest == "slot3"
+    assert c.counters == [1, 0, 1, 0]
+    assert c.tools.mapping == c.profile["tools"]
+    c.guard.last = 22.99
+    assert not c.recovery.ready(22.99)
+    c.guard.last = 23
+    assert c.recovery.ready(23)
+    assert c.tools.mapping == c.profile["tools"]
+
+
+def test_pending_spare_visible_without_publishing_an_active_lane(spare_loss):
+    c = spare_loss
+    c.ticket = c.reason = None
+    c.completed = 0
+    assert c.status()["pending_spare"] == "slot2"
+    assert not c.recovery.ready(21)
+    assert c.status()["pending_spare"] == "slot3"
+    assert not c.status()["using_spares"]
+    c.phase = "fault"
+    assert c.status()["pending_spare"] is None
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "source_returned",
+        "other_loss",
+        "spare_replaced",
+        "no_counter",
+        "double_edge",
+        "tail_gone",
+        "path_reopened",
+        "inlet_clear",
+        "offline",
+        "missing_backup",
+        "changed_mapping",
+        "manual_pause",
+        "after_motion",
+        "both_missing",
+    ],
+)
+def test_unproven_spare_loss_never_changes_destination(spare_loss, event):
+    c = spare_loss
+    if event == "source_returned":
+        c.box["present"][0] = True
+        c.box["lane_changes"][0] += 1
+    elif event == "other_loss":
+        c.box["present"][1] = False
+        c.box["lane_changes"][1] += 1
+    elif event == "spare_replaced":
+        c.box["lane_changes"][3] += 2
+    elif event == "no_counter":
+        c.box["lane_changes"][2] = 0
+    elif event == "double_edge":
+        c.box["lane_changes"][2] = 2
+    elif event == "tail_gone":
+        c.box["path_occupied"] = False
+    elif event == "path_reopened":
+        c.box["path_changes"] += 2
+    elif event == "inlet_clear":
+        c.lookup(colours.SWITCH).get_status = lambda now: {"filament_detected": False}
+    elif event == "offline":
+        c.box["online"] = False
+    elif event == "missing_backup":
+        c.initial["slot3"] = (False, 0)
+        c.box["present"][3] = False
+    elif event == "changed_mapping":
+        c.tools.mapping["T1"] = "slot3"
+    elif event == "manual_pause":
+        c.guard.pause_requested = False
+    elif event == "after_motion":
+        c.phase = "parking"
+    elif event == "both_missing":
+        c.box["present"][3] = False
+        c.box["lane_changes"][3] += 1
+    if event == "manual_pause":
+        assert not c.recovery.ready(21)
+    else:
+        with pytest.raises(ValueError):
+            c.recovery.ready(21)
+    assert c.recovery.destination == c.dest == "slot2"
+    assert c.counters == [1, 0, 0, 0]
+
+
+@pytest.mark.parametrize("lane", [0, 1, 2, 3])
+def test_any_later_lane_change_cancels_second_spare_selection(spare_loss, lane):
+    c = spare_loss
+    assert not c.recovery.ready(21)
+    c.guard.last = 23
+    c.box["present"][lane] = not c.box["present"][lane]
+    c.box["lane_changes"][lane] += 1
+    with pytest.raises(ValueError):
+        c.recovery.ready(23)
+    assert c.tools.mapping == c.profile["tools"]
+
+
+def test_decimal_runout_steps_respect_both_switch_limits():
+    samples = iter(
+        [
+            FULL,
+            PULSE,
+            (True, True, 2),
+            (True, True, 3),
+            (False, True, 4),
+            (False, True, 4),
+            (False, True, 4),
+            (False, False, 4),
+        ]
+    )
+    steps = []
+    plan = dict(PLAN, path_max_mm=1.2, tail_min_mm=0.9, tail_max_mm=1.2)
+    assert (
+        runout.clear_tail(plan, {"step_mm": 0.3, "gap_mm": 0.3}, samples.__next__, steps.append)
+        == 2.1
+    )
+    assert steps == [0.3] * 7

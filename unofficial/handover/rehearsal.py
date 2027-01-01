@@ -17,6 +17,7 @@ from .printctl import request as api
 BOX = "/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SIMULATED-if00"
 SHA = "a" * 64
 CHANGE_RUNOUT = ("change-loss", "change-blocked")
+SPARE_LOSS = ("spare-loss", "spare-bounce")
 AUTOMATIC = (
     "outside",
     "relative",
@@ -24,6 +25,7 @@ AUTOMATIC = (
     "park-loss",
     "cascade",
     *CHANGE_RUNOUT,
+    *SPARE_LOSS,
     "runout",
     "blocked-tail",
     "spare",
@@ -87,6 +89,10 @@ def load_config(config):
                 "gcode_position"
             ][3]
             assert abs(e - gcmd.get_float("E")) < 0.0001, e
+            if gcmd.get("RAW_E", None) is not None:
+                assert abs(tool.get_position()[3] - gcmd.get_float("RAW_E")) < 0.0001, (
+                    tool.get_position()
+                )
             assert devices.colours.phase == "printing"
             assert devices.slot == "slot" + gcmd.get("LANE")
             print("Verified return after service", devices.slot, tool.get_position(), flush=True)
@@ -162,6 +168,28 @@ def load_config(config):
                 bits = 0x30 if "slot3" in devices.colours.profile["lanes"] else 0x38
             box.on_sample(epoch, bits if auto else 0x2C)
             printer.lookup_object(SWITCH).runout_helper.filament_present = not auto
+            if (Path.cwd() / "spare-loss").exists():
+                c = devices.colours
+                bounce = (Path.cwd() / "spare-bounce").exists()
+                lost_at = None
+
+                def lose_spare(now):
+                    nonlocal lost_at
+                    if c.phase == "runout_wait" and c.recovery.state is not None:
+                        if lost_at is None:
+                            lost_at = now
+                        elif now - lost_at >= 1:
+                            if box.sample & 4:
+                                if now - lost_at < 2:
+                                    return now + 0.1
+                                box.on_sample(c.reactor.monotonic(), box.sample & ~4)
+                                return c.reactor.NEVER
+                            box.on_sample(c.reactor.monotonic(), box.sample | 4)
+                            if not bounce:
+                                return c.reactor.NEVER
+                    return now + 0.1
+
+                c.reactor.register_timer(lose_spare, c.reactor.NOW)
             change_loss = (Path.cwd() / "change-loss").exists()
             if change_loss:
                 c = devices.colours
@@ -320,12 +348,22 @@ def exercise(work, process, guarded):
         result = printctl.operate(work, "start-auto", work / "test.gcode")
         assert result["phase"] == "initial_stable" and result["ticket"] is None
         phases = set()
+        proposals = []
         session = accessories.panel_session()
 
         def done():
             data = status()
             state = data["plus4_handover"]["colour"]
             phase = state["phase"]
+            if guarded in SPARE_LOSS and phase == "runout_wait":
+                slot = state["pending_spare"]
+                if slot not in proposals:
+                    proposals.append(slot)
+                    assert not state["using_spares"]
+                    report = panel_cycle(work, session, 17)
+                    title = f't5.txt="Auto Runout pause - {slot}"'.encode("ascii")
+                    assert any(frame.startswith(title) for frame in report["frames"]), report
+                    print("Verified pending spare on touchscreen", slot, flush=True)
             if phase not in phases:
                 print("Verified automatic phase", phase, state["reason"], flush=True)
                 phases.add(phase)
@@ -337,18 +375,18 @@ def exercise(work, process, guarded):
                         for frame in report["frames"]
                     ), report
                     print("Verified automatic spare check on touchscreen", flush=True)
-                if phase == "runout_wait":
+                if phase == "runout_wait" and guarded not in SPARE_LOSS:
                     report = panel_cycle(work, session, 17)
                     assert any(
                         frame.startswith(
                             b't5.txt="Auto Runout pause - T1"'
                             if guarded in CHANGE_RUNOUT
-                            else b't5.txt="Auto Runout pause"'
+                            else b't5.txt="Auto Runout pause - slot2"'
                         )
                         for frame in report["frames"]
                     ), report
                     print("Verified touchscreen runout pause", flush=True)
-                if phase == "stabilizing" and guarded != "runout":
+                if phase == "stabilizing" and guarded not in ("runout", *SPARE_LOSS):
                     report = panel_cycle(work, session, 17)
                     assert any(
                         frame.startswith(b't5.txt="Auto Checking path - T1"')
@@ -363,6 +401,7 @@ def exercise(work, process, guarded):
                     "active-loss": "Active filament",
                     "blocked-tail": "Tail did not clear",
                     "change-blocked": "Tail did not clear",
+                    "spare-bounce": "Unexpected lane change",
                 }
                 assert guarded in reasons and reasons[guarded] in state["reason"], state
                 return data["print_stats"]["state"] == "cancelled"
@@ -378,8 +417,11 @@ def exercise(work, process, guarded):
             assert change["using_spares"] == {"T0": "slot2"}
             assert result["plus4_tools"]["active_tool"] == "T0"
             position = result["toolhead"]["position"]
-            assert position[:3] == [24, 20, 1.5] and abs(position[3] - 5.55) < 0.0001, position
-            print("Verified runout on pending T1 and later return to T0 on its spare", flush=True)
+            assert position[:3] == [24, 20, 1.5] and abs(position[3] - 6.8) < 0.0001, position
+            print(
+                "Verified directional purges after runout on pending T1 and return to T0 on its spare",
+                flush=True,
+            )
         elif guarded == "cascade":
             assert change["changes"] == 2 and change["runouts_recovered"] == 2, change
             assert (
@@ -409,10 +451,16 @@ def exercise(work, process, guarded):
         elif guarded == "outside":
             assert change["changes"] == 0 and result["toolhead"]["position"][:3] == [26, 20, 1.5]
             print("Verified out-of-area change cancelled without station travel", flush=True)
-        elif guarded == "runout":
+        elif guarded == "spare-bounce":
+            assert not change["runouts_recovered"] and change["fault_phase"] == "runout_wait"
+            assert result["toolhead"]["position"][:3] == [20, 20, 1.5]
+            print("Verified cancellation on spare return before travel", flush=True)
+        elif guarded in ("runout", "spare-loss"):
+            if guarded == "spare-loss":
+                assert proposals == ["slot2", "slot3"], proposals
             assert change["changes"] == 0 and change["runouts_recovered"] == 1
             assert (
-                change["using_spares"] == {"T0": "slot2"}
+                change["using_spares"] == {"T0": "slot3" if guarded == "spare-loss" else "slot2"}
                 and result["plus4_tools"]["active_tool"] == "T0"
             )
             assert result["toolhead"]["position"][:3] == [24.0, 20.0, 1.5], result["toolhead"][
@@ -715,7 +763,7 @@ def simulate(payload, work, guarded):
                 )
                 for slot in ("slot2", "slot3"):
                     lanes[slot] = dict(lanes["slot0"], slot=slot)
-            if guarded in ("runout", "blocked-tail", "cascade", *CHANGE_RUNOUT):
+            if guarded in ("runout", "blocked-tail", "cascade", *CHANGE_RUNOUT, *SPARE_LOSS):
                 options["colours"]["automatic"].update(
                     spares={"T0": "slot2"},
                     motion_distance=10,
@@ -728,6 +776,11 @@ def simulate(payload, work, guarded):
                     },
                 )
                 lanes["slot2"] = dict(lanes["slot0"], slot="slot2")
+            if guarded in CHANGE_RUNOUT:
+                options["colours"]["automatic"]["purge_by_tool_mm"] = {
+                    "T0": {"T1": 2},
+                    "T1": {"T0": 1.25},
+                }
             if guarded == "park-loss":
                 options["colours"]["automatic"]["spares"] = {"T1": "slot2"}
                 lanes["slot2"] = dict(lanes["slot0"], slot="slot2")
@@ -740,10 +793,12 @@ def simulate(payload, work, guarded):
                 *CHANGE_RUNOUT,
             ):
                 options["colours"]["automatic"]["transit"] = {"area": [8, 8, 25, 25], "travel_z": 4}
-            if guarded == "cascade":
+            if guarded in ("cascade", *SPARE_LOSS):
                 options["colours"]["automatic"]["spares"] = {"T0": ["slot2", "slot3"]}
                 lanes["slot3"] = dict(lanes["slot0"], slot="slot3")
-            if guarded in ("no-grip", "blocked-tail"):
+            if guarded in SPARE_LOSS:
+                (work / "spare-loss").touch()
+            if guarded in ("no-grip", "blocked-tail", "spare-bounce"):
                 (work / guarded).touch()
     config = candidate.print_config(work, profile, BOX, SHA, **options)
     if guarded == "cancel":
@@ -766,7 +821,7 @@ def simulate(payload, work, guarded):
         job.write_text(
             "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X10 Y10 E0.1 F600\nT1\nT1\nG1 X10 Y10 E0.2 F600\nT0\nG1 X24 Y10 E0.3 F600\nPRINT_END\n"
         )
-        if guarded in ("runout", "blocked-tail"):
+        if guarded in ("runout", "blocked-tail", *SPARE_LOSS):
             job.write_text(
                 "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X20 Y20 Z1.5 E0.1 F600\nSIMULATE_LOSS LANE=0\nT0\nG1 X24 E0.3 F600\nPRINT_END\n"
             )
@@ -788,8 +843,8 @@ def simulate(payload, work, guarded):
                 (work / "blocked-tail").touch()
             job.write_text(
                 "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X20 Y20 Z1.5 E0.1 F600\n"
-                "T1\nT1\nSIMULATE_CHECK X=20 E=0.1 LANE=1\nG1 X21 E0.2 F600\n"
-                "T0\nSIMULATE_CHECK X=21 E=0.2 LANE=2\nG1 X24 E0.3 F600\nPRINT_END\n"
+                "T1\nT1\nSIMULATE_CHECK X=20 E=0.1 RAW_E=5.1 LANE=1\nG1 X21 E0.2 F600\n"
+                "T0\nSIMULATE_CHECK X=21 E=0.2 RAW_E=6.7 LANE=2\nG1 X24 E0.3 F600\nPRINT_END\n"
             )
         if guarded == "cascade":
             job.write_text(
@@ -854,11 +909,13 @@ def simulate(payload, work, guarded):
             expected = {("PC12", 1): 472, ("PC12", 0): 176, ("PC8", 1): 236, ("PC8", 0): 176}
         if guarded == "runout":
             expected = {("PC14", 1): 236, ("PC12", 1): 236}
+        if guarded == "spare-loss":
+            expected = {("PC14", 1): 236, ("PC8", 1): 236}
         if guarded == "change-loss":
             expected = {("PC14", 1): 236, ("PB9", 1): 236, ("PB9", 0): 176, ("PC12", 1): 236}
         if guarded == "cascade":
             expected.update({("PC14", 1): 472, ("PB9", 0): 176, ("PC12", 1): 236, ("PC8", 1): 236})
-        if guarded in ("active-loss", "blocked-tail", "change-blocked", "outside"):
+        if guarded in ("active-loss", "blocked-tail", "change-blocked", "spare-bounce", "outside"):
             expected = {("PC14", 1): 236}
         assert steps == expected, steps
     elif guarded == "colour":

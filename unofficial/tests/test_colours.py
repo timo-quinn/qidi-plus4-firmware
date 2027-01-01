@@ -969,3 +969,159 @@ def test_invalid_transit_prevents_provisioning(queue, transit):
     queue.write_text(json.dumps(data))
     with pytest.raises(ValueError):
         read(queue)
+
+
+def test_directional_purge_settings_survive_provisioning(reserve):
+    plan = json.loads(reserve.read_text())
+    table = {"T0": {"T1": 1.25}, "T1": {"T0": 4}}
+    plan["automatic"]["purge_by_tool_mm"] = table
+    reserve.write_text(json.dumps(plan))
+    assert read(reserve)["automatic"]["purge_by_tool_mm"] == table
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        None,
+        False,
+        {},
+        {"T0": {}},
+        {"T0": [2]},
+        {"T0": {"T0": 2}},
+        {"T2": {"T1": 2}},
+        {"T1": {"T2": 2}},
+        {"T0": {"T1": True}},
+        {"T0": {"T1": float("nan")}},
+        {"T0": {"T1": 100.1}},
+        {"T0": {"T1": 0.99}},
+    ],
+)
+def test_invalid_directional_purge_rejected(reserve, table):
+    profile = read(reserve)
+    profile["automatic"]["purge_by_tool_mm"] = table
+    with pytest.raises(ValueError, match="purge"):
+        printing.check_colours(profile, MACHINE, BOX, "slot2")
+
+
+def test_purge_minimum_includes_the_destination_spare(reserve):
+    profile = read(reserve)
+    profile["automatic"].update(engage_mm=1, purge_by_tool_mm={"T0": {"T1": 1.25}})
+    profile["lanes"]["slot3"].update(gap_mm=1, total_max_mm=4)
+    for limits in profile["lanes"].values():
+        limits["total_max_mm"] = 4
+    with pytest.raises(ValueError, match="purge"):
+        printing.check_colours(profile, MACHINE, BOX, "slot2")
+    profile["automatic"]["purge_by_tool_mm"] = {"T1": {"T0": 1.25}}
+    printing.check_colours(profile, MACHINE, BOX, "slot2")
+
+
+@pytest.mark.parametrize(
+    "source,dest,expected",
+    [
+        ("slot2", "slot0", 1.25),
+        ("slot1", "slot3", 1.25),
+        ("slot0", "slot2", 4),
+        ("slot3", "slot1", 4),
+        ("slot2", "slot1", 2.5),
+        ("slot2", "slot2", 2.5),
+    ],
+)
+def test_purge_stroke_uses_logical_colour_direction_including_spares(
+    reserve, source, dest, expected
+):
+    c = colours.Colours.__new__(colours.Colours)
+    c.profile = read(reserve)
+    c.automatic = c.profile["automatic"]
+    c.automatic["purge_by_tool_mm"] = {"T0": {"T1": 1.25}, "T1": {"T0": 4}}
+    c.origin, c.dest = source, dest
+    c.path = ServicePath(c.profile["service"])
+    rig = Pair()
+    rig.position = [10, 10, 1, 0]
+    c.reactor = rig
+    c.lookup = lambda name: rig
+
+    def move(target, speed):
+        if target[3] > rig.position[3]:
+            assert target[:3] == [10, 15, 1] and speed == 1
+        rig.position = target
+
+    c.tool = SimpleNamespace(
+        get_position=rig.get_position, manual_move=move, wait_moves=rig.wait_moves
+    )
+    c.check = lambda: (True, True, int(rig.position[3] * 4))
+    c.stroke("purge")
+    assert rig.position == [10, 10, 1, 0.5 + expected]
+    assert rig.disabled and rig.synced == 2
+
+
+def test_panel_shows_only_validated_pending_runout_lane():
+    from unofficial.handover.accessories import AutomaticTitle
+    from unofficial.screen.protocol import END
+
+    frames = []
+
+    def send(frame):
+        frames.append(frame)
+        return len(frame)
+
+    display = AutomaticTitle(SimpleNamespace(page=17), SimpleNamespace(write=send))
+    for lane, expected in (("slot3", "Auto Runout pause - slot3"), ('slot2"', "Auto Runout pause")):
+        display.update(
+            {
+                "plus4_handover": {
+                    "colour": {"phase": "runout_wait", "automatic": True, "pending_spare": lane}
+                }
+            }
+        )
+        display.write(b't5.txt="Runout"' + END)
+        assert frames[-1] == ('t5.txt="' + expected + '"').encode("ascii") + END
+
+
+def test_decimal_purge_increments_do_not_trigger_a_false_stall():
+    rig = Pair()
+    c = colours.Colours.__new__(colours.Colours)
+    c.tool = c.reactor = rig
+    c.lookup = lambda name: rig
+    c.profile = {"lanes": {"slot0": dict(LIMITS, gap_mm=0.3)}}
+    c.path = ServicePath(geometry())
+    c.automatic = AUTO
+    c.dest = "slot0"
+    pulses = iter([0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    c.check = lambda: (True, True, next(pulses))
+    c.pull((10, 15), 3.0)
+    assert rig.position[3] == pytest.approx(13.5)
+    assert rig.disabled
+
+
+def test_decimal_lane_steps_hit_limits_without_extra_motion():
+    rig = Pair()
+    limits = dict(LIMITS, step_mm=0.3, gap_mm=0.3, path_max_mm=1.2, total_max_mm=1.8)
+    samples = iter(
+        [
+            EMPTY,
+            (False, False, 1),
+            (False, False, 2),
+            (False, False, 3),
+            (True, False, 4),
+            (True, True, 5),
+        ]
+    )
+    colours.exchange(rig, rig, rig, samples.__next__, limits, 0.3, True, dict(AUTO, engage_mm=0.3))
+    assert rig.moves == [0.3, 0.6, 0.9, 1.2, 1.5]
+    assert rig.disabled
+
+
+def test_decimal_engage_stops_exactly_at_measured_travel():
+    rig = Pair()
+    pulses = iter((True, True, i) for i in range(11))
+    colours.engage(rig, rig, rig, pulses.__next__, dict(LIMITS, step_mm=0.3, gap_mm=0.3), 3)
+    assert len(rig.moves) == 10 and rig.moves[-1] == 3.0
+    assert rig.disabled
+
+
+def test_decimal_encoder_limit_never_allows_an_extra_step():
+    rig = Pair()
+    pulses = iter([FULL, (True, True, 1), (True, True, 2), (True, True, 2)])
+    with pytest.raises(ValueError, match="Engagement stalled"):
+        colours.engage(rig, rig, rig, pulses.__next__, dict(LIMITS, step_mm=0.3, gap_mm=0.3), 3)
+    assert rig.moves == [0.3, 0.6, 0.9] and rig.disabled

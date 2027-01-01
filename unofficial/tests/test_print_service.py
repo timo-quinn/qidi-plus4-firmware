@@ -836,3 +836,22 @@ def test_touchscreen_permission_bound_to_one_pause(change):
     with pytest.raises(ValueError):
         gate.handle(req)
     assert issued == (["RESUME"] if change == "valid" else [])
+
+
+def test_cold_load_handles_decimal_steps_without_passing_decimal_to_klipper(loader):
+    box = loader.obj[MONITOR]
+    loader.loader.limits.update(step_mm=0.3, gap_mm=0.3, path_max_mm=1.2, total_max_mm=1.5)
+
+    def advance(target, **params):
+        assert type(target) is float
+        loader.steps.append(target)
+        box["motion_edges"] += 1
+        if target >= 1.2:
+            box.update(path_occupied=True, path_changes=1)
+        loader.obj[SWITCH]["filament_detected"] = target == 1.5
+
+    loader.drive.do_move = advance
+    loader.loader.run(loader.client)
+    assert loader.steps == [0.3, 0.6, 0.9, 1.2, 1.5, False]
+    assert loader.loader.phase == "awaiting_confirmation"
+    assert type(loader.loader.travel) is float
