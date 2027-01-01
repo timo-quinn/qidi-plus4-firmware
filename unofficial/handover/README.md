@@ -543,10 +543,64 @@ This checks extrusion history during active SD printing. Omitting it
 preserves observation only during printing. Feed and purge keep their
 separate encoder limits in both cases.
 
+### Automatic recovery from active runout
+
+**Experimental and simulation-tested only.** This recovers one specific
+event. An active primary lane goes empty while the shared Box path and
+printer inlet still contain the remaining strand. The service can switch
+to that tool's designated spare without another operator action. A spare
+that subsequently runs out has no further fallback. Existing profiles
+still stop on active runout.
+
+To opt in, supply `spares`, a measured `motion_distance` and a `runout`
+object inside `automatic`. All five fields below are required. Keep the
+measurements private. Never use fixture settings for a live machine.
+
+| Field | Meaning in millimetres |
+| --- | --- |
+| `area` | [min X, min Y, max X, max Y] in raw toolhead coordinates. Include the service entry and every eligible pause point. |
+| `travel_z` | Absolute height for unobstructed horizontal travel across the entire area. Must be at least 1 mm above the paused Z and service Z, at most 285 mm. |
+| `path_max_mm` | Maximum extruder advance before the remaining strand must clear the shared switch, 0.25–250 mm. |
+| `tail_min_mm` | Earliest permitted inlet release after the shared switch clears, at least 0.25 mm. |
+| `tail_max_mm` | Latest permitted inlet release, at most 1600 mm and within each primary lane's travel limit. The release window must span at least one calibrated step. |
+
+Qualify this route for the specific job, including the whole growing
+part, any other objects or fixtures, the vertical lift, descent at entry
+and the reverse path. The controller checks the declared area and height.
+It cannot detect collisions or prove actual clearances. Independently
+verify that the chute can accept the entire remaining strand plus the
+normal purge, and that the material and hotend can sustain that extrusion.
+After the strand leaves the Box encoder the only remaining indication
+of its passage is the inlet switch. Neither switch measures nozzle flow.
+
+1. The guard pauses SD playback. Recovery requires exactly one loss on
+   the active primary, no other lane change since arming, an unchanged
+   spare, the original occupied path and two stable seconds. The
+   controller records the native pause state and rejects changes to
+   the file position, job, paused coordinates or saved state. A manual
+   pause cannot authorize recovery.
+2. The toolhead lifts, crosses to the station, descends at entry and
+   moves to the chute. The cutter and empty lane motor stay idle.
+   The extruder advances at 1 mm/s in calibrated increments. The
+   shared switch must clear with encoder evidence before the inlet
+   clears. Premature or late inlet release, encoder reset, renewed
+   Box motion after clearance or a reoccupied path stops recovery.
+3. Only after both switches clear does the service feed the spare.
+   It verifies the switch order, re-arms the guard and runs the usual
+   engagement, independent pull test, purge and wipe. It reverses the
+   measured route and verifies the paused position before guarded
+   resume. The slicer's logical tool and extrusion coordinates persist.
+4. Monitor `plus4_handover.colour.phase` on the local socket. The paired
+   print page shows the runout pause and recovery stages. A completed
+   recovery increments `runouts_recovered` separately from commanded
+   tool `changes`. `using_spares` shows the selected route before recovery completes.
+   Use `abort-change --yes` to interrupt recovery. Queued moves can finish.
+
 ### Recover from a colour fault
 
-Active strand loss, a latched motion stall or an interrupted transfer
-cannot establish a clear path to a spare. Automatic jobs attempt
+Without the measured runout profile, active loss still stops the job.
+A missing downstream strand, a latched stall, a changed spare or an
+interrupted transfer also stops recovery. Automatic jobs attempt
 cancellation and heater shutdown in these cases. Queued moves can
 finish. Check the actual machine and heater targets independently.
 Read `reason` and `fault_phase` in `plus4_handover.colour`. A failed
@@ -680,6 +734,11 @@ A four-lane case starts with an absent primary, then loses a second
 parked primary. Only the two designated spare drives may emit steps.
 Active lane loss and failed pull cases verify cancellation, refusal
 of a reset with filament present, then cold reset without resumption.
+The active runout replay pauses away from the service entry, clears the
+tail, loads a designated spare and checks the final XYZ and absolute E.
+Decoded Box packets must contain only the initial and spare forward
+steps. With a blocked inlet, the spare must emit no steps and heater
+targets must return to zero.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic

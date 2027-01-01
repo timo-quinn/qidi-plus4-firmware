@@ -221,6 +221,12 @@ class AutomaticTitle:
 
     LABELS: ClassVar = {
         "priming": "Priming",
+        "runout_wait": "Runout pause",
+        "parking": "Parking",
+        "draining": "Clearing tail",
+        "cleared": "Tail cleared",
+        "restoring": "Returning to print",
+        "restored": "Resuming",
         "settling": "Waiting",
         "cutting": "Cutting",
         "unloading": "Unloading",

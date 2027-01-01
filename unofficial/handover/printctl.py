@@ -12,7 +12,18 @@ from pathlib import Path
 
 WORK = Path("/run/plus4-diagnostics")
 START = ("start", "start-colour", "start-auto")
-MOVING = ("initial_feed", "priming", "cutting", "unloading", "loading", "purging")
+MOVING = (
+    "parking",
+    "draining",
+    "cleared",
+    "restoring",
+    "initial_feed",
+    "priming",
+    "cutting",
+    "unloading",
+    "loading",
+    "purging",
+)
 COLOUR = ("transfer", "purge", "abort-change", "reset-colour")
 FEED = ("feed", "reset-feed", "abort-feed")
 COMMANDS = {

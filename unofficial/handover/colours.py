@@ -8,9 +8,10 @@ import uuid
 from unofficial.printer.service import ServicePath
 
 if __package__:
-    from . import printing
+    from . import printing, runout
 else:
     import printing
+    import runout
 
 BOX = "plus4_box box1"
 SWITCH = "filament_switch_sensor filament"
@@ -180,7 +181,9 @@ def route(tool, profile, mapping, initial, current):
 
 
 class Colours:
-    automatic = None
+    automatic = recovery = None
+    recoveries = 0
+    resuming = False
     fault_id = fault_phase = None
 
     def __init__(self, config, devices):
@@ -209,7 +212,15 @@ class Colours:
         if self.automatic:
             self.native_start = self.gcode.register_command("PRINT_START", None)
             self.gcode.register_command("PRINT_START", self.print_start)
+            if "runout" in self.automatic:
+                self.native_resume = self.gcode.register_command("RESUME", None)
+                self.gcode.register_command("RESUME", self.resume)
         self.reactor.register_timer(self.poll, self.reactor.NOW)
+
+    def resume(self, gcmd):
+        if self.recovery and not self.resuming:
+            raise gcmd.error("Automatic recovery owns the paused job")
+        self.native_resume(gcmd)
 
     def status(self):
         return {
@@ -217,6 +228,7 @@ class Colours:
             "automatic": bool(self.automatic),
             "ticket": self.ticket,
             "changes": self.completed,
+            "runouts_recovered": self.recoveries,
             "reason": self.reason,
             "fault_id": self.fault_id,
             "fault_phase": self.fault_phase,
@@ -271,7 +283,8 @@ class Colours:
                     raise req.error("Check the staged job and initial tool")
                 self.abort = False
                 self.reason = None
-                self.completed = 0
+                self.completed = self.recoveries = 0
+                self.recovery = None
                 if self.automatic:
                     self.client = req.get_client_connection()
                     try:
@@ -462,7 +475,8 @@ class Colours:
         self.gcode.run_script_from_command("PLUS_FOUR_BOX_DISARM")
         self.file = self.ticket = self.fault_id = self.fault_phase = self.reason = None
         self.abort = False
-        self.completed = 0
+        self.completed = self.recoveries = 0
+        self.recovery = None
         self.phase = "idle"
 
     def latch(self, exc):
@@ -507,11 +521,10 @@ class Colours:
             try:
                 require(not self.abort, "Change interrupted")
                 if self.phase == "printing":
-                    require(
-                        not self.automatic or not self.guard.reason,
-                        "Active filament path lost: " + str(self.guard.reason),
-                    )
-                    self.phase = "settling"
+                    if self.automatic and self.guard.reason:
+                        self.detect_runout(now)
+                    else:
+                        self.phase = "settling"
                     self.deadline = now + 30
                 require(now < self.deadline, "Change timed out")
                 if self.phase == "initial_stable":
@@ -522,6 +535,9 @@ class Colours:
                         self.gcode.run_script_from_command("M24")
                 elif self.phase == "heating":
                     require(self.sd.is_active(), "Initial start interrupted")
+                elif self.phase == "runout_wait":
+                    if self.recovery.ready(now):
+                        self.recovery.start()
                 elif self.phase == "settling":
                     if self.tools._same_pause(now):
                         self.begin()
@@ -539,12 +555,64 @@ class Colours:
                             self.prompt("check_load")
                     elif self.phase == "returning" and settled:
                         self.check_station()
-                        self.gcode.run_script_from_command("RESUME CONFIRM=FILAMENT_CHANGED")
-                        self.completed += 1
-                        self.phase = "printing"
+                        if self.recovery:
+                            self.recovery.restore()
+                        else:
+                            self.finish()
+                    elif self.phase == "restored" and settled:
+                        self.recovery.verify_position()
+                        self.finish()
             except Exception as exc:  # noqa: BLE001 - never let a timer fault silently leave a hot paused job
                 self.fail(exc)
         return self.reactor.monotonic() + 0.2
+
+    def finish(self):
+        self.resuming = True
+        try:
+            self.gcode.run_script_from_command("RESUME CONFIRM=FILAMENT_CHANGED")
+        finally:
+            self.resuming = False
+        if self.recovery:
+            self.recoveries += 1
+            self.recovery = None
+        else:
+            self.completed += 1
+        self.phase = "printing"
+
+    def detect_runout(self, now):
+        g = self.guard
+        require(
+            "runout" in self.automatic
+            and g.reason == "changed"
+            and not self.tools.pending
+            and g.epoch is self.active_epoch
+            and self.devices.slot == g.lost_slot,
+            "Active filament path lost: " + str(g.reason),
+        )
+        source = g.lost_slot
+        tools = [t for t, s in self.profile["tools"].items() if s == source]
+        require(
+            len(tools) == 1 and self.tools.mapping.get(tools[0]) == source,
+            "Active spare exhausted or tool changed",
+        )
+        tool = tools[0]
+        box = self.lookup(BOX).get_status(now)
+        dest = route(tool, self.profile, self.tools.mapping, self.initial, inventory(box))
+        require(
+            dest != source
+            and box["path_changes"] == self.active_path
+            and box["path_occupied"] is True
+            and self.lookup(SWITCH).get_status(now)["filament_detected"] is True,
+            "Runout requires an intact downstream path and designated spare",
+        )
+        counters = self.counters.copy()
+        counters[int(source[-1])] += 1
+        require(counters == box["lane_changes"], "Other lanes changed during runout")
+        self.counters = counters
+        self.origin, self.dest = source, dest
+        self.before = self.active_path
+        self.recovery = runout.Recovery(self, tool, source, dest)
+        self.phase = "runout_wait"
 
     def prompt(self, phase):
         self.phase = phase
@@ -617,6 +685,27 @@ class Colours:
                 and self.tools.m600.get_status(now)["pending"] is True,
                 "Paused job changed",
             )
+        if self.recovery:
+            self.recovery.verify_pause()
+            g = self.guard
+            require(
+                g.last is not None
+                and 0 <= now - g.last <= 1
+                and self.tools.pending == self.recovery.tool
+                and self.tools.job == self.recovery.job
+                and self.job.stamp == self.original
+                and not g.motion.invalid
+                and not g.motion.stalled,
+                "Runout supervision interrupted",
+            )
+            if self.phase not in ("purging", "returning", "restoring", "restored"):
+                require(
+                    g.pause_requested
+                    and g.epoch is self.recovery.epoch
+                    and g.reason == "changed"
+                    and g.lost_slot == self.origin,
+                    "Runout ownership changed",
+                )
         heater = self.lookup("extruder").get_status(now)
         target = self.profile["hotend"]
         require(
@@ -636,6 +725,12 @@ class Colours:
                 and not self.guard.reason,
                 "Initial path lost",
             )
+        elif self.phase == "parking":
+            require(changes == 0 and path and inlet, "Lost tail while parking")
+        elif self.phase == "draining":
+            require(changes == int(not path), "Unexpected shared path during tail removal")
+        elif self.phase == "cleared":
+            require(changes == 1 and not path and not inlet, "Tail path reoccupied")
         elif self.phase in ("cutting", "check_cut"):
             require(
                 path
@@ -656,7 +751,7 @@ class Colours:
             require(changes == 2 and path and inlet, "Replacement path lost")
             if self.phase in ("stabilizing", "check_load", "returning"):
                 self.at(self.path.points["entry"])
-            if self.phase in ("purging", "returning"):
+            if self.phase in ("purging", "returning", "restoring", "restored"):
                 require(
                     self.guard.slot == self.dest and not self.guard.reason, "Replacement guard lost"
                 )
@@ -682,7 +777,8 @@ class Colours:
                 for n in (*box["lane_changes"], box["path_changes"], box["motion_edges"])
             )
             and box["lane_changes"] == self.counters
-            and all(box["present"][int(s[-1])] is True for s in (self.origin, self.dest)),
+            and box["present"][int(self.origin[-1])] is (self.recovery is None)
+            and box["present"][int(self.dest[-1])] is True,
             "Box offline or spool changed",
         )
         return box, path, inlet, changes
@@ -768,7 +864,10 @@ class Colours:
     def transfer(self):
         self.check_station()
         self.deadline = self.reactor.monotonic() + 2400
-        for slot, loading in ((self.origin, False), (self.dest, True)):
+        drives = (
+            ((self.dest, True),) if self.recovery else ((self.origin, False), (self.dest, True))
+        )
+        for slot, loading in drives:
             self.phase = "loading" if loading else "unloading"
             motor = self.lookup("plus4_handover plus4_lane" + slot[-1])
             exchange(
@@ -806,3 +905,6 @@ class Colours:
         finally:
             self.arming = False
         self.devices.slot = self.dest
+        if self.automatic and "runout" in self.automatic:
+            self.active_epoch = self.guard.epoch
+            self.active_path = self.guard.token[1][0]

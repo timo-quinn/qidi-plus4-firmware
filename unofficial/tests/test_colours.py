@@ -833,3 +833,43 @@ def test_delayed_reset_cannot_acknowledge_a_different_fault(recovery):
     with pytest.raises(ValueError, match="current colour fault"):
         change.handle(request)
     assert not evidence.commands and change.fault_id != previous and change.reason == "New error"
+
+
+def test_automatic_runout_provisioning_is_explicit(reserve):
+    profile = read(reserve)
+    assert "runout" not in profile["automatic"]
+    data = json.loads(reserve.read_text())
+    data["automatic"]["runout"] = {
+        "travel_z": 4,
+        "area": [8, 8, 25, 25],
+        "path_max_mm": 1,
+        "tail_min_mm": 0.5,
+        "tail_max_mm": 1.5,
+    }
+    reserve.write_text(json.dumps(data))
+    assert read(reserve)["automatic"] == data["automatic"]
+    for missing in ("spares", "motion_distance"):
+        altered = json.loads(reserve.read_text())
+        del altered["automatic"][missing]
+        reserve.write_text(json.dumps(altered))
+        with pytest.raises(ValueError, match="runout"):
+            read(reserve)
+        reserve.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize(
+    "field,value", [("path_max_mm", 0.25), ("tail_max_mm", 3), ("tail_min_mm", 1.4)]
+)
+def test_runout_budget_must_fit_primary_calibration(reserve, field, value):
+    profile = read(reserve)
+    profile["automatic"]["runout"] = {
+        "travel_z": 4,
+        "area": [8, 8, 25, 25],
+        "path_max_mm": 1,
+        "tail_min_mm": 0.5,
+        "tail_max_mm": 1.5,
+        field: value,
+    }
+    profile["lanes"]["slot2"]["step_mm"] = 0.5
+    with pytest.raises(ValueError, match="incompatible"):
+        printing.check_colours(profile, MACHINE, BOX, "slot2")

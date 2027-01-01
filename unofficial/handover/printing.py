@@ -82,6 +82,46 @@ def colour_lanes(profile):
     return lanes
 
 
+def check_runout(auto, service):
+    plan = auto["runout"]
+    require(
+        auto.get("spares")
+        and "motion_distance" in auto
+        and isinstance(plan, dict)
+        and set(plan) == {"area", "travel_z", "path_max_mm", "tail_min_mm", "tail_max_mm"}
+        and isinstance(plan["area"], list)
+        and len(plan["area"]) == 4
+        and isinstance(service.get("entry"), list)
+        and len(service["entry"]) == 2
+        and all(
+            type(v) in (int, float)
+            for v in (
+                *plan["area"],
+                *service["entry"],
+                service.get("z"),
+                plan["travel_z"],
+                plan["path_max_mm"],
+                plan["tail_min_mm"],
+                plan["tail_max_mm"],
+            )
+        ),
+        "expected measured runout route, spare and print motion limit",
+    )
+    left, front, right, back = plan["area"]
+    x, y = service["entry"]
+    require(
+        -1.5 <= left < right <= 305
+        and -2 <= front < back <= 305
+        and left <= x <= right
+        and front <= y <= back
+        and 0 <= service["z"] <= plan["travel_z"] - 1
+        and plan["travel_z"] <= 285
+        and 0.25 <= plan["path_max_mm"] <= 250
+        and 0.25 <= plan["tail_min_mm"] < plan["tail_max_mm"] <= 1600,
+        "invalid runout travel bounds",
+    )
+
+
 def check_colours(profile, machine, box, slot):
     require(
         isinstance(profile, dict)
@@ -99,7 +139,7 @@ def check_colours(profile, machine, box, slot):
         auto = profile["automatic"]
         require(
             isinstance(auto, dict)
-            and set(auto) - {"spares", "motion_distance"} == {"engage_mm", "release_mm"}
+            and set(auto) - {"spares", "motion_distance", "runout"} == {"engage_mm", "release_mm"}
             and all(
                 type(auto[k]) in (int, float) and 0.25 <= auto[k] <= 50
                 for k in ("engage_mm", "release_mm")
@@ -114,6 +154,8 @@ def check_colours(profile, machine, box, slot):
             and type(profile["service"].get("purge_mm")) in (int, float),
             "expected measured engagement and release limits",
         )
+        if "runout" in auto:
+            check_runout(auto, profile["service"])
     tools = profile["tools"]
     lanes = profile["lanes"]
     require(
@@ -127,6 +169,14 @@ def check_colours(profile, machine, box, slot):
     for lane, limits in lanes.items():
         check_feed(limits, machine, box, lane)
         if "automatic" in profile:
+            if "runout" in auto and lane in tools.values():
+                plan = auto["runout"]
+                require(
+                    limits["step_mm"] <= plan["path_max_mm"]
+                    and plan["tail_max_mm"] <= limits["total_max_mm"]
+                    and plan["tail_max_mm"] - plan["tail_min_mm"] >= limits["step_mm"],
+                    "runout bounds incompatible with lane calibration",
+                )
             require(
                 limits["step_mm"] <= min(1, auto["release_mm"])
                 and limits["gap_mm"] <= auto["engage_mm"]

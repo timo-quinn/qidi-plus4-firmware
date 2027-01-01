@@ -152,6 +152,7 @@ def prepare(
             "accessories.py",
             "feed.py",
             "colours.py",
+            "runout.py",
             "control.py",
             "resident.py",
             "printing.py",
