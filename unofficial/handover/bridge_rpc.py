@@ -41,6 +41,7 @@ CONTROL = {
     "printer.print.pause",
     "printer.print.resume",
     "printer.print.cancel",
+    "printer.multi_color_controller.flow_stop",
     "printer.gcode.script",
     "server.history.reset_totals",
     "server.job_queue.pause",

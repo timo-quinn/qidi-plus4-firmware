@@ -25,8 +25,28 @@ device web views, cloud connections and real printing remain unverified.
 | `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG previews. |
 | `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview. For 3MF entries this returns only the selected plate's G-code. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
-| `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. |
+| `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. An explicit `plateindex` must match the stored selection. |
+| `POST /printer/multi_color_controller/flow_stop` | Request interruption of an active Box feed or colour operation. No parameters. |
 | `POST /printer/print/pause`, `resume`, `cancel` | The corresponding local controls. The script endpoint accepts only `PAUSE`, `RESUME` and `CANCEL_PRINT`. Manual change confirmation stays local. |
+
+### Stock local print options
+
+The bridge recognises [the local start parameters and flow stop route](../../docs/firmware/FIRMWARE-2.1.1.md#cloud-print-requests)
+retained in 2.1.3. A local start accepts the defaults `uid=native` and
+`fileurl=` and a boolean `need_extract`. Uploads already contain a single
+prepared plate. Either extraction setting uses that same copy. Omit
+`plateindex` to print the stored selection. If supplied, the one-based
+index must match. Plain G-code uses index 1. Older 3MF entries without
+a recorded selection need a fresh upload to verify an explicit index.
+The bridge refuses remote URLs, cloud identifiers and lane remapping.
+
+In control mode, `printer.multi_color_controller.flow_stop` and its HTTP
+equivalent use the current Klippy sample and service instance to interrupt
+a feed or colour operation without waiting for the upload lock. A successful
+response acknowledges the request. Check the actual stop, print status and
+heater targets before further action. The controller can latch a fault and
+cancel the job. An idle Box or ordinary printing returns a conflict. Use
+print cancellation for an ordinary job. Fault clearance stays local.
 
 ### Connection
 

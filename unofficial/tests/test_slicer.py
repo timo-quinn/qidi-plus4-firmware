@@ -1217,3 +1217,102 @@ def test_temperature_store_is_bounded_and_resets_on_sampling_gap(client):
     status["plus4_handover"]["instance"] = "other"
     assert request(path)[0] == 409
     assert not calls
+
+
+@pytest.mark.parametrize(
+    ("channel", "phase", "expected"),
+    [
+        ("colour", "end_parking", "abort-change"),
+        ("colour", "runout_wait", "abort-change"),
+        ("colour", "printing", None),
+        ("colour", "fault", None),
+        ("feed", "to_path", "abort-feed"),
+        ("feed", "to_inlet", "abort-feed"),
+        ("feed", "idle", None),
+        ("feed", "awaiting_confirmation", None),
+    ],
+)
+def test_box_flow_stop_only_routes_active_exchange(client, monkeypatch, channel, phase, expected):
+    request, calls, status, server = client
+    status["plus4_handover"].update({channel: {"phase": phase}, "slot": "slot1"})
+    original = printctl.request
+
+    def route(work, method, **params):
+        if method == "objects/query":
+            return original(work, method, **params)
+        assert method == "plus4/" + channel
+        assert params["instance"] == "session" and params["sample"] == 42
+        if channel == "feed":
+            assert params["slot"] == "slot1"
+        calls.append(params["action"])
+        return {"phase": phase}
+
+    monkeypatch.setattr(printctl, "request", route)
+    path = "/printer/multi_color_controller/flow_stop"
+    assert request(path, {}, key="invalid")[0] == 401
+    assert request(path, {"slot": "slot2"})[0] == 400
+    server.control = False
+    assert request(path, {})[0] == 403
+    server.control = True
+    assert not calls
+    with server.exclusive():
+        if expected:
+            assert request(path, {}) == (200, {"result": "ok"})
+            assert (
+                request("/server/jsonrpc", rpc("printer.multi_color_controller.flow_stop"))[1][
+                    "result"
+                ]
+                == "ok"
+            )
+            assert calls == [expected, expected]
+        else:
+            assert request(path, {})[0] == 409
+            assert not calls
+
+
+def test_start_prepared_plate_with_stock_local_parameters(client):
+    request, calls, _, _ = client
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as contents:
+        contents.writestr("Metadata/plate_1.gcode", b"wrong")
+        contents.writestr("Metadata/plate_2.gcode", JOB)
+    filename = "fixture.3mf"
+    assert (
+        request("/server/files/upload", upload(archive.getvalue(), filename, plateindex=2))[0]
+        == 201
+    )
+    metadata = request("/server/files/metadata?filename=" + filename)[1]["result"]
+    assert metadata["plateindex"] == "2"
+    params = {
+        "filename": filename,
+        "plateindex": "2",
+        "uid": "native",
+        "fileurl": "",
+        "need_extract": True,
+    }
+    for change in (
+        {"plateindex": "1"},
+        {"plateindex": True},
+        {"uid": "cloud-123"},
+        {"need_extract": 1},
+        {"fileurl": "https://invalid.example/file"},
+        {"consumable": [0, 1]},
+    ):
+        assert request("/printer/print/start", dict(params, **change))[0] in (400, 409)
+    assert not calls
+    assert request("/printer/print/start", params) == (200, {"result": "ok"})
+    assert (
+        request(
+            "/server/jsonrpc",
+            rpc("printer.print.start", dict(params, need_extract=False, plateindex=2)),
+        )[1]["result"]
+        == "ok"
+    )
+    assert calls == [("start", JOB)] * 2
+    assert request("/server/files/upload", upload(name="plain.gcode"))[0] == 201
+    assert request("/printer/print/start", dict(params, filename="plain.gcode"))[0] == 409
+    assert (
+        request("/printer/print/start", dict(params, filename="plain.gcode", plateindex=1))[0]
+        == 200
+    )
+    assert len(calls) == 3

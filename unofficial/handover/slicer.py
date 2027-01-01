@@ -196,7 +196,7 @@ def receive(stream, size, boundary, directory):
                 path = selected
             else:
                 require(name.lower().endswith(".gcode") and "plateindex" not in info)
-            return "/".join(parts), path, info.get("print") == "true"
+            return "/".join(parts), path, info.get("print") == "true", info.get("plateindex", "1")
         except Exception:
             f.close()
             path.unlink()
@@ -550,12 +550,16 @@ class Server(ThreadingHTTPServer):
             raise Failure(409, "Print profile unavailable")
         return ("studio/" if self.studio_profile else "native/") + mode + "/" + identity["profile"]
 
-    def start(self, name, expected=None, ticket=None, *, before_dispatch=None):
+    def start(self, name, expected=None, ticket=None, *, before_dispatch=None, plate=None):
         self.queue.check_claims()
         self.history.observe(self.snapshot(), force=True)
         mode = self.mode()
         library = self.source(name)
         metadata = library.metadata(name)
+        if plate is not None:
+            stored = metadata.get("plateindex") if name.lower().endswith(".3mf") else "1"
+            if stored != plate:
+                raise Failure(409, "Upload the selected plate before starting")
         if self.usb and library is self.usb.library:
             self.usb.verify(name, metadata["uuid"])
         if expected is not None and expected != metadata["uuid"]:
@@ -649,9 +653,11 @@ class Server(ThreadingHTTPServer):
         if self.usb and usb.reserved(name):
             raise Failure(403, "USB is read only")
 
-    def prepare_upload(self, library, name, path):
+    def prepare_upload(self, library, name, path, plate="1"):
         mode = self.mode()
         metadata = inspect_job(path)
+        if name.lower().endswith(".3mf"):
+            metadata[0]["plateindex"] = plate
         if self.studio_profile:
             translated = path.with_suffix(".translated")
             if shutil.disk_usage(path.parent).free < path.stat().st_size + RESERVE:
@@ -671,9 +677,9 @@ class Server(ThreadingHTTPServer):
 
     def store(self, stream, length, boundary):
         with self.exclusive(), tempfile.TemporaryDirectory(dir=self.inbox.name) as tmp:
-            name, path, start = receive(stream, length, boundary, Path(tmp))
+            name, path, start, plate = receive(stream, length, boundary, Path(tmp))
             self.writable(name)
-            old, identity = self.prepare_upload(self.library, name, path)
+            old, identity = self.prepare_upload(self.library, name, path, plate)
             path.unlink()
             change = {
                 "item": dict(self.item(name), root="gcodes"),
@@ -683,6 +689,29 @@ class Server(ThreadingHTTPServer):
             if start:
                 self.start(name, identity)
             return dict(change, print_started=start, print_queued=False)
+
+    def stop_flow(self, report):
+        # An automatic exchange may hold the job-library lock through the
+        # initial feed. Deliver the abort on Klippy's separate control path.
+        service = report["status"]["plus4_handover"]
+        colour = service.get("colour")
+        feed = service.get("feed")
+        if colour and colour.get("phase") not in (None, "idle", "ended", "fault", "printing"):
+            endpoint = "plus4/colour"
+            args = {"action": "abort-change"}
+        elif feed and feed.get("phase") in ("to_path", "to_inlet"):
+            endpoint = "plus4/feed"
+            args = {"action": "abort-feed", "slot": service["slot"]}
+        else:
+            raise Failure(409, "No active Box flow")
+        printctl.request(
+            self.work,
+            endpoint,
+            instance=service["instance"],
+            sample=report["eventtime"],
+            timeout=3,
+            **args,
+        )
 
     def invoke(self, method, path, params):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
@@ -899,10 +928,25 @@ class Server(ThreadingHTTPServer):
             return self.history.totals(reset=True)
         if path.startswith(QUEUE):
             return self.queue_request(path[len(QUEUE) :], params)
-        if path == "/printer/print/start":
-            require(set(params) == {"filename"} and isinstance(params["filename"], str))
+        if path == "/printer/multi_color_controller/flow_stop":
+            require(not params)
+            self.stop_flow(report)
+        elif path == "/printer/print/start":
+            # Accept the stock handler's default options for a local job.
+            # Job extraction happens once, before publication to the library.
+            extract = params.get("need_extract", True)
+            plate = params.get("plateindex", "1")
+            require(
+                set(params) <= {"filename", "fileurl", "uid", "plateindex", "need_extract"}
+                and isinstance(params.get("filename"), str)
+                and params.get("fileurl", "") == ""
+                and params.get("uid", "native") == "native"
+                and (type(extract) is bool or extract in ("true", "false"))
+                and type(plate) in (str, int)
+                and re.fullmatch(r"[1-9][0-9]{0,3}", str(plate))
+            )
             with self.exclusive():
-                self.start(params["filename"])
+                self.start(params["filename"], plate=str(plate) if "plateindex" in params else None)
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))

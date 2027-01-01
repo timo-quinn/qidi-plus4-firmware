@@ -659,7 +659,9 @@ def exercise(work, process, guarded):
                 print("Verified automatic phase", phase, state["reason"], flush=True)
                 phases.add(phase)
                 if phase == "end_parking" and guarded == "end-abort":
-                    assert printctl.operate(work, "cancel")["phase"] == "end_parking"
+                    stopped = slicer_request(work, "/printer/multi_color_controller/flow_stop", {})
+                    assert stopped["result"] == "ok"
+                    print("Verified client flow stop during final unloading", flush=True)
                 if phase == "end_clear":
                     report = panel_cycle(work, session, 17)
                     assert any(
