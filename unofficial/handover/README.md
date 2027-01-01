@@ -123,6 +123,8 @@ unsupported.
   systemd state directory for the print service user. This directory
   holds the [automatic reload preference](#automatic-spare-lanes) and
   [recent SD print records](SLICER.md#print-history) for each commission.
+  With `--power-loss` it also holds a private copy of the active external
+  spool job and its latest eligible [checkpoint](#interrupted-external-spool-jobs).
   Keep the root recovery directory and the commission read-only to this user.
 - A reviewed initramfs-tools image needs `initramfs-hook.sh` as an
   executable build hook and `premount.sh` as an executable
@@ -392,6 +394,8 @@ They accept raw Klipper commands beyond this helper's checks.
 | `abort-change` | Interrupt a pending change from a second local session. |
 | `reset-colour` | After inspection and clearance, clear the current colour fault while cold and idle. Leaves the job stopped. |
 | `pause`, `resume` | Pause or resume a supervised job. |
+| `power-loss-status` | Inspect the checkpoint when commissioned with `--power-loss`. Read only. |
+| `power-loss-resume --checkpoint TOKEN` | Release one [attended continuation](#interrupted-external-spool-jobs) after inspection. |
 | `permit-resume` | Allow one paired touchscreen resume for an ordinary pause with a verified external feed or armed Box lane. |
 | `resume-filament` | Confirm a completed manual M600 change and request resume. |
 | `cancel`, `cooldown` | Request cancellation or the profile stop macro. Verify targets and actual temperatures. |
@@ -402,6 +406,65 @@ of `PRINT_START` with the required targets, and a final `PRINT_END` or
 Use only reviewed G-code. Preflight is not a sandbox. Keep the original
 file outside the runtime directory. An accepted command is not evidence
 of print completion. Check status after every transition.
+
+### Interrupted external spool jobs
+
+**Simulation only.** The resident print profile accepts `--power-loss`
+during provisioning for an external spool, including `--no-box`. This
+changes the commissioning digest. It never starts heating or moving on
+boot. Service rollback remains independent of job recovery.
+
+The writer copies the open SD selection into private persistent storage
+(up to 256 MiB with another 32 MiB free) and checksums the whole source.
+It coalesces progress records and waits for the estimated MCU clock to
+pass each motion boundary. Supported markers are `SET_PRINT_STATS_INFO
+CURRENT_LAYER=n` after the first layer with a known total, or `M73 P1`
+through `M73 P99` with optional integer `R`. A job without usable markers
+has no recovery point. Storage errors leave printing available. Allow
+space for temporary copies during recovery, including two copies of
+the remaining G-code under the runtime directory. An interruption can
+leave private working files on disk. Treat them as sensitive.
+
+1. As the service user inspect `printctl.py power-loss-status`. Check
+   the interrupted source name, SHA-256, byte position, layer or percent,
+   XYZ, E and targets against the actual part and approved original.
+   `tracking` reports the last durable byte offset during printing.
+   `available` means the private record matches the latest interrupted
+   run. Source verification and live checks still have to pass.
+2. **Abandon the job if there is any uncertainty.** Motion may have
+   continued past the saved point or slipped. Check adhesion, nozzle
+   clearance over the entire part, extrusion state, material and
+   the exact restart boundary. Never run automatic homing, tramming
+   or bed probing over a part. Proceed only on a qualified fixture
+   where the original coordinate system, tramming and identical mesh
+   can be established safely. The stationary, cold, homed machine
+   must have at least 5 mm above the saved Z and a clear XY route.
+   This check cannot detect taller obstacles or a moved part.
+3. Only after verification, use `printctl.py power-loss-resume
+   --checkpoint TOKEN --yes` with the full `record.checkpoint` value.
+   This consumes the record before submitting the continuation to native
+   SD preflight. A lost response or failed submission requires inspection.
+   Never retry a start on the assumption it failed.
+
+The continuation uses one `PRINT_START`, moves across at the established
+clearance, descends to the checkpoint, restores the three fan requests,
+acceleration, feed, speed, flow, extrusion origin and modes, then runs
+the remaining bytes. It retains the latest supported `M73` report and
+rebuilds QIDIStudio object definitions and the active part. Excluding
+a part retires the earlier checkpoint for that job. Duplicate names
+or ambiguous part boundaries prevent recovery. Unsupported prefixes
+such as custom macros and
+coordinate transforms fail closed. Active object exclusions, automatic
+Box feeds, multicolour changes and nested recoveries are outside this
+path. Completion and cancellation retire the checkpoint asynchronously.
+A sudden power cut can lose pending records, including a terminal event.
+
+The packaged replay kills Klippy, removes both runtime copies, starts a
+fresh instance with synthetic preparation, rejects a stale request and
+checks restored fan commands, position, part selection, incremental
+extrusion and final heater targets. A second replay checks that a part
+exclusion leaves no resumable selection after the restart. This exercises process loss. Power failure on real media,
+motor position, heat, adhesion and safe physical access remain unverified.
 
 ### Attended cold preparation
 

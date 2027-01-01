@@ -121,6 +121,7 @@ def prepare(
     box_environment=False,
     reader_map=None,
     automatic_tags=False,
+    power_loss=False,
 ):
     if (
         type(no_box) is not bool
@@ -185,6 +186,7 @@ def prepare(
             "usb.py",
             "job_history.py",
             "run_log.py",
+            "power_loss.py",
             "preferences.py",
             "dashboard.py",
             "manual.py",
@@ -210,6 +212,7 @@ def prepare(
         if (
             box_environment
             or automatic_tags
+            or power_loss
             or reader_map is not None
             or any(
                 item is not None
@@ -233,6 +236,7 @@ def prepare(
                 box_environment=box_environment,
                 reader_map=reader_map,
                 automatic_tags=automatic_tags,
+                power_loss=power_loss,
                 slot=slot,
                 feed=feed,
                 colours=colours_from(colours, machine, box, slot) if colours else None,
@@ -271,6 +275,9 @@ if __name__ == "__main__":
         action="store_true",
         help="Allow opt-in stationary scans at startup and insertion",
     )
+    parser.add_argument(
+        "--power-loss", action="store_true", help="Enable attended external-spool recovery"
+    )
     parser.add_argument("--panel", choices=["2.1.3"])
     parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])
     parser.add_argument("--feed-calibration", type=Path)
@@ -289,6 +296,7 @@ if __name__ == "__main__":
         box_environment=args.box_environment,
         reader_map=args.box_reader_map,
         automatic_tags=args.box_auto_tags,
+        power_loss=args.power_loss,
         slot=args.box_slot,
         calibration=args.feed_calibration,
         trace=args.feed_trace,

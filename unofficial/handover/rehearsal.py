@@ -74,8 +74,12 @@ def load_config(config):
         printer.add_object("plus4_box_rfid reader2", reader)
         reader.get_status = lambda now: {}
     directory = Path.cwd() / "box-preferences"
-    directory.mkdir(mode=0o700)
-    run_log.install(printer, devices.instance, config.get("profile"), directory)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    log = run_log.install(printer, devices.instance, config.get("profile"), directory)
+    if config.get("power_loss", "False") == "True":
+        from . import power_loss
+
+        power_loss.install(printer, devices, config.get("profile"), log, directory)
     if devices.tags and config.getboolean("automatic_tags", False):
         if Path("standalone").read_text() == "standalone-tags-boot":
             from . import reload_store
@@ -316,7 +320,9 @@ def load_config(config):
 
             printer.lookup_object("homing").probing_move = trigger
         else:
-            tool.set_position([10, 10, 1, 0], homing_axes="xyz")
+            tool.set_position(
+                [10, 10, 15 if Path("rebooted").exists() else 1, 0], homing_axes="xyz"
+            )
 
         if (
             preparing
@@ -1036,6 +1042,93 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "power-loss").exists():
+
+        def inspect():
+            return printctl.recovery(work, "power-loss-status")
+
+        directory = work / "box-preferences"
+        if not (work / "rebooted").exists():
+            printctl.operate(work, "start", work / "test.gcode")
+            wait(lambda: status()["print_stats"]["state"] == "paused")
+            wait(lambda: inspect()["offset"] and (directory / (SHA + ".runs")).exists())
+            if (work / "exclude-before-loss").exists():
+                api(work, "gcode/script", script="EXCLUDE_OBJECT NAME=PART")
+                wait(
+                    lambda: (
+                        inspect()["state"] == "empty"
+                        and not (directory / (SHA + ".plr.json")).exists()
+                    )
+                )
+            return
+        info = inspect()
+        if (work / "exclude-before-loss").exists():
+            assert info["state"] == "empty" and not info["record"]
+            assert status()["extruder"]["target"] == 0
+            print("Verified exclusion invalidates recovery across restart", flush=True)
+            return
+        assert info["state"] == "available" and info["record"]["xyz"] == [25, 32, 3]
+        assert info["record"]["fans"] == [120, 70, 0]
+        token = info["record"]["checkpoint"]
+        try:
+            api(
+                work,
+                "plus4/power_loss",
+                action="check",
+                instance=info["instance"],
+                filename=info["record"]["source"],
+                checkpoint=token,
+                sample=0.0,
+                print_time=0.0,
+            )
+        except RuntimeError:
+            assert inspect()["state"] == "available" and status()["extruder"]["target"] == 0
+        else:
+            raise AssertionError("Admitted stale recovery")
+        assert printctl.recovery(work, "power-loss-resume", token, directory) == {
+            "accepted": "resume"
+        }
+        wait(lambda: status()["print_stats"]["state"] == "paused")
+        assert not (directory / (SHA + ".plr.json")).exists()
+        assert not inspect()["record"]
+
+        def fans_restored():
+            fans = api(
+                work,
+                "objects/query",
+                objects={
+                    name: ["speed"]
+                    for name in (
+                        "fan",
+                        "fan_generic auxiliary_cooling_fan",
+                        "fan_generic chamber_circulation_fan",
+                    )
+                },
+            )["status"]
+            return (
+                abs(fans["fan"]["speed"] * 255 - 120) < 0.01
+                and abs(fans["fan_generic auxiliary_cooling_fan"]["speed"] * 255 - 70) < 0.01
+                and fans["fan_generic chamber_circulation_fan"]["speed"] == 0
+            )
+
+        wait(fans_restored, 6)
+        parts = api(work, "objects/query", objects={"exclude_object": None})["status"][
+            "exclude_object"
+        ]
+        assert parts["current_object"] == "PART" and parts["objects"][0]["name"] == "PART"
+        pos = status()["toolhead"]["position"]
+        assert pos[:3] == [26, 32, 3] and abs(pos[3] - 0.05) < 1e-6
+        printctl.operate(work, "resume")
+        wait(lambda: status()["print_stats"]["state"] == "complete")
+        result = status()
+        assert result["toolhead"]["position"][0] == 40
+        assert result["heater_bed"]["target"] == result["extruder"]["target"] == 0
+        assert inspect()["state"] == "empty"
+        print(
+            "Verified recovery after abrupt Klippy loss with no replay of prior extrusion",
+            flush=True,
+        )
+        return
     if (work / "dashboard-tune").exists():
         printctl.operate(work, "start", work / "test.gcode")
         wait(
@@ -2625,8 +2718,16 @@ def simulate(payload, work, guarded):
     if guarded in ("dashboard", "octoprint"):
         (work / guarded).touch()
         guarded = False
-    uart_only = guarded == "panel-external"
-    if uart_only:
+    exclusion = guarded == "power-loss-exclusion"
+    if exclusion:
+        (work / "exclude-before-loss").touch()
+        guarded = "power-loss"
+    recovery = guarded == "power-loss"
+    uart_only = guarded == "panel-external" or recovery
+    if recovery:
+        (work / guarded).touch()
+        guarded = False
+    elif uart_only:
         (work / guarded).touch()
         guarded = "panel-resume"
     if guarded == "panel-resume":
@@ -2816,6 +2917,8 @@ def simulate(payload, work, guarded):
                 (work / "spare-loss").touch()
             if guarded in ("no-grip", "blocked-tail", "spare-bounce"):
                 (work / guarded).touch()
+    if recovery:
+        options["power_loss"] = True
     config = candidate.print_config(work, profile, "none" if uart_only else BOX, SHA, **options)
     if (work / "standalone").exists() and (work / "standalone").read_text().startswith(
         ("standalone-tags", "standalone-insert")
@@ -2904,6 +3007,13 @@ def simulate(payload, work, guarded):
             job.write_text(job.read_text().replace("T1\nT1", f"SIMULATE_LOSS LANE={lane}\nT1\nT1"))
     if (work / "material-first").exists():
         job.write_text(job.read_text().replace("HOTEND=205", "HOTEND=215"))
+    if recovery:
+        job.write_text(
+            "PRINT_START BED=50 HOTEND=205\nG90\nM82\nSET_PRINT_STATS_INFO TOTAL_LAYER=4\n"
+            "EXCLUDE_OBJECT_DEFINE NAME=Part CENTER=20,20 POLYGON=[[18,18],[20,23],[22,18]]\n"
+            "EXCLUDE_OBJECT_START NAME=Part\nG1 X25 Y32 Z3 E0.2 F900\nM106 S120\nM106 P2 S70\nM106 P3 S55\nM107 P3\nM400\nSET_PRINT_STATS_INFO CURRENT_LAYER=2\n"
+            "G1 X26 E0.25 F600\nPAUSE\nG1 X40 E0.3 F600\nEXCLUDE_OBJECT_END NAME=Part\nPRINT_END\n"
+        )
     host = work / "klippy"
     shutil.copytree(
         payload / "host/klipper/klippy", host, ignore=shutil.ignore_patterns("*.so", "*.pyc")
@@ -2925,15 +3035,30 @@ def simulate(payload, work, guarded):
     for prefix, board in (("", "toolhead"), ("U_1=", "mainboard"), ("mcu_box1=", "box")):
         if board != "box" or not uart_only:
             args += ["-d", prefix + str(payload / "replay" / f"plus4-{board}-klipper.dict")]
-    with subprocess.Popen(
-        [*args, str(config)],
-        cwd=work,
-        env=dict(os.environ, HOME=str(work), PYTHONPATH=str(Path(__file__).resolve().parents[2])),
-    ) as proc:
-        try:
-            exercise(work, proc, guarded)
-        finally:
-            proc.terminate()
+    for boot in range(2 if recovery else 1):
+        if boot:
+            # Recreate the lost runtime selection. Only the private state survives.
+            jobs = list((work / "printer_data/gcodes").glob("tmp*.gcode"))
+            assert len(jobs) == 1
+            jobs[0].unlink()
+            job.unlink()
+            (work / "rebooted").touch()
+            (work / "klippy.sock").unlink(missing_ok=True)
+            (work / "tty").unlink(missing_ok=True)
+        with subprocess.Popen(
+            [*args, str(config)],
+            cwd=work,
+            env=dict(
+                os.environ, HOME=str(work), PYTHONPATH=str(Path(__file__).resolve().parents[2])
+            ),
+        ) as proc:
+            try:
+                exercise(work, proc, guarded)
+            finally:
+                if recovery and not boot:
+                    proc.kill()
+                else:
+                    proc.terminate()
     if uart_only:
         assert not (work / "packets-mcu_box1").exists()
         assert all((work / name).stat().st_size > 0 for name in ("packets", "packets-U_1"))
@@ -3042,6 +3167,8 @@ if __name__ == "__main__":
         "panel-warmup",
         "panel-resume",
         "panel-external",
+        "power-loss",
+        "power-loss-exclusion",
         "remote-auto",
     ):
         with tempfile.TemporaryDirectory() as tmp:

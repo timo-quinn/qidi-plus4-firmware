@@ -379,6 +379,7 @@ def accessories(doc):
             "box_environment",
             "reader_map",
             "automatic_tags",
+            "power_loss",
         },
         "unknown commissioning field",
     )
@@ -388,6 +389,12 @@ def accessories(doc):
                 {"slot", "feed", "colours", "box_environment", "reader_map", "automatic_tags"}
             ),
             "Unexpected accessory without a Box",
+        )
+    if "power_loss" in doc:
+        require(
+            doc["power_loss"] is True
+            and not {"slot", "feed", "colours", "reader_map"}.intersection(doc),
+            "Power-loss recovery requires an external spool",
         )
     if "automatic_tags" in doc:
         require(
@@ -421,6 +428,7 @@ def accessories(doc):
             "box_environment",
             "reader_map",
             "automatic_tags",
+            "power_loss",
         )
         if key in doc
     }
@@ -472,6 +480,7 @@ def provision(
     box_environment=False,
     reader_map=None,
     automatic_tags=False,
+    power_loss=False,
 ):
     from .. import printer, remote_agent
 
@@ -486,6 +495,9 @@ def provision(
         "settings": settings,
     }
     require(type(box_environment) is bool, "expected boolean Box sensor option")
+    require(type(power_loss) is bool, "Expected boolean power-loss permission")
+    if power_loss:
+        doc["power_loss"] = True
     if box_environment:
         doc["box_environment"] = True
     require(type(automatic_tags) is bool, "Expected a boolean tag permission")

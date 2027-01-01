@@ -46,7 +46,11 @@ def load_config(config):
             raise config.error("Expected private print socket and live controllers")
         printing.register(printer, profile)
         devices = Accessories(config)
-        run_log.install(printer, devices.instance, profile)
+        log = run_log.install(printer, devices.instance, profile)
+        if config.get("power_loss", "False") == "True":
+            import power_loss
+
+            power_loss.install(printer, devices, profile, log)
         if devices.tags and config.getboolean("automatic_tags", False):
             devices.tags.activate(profile)
         if devices.colours:
@@ -111,6 +115,7 @@ def print_config(
     box_environment=False,
     reader_map=None,
     automatic_tags=False,
+    power_loss=False,
 ):
     from unofficial import printer
     from unofficial.stack import prepare, verify
@@ -172,6 +177,10 @@ def print_config(
         f.write("[plus4_handover]\nprofile: " + profile + "\n")
         if device == "none":
             f.write("uart_only: True\n")
+        if power_loss:
+            if slot or feed or colours:
+                raise ValueError("Recovery requires external filament")
+            f.write("power_loss: True\n")
         if slot:
             f.write("slot: " + slot + "\n")
             if reader_map is not None:

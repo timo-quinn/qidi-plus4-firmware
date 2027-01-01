@@ -428,6 +428,47 @@ def trace_load(work):
     raise ValueError("Load recording timed out")
 
 
+def recovery(work, action, checkpoint=None, directory=None):
+    if __package__:
+        from . import power_loss, run_log
+    else:
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import power_loss
+        import run_log
+    method = "plus4/power_loss"
+    info = request(work, method, action="inspect")
+    if action == "power-loss-status":
+        return info
+    record = info["record"]
+    if action != "power-loss-resume" or not record or checkpoint != record["checkpoint"]:
+        raise ValueError("Select the current checkpoint after inspection")
+    store = power_loss.Store(directory or power_loss.ROOT, info["profile"])
+    last = next(run_log.decode([info["last"]]))
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        out = Path(tmp) / "continuation.gcode"
+        store.build(last, checkpoint, out)
+        name = stage(work, out)
+    try:
+        sample = request(work, "objects/query", objects={"toolhead": ["print_time"]})
+        params = {
+            "instance": info["instance"],
+            "filename": name,
+            "checkpoint": checkpoint,
+            "sample": sample["eventtime"],
+            "print_time": sample["status"]["toolhead"]["print_time"],
+        }
+        if request(work, method, action="check", **params) != {"accepted": "check"}:
+            raise ValueError("Recovery unavailable")
+        # Fail closed across a second power loss, even if submission is ambiguous.
+        store.consume(checkpoint)
+    except Exception:
+        (work / "printer_data/gcodes" / name).unlink()
+        raise
+    return request(work, method, action="resume", **params)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -435,6 +476,8 @@ def main():
         choices=[
             "status",
             "trace-load",
+            "power-loss-status",
+            "power-loss-resume",
             "prepare",
             "prepare-start",
             "prepare-auto",
@@ -448,6 +491,7 @@ def main():
         ],
     )
     parser.add_argument("--job", type=Path)
+    parser.add_argument("--checkpoint")
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args()
     if os.geteuid() == 0 or WORK.stat().st_uid != os.geteuid():
@@ -456,9 +500,14 @@ def main():
         parser.error(
             "Use --job only and always with prepare-start, prepare-auto, start, start-colour or start-auto"
         )
-    if args.action not in ("status", "trace-load") and not args.yes:
+    if (args.action == "power-loss-resume") != (args.checkpoint is not None):
+        parser.error("Use --checkpoint only and always with power-loss-resume")
+    if args.action not in ("status", "trace-load", "power-loss-status") and not args.yes:
         parser.error("Explicit --yes required for printer controls")
     try:
+        if args.action.startswith("power-loss-"):
+            print(json.dumps(recovery(WORK, args.action, args.checkpoint), allow_nan=False))
+            return
         if args.action == "trace-load":
             for row in trace_load(WORK):
                 print(json.dumps(row, allow_nan=False), flush=True)
