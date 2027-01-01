@@ -162,6 +162,7 @@ def prepare(
             "job_history.py",
             "bridge_rpc.py",
             "camera.py",
+            "timelapse.py",
             "reporting.py",
             "studio.py",
             "premount.sh",

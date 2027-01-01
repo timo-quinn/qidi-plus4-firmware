@@ -17,6 +17,7 @@ LIMIT = 64 * 1024
 READ = {
     "server.info",
     "server.webcams.list",
+    "machine.timelapse.lastframeinfo",
     "access.oneshot_token",
     "server.config",
     "printer.info",
@@ -32,6 +33,8 @@ READ = {
 }
 CONTROL = {
     "printer.print.start",
+    "machine.timelapse.render",
+    "machine.timelapse.saveframes",
     "printer.print.pause",
     "printer.print.resume",
     "printer.print.cancel",
@@ -42,6 +45,8 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "machine.timelapse.get_settings": ("GET", "/machine/timelapse/settings"),
+    "machine.timelapse.post_settings": ("POST", "/machine/timelapse/settings"),
     "server.webcams.get_item": ("GET", "/server/webcams/item"),
     "server.webcams.test": ("POST", "/server/webcams/test"),
     "server.files.get_directory": ("GET", "/server/files/directory"),
@@ -205,7 +210,7 @@ class Session:
             require(
                 set(args) == {"path"}
                 and isinstance(args["path"], str)
-                and args["path"].startswith("gcodes/")
+                and args["path"].startswith(("gcodes/", "timelapse/"))
             )
             return self.server.invoke("DELETE", "/server/files/" + quote(args["path"]), {})
         elif method == "server.job_queue.delete_job" and isinstance(args.get("job_ids"), list):

@@ -119,6 +119,9 @@ def convert(lines, mode):
         if re.match(r"M0+(?![0-9])", code.upper()):
             reader.expect("M0")
             yield "PAUSE\n"
+        elif code == "TIMELAPSE_TAKE_FRAME":
+            reader.expect(code)
+            yield code + "\n"
         elif code.startswith("TOOL_CHANGE_START "):
             require(mode == "start-auto")
             tool = exchange(reader, tool, hotend)

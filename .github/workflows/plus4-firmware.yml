@@ -50,6 +50,11 @@ jobs:
               print(f"artifact={PACKAGE}-{VERSION}-arm64", file=output)
               print(f"deb={DEB}", file=output)
 
+      - name: Install video test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Test the standalone recipe
         run: |
           python -m pip install -r requirements-test.txt
@@ -58,7 +63,6 @@ jobs:
 
       - name: Install ARM64 and STM32 cross-compilers
         run: |
-          sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             git make gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross dpkg-dev gcc libc6-dev \

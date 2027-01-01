@@ -440,4 +440,15 @@ def register(printer, profile):
                     mutex.unlock(None, None, None)
         req.send({"profile": profile, "sealed": sealed, "idle": ok})
 
+    def frame(gcmd):
+        # Record an SD marker only. No I/O, motion, or wait in Klippy.
+        sd = printer.lookup_object("virtual_sdcard")
+        if gcmd.get_command_parameters() or not sd.is_cmd_from_sd() or sd.current_file is None:
+            raise gcmd.error("Expected bare TIMELAPSE_TAKE_FRAME in an SD job")
+        state = printer.lookup_object("plus4_handover").timelapse
+        filename = Path(sd.current_file.name).name
+        count = state["frame"] if state["filename"] == filename else 0
+        state.update(filename=filename, frame=count + 1)
+
+    printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)

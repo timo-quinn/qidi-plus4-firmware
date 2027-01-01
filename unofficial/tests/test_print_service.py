@@ -95,7 +95,7 @@ def gate():
         if name == "webhooks":
             return SimpleNamespace(register_endpoint=handlers.__setitem__)
         if name == "gcode":
-            return SimpleNamespace(get_mutex=lambda: mutex)
+            return SimpleNamespace(get_mutex=lambda: mutex, register_command=handlers.__setitem__)
         if name == "toolhead":
             return tool
         return SimpleNamespace(get_status=lambda t: obj[name])

@@ -144,7 +144,7 @@ rules. Enabling the bridge does not secure that separate service.
 For a client unable to set headers, request a single-use
 [access ticket](https://moonraker.readthedocs.io/en/latest/external_api/authorization/)
 with `GET /access/oneshot_token` or `access.oneshot_token` on an authenticated
-session. Append `token` as a query parameter to **one** camera, job download
+session. Append `token` as a query parameter to **one** camera, recording, job download
 or WebSocket request within five seconds. A WebSocket ticket grants the
 same permissions as the issuing bridge. Keep URLs private and issue a new
 ticket on reconnect. Never put the API key in a URL.
@@ -266,6 +266,60 @@ shutdown is distinct from a normal completion. A job that appears and
 disappears between samples can be missed. History cannot resume jobs or
 verify physical extrusion.
 
+## Timelapse recording
+
+Recording is off unless you supply both a camera and a dedicated private
+directory. On Linux, create a new directory on persistent storage outside
+the runtime and job library. Run the bridge as the print service owner.
+For automatic movies the host needs `nice` and FFmpeg with `libx264` on
+its PATH. These are separate from the firmware package.
+
+```sh
+mkdir -m 700 "$HOME/plus4-timelapse"
+python3 -I -B /usr/local/lib/plus4-handover/slicer.py \
+  --camera mjpeg --timelapse "$HOME/plus4-timelapse"
+```
+
+This starts recording even when clients have read-only access. On the first
+run the bridge watches the selected SD job for bare `TIMELAPSE_TAKE_FRAME`
+commands. Until the first marker it can use Klipper's current layer when
+the job reports one. The command only updates a counter. It never moves
+the toolhead, waits for a camera or requests a pause. The bridge samples
+about twice a second and rechecks the job after camera I/O. Fast markers
+can coalesce. A layer change during capture drops that image. Allow for
+camera latency and verify framing independently.
+
+- Read `GET /machine/timelapse/settings` or `GET /machine/timelapse/lastframeinfo`.
+  The latter reports the frame count, last JPEG path, rendering status and
+  errors. The corresponding RPC calls are `machine.timelapse.get_settings`
+  and `machine.timelapse.lastframeinfo`.
+- With `--control`, POST a JSON object to the settings endpoint or call
+  `machine.timelapse.post_settings`. Settings persist. Set `mode` to
+  `layermacro` (default) or `hyperlapse` for timed capture. The latter uses
+  `hyperlapse_cycle` in seconds (1–3600, default 30). `enabled` and
+  `autorender` default to true. `saveframes` additionally exports a ZIP and
+  defaults to false. `output_framerate` accepts 1–60 fps (default 30)
+  and `constant_rate_factor` accepts 1–51 (default 23).
+- Completion starts a low-priority H.264 MP4 export. Cancellation and
+  errors leave the frames unrendered. Before the next recording, use
+  `POST /machine/timelapse/render` or `POST /machine/timelapse/saveframes`
+  with `--control` to export the latest finished recording. The RPC
+  methods use the same names with dots in place of slashes. Only one
+  export can run at a time. Check `lastframeinfo` for the outcome.
+- Use `GET /server/files/list?root=timelapse` for finished movies and
+  archives, or `root=timelapse_frames` for JPEGs. Browse either root with
+  `GET /server/files/directory?path=` followed by the root or frame folder.
+  Download `GET /server/files/<root>/<path>` with optional single byte
+  ranges. With `--control`, DELETE a finished MP4 or ZIP at its URL.
+
+Allow space for both frames and exports. Capture stops at 6,000 images
+per job or when storage runs low. The bridge checks for 256 MiB of free
+space plus room for the next image or estimated export. Keep separate
+backups. Deleting a movie leaves its source images intact. To retire a
+collection, stop the bridge, archive the directory including `latest.json`
+and use a fresh private directory. Interrupted exports can leave hidden
+`.incomplete-` folders which are never served. Keep all recordings private.
+
 ## Import a Plus4 preset
 
 The opt-in `--studio-profile` flag requires the recognised
@@ -295,7 +349,7 @@ The converter checks source and destination, cutter, unload, flush and
 return sequence. Each verified exchange becomes one native tool selection.
 The independent service controls travel and purge distances. All materials
 must share the commissioned print temperature. Mixed temperatures,
-unrecognised profile variants, timelapse, relative XYZ movement and
+unrecognised profile variants, timelapse parking moves, relative XYZ movement and
 supervised changes are outside this importer. Conversion alone does not
 establish printability. Review the complete output including all geometry,
 temperatures, travel clearances and any custom G-code before use.

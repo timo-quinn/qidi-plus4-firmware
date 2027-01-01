@@ -15,6 +15,7 @@ else:
 class Accessories:
     def __init__(self, config):
         self.instance = uuid.uuid4().hex
+        self.timelapse = {"filename": None, "frame": 0}
         self.slot = config.get("slot", None)
         self.source = config.get("trace_source", None)
         self.panel = config.get("panel", None)
@@ -83,6 +84,7 @@ class Accessories:
             "trace_source": self.source,
             "panel": self.state,
             "instance": self.instance,
+            "timelapse": self.timelapse.copy(),
             "feed": self.loader.status() if self.loader else None,
             "colour": self.colours.status() if self.colours else None,
             "resume": self.resume.status(eventtime) if self.resume else None,

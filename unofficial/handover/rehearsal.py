@@ -443,7 +443,7 @@ def slicer_cancel(work):
 def slicer_start(work, *, studio=False):
     job = (work / "test.gcode").read_bytes()
     if studio:
-        job = job.replace(b"M600\n", b"M0\n")
+        job = job.replace(b"M600\n", b"TIMELAPSE_TAKE_FRAME\nM0\n")
         job = job.replace(
             b"HOTEND=205\n",
             b"HOTEND=205 CHAMBER=0 EXTRUDER=0\nSET_PRINT_STATS_INFO TOTAL_LAYER=1\nM83\nT0\n",
@@ -918,6 +918,11 @@ def exercise(work, process, guarded):
                 print("Verified touchscreen cancellation with dialog", flush=True)
         elif end == "cancel":
             assert not paused["gcode_macro M600"]["pending"]
+            assert paused["plus4_handover"]["timelapse"] == {
+                "filename": paused["print_stats"]["filename"],
+                "frame": 1,
+            }
+            print("Verified native timelapse marker on the selected Studio SD file", flush=True)
             result = slicer_request(
                 work, "/printer/objects/query?print_stats=state&display_status=progress"
             )

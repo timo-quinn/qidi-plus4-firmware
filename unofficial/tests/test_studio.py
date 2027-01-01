@@ -156,3 +156,10 @@ def test_studio_pause_is_native_pause_without_filament_confirmation():
     for code in ("M0 S30", "M00", "M0 P1"):
         with pytest.raises(ValueError):
             convert(START + code + "\n" + END)
+
+
+def test_only_bare_timelapse_markers_pass_through():
+    for mode in ("start", "start-auto"):
+        assert "\nTIMELAPSE_TAKE_FRAME\n" in convert(START + "TIMELAPSE_TAKE_FRAME\n" + END, mode)
+        with pytest.raises(ValueError):
+            convert(START + "TIMELAPSE_TAKE_FRAME PARK=1\n" + END, mode)

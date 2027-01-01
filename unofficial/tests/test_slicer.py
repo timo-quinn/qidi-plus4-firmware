@@ -789,3 +789,113 @@ def test_invalid_camera_never_returns_html_or_stream_control(client):
         == 404
     )
     assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Recording directory ownership")
+def test_timelapse_settings_and_recorded_files(client, tmp_path):
+    from types import SimpleNamespace
+
+    from unofficial.handover import timelapse
+
+    request, calls, state, server = client
+    folder = tmp_path / "captures"
+    folder.mkdir(mode=0o700)
+    server.recorder = server.resources.enter_context(
+        timelapse.Recorder(folder, SimpleNamespace(frame=lambda after: (after + 1, b"JPEG")))
+    )
+    machine = "/machine/timelapse/"
+    assert request(machine + "settings")[1]["result"]["mode"] == "layermacro"
+    assert (
+        request(machine + "settings", {"mode": "hyperlapse", "autorender": False})[1]["result"][
+            "mode"
+        ]
+        == "hyperlapse"
+    )
+    assert request(machine + "settings", {"output_framerate": 100})[0] == 400
+    assert request(machine + "render", {})[0] == 409
+    server.recorder.observe(state, lambda: state)
+    frame = request(machine + "lastframeinfo")[1]["result"]["lastframefile"]
+    assert request("/server/files/timelapse_frames/" + frame) == (200, b"JPEG")
+    state["print_stats"]["state"] = "complete"
+    server.recorder.observe(state, lambda: state)
+    assert request("/server/jsonrpc", rpc("machine.timelapse.saveframes"))[1]["result"] == "ok"
+    server.recorder.worker.join(5)
+    [entry] = request("/server/files/list?root=timelapse")[1]["result"]
+    assert entry["path"].endswith(".zip")
+    directory = "/server/files/directory?path="
+    assert request(directory + "timelapse")[1]["result"]["files"][0]["filename"] == entry["path"]
+    frames = "timelapse_frames"
+    listing = request(directory + frames)[1]["result"]
+    assert listing["dirs"][0]["dirname"] == frame.split("/")[0]
+    assert listing["root_info"]["permissions"] == "r"
+    details = request(directory + frames + "/" + frame.split("/")[0])[1]["result"]
+    assert details["files"][0]["filename"] == "000001.jpg"
+    assert request(directory + frames + "/..")[0] == 404
+    assert request("/server/files/list?root=" + frames)[1]["result"][0]["path"] == frame
+    path = "/server/files/timelapse/" + entry["path"]
+    assert request(path)[1].startswith(b"PK")
+    assert request("/server/files/timelapse/../settings.json")[0] == 404
+    server.control = False
+    assert request(path, method="DELETE")[0] == 403
+    assert request(machine + "settings", {"enabled": False})[0] == 403
+    server.control = True
+    assert request(path, method="DELETE")[1]["result"]["action"] == "delete_file"
+    assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Recording directory ownership")
+def test_recorder_isolated_from_control_and_recovers_after_camera_failure(
+    client, tmp_path, monkeypatch
+):
+    import time
+
+    _, calls, status, _ = client
+    attempt = threading.Event()
+    resume = threading.Event()
+
+    def frame(after):
+        if not attempt.is_set():
+            attempt.set()
+            raise slicer.Failure(503, "missing camera")
+        assert resume.wait(5)
+        return after + 1, b"camera frame"
+
+    folder = tmp_path / "record"
+    folder.mkdir(mode=0o700)
+    status["print_stats"]["info"] = {"current_layer": 1}
+    with slicer.Server(
+        tmp_path, KEY, control=True, camera_source="mjpeg", recording=folder, port=0
+    ) as server:
+        monkeypatch.setattr(server.camera, "frame", frame)
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,))
+        worker.start()
+        try:
+            assert attempt.wait(5)
+            assert server.invoke("POST", "/printer/print/cancel", {}) == "ok"
+            assert calls == [("cancel", None)]
+            assert server.recorder.info()["framecount"] == 0
+            status["print_stats"]["filename"] = "tmpother.gcode"
+            resume.set()
+            deadline = time.monotonic() + 5
+            while not server.recorder.info()["framecount"] and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert (
+                server.recorder.info()["framecount"] == 1
+                and server.recorder.info()["error"] is None
+            )
+            file = server.recorder.info()["lastframefile"]
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            try:
+                conn.request(
+                    "GET",
+                    "/server/files/timelapse_frames/" + file,
+                    headers={"X-Api-Key": KEY, "Range": "bytes=2-4"},
+                )
+                response = conn.getresponse()
+                assert response.status == 206 and response.read() == b"mer"
+            finally:
+                conn.close()
+        finally:
+            resume.set()
+            server.shutdown()
+            worker.join()

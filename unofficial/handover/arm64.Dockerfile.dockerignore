@@ -17,6 +17,7 @@
 !unofficial/handover/job_history.py
 !unofficial/handover/bridge_rpc.py
 !unofficial/handover/camera.py
+!unofficial/handover/timelapse.py
 !unofficial/handover/reporting.py
 !unofficial/handover/studio.py
 !unofficial/handover/resident.py

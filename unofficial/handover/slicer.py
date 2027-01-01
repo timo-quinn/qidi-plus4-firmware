@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import bridge_rpc, camera, printctl, studio
+    from . import bridge_rpc, camera, printctl, studio, timelapse
     from .job_history import History
     from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 else:
@@ -29,6 +29,7 @@ else:
     import camera
     import printctl
     import studio
+    import timelapse
     from job_history import History
     from job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 
@@ -37,6 +38,8 @@ MAX_FIELDS = 8192
 VERSION = "plus4-independent"
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
+MEDIA = ("/server/files/timelapse/", "/server/files/timelapse_frames/")
+LAPSE = "/machine/timelapse/"
 QUEUE = "/server/job_queue/"
 OBJECTS = printctl.OBJECTS + (
     "display_status",
@@ -185,6 +188,7 @@ class Server(ThreadingHTTPServer):
         studio_profile=False,
         library=None,
         camera_source=None,
+        recording=None,
     ):
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
@@ -213,6 +217,11 @@ class Server(ThreadingHTTPServer):
                 fd = os.open(library, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 self.resources.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.recorder = (
+                self.resources.enter_context(timelapse.Recorder(recording, self.camera))
+                if recording
+                else None
+            )
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance)
             self.history.observe(initial, force=True)
@@ -224,7 +233,7 @@ class Server(ThreadingHTTPServer):
     def _monitor(self, stop):
         # Observe local and panel controls even with no HTTP clients. Keep
         # polling and disk I/O off the accept and emergency control paths.
-        while not stop.wait(2):
+        while not stop.wait(0.5 if self.recorder else 2):
             try:
                 sample = printctl.request(
                     self.work,
@@ -233,10 +242,15 @@ class Server(ThreadingHTTPServer):
                     objects={
                         "print_stats": None,
                         "webhooks": ["state"],
-                        "plus4_handover": ["instance"],
+                        "plus4_handover": ["instance", "timelapse"],
                     },
                 )
                 self.history.observe(sample)
+                if self.recorder:
+                    try:
+                        self.recorder.observe(sample["status"], lambda: self.snapshot()["status"])
+                    except (Failure, OSError, ValueError, KeyError, RuntimeError):
+                        self.recorder.error = "Capture unavailable. Check camera and storage."
             except Failure:
                 return
             except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
@@ -405,6 +419,18 @@ class Server(ThreadingHTTPServer):
     def invoke(self, method, path, params):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         report = self.snapshot()
+        if path.startswith(LAPSE) and self.recorder:
+            if method == "GET" and path in (LAPSE + "settings", LAPSE + "lastframeinfo"):
+                require(not params)
+                return (
+                    self.recorder.settings if path.endswith("/settings") else self.recorder.info()
+                )
+            if method == "POST" and self.control:
+                if path == LAPSE + "settings":
+                    return self.recorder.configure(params)
+                if path in (LAPSE + "render", LAPSE + "saveframes"):
+                    require(not params)
+                    return self.recorder.export(path[len(LAPSE) :])
         if method == "POST" and path == "/server/webcams/test":
             if not self.camera:
                 raise Failure(404, "Camera disabled")
@@ -438,9 +464,11 @@ class Server(ThreadingHTTPServer):
                 return {
                     "moonraker_version": VERSION,
                     "components": ["klippy_apis", "file_manager", "history", "job_queue"]
-                    + (["webcam"] if self.camera else []),
+                    + (["webcam"] if self.camera else [])
+                    + (["timelapse"] if self.recorder else []),
                     "failed_components": [],
-                    "registered_directories": ["gcodes"],
+                    "registered_directories": ["gcodes"]
+                    + (["timelapse", "timelapse_frames"] if self.recorder else []),
                     "warnings": ["Independent Plus4 bridge with a limited command set"],
                     "websocket_count": self.events.count(),
                     "klippy_connected": True,
@@ -470,8 +498,19 @@ class Server(ThreadingHTTPServer):
                 return self.queue.status()
             if path == "/server/files/roots":
                 require(not params)
-                return [self.library.root_info(self.control)]
+                roots = [self.library.root_info(self.control)]
+                if self.recorder:
+                    roots.extend(
+                        self.recorder.root_info(name, self.control)
+                        for name in ("timelapse", "timelapse_frames")
+                    )
+                return roots
             if path == "/server/files/list":
+                if self.recorder and params in (
+                    {"root": "timelapse"},
+                    {"root": "timelapse_frames"},
+                ):
+                    return self.recorder.files(params["root"], self.control)
                 require(params in ({}, {"root": "gcodes"}))
                 return list(self.library.items(self.control).values())
             if path == "/server/files/directory":
@@ -479,8 +518,14 @@ class Server(ThreadingHTTPServer):
                     params.keys() <= {"path", "extended"}
                     and params.get("extended", "false") in ("true", "false")
                 )
+                directory = params.get("path", "gcodes")
+                if self.recorder and directory.partition("/")[0] in (
+                    "timelapse",
+                    "timelapse_frames",
+                ):
+                    return self.recorder.directory(directory, self.control)
                 return self.library.directory(
-                    params.get("path", "gcodes"),
+                    directory,
                     self.control,
                     params.get("extended") == "true",
                 )
@@ -498,6 +543,22 @@ class Server(ThreadingHTTPServer):
                 with self.exclusive():
                     self.queue.remove(tickets)
                     return self.queue_changed("jobs_removed")
+            if self.recorder and path.startswith(MEDIA[0]):
+                require(not params)
+                name = path[len(MEDIA[0]) :]
+                self.recorder.path("timelapse", name).unlink()
+                deleted = {
+                    "action": "delete_file",
+                    "item": {
+                        "root": "timelapse",
+                        "path": name,
+                        "size": 0,
+                        "modified": 0,
+                        "permissions": "",
+                    },
+                }
+                self.events.publish("notify_filelist_changed", deleted)
+                return deleted
             if not path.startswith(FILES):
                 raise Failure(404, "Unknown endpoint")
             require(not params)
@@ -595,6 +656,47 @@ class Handler(BaseHTTPRequestHandler):
                 # Headers are committed. The peer can detect a short body.
                 self.close_connection = True
 
+    def recording(self, path):
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end = 0, size - 1
+            segment = self.headers.get("Range")
+            if segment:
+                match = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", segment)
+                if not match or not any(match.groups()):
+                    raise Failure(416, "Invalid media range")
+                if match[1]:
+                    start = int(match[1])
+                    if match[2]:
+                        end = min(end, int(match[2]))
+                else:
+                    start = max(0, size - int(match[2]))
+                if start > end:
+                    raise Failure(416, "Invalid media range")
+            left = end - start + 1
+            stream.seek(start)
+            self.send_response(206 if segment else 200)
+            if segment:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header(
+                "Content-Type",
+                {".jpg": "image/jpeg", ".mp4": "video/mp4", ".zip": "application/zip"}[path.suffix],
+            )
+            self.send_header("Content-Length", str(left))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                while left and not self.server.closing.is_set():
+                    data = stream.read(min(CHUNK, left))
+                    if not data:
+                        break
+                    self.wfile.write(data)
+                    left -= len(data)
+            except OSError:
+                return
+
     def dispatch(self):
         self.close_connection = True
         server = self.server
@@ -609,7 +711,12 @@ class Handler(BaseHTTPRequestHandler):
             self.command == "GET"
             and not keys
             and "token" in params
-            and (upgrade or path in ("/webcam", "/webcam/") or path.startswith(FILES))
+            and (
+                upgrade
+                or path in ("/webcam", "/webcam/")
+                or path.startswith(FILES)
+                or path.startswith(MEDIA)
+            )
         ):
             authorized = server.tickets.consume(params.pop("token"))
             if not authorized:
@@ -631,6 +738,11 @@ class Handler(BaseHTTPRequestHandler):
         if upgrade:
             return bridge_rpc.websocket(self, authorized)
         if self.command == "GET":
+            if server.recorder and path.startswith(MEDIA):
+                require(not params)
+                server.snapshot()
+                root, name = path[len("/server/files/") :].split("/", 1)
+                return self.recording(server.recorder.path(root, name))
             if path in ("/webcam", "/webcam/"):
                 if not server.camera:
                     raise Failure(404, "Camera disabled")
@@ -718,6 +830,9 @@ def main():
     parser.add_argument(
         "--camera", help="Use the local mjpg-streamer (mjpeg) or a /dev/videoN MJPEG camera"
     )
+    parser.add_argument(
+        "--timelapse", type=Path, help="Enable recording in a dedicated private directory"
+    )
     args = parser.parse_args()
     work = printctl.WORK
     if os.geteuid() == 0 or work.stat().st_uid != os.geteuid() or work.stat().st_mode & 0o077:
@@ -732,6 +847,7 @@ def main():
         studio_profile=args.studio_profile,
         library=args.library,
         camera_source=args.camera,
+        recording=args.timelapse,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")
