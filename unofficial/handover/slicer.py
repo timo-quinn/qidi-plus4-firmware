@@ -1392,6 +1392,11 @@ class Server(ThreadingHTTPServer):
         if path == "/server/database/list" and method == "GET":
             require(not params)
             return self.preferences.listing()
+        if path.startswith("/server/database/config/"):
+            action = path[len("/server/database/config/") :]
+            if not self.control and action not in ("select", "select_all"):
+                raise Failure(403, "Read-only bridge")
+            return self.preferences.config(method, action, params)
         if path == "/server/database/item":
             if method != "GET" and not self.control:
                 raise Failure(403, "Read-only bridge")

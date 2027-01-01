@@ -1107,6 +1107,35 @@ or camera sources. The vendor configuration database and its account
 records are unavailable here. The packaged WebSocket replay exercises
 these methods during a paused job.
 
+### QIDI client preferences
+
+The local bridge also implements the 2.1.3 `server.database.config`
+methods over JSON-RPC and HTTP. The HTTP prefix is
+`/server/database/config/`. Use POST even for reads, except that `delete`
+uses DELETE. Control mode is required for writes and deletes. The
+independent library keeps these records separately from Fluidd settings.
+Use `--library` to keep them across sessions.
+
+| Method suffix | Parameters and result |
+| --- | --- |
+| `select_all` | No parameters. Get all supported client preferences with defaults. |
+| `select` | Pass `section`, `key` and optionally `default`. An unsaved preference returns the supplied default or a missing-item result. |
+| `update` | Store `section`, `key` and `value`. |
+| `update_batch` | Send an `items` array with up to 64 updates. An invalid item rejects the entire batch. |
+| `delete` | Reset one key or omit `key` to reset the supported preferences in a section. |
+
+For example, send `{"section":"general","key":"language","value":"fr_FR"}`
+to `server.database.config.update`. The [supported keys and defaults](preferences.py)
+cover display preferences under `general`, plus `printing`, `box` and `ai`.
+Account, broker, P2P and network settings are excluded.
+
+These fields store client choices. Saving one issues no printer command.
+For example, a default `box.auto_read_rfid` value of `"1"` does not start a
+reader. Check `multi_color_controller.auto_read_rfid` for the actual
+[commissioned reader state](#automatic-stationary-reads). The same distinction
+applies to spare selection, lights and video. Storing an AI preference
+does not provide image analysis.
+
 ### Heater and fan graphs
 
 Request [cached temperatures](https://moonraker.readthedocs.io/en/latest/external_api/server/#request-cached-temperature-data)

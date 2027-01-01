@@ -1,6 +1,7 @@
-"""Fluidd preferences only. No access to the system or vendor databases."""
+"""Local client preferences. No access to the system or vendor databases."""
 
 import json
+import re
 
 if __package__:
     from .job_library import Failure
@@ -34,6 +35,57 @@ def validate(value, depth=0):
             validate(child, depth + 1)
 
 
+# These are client preferences, separate from live controller flags.
+# Account, network and broker configuration never enter the library.
+DEFAULTS = {
+    "general": {
+        "video": "1",
+        "sound": "1",
+        "sleep_time": "5",
+        "chamber_light": "1",
+        "indicator_light": "1",
+        "language": "en_US",
+        "startup_guide": "1",
+    },
+    "printing": {"cache": "1", "polar_cooler": "1"},
+    "box": {"auto_read_rfid": "1", "auto_refill": "1", "self_test": "1"},
+    "ai": {
+        "noodle_detection": "0",
+        "sensitivity": "HIGH",
+        "spool_detection": "0",
+        "foreign_object_detection": "0",
+        "bed_detection": "0",
+    },
+}
+
+
+def preference(args, *, reset=False):
+    section = field(args.get("section"))
+    if reset and "key" not in args and section in DEFAULTS:
+        return section
+    key = field(args.get("key"))
+    if key not in DEFAULTS.get(section, {}):
+        raise Failure(403, "Unsupported client preference")
+    return section + "." + key
+
+
+def setting(item):
+    if not isinstance(item, dict) or set(item) != {"section", "key", "value"}:
+        raise Failure(400, "Expected a single preference")
+    name = preference(item)
+    value = item["value"]
+    if type(value) is int:
+        value = str(value)
+    pattern = {
+        "general.sleep_time": r"[0-9]{1,4}",
+        "general.language": r"[a-z]{2,3}(?:[_-][A-Za-z]{2,4})?",
+        "ai.sensitivity": r"LOW|MEDIUM|HIGH",
+    }.get(name, "[01]")
+    if not isinstance(value, str) or not re.fullmatch(pattern, value):
+        raise Failure(400, "Invalid client preference")
+    return name, value
+
+
 class Preferences:
     def __init__(self, library):
         self.library = library
@@ -41,6 +93,59 @@ class Preferences:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS fluidd (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)"
             )
+
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS client_config (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+
+    def config(self, method, action, args):
+        with self.library.connect() as db:
+            if method == "POST" and action == "select_all" and not args:
+                values = {s + "." + k: v for s, keys in DEFAULTS.items() for k, v in keys.items()}
+                for name, value in db.execute("SELECT name,value FROM client_config"):
+                    if name in values:
+                        values[name] = value
+                return values
+            if (
+                method == "POST"
+                and action == "select"
+                and not args.keys() - {"section", "key", "default"}
+            ):
+                name = preference(args)
+                row = db.execute("SELECT value FROM client_config WHERE name=?", (name,)).fetchone()
+                value = row[0] if row else args.get("default")
+                if value is None:
+                    return {"status": "error", "message": f"Config item '{name}' not found"}
+                return {"status": "success", "result": {name: value}}
+            if method == "POST" and action == "update":
+                name, value = setting(args)
+                db.execute("INSERT OR REPLACE INTO client_config VALUES(?,?)", (name, value))
+                return {"status": "success", "result": {name: value}}
+            if method == "POST" and action == "update_batch" and set(args) == {"items"}:
+                items = args["items"]
+                if not isinstance(items, list) or len(items) > 64:
+                    raise Failure(400, "Expected up to 64 preferences")
+                records = [setting(item) for item in items]
+                db.executemany("INSERT OR REPLACE INTO client_config VALUES(?,?)", records)
+                return {
+                    "status": "success",
+                    "count": len(records),
+                    "result": [{name: value} for name, value in records],
+                }
+            if method == "DELETE" and action == "delete" and not args.keys() - {"section", "key"}:
+                name = preference(args, reset=True)
+                if "key" in args:
+                    db.execute("DELETE FROM client_config WHERE name=?", (name,))
+                else:
+                    db.executemany(
+                        "DELETE FROM client_config WHERE name=?",
+                        ((name + "." + k,) for k in DEFAULTS[name]),
+                    )
+                return {
+                    "status": "success",
+                    "message": f"Config item '{name}' deleted successfully",
+                }
+        raise Failure(400, "Invalid configuration request")
 
     def listing(self):
         with self.library.connect() as db:

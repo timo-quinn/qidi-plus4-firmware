@@ -1475,11 +1475,20 @@ def test_dashboard_preferences_survive_restart_and_failed_write(client, tmp_path
     key = {"namespace": "fluidd", "key": "uiSettings.layout"}
     with slicer.Server(tmp_path, KEY, port=0, library=root, control=True) as server:
         server.invoke("POST", url, dict(key, value=["printer", "camera"]))
+        server.invoke(
+            "POST",
+            "/server/database/config/update",
+            {"section": "general", "key": "language", "value": "fr_FR"},
+        )
         with pytest.raises(slicer.Failure) as exc:
             server.invoke("POST", url, dict(key, value="x" * 65536))
         assert exc.value.status == 413
     with slicer.Server(tmp_path, "0" * 64, port=0, library=root) as server:
         assert server.invoke("GET", url, key)["value"] == ["printer", "camera"]
+        assert (
+            server.invoke("POST", "/server/database/config/select_all", {})["general.language"]
+            == "fr_FR"
+        )
     assert request(url + "?namespace=fluidd")[1]["result"]["value"] == {}
     assert not calls
 
@@ -4026,4 +4035,102 @@ def test_stock_history_refuses_bad_corrections(client):
             == 400
         )
     assert request("/server/history/list")[1]["result"]["jobs"] == [entry]
+    assert not calls
+
+
+def test_qidi_config_routes_share_saved_preferences(client):
+    request, calls, _, _ = client
+    base = "/server/database/config/"
+    url = base + "select?section=general&key=sound"
+
+    def call(method, args=None):
+        return request("/server/jsonrpc", rpc("server.database.config." + method, args))[1][
+            "result"
+        ]
+
+    defaults = call("select_all")
+    assert defaults["general.sound"] == "1" and defaults["general.language"] == "en_US"
+    assert defaults["box.auto_read_rfid"] == "1" and defaults["ai.sensitivity"] == "HIGH"
+    assert request(url, {})[1]["result"] == {
+        "status": "error",
+        "message": "Config item 'general.sound' not found",
+    }
+    assert request(url + "&default=0", {})[1]["result"] == {
+        "status": "success",
+        "result": {"general.sound": "0"},
+    }
+    sound = {"section": "general", "key": "sound"}
+    assert (
+        call("update", dict(sound, value="0"))
+        == request(url, {})[1]["result"]
+        == {"status": "success", "result": {"general.sound": "0"}}
+    )
+    batch = [
+        {"section": "general", "key": "language", "value": "fr_FR"},
+        {"section": "box", "key": "auto_read_rfid", "value": "0"},
+    ]
+    assert call("update_batch", {"items": batch}) == {
+        "status": "success",
+        "count": 2,
+        "result": [{"general.language": "fr_FR"}, {"box.auto_read_rfid": "0"}],
+    }
+    assert request(base + "select_all", {})[1]["result"] == {
+        **defaults,
+        "general.language": "fr_FR",
+        "box.auto_read_rfid": "0",
+        "general.sound": "0",
+    }
+    assert call("select", sound)["result"] == {"general.sound": "0"}
+    assert call("delete", sound) == {
+        "status": "success",
+        "message": "Config item 'general.sound' deleted successfully",
+    }
+    assert request(url, {})[1]["result"]["status"] == "error"
+    assert (
+        request(base + "delete?section=general", method="DELETE")[1]["result"]["status"]
+        == "success"
+    )
+    assert call("select_all") == {**defaults, "box.auto_read_rfid": "0"}
+    assert request("/server/database/list")[1]["result"]["namespaces"] == []
+    assert not calls
+
+
+def test_qidi_config_batch_atomic_private_and_read_only(client):
+    request, calls, _, server = client
+    base = "/server/database/config/"
+    first = {"section": "general", "key": "sound", "value": "0"}
+    for section, key in (
+        ("user", "token"),
+        ("mqtt", "account"),
+        ("p2p", "peer"),
+        ("general", "lan_mode"),
+        ("general", "wlan"),
+        ("unknown", "sound"),
+    ):
+        item = dict(first, section=section, key=key)
+        assert request(base + "update", item)[0] == 403
+        assert request(base + f"select?section={section}&key={key}", {})[0] == 403
+        assert request(base + "update_batch", {"items": [first, item]})[0] == 403
+    assert (
+        request(base + "update_batch", {"items": [first, dict(first, value="invalid")]})[0] == 400
+    )
+    assert request(base + "select_all", {})[1]["result"]["general.sound"] == "1"
+    assert request(base + "update_batch", {"items": [first]})[0] == 200
+    server.control = False
+    assert request(base + "update", dict(first, value="1"))[0] == 403
+    assert request(base + "update_batch", {"items": [first]})[0] == 403
+    assert request(base + "delete?section=general", method="DELETE")[0] == 403
+    assert request(base + "select_all", {})[1]["result"]["general.sound"] == "0"
+    assert (
+        request("/server/jsonrpc", rpc("server.database.config.select_all"))[1]["result"][
+            "general.sound"
+        ]
+        == "0"
+    )
+    assert (
+        "error"
+        in request("/server/jsonrpc", rpc("server.database.config.delete", {"section": "general"}))[
+            1
+        ]
+    )
     assert not calls

@@ -64,11 +64,16 @@ CONTROL = {
     "printer.gcode.script",
     "server.history.reset_totals",
     "server.history.update.one_job_id",
+    "server.database.config.select",
+    "server.database.config.select_all",
+    "server.database.config.update",
+    "server.database.config.update_batch",
     "server.job_queue.pause",
     "server.job_queue.start",
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "server.database.config.delete": ("DELETE", "/server/database/config/delete"),
     "server.database.get_item": ("GET", "/server/database/item"),
     "server.database.post_item": ("POST", "/server/database/item"),
     "server.database.delete_item": ("DELETE", "/server/database/item"),
@@ -396,6 +401,9 @@ class Session:
             "server.database.get_item",
             "server.database.post_item",
             "server.database.delete_item",
+            "server.database.config.select",
+            "server.database.config.update",
+            "server.database.config.update_batch",
         ):
             require(all(type(value) in (str, int, float, bool) for value in args.values()))
             args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}
