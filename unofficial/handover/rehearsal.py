@@ -475,7 +475,7 @@ def load_config(config):
             gcode.register_command("G4", lose_lane)
         else:
             status(SWITCH, enabled=True, filament_detected=True)
-            if (Path.cwd() / "panel-level").exists():
+            if (Path.cwd() / "panel-level").exists() or (Path.cwd() / "panel-resume").exists():
                 printer.lookup_object(MONITOR).on_sample(epoch, 0x3F)
         if manual:
             status("heater_generic chamber", temperature=22.0)
@@ -2085,6 +2085,10 @@ def exercise(work, process, guarded):
                 return
         elif (work / "remote").exists():
             remote_start(work, [])
+        elif (work / "panel-resume").exists():
+            ordinary = work / "ordinary.gcode"
+            ordinary.write_bytes((work / "test.gcode").read_bytes().replace(b"M600\n", b"PAUSE\n"))
+            printctl.operate(work, "start", ordinary)
         else:
             printctl.operate(work, "start", work / "test.gcode")
         wait(lambda: status()["print_stats"]["state"] == "paused")
@@ -2195,6 +2199,16 @@ def exercise(work, process, guarded):
             else:
                 slicer_cancel(work)
             print("Verified slicer upload, paused progress and cancellation", flush=True)
+        elif (work / "panel-resume").exists():
+            session = accessories.panel_session()
+            assert panel_cycle(work, session, 17)["properties"] >= 7
+            assert not panel_cycle(work, session, 17, 1)["action"]
+            assert status()["pause_resume"]["is_paused"]
+            assert printctl.operate(work, "permit-resume") == {"accepted": True}
+            assert not panel_cycle(work, session, 17, 1)["action"]
+            assert status()["pause_resume"]["is_paused"]
+            assert panel_cycle(work, session, 17, 1)["action"] == "resume"
+            print("Verified single-spool touchscreen resume after fresh permission", flush=True)
         elif (work / "remote-controls").exists():
             remote_control("resume", True)
         else:
@@ -2321,6 +2335,9 @@ def simulate(payload, work, guarded):
     if guarded in ("dashboard", "octoprint"):
         (work / guarded).touch()
         guarded = False
+    if guarded == "panel-resume":
+        (work / guarded).touch()
+        guarded = False
     if guarded == "remote-controls":
         (work / "remote-controls").touch()
         guarded = "remote"
@@ -2356,7 +2373,7 @@ def simulate(payload, work, guarded):
     options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
     if guarded and (work / "prepare").exists():
         options["box_environment"] = True
-    if (work / "panel-warmup").exists() or (work / "panel-level").exists():
+    if any((work / name).exists() for name in ("panel-warmup", "panel-level", "panel-resume")):
         options["panel"] = "2.1.3"
     if guarded == "recover":
         options["feed"] = {
@@ -2705,6 +2722,7 @@ if __name__ == "__main__":
         "dashboard-manual",
         "dashboard-tune",
         "panel-warmup",
+        "panel-resume",
         "remote-auto",
     ):
         with tempfile.TemporaryDirectory() as tmp:

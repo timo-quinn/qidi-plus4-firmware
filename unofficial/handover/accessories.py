@@ -75,9 +75,8 @@ class Accessories:
                     self.colours.tools.mapping = self.colours.profile["tools"].copy()
 
                 gcode.register_command("PLUS_FOUR_BOX_DISARM", reset_lane)
-        if self.panel and self.slot:
-            self.resume = ResumeGate(printer, self)
         if self.panel:
+            self.resume = ResumeGate(printer, self)
             if self.panel != "2.1.3":
                 raise config.error("Expected a confirmed 2.1.3 panel")
             for event in ("klippy:shutdown", "klippy:disconnect"):
@@ -171,6 +170,21 @@ class ResumeGate:
         self.identity = None
         self.expires = 0
         self.last = -1
+        self.external = devices.slot is None
+        if self.external:
+            self.inlet = printer.lookup_object("filament_switch_sensor filament")
+            self.inlet_epoch = object()
+            # The pinned switch forwards edges even while native runout
+            # events are suppressed. Invalidate a permission on a brief loss.
+            helper = self.inlet.runout_helper
+            forward = helper.note_filament_present
+
+            def observe(eventtime, is_filament_present):
+                if helper.filament_present != is_filament_present:
+                    self.inlet_epoch = object()
+                return forward(eventtime, is_filament_present)
+
+            helper.note_filament_present = observe
         printer.lookup_object("webhooks").register_endpoint("plus4/panel_resume", self.handle)
 
     def paused(self, now):
@@ -178,8 +192,26 @@ class ResumeGate:
         stats = lookup("print_stats")
         pause = lookup("pause_resume")
         sd = lookup("virtual_sdcard")
-        guard = lookup("plus4_box_guard")
         job = lookup("plus4_job").get_status(now)
+        if self.external:
+            switch = self.inlet.get_status(now)
+            box = lookup("plus4_box box1").get_status(now)
+            changes, edges = box.get("path_changes"), box.get("motion_edges")
+            if (
+                self.devices.slot is not None
+                or switch.get("enabled") is not True
+                or switch.get("filament_detected") is not True
+                or box.get("online") is not True
+                or box.get("path_occupied") is not False
+                or not all(type(n) is int and n >= 0 for n in (changes, edges))
+            ):
+                return None
+            supply = (self.inlet_epoch, changes, edges)
+        else:
+            guard = lookup("plus4_box_guard")
+            if guard.slot != self.devices.slot or guard.reason is not None:
+                return None
+            supply = guard.epoch
         if (
             self.devices.state != "connected"
             or self.printer.get_state_message()[1] != "ready"
@@ -192,8 +224,6 @@ class ResumeGate:
             or pause.sd_paused is not True
             or pause.pause_command_sent is not True
             or lookup("gcode_macro M600").get_status(now)["pending"] is not False
-            or guard.slot != self.devices.slot
-            or guard.reason is not None
             or job.get("checked") is not True
             or job.get("ok") is not True
         ):
@@ -203,7 +233,7 @@ class ResumeGate:
             stats.last_pause_time,
             sd.current_file,
             sd.file_position,
-            guard.epoch,
+            supply,
         )
 
     def status(self, now):

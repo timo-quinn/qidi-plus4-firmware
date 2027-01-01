@@ -104,6 +104,11 @@ def gate():
     heaters = SimpleNamespace(get_status=lambda t: obj["heaters"], _get_temp=lambda now: "T:22")
 
     def lookup(name, default=None):
+        if name == SWITCH:
+            return SimpleNamespace(
+                get_status=lambda t: obj[name],
+                runout_helper=SimpleNamespace(note_filament_present=lambda time, value: None),
+            )
         if name == "plus4_handover":
             return device
         if name == "heaters":
@@ -396,7 +401,7 @@ def test_panel_clock_and_missing_chamber(monkeypatch, tmp_path, now, deadline_cl
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pseudo-terminal and serial exclusivity")
-def test_panel_thread_exclusive_serial_and_disconnect(monkeypatch):
+def test_panel_thread_exclusive_serial_and_disconnect(monkeypatch, gate):
     import select
 
     import serial
@@ -427,13 +432,14 @@ def test_panel_thread_exclusive_serial_and_disconnect(monkeypatch):
         }
 
     monkeypatch.setattr(printctl, "request", query)
-    events = {}
+    events = gate.handlers
     device = accessories.Accessories(
         SimpleNamespace(
             get={"panel": "2.1.3"}.get,
-            get_printer=lambda: SimpleNamespace(register_event_handler=events.__setitem__),
+            get_printer=lambda: gate.printer,
         )
     )
+    assert "plus4/panel_resume" in events
 
     def receive(until):
         data = b""
@@ -809,6 +815,15 @@ def test_manual_trace_must_replay_one_uninterrupted_lane(loader, tmp_path, fault
         "offline",
         "replay",
         "valid",
+        "external-valid",
+        "external-disabled",
+        "external-missing",
+        "external-replaced",
+        "external-path",
+        "external-offline",
+        "external-motion",
+        "external-crossing",
+        "external-manual",
     ],
 )
 def test_touchscreen_permission_bound_to_one_pause(change):
@@ -840,6 +855,20 @@ def test_touchscreen_permission_bound_to_one_pause(change):
         get_reactor=lambda: SimpleNamespace(monotonic=lambda: clock[0]),
         get_state_message=lambda: ("ok", "ready"),
     )
+    if change.startswith("external-"):
+        devices.slot = None
+        del objects["plus4_box_guard"]
+        sensor = {"enabled": True, "filament_detected": True}
+        box = {"online": True, "path_occupied": False, "path_changes": 0, "motion_edges": 0}
+        helper = SimpleNamespace(filament_present=True)
+
+        def edge(now, value):
+            helper.filament_present = value
+            sensor["filament_detected"] = value
+
+        helper.note_filament_present = edge
+        objects[SWITCH] = SimpleNamespace(get_status=lambda _: sensor, runout_helper=helper)
+        objects[MONITOR] = SimpleNamespace(get_status=lambda _: box)
     gate = accessories.ResumeGate(printer, devices)
     params = {"job": 2000000, "sample": 4.9, "action": "permit", "instance": "service"}
     req = SimpleNamespace(
@@ -852,6 +881,25 @@ def test_touchscreen_permission_bound_to_one_pause(change):
     gate.handle(req)
     params.update(action="resume", token=gate.status(5.0))
     clock[0] = 6.0
+    if change == "external-disabled":
+        sensor["enabled"] = False
+    if change == "external-missing":
+        sensor["filament_detected"] = False
+    if change == "external-path":
+        box["path_occupied"] = True
+    if change == "external-replaced":
+        helper.note_filament_present(5.1, False)
+        assert not sensor["filament_detected"]
+        helper.note_filament_present(5.5, True)
+        assert sensor["filament_detected"]
+    if change == "external-motion":
+        box["motion_edges"] += 2
+    if change == "external-crossing":
+        box["path_changes"] += 2
+    if change == "external-offline":
+        box["online"] = False
+    if change == "external-manual":
+        manual["pending"] = True
     if change == "expiry":
         clock[0] = 20.0
     if change == "other_job":
@@ -872,13 +920,13 @@ def test_touchscreen_permission_bound_to_one_pause(change):
         devices.state = "fault"
     if change != "replay":
         params["sample"] = clock[0] - 0.1
-    if change == "valid":
+    if change in ("valid", "external-valid"):
         gate.handle(req)
         assert issued == ["RESUME"]
         params["sample"] = 6.0
     with pytest.raises(ValueError):
         gate.handle(req)
-    assert issued == (["RESUME"] if change == "valid" else [])
+    assert issued == (["RESUME"] if change in ("valid", "external-valid") else [])
 
 
 def test_cold_load_handles_decimal_steps_without_passing_decimal_to_klipper(loader):

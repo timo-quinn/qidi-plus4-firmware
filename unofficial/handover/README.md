@@ -286,10 +286,22 @@ filament or select a new file. To resume an ordinary supervised pause,
 first check the printer and clearances and re-arm the lane if needed.
 Use `permit-resume --yes` once. This authorizes the paired panel for
 15 seconds without moving the printer. Wait for a fresh printing-page
-refresh and press pause/resume once. The permission applies to the same
-pause, file position, job and guard arming only. It expires after one
-attempt. Manual M600 changes still require `resume-filament`. A lost
-response may mean the action took effect. Check status before retrying.
+refresh and press pause/resume once. The permission applies to that pause,
+job, open file and position. Klipper still checks the selected file, axes,
+hotend and filament before restoring coordinates. A lost response may
+mean the action took effect. Check status before retrying.
+
+- For an external spool, the enabled inlet switch must detect filament
+  and the online Box monitor must report a clear shared path. A reported
+  inlet transition, shared path transition or encoder edge invalidates
+  the permission even if the final reading is unchanged. These checks
+  cannot identify the material or prove that the nozzle is clear.
+- For a Box lane, the same lane must remain armed without a latched fault.
+  Re-arming invalidates an existing permission.
+- The paired panel needs the same permission across two consecutive
+  printing-page confirmations. A touch received before the first refresh
+  cannot use a new permission. Resume consumes it before invoking the
+  macro. Manual M600 changes still require `resume-filament`.
 
 ### Status reporting
 
@@ -341,7 +353,7 @@ They accept raw Klipper commands beyond this helper's checks.
 | `abort-change` | Interrupt a pending change from a second local session. |
 | `reset-colour` | After inspection and clearance, clear the current colour fault while cold and idle. Leaves the job stopped. |
 | `pause`, `resume` | Pause or resume a supervised job. |
-| `permit-resume` | Allow one paired touchscreen resume for an ordinary paused job with an armed lane. |
+| `permit-resume` | Allow one paired touchscreen resume for an ordinary pause with a verified external feed or armed Box lane. |
 | `resume-filament` | Confirm a completed manual M600 change and request resume. |
 | `cancel`, `cooldown` | Request cancellation or the profile stop macro. Verify targets and actual temperatures. |
 
@@ -1222,6 +1234,11 @@ a normal job and a recovered runout. They check reverse step packets,
 raw XYZ, the panel title, cleared path, disarmed guard and heater targets.
 The other end cases simulate a blocked inlet, late encoder pulse, abort
 during the lift and a final position outside the measured area.
+
+The `panel-resume` replay checks that a single-spool job stays paused
+before permission and on a touch arriving with the first refresh. A
+subsequent touch resumes the same file and the job finishes without
+Box drive packets. The `recover` replay covers the armed Box path.
 
 The `cancel` and `recover` replays stop the panel bridge before the
 job ends, clear the SD file and reopen the same library twice. They check
