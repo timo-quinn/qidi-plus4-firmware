@@ -3,10 +3,12 @@
 import argparse
 import contextlib
 import hmac
+import io
 import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -15,26 +17,22 @@ import zlib
 from email.parser import BytesHeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
     from . import printctl, studio
+    from .job_library import MAX_JOB, RESERVE, Failure, Library, inspect_job
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import printctl
     import studio
+    from job_library import MAX_JOB, RESERVE, Failure, Library, inspect_job
 
-MAX_JOB = 256 * 1024**2
 CHUNK = 65536
 MAX_FIELDS = 8192
 VERSION = "plus4-independent"
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
-RESERVE = 32 * 1024**2
-
-
-class Failure(Exception):
-    def __init__(self, status, message):
-        self.status, self.message = status, message
+FILES = "/server/files/gcodes/"
 
 
 def require(condition):
@@ -131,7 +129,7 @@ def receive(stream, size, boundary, directory):
                 all(
                     0 < len(p) <= 255
                     and p.strip() == p
-                    and p not in (".", "..")
+                    and p not in (".", "..", ".thumbs")
                     and p.isprintable()
                     and "/" not in p
                     and "\\" not in p
@@ -160,22 +158,26 @@ def receive(stream, size, boundary, directory):
 
 
 class Server(ThreadingHTTPServer):
-    """A single-session inbox. Only opaque private paths reach printctl."""
+    """A temporary or persistent inbox. Only opaque private paths reach printctl."""
 
     daemon_threads = False
 
-    def __init__(self, work, key, *, port=17125, control=False, studio_profile=False):
+    def __init__(self, work, key, *, port=17125, control=False, studio_profile=False, library=None):
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
         self.key, self.work, self.control = key, work, control
         self.studio_profile = studio_profile
         self.instance = None
         self.snapshot()
-        self.jobs = {}
         self.lock = threading.Lock()
         self.connections = threading.BoundedSemaphore(12)
         self.inbox = tempfile.TemporaryDirectory(dir=work)
-        super().__init__(("127.0.0.1", port), Handler)
+        try:
+            self.library = Library(Path(self.inbox.name), library)
+            super().__init__(("127.0.0.1", port), Handler)
+        except Exception:
+            self.inbox.cleanup()
+            raise
 
     def server_close(self):
         super().server_close()
@@ -214,44 +216,52 @@ class Server(ThreadingHTTPServer):
             return "start-auto" if colour["automatic"] else "start-colour"
         return "start"
 
-    def start(self, name):
-        if name not in self.jobs:
-            raise Failure(404, "Unknown upload")
-        printctl.operate(self.work, self.mode(), self.jobs[name])
+    def profile(self, mode):
+        identity = printctl.request(self.work, "plus4/ownership", action="inspect", timeout=3)
+        if not re.fullmatch("[0-9a-f]{64}", identity.get("profile", "")) or identity.get("sealed"):
+            raise Failure(409, "Print profile unavailable")
+        return ("studio/" if self.studio_profile else "native/") + mode + "/" + identity["profile"]
+
+    def start(self, name, expected=None):
+        mode = self.mode()
+        with self.library.select(name, self.profile(mode), expected) as path:
+            if mode != self.mode():
+                raise Failure(409, "Print mode changed")
+            printctl.operate(self.work, mode, path)
 
     def item(self, name):
-        stat = self.jobs[name].stat()
-        return {"path": name, "modified": stat.st_mtime, "size": stat.st_size, "permissions": "rw"}
+        item = self.library.items(self.control).get(name)
+        if item is None:
+            raise Failure(404, "Unknown upload")
+        return item
 
     @contextlib.contextmanager
     def exclusive(self):
-        if not self.lock.acquire(False):
-            raise Failure(409, "Upload or start already in progress")
+        # A client can request the next file after receiving the last byte,
+        # while the previous handler still has a temporary file to close.
+        if not self.lock.acquire(timeout=0.25):
+            raise Failure(409, "File operation already in progress")
         try:
             yield
         finally:
             self.lock.release()
 
     def store(self, stream, length, boundary):
-        with self.exclusive():
-            if len(self.jobs) >= 256:
-                raise Failure(507, "Inbox full")
-            name, path, start = receive(stream, length, boundary, Path(self.inbox.name))
+        with self.exclusive(), tempfile.TemporaryDirectory(dir=self.inbox.name) as tmp:
+            name, path, start = receive(stream, length, boundary, Path(tmp))
+            mode = self.mode()
+            metadata = inspect_job(path)
             if self.studio_profile:
                 translated = path.with_suffix(".translated")
-                try:
-                    if shutil.disk_usage(path.parent).free < path.stat().st_size + RESERVE:
-                        raise Failure(507, "Insufficient runtime storage")
-                    studio.translate(path, translated, self.mode())
-                finally:
-                    path.unlink()
+                if shutil.disk_usage(path.parent).free < path.stat().st_size + RESERVE:
+                    raise Failure(507, "Insufficient runtime storage")
+                studio.translate(path, translated, mode)
+                path.unlink()
                 path = translated
-            old = self.jobs.get(name)
-            self.jobs[name] = path
-            if old:
-                old.unlink()
+            old, identity = self.library.publish(name, path, self.profile(mode), metadata)
+            path.unlink()
             if start:
-                self.start(name)
+                self.start(name, identity)
             return {
                 "item": dict(self.item(name), root="gcodes"),
                 "print_started": start,
@@ -288,11 +298,41 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(result, allow_nan=False).encode()
         self.close_connection = True
         self.send_response(code)
+        if code == 201:
+            self.send_header("Location", FILES + quote(result["item"]["path"]))
         self.send_header("Connection", "close")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def download(self, name):
+        library = self.server.library
+        with contextlib.ExitStack() as stack:
+            if ".thumbs" in name.split("/"):
+                data = library.preview(name)
+                source = io.BytesIO(data)
+                mime, size = "image/png", len(data)
+            else:
+                # Bound runtime staging to one file. Cancellation uses a
+                # separate command path and never waits for a download.
+                stack.enter_context(self.server.exclusive())
+                path = stack.enter_context(library.select(name, None))
+                source = stack.enter_context(path.open("rb"))
+                mime, size = "application/octet-stream", path.stat().st_size
+            self.send_response(200)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                shutil.copyfileobj(source, self.wfile, CHUNK)
+            except OSError:
+                # Headers are committed. The peer can detect a short body.
+                self.close_connection = True
 
     def dispatch(self):
         self.close_connection = True
@@ -325,10 +365,34 @@ class Handler(BaseHTTPRequestHandler):
                 }
             if path in ("/printer/objects/list", "/printer/objects/query"):
                 return 200, {"result": query(report, params if path.endswith("/query") else None)}
+            if path in ("/server/files/metadata", "/server/files/thumbnails"):
+                require(set(params) == {"filename"})
+                return 200, {
+                    "result": server.library.metadata(
+                        params["filename"], thumbnails=path.endswith("/thumbnails")
+                    )
+                }
+            if path.startswith(FILES):
+                require(not params)
+                return self.download(unquote(path[len(FILES) :], errors="strict"))
+            if path == "/server/files/roots":
+                require(not params)
+                return 200, {"result": [server.library.root_info(server.control)]}
             if path == "/server/files/list":
                 require(params in ({}, {"root": "gcodes"}))
-                with server.exclusive():
-                    return 200, {"result": [server.item(name) for name in sorted(server.jobs)]}
+                return 200, {"result": list(server.library.items(server.control).values())}
+            if path == "/server/files/directory":
+                require(
+                    params.keys() <= {"path", "extended"}
+                    and params.get("extended", "false") in ("true", "false")
+                )
+                return 200, {
+                    "result": server.library.directory(
+                        params.get("path", "gcodes"),
+                        server.control,
+                        params.get("extended") == "true",
+                    )
+                }
             raise Failure(404, "Unknown endpoint")
         if not server.control:
             raise Failure(403, "Read-only bridge")
@@ -336,6 +400,14 @@ class Handler(BaseHTTPRequestHandler):
         require(len(lengths) <= 1)
         length = int(lengths[0]) if lengths else 0
         require(0 <= length <= MAX_JOB + MAX_FIELDS * 12)
+        if self.command == "DELETE":
+            if not path.startswith(FILES):
+                raise Failure(404, "Unknown endpoint")
+            require(not length and not params)
+            with server.exclusive():
+                return 200, {
+                    "result": server.library.delete(unquote(path[len(FILES) :], errors="strict"))
+                }
         if path == "/server/files/upload":
             require(
                 not params and length and self.headers.get_content_type() == "multipart/form-data"
@@ -368,16 +440,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            code, body = self.dispatch()
+            result = self.dispatch()
+            if result is None:
+                return
+            code, body = result
         except Failure as exc:
             code, body = exc.status, {"error": {"code": exc.status, "message": exc.message}}
         except (ValueError, zipfile.BadZipFile, zlib.error, EOFError, RecursionError):
             code, body = 400, {"error": {"code": 400, "message": "Invalid job or printer state"}}
-        except (OSError, KeyError, RuntimeError):
+        except (OSError, KeyError, RuntimeError, sqlite3.Error):
             code, body = 503, {"error": {"code": 503, "message": "Check printer before retrying"}}
         self.reply(code, body)
 
-    do_POST = do_GET
+    do_POST = do_DELETE = do_GET
 
 
 def main():
@@ -390,6 +465,7 @@ def main():
         action="store_true",
         help="Require and translate the supported Plus4 0.4 mm machine sequence",
     )
+    parser.add_argument("--library", type=Path, help="Retain jobs in a dedicated private directory")
     args = parser.parse_args()
     work = printctl.WORK
     if os.geteuid() == 0 or work.stat().st_uid != os.geteuid() or work.stat().st_mode & 0o077:
@@ -397,7 +473,9 @@ def main():
     import secrets
 
     key = secrets.token_hex(32)
-    with Server(work, key, control=args.control, studio_profile=args.studio_profile) as server:
+    with Server(
+        work, key, control=args.control, studio_profile=args.studio_profile, library=args.library
+    ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")
         print("Loopback API on 17125, temporary key file", keyfile, flush=True)

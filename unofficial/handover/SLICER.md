@@ -1,8 +1,9 @@
 # Connecting a slicer on a commissioned bench
 
 The [handover companion](README.md#commissioned-single-spool-printing)
-includes `slicer.py` and `studio.py`. Neither runs automatically. They
-require no QIDI software. The bridge runs as a separate process and never
+includes `slicer.py`, `job_library.py` and `studio.py`. The bridge uses
+the host Python standard library including `sqlite3`. It requires no
+QIDI software. The bridge runs as a separate process and never
 starts Klippy, changes the printer profile or controls stock services.
 
 ## Scope
@@ -18,7 +19,10 @@ device web views, cloud connections and real printing remain unverified.
 | `GET /api/version`, `GET /server/info` | OctoPrint compatibility probe and Moonraker version probe. The bridge identifies itself as `plus4-independent`. |
 | `GET /printer/objects/list`, `GET /printer/objects/query` | One Klippy sample per request. Select fields with `?print_stats=state&display_status=progress`. If display status is absent the progress comes from virtual SD. |
 | `POST /server/files/upload` | Multipart `root=gcodes`, optional `path`, `print=true` or `false`, optional `plateindex` for 3MF, then the `file` part last. Accepts a fixed content length and up to 256 MiB per file, subject to runtime free space. |
-| `GET /server/files/list?root=gcodes` | Files in this bridge's temporary inbox. Names are logical labels. A 3MF entry represents only its selected G-code. |
+| `GET /server/files/roots`, `GET /server/files/list?root=gcodes`, `GET /server/files/directory?path=gcodes` | Inspect the virtual root, list the whole library or browse one logical folder. Add `extended=true` to directory queries for metadata. Folders exist while they contain jobs. |
+| `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG previews. |
+| `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview. For 3MF entries this returns only the selected plate's G-code. |
+| `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
 | `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. |
 | `POST /printer/print/pause`, `resume`, `cancel` | The corresponding local controls. The script endpoint accepts only `PAUSE`, `RESUME` and `CANCEL_PRINT`. Manual change confirmation stays local. |
 
@@ -44,8 +48,42 @@ Select the HTTP print host at `127.0.0.1:10088`. Use the contents of the
 private temporary key file named at startup as the slicer's API key.
 Every request requires `X-Api-Key`. A client that omits that header cannot
 use this bridge. Never forward the Klippy socket or expose this HTTP
-listener on a public interface. Stop with Ctrl+C. The inbox and key expire
-on normal exit. Restart after a service change and configure the new key.
+listener on a public interface. Stop with Ctrl+C. By default the inbox
+and key expire on normal exit. Restart after a service change and
+configure the new key.
+
+### Retaining jobs across sessions
+
+For a persistent library, provide an absolute path to a dedicated local
+directory owned by the service account with mode `0700`. Start with an
+empty directory outside the runtime and firmware trees. For example, if
+the account has a private persistent home, run these commands once for
+setup and read-only access.
+
+```sh
+mkdir -m 700 "$HOME/plus4-jobs"
+python3 -I -B /usr/local/lib/plus4-handover/slicer.py --library "$HOME/plus4-jobs"
+```
+
+Use the same `--library` path each session. Only the prepared jobs and
+their metadata persist. Restarting always issues a fresh API key and never
+initiates printing. Starting a saved job checks the commissioned profile
+digest, native or Studio import setting, print mode and stored byte digest.
+Reimport after a profile change. Recheck the actual filament, tooling,
+calibration and clearances before starting an old job. The library is
+private trusted storage. Anyone able to edit its database could replace
+a job and its digest together.
+
+The routes follow the [Moonraker file API](https://moonraker.readthedocs.io/en/latest/external_api/file_manager/)
+for a single virtual `gcodes` root. Percent-encode names in URLs. Job
+downloads, uploads, starts and deletion share a lock and can return HTTP
+409 during another file operation. Cancellation bypasses this lock.
+The scanner reads up to 2 MiB of the selected G-code before Studio conversion. It
+recognises selected slicer, diameter and layer comments and up to four
+`thumbnail begin` PNG blocks, each up to 1024 by 1024 pixels and 512 KiB
+of base64. It checks the header and size without decoding image pixels.
+Archive artwork, proprietary panel formats, range requests and a full
+Moonraker metadata scan are outside this implementation.
 
 ### Trusted uploads and printing
 
@@ -63,9 +101,11 @@ job lifecycle. For `.3mf` and `.gcode.3mf` only the exact
 and defaults to 1. Duplicate or missing selections fail. Archive paths
 never become host paths. A multipart name never goes into a command.
 
-Up to 256 jobs can live in the inbox. Uploading the same name replaces
-the inbox copy. Started jobs run from a separate frozen copy. Storage
-must accommodate both plus any intermediate extraction or conversion.
+Up to 256 jobs can live in the library. Uploading the same name replaces
+the previous copy in a SQLite transaction. Started jobs run from a separate
+frozen copy. Allow space for the database, transaction journal, extraction,
+conversion, temporary downloads and the runtime print copy. Deleting a job
+can leave database pages allocated for reuse.
 A failed start can leave an uploaded file available. Check the status
 after an error or disconnect before attempting another start. In automatic
 mode a successful response acknowledges the initial feed request. Later

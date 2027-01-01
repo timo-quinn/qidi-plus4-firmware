@@ -1,8 +1,11 @@
 """Exercise stock slicer requests against an isolated loopback server."""
 
+import base64
 import http.client
 import io
 import json
+import os
+import sqlite3
 import threading
 import zipfile
 
@@ -40,6 +43,9 @@ def client(tmp_path, monkeypatch):
     calls = []
 
     def query(work, method, **params):
+        if method == "plus4/ownership":
+            assert params["action"] == "inspect"
+            return {"profile": status.get("profile", "0" * 64)}
         assert method == "objects/query"
         return {"eventtime": 42, "status": status}
 
@@ -53,7 +59,7 @@ def client(tmp_path, monkeypatch):
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
 
-        def request(path, data=None, key=KEY):
+        def request(path, data=None, key=KEY, method=None):
             conn = http.client.HTTPConnection(*server.server_address, timeout=3)
             headers = {"X-Api-Key": key}
             if isinstance(data, bytes):
@@ -62,9 +68,12 @@ def client(tmp_path, monkeypatch):
                 headers["Content-Type"] = "application/json"
                 data = json.dumps(data)
             try:
-                conn.request("GET" if data is None else "POST", path, data, headers)
+                conn.request(method or ("GET" if data is None else "POST"), path, data, headers)
                 response = conn.getresponse()
-                return response.status, json.loads(response.read())
+                body = response.read()
+                return response.status, json.loads(body) if response.getheader(
+                    "Content-Type"
+                ) == "application/json" else body
             finally:
                 conn.close()
 
@@ -187,3 +196,130 @@ def test_interleaved_upload_cannot_block_cancellation(client):
     status["plus4_handover"]["colour"] = {"automatic": False}
     assert request("/server/files/upload", upload(print="true"))[0] == 201
     assert calls[-1] == ("start-colour", JOB)
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="Private persistent libraries require POSIX ownership"
+)
+def test_restart_and_corruption(client, tmp_path):
+    import io
+
+    _, calls, state, _ = client
+    root = tmp_path / "library"
+    root.mkdir(mode=0o700)
+
+    def restart(**options):
+        return slicer.Server(tmp_path, "c" * 64, port=0, library=root, **options)
+
+    body = upload(path="jobs")
+    name = "jobs/Cube 1.gcode"
+    with restart(control=True) as server:
+        server.store(io.BytesIO(body), len(body), "sample")
+    assert not calls
+    with restart(control=True) as server:
+        assert server.item(name)["size"] == len(JOB)
+        assert not calls
+        state["plus4_handover"]["colour"] = {"automatic": True}
+        with pytest.raises(slicer.Failure) as mismatch:
+            server.start(name)
+        assert mismatch.value.status == 409
+        state["plus4_handover"]["colour"] = None
+        state["profile"] = "e" * 64
+        with pytest.raises(slicer.Failure):
+            server.start(name)
+        state.pop("profile")
+        server.start(name)
+    assert calls == [("start", JOB)]
+    with restart(control=True) as server:
+        with sqlite3.connect(root / "jobs.sqlite3") as db:
+            db.execute("UPDATE chunks SET data = ?", (b"changed",))
+        with pytest.raises(slicer.Failure) as broken:
+            server.start(name)
+        assert broken.value.status == 409
+    assert len(calls) == 1
+    root.chmod(0o755)
+    with pytest.raises(ValueError, match="private"):
+        restart()
+
+
+def test_file_library_browse_replace_and_delete(client):
+    request, calls, _, server = client
+    assert request("/server/files/upload", upload(path="jobs/tools"))[0] == 201
+    assert request("/server/files/upload", upload(JOB * 2, path="jobs/tools"))[0] == 201
+    assert (
+        request("/server/files/directory?path=gcodes")[1]["result"]["dirs"][0]["dirname"] == "jobs"
+    )
+    info = request("/server/files/directory?path=gcodes/jobs/tools")[1]["result"]
+    assert info["files"][0]["filename"] == "Cube 1.gcode"
+    assert info["files"][0]["size"] == len(JOB) * 2
+    assert info["disk_usage"]["free"] > 0
+    target = "/server/files/gcodes/jobs/tools/Cube%201.gcode"
+    assert request(target, key="wrong", method="DELETE")[0] == 401
+    server.control = False
+    assert request(target, method="DELETE")[0] == 403
+    assert request("/server/files/list")[1]["result"][0]["permissions"] == "r"
+    server.control = True
+    assert request("/server/files/upload", method="DELETE")[0] == 404
+    assert request("/printer/print/cancel", method="DELETE")[0] == 404
+    assert request(target, method="DELETE")[1]["result"]["action"] == "delete_file"
+    assert request(target, method="DELETE")[0] == 404
+    assert not request("/server/files/list")[1]["result"] and not calls
+
+
+def test_file_metadata_and_binary_routes(client):
+    request, calls, _, _ = client
+    png = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    header = (
+        b"; generated by QIDIStudio 2.2.0\n; thumbnail begin 1x1 %d\n; " % len(png)
+        + png
+        + b"\n; thumbnail end\n; layer_height = 0.2\n"
+    )
+    assert request("/server/files/upload", upload(header + JOB, path="test"))[0] == 201
+    name = "test/Cube%201.gcode"
+    query = "?filename=" + name
+    base = "/server/files/"
+    metadata = request(base + "metadata" + query)[1]["result"]
+    assert metadata["size"] == len(header + JOB) and metadata["slicer"] == "QIDIStudio"
+    assert metadata["layer_height"] == 0.2
+    [picture] = request(base + "thumbnails" + query)[1]["result"]
+    assert picture["thumbnail_path"] == "test/" + metadata["thumbnails"][0]["relative_path"]
+    assert picture["height"] == picture["width"] == 1
+    resource = base + "gcodes/" + picture["thumbnail_path"]
+    assert request(resource, key="missing")[0] == 401
+    assert request(resource) == (200, base64.b64decode(png))
+    assert request(base + "gcodes/" + name) == (200, header + JOB)
+    assert request(base + "gcodes/%2e%2e/config")[0] == 404
+    assert (
+        request(base + "upload", upload(header.replace(b"1x1", b"1x2") + JOB, path="test"))[0]
+        == 201
+    )
+    assert request(base + "thumbnails" + query) == (200, {"result": []})
+    assert request(resource)[0] == 404
+    assert not calls
+
+
+def test_library_roots_and_extended_directory(client):
+    request, calls, _, _ = client
+    [root] = request("/server/files/roots")[1]["result"]
+    assert root == {"name": "gcodes", "path": "/gcodes", "permissions": "rw"}
+    assert request("/server/files/upload", upload(path="shelf"))[0] == 201
+    [entry] = request("/server/files/directory?path=gcodes/shelf&extended=true")[1]["result"][
+        "files"
+    ]
+    assert entry["filename"] == "Cube 1.gcode" and entry["uuid"] and entry["thumbnails"] == []
+    assert not calls
+
+
+def test_library_rejects_failed_replacement(client):
+    request, calls, _, server = client
+    target = "/server/files/upload"
+    assert request(target, upload())[0] == 201
+    with server.library.connect() as db:
+        db.execute(
+            "CREATE TRIGGER stop_write BEFORE INSERT ON chunks WHEN NEW.position=1 BEGIN SELECT RAISE(ABORT,'full'); END"
+        )
+    assert request(target, upload(JOB * 10000, print="true"))[0] == 503
+    assert not calls
+    assert request("/server/files/gcodes/Cube%201.gcode") == (200, JOB)
+    assert request(target, upload(name="other.gcode", path="Cube 1.gcode"))[0] == 409
+    assert request(target, upload(path=".thumbs"))[0] == 400

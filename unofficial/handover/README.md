@@ -288,7 +288,8 @@ or cloud reporting is enabled by provisioning it.
 ### Slicer connections
 
 The optional [slicer bridge](SLICER.md) provides a loopback API for
-trusted job uploads, status and limited controls in commissioned mode.
+trusted job uploads, an optional persistent library with previews, status
+and limited controls in commissioned mode.
 The operator starts it separately. It never changes the resident unit's
 Unix-only socket restriction. Keep the stock network services stopped.
 

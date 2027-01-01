@@ -367,7 +367,10 @@ def slicer_request(work, path, body=None, *, studio=False):
     from .slicer import Server
 
     key = "1" * 64
-    with Server(work, key, port=0, control=True, studio_profile=studio) as server:
+    library = work / "library" if studio else None
+    if library:
+        library.mkdir(mode=0o700, exist_ok=True)
+    with Server(work, key, port=0, control=True, studio_profile=studio, library=library) as server:
         thread = threading.Thread(target=server.handle_request)
         thread.start()
         conn = http.client.HTTPConnection(*server.server_address, timeout=30)
@@ -405,7 +408,20 @@ def slicer_start(work, *, studio=False):
         + job
         + b"\r\n--example--\r\n"
     )
-    assert slicer_request(work, "/server/files/upload", body, studio=studio)["print_started"]
+    if studio:
+        body = body.replace(b"\r\ntrue\r\n", b"\r\nfalse\r\n")
+        assert not slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
+        info = slicer_request(work, "/server/files/metadata?filename=test.gcode", studio=True)
+        assert info["result"]["size"] > 0
+        assert (
+            slicer_request(work, "/printer/print/start?filename=test.gcode", b"", studio=True)[
+                "result"
+            ]
+            == "ok"
+        )
+        print("Verified slicer library restart and explicit Studio job start", flush=True)
+    else:
+        assert slicer_request(work, "/server/files/upload", body)["print_started"]
 
 
 def reporting_check(work):

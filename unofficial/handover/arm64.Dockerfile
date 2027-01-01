@@ -22,6 +22,11 @@ import sys
 sys.path.insert(0, "/usr/local/lib/plus4-handover")
 import control
 control.verify_release(sys.argv[1])
+# The optional bridge uses the operating system Python, outside Klippy.
+import slicer, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as tmp:
+    assert not slicer.Library(Path(tmp)).items(False)
 PY
 mkdir -p /run/plus4-diagnostics /run/plus4-recovery
 chown nobody /run/plus4-diagnostics
