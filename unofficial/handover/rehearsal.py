@@ -830,6 +830,10 @@ def slicer_start(work, *, studio=False, octo=False, pair=False):
             "result"
         ]
         assert pending["queue_state"] == "paused" and len(pending["queued_jobs"]) == 1
+        scanned = slicer_request(
+            work, "/server/files/metascan", {"filename": "test.gcode"}, studio=True
+        )
+        assert scanned["result"] == info["result"]
         started = slicer_request(work, queue + "start", b"", studio=True)["result"]
         assert started == {"queue_state": "paused", "queued_jobs": []}
         print("Verified slicer library restart and explicit queued Studio job start", flush=True)

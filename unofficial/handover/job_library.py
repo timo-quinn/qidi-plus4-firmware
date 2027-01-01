@@ -405,6 +405,54 @@ class Library:
                 raise Failure(404, "Unknown preview")
             return row[0]
 
+    @staticmethod
+    def _save_previews(db, name, identity, images):
+        folder, slash, _ = name.rpartition("/")
+        for i, (width, height, image) in enumerate(images):
+            extension = "jpg" if image.startswith(b"\xff\xd8") else "png"
+            label = f"{folder}{slash}.thumbs/{identity}-{i}.{extension}"
+            db.execute(
+                "INSERT INTO previews VALUES (?,?,?,?,?)",
+                (identity, label, width, height, image),
+            )
+
+    def rescan(self, name):
+        """Rebuild metadata from the same verified bytes used by the print queue."""
+        with self.connect() as db:
+            row = db.execute("SELECT id,mode,details FROM jobs WHERE name=?", (name,)).fetchone()
+        if not row:
+            raise Failure(404, "Unknown upload")
+        revision, mode, raw = row
+        with self.select(name, mode, revision) as path:
+            details, images = inspect_job(path)
+        # Translation strips source comments. Plate selection, object flags and
+        # archive artwork are also unavailable in the stored G-code stream.
+        translated = mode.startswith("studio/")
+        plate = name.lower().endswith(".3mf")
+        original = json.loads(raw)
+        if translated:
+            details = {**original, **details}
+        elif plate:
+            for key in ("plateindex", "print_objects"):
+                if key in original:
+                    details[key] = original[key]
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            updated = db.execute(
+                "UPDATE jobs SET details=? WHERE name=? AND id=?",
+                (json.dumps(details), name, revision),
+            )
+            if updated.rowcount != 1:
+                raise Failure(409, "Upload changed during metadata scan")
+            if translated or plate:
+                saved = db.execute(
+                    "SELECT width,height,image FROM previews WHERE job=? ORDER BY path", (revision,)
+                ).fetchall()
+                images = (saved + [img for img in images if img not in saved])[:4]
+            db.execute("DELETE FROM previews WHERE job=?", (revision,))
+            self._save_previews(db, name, revision, images)
+            return self._metadata(db, name, False)
+
     def publish(self, name, path, mode, metadata):
         details, images = metadata
         info = path.stat()
@@ -430,14 +478,7 @@ class Library:
                 "INSERT INTO jobs VALUES (?,?,?,?,?,?,?)",
                 (name, identity, mode, info.st_mtime, info.st_size, b"", json.dumps(details)),
             )
-            folder, slash, _ = name.rpartition("/")
-            for i, (width, height, image) in enumerate(images):
-                extension = "jpg" if image.startswith(b"\xff\xd8") else "png"
-                label = f"{folder}{slash}.thumbs/{identity}-{i}.{extension}"
-                db.execute(
-                    "INSERT INTO previews VALUES (?,?,?,?,?)",
-                    (identity, label, width, height, image),
-                )
+            self._save_previews(db, name, identity, images)
             digest = hashlib.sha256()
             with path.open("rb") as source:
                 for index, data in enumerate(iter(lambda: source.read(256 * 1024), b"")):

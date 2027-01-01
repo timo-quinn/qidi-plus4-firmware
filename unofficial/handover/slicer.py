@@ -1546,6 +1546,13 @@ class Server(ThreadingHTTPServer):
             raise Failure(404, "Unknown endpoint")
         if not self.control:
             raise Failure(403, "Read-only bridge")
+        if method == "POST" and path == "/server/files/metascan":
+            require(set(params) == {"filename"} and isinstance(params["filename"], str))
+            name = params["filename"]
+            validate_parts(name.split("/"))
+            with self.exclusive():
+                self.writable(name)
+                return self.library.rescan(name)
         if path in ("/server/files/directory", "/server/files/move", "/server/files/copy"):
             with self.exclusive():
                 if path.endswith("/directory"):

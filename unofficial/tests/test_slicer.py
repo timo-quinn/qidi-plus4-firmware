@@ -186,7 +186,13 @@ def test_opt_in_profile_import_is_atomic(client):
         b"G1 E-3 F1800\nG0 Z8 F600\nUNLOAD_FILAMENT T=0\nG0 Y290 F12000\n"
         b"G0 X90 Y290 F12000\nG1 Z150 F600\nM104 S0\n"
     )
-    assert request("/server/files/upload", upload(body))[0] == 201
+    assert request("/server/files/upload", upload(b";TIME:321\n" + body))[0] == 201
+    assert (
+        request("/server/files/metascan", {"filename": "Cube 1.gcode"})[1]["result"][
+            "estimated_time"
+        ]
+        == 321
+    )
     assert request("/server/files/upload", upload(body[:-10], print="true"))[0] == 400
     assert not calls
     assert request("/printer/print/start", {"filename": "Cube 1.gcode"})[0] == 200
@@ -3725,3 +3731,98 @@ def test_refill_groups_require_material_sharing_on_mqtt(material_client):
         )
         assert messages[-1]["data"]["status"]["box_extras"]["auto_refill"] == expected
     assert not calls
+
+
+SCAN = "/server/files/metascan"
+
+
+def test_metascan_refreshes_native_metadata_without_replacing_queued_revision(client):
+    request, calls, status, server = client
+    name = "parts/Cube 1.gcode"
+    args = {"filename": name}
+    png = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    data = (
+        b";TIME:361\n; thumbnail begin 1x1 %d\n; " % len(png) + png + b"\n; thumbnail end\n" + JOB
+    )
+    assert request("/server/files/upload", upload(data, path="parts"))[0] == 201
+    assert request("/server/job_queue/job", {"filenames": [name]})[0] == 200
+    saved = server.library.metadata(name)
+    assert saved["estimated_time"] == 361 and len(saved["thumbnails"]) == 1
+    with server.library.connect() as db:
+        db.execute("UPDATE jobs SET details='{}'")
+        db.execute("DELETE FROM previews")
+    assert request(SCAN, args) == (200, {"result": saved})
+    assert request("/server/jsonrpc", rpc("server.files.metascan", args))[1]["result"] == saved
+    assert server.library.metadata(name) == saved
+    assert request("/server/files/gcodes/parts/Cube%201.gcode") == (200, data)
+    assert not calls
+    status["print_stats"]["state"] = "standby"
+    assert request("/server/job_queue/start", {})[0] == 200
+    assert calls == [("start", data)]
+
+
+def test_metascan_refuses_corrupt_upload_and_preserves_saved_metadata(client):
+    request, calls, _, server = client
+    assert request("/server/files/upload", upload(b";TIME:123\n" + JOB))[0] == 201
+    name = "Cube 1.gcode"
+    before = server.library.metadata(name)
+    with server.library.connect() as db:
+        db.execute("UPDATE jobs SET digest=?", (bytes(32),))
+    assert request(SCAN, {"filename": name})[0] == 409
+    assert server.library.metadata(name) == before and not calls
+
+
+def test_metascan_preserves_selected_plate_artwork_and_flags(client):
+    request, calls, _, server = client
+    name = "job.3mf"
+    archive = io.BytesIO()
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("Metadata/plate_2.gcode", JOB)
+        z.writestr("Metadata/plate_2.png", png)
+        z.writestr(
+            "Metadata/slice_info.config",
+            '<config><plate><metadata key="index" value="2"/><object identify_id="11" name="Part" skipped="true"/></plate></config>',
+        )
+    assert request("/server/files/upload", upload(archive.getvalue(), name, plateindex=2))[0] == 201
+    before = server.library.metadata(name)
+    assert (
+        before["plateindex"] == "2"
+        and before["print_objects"][0]["skipped"]
+        and before["thumbnails"]
+    )
+    assert request(SCAN, {"filename": name}) == (200, {"result": before})
+    assert server.library.plate_png(before["uuid"]) == png and not calls
+
+
+def test_metascan_requires_control_and_one_local_job(client):
+    request, calls, _, server = client
+    args = {"filename": "missing.gcode"}
+    assert request(SCAN, args, key="bad")[0] == 401
+    assert request(SCAN, args)[0] == 404
+    for fields in ({}, dict(args, path="x"), {"filename": "../config"}, {"filename": ["one"]}):
+        assert request(SCAN, fields)[0] == 400
+    server.control = False
+    assert request(SCAN, args)[0] == 403
+    assert not calls
+
+
+def test_metascan_cannot_apply_old_results_to_new_upload(client, monkeypatch, tmp_path):
+    from unofficial.handover import job_library
+
+    request, calls, _, server = client
+    name = "test.gcode"
+    assert request("/server/files/upload", upload(b";TIME:123\n" + JOB, name))[0] == 201
+    original = job_library.inspect_job
+
+    def replace(path):
+        other = tmp_path / "replacement"
+        other.write_bytes(b";TIME:321\n" + JOB)
+        server.library.publish(name, other, "start", original(other))
+        return original(path)
+
+    monkeypatch.setattr(job_library, "inspect_job", replace)
+    assert request(SCAN, {"filename": name})[0] == 409
+    assert server.library.metadata(name)["estimated_time"] == 321 and not calls

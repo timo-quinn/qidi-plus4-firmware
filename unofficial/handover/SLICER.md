@@ -23,6 +23,7 @@ device web views, cloud connections and real printing remain unverified.
 | `POST /server/files/directory`, `DELETE /server/files/directory` | Create a logical folder or remove an empty one. Supply `path` including the `gcodes/` prefix. |
 | `POST /server/files/move`, `POST /server/files/copy` | Move, rename or copy a job or folder. Supply `source` and `dest` including the `gcodes/` prefix. |
 | `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG and JPEG previews. |
+| `POST /server/files/metascan` | Rebuild [metadata for a saved job](#rescan-saved-jobs) using `filename` in control mode. Also available as `server.files.metascan`. |
 | `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview, optionally with a numeric `date` query. For 3MF entries this returns only the selected plate's G-code. |
 | `DELETE /server/files/delete_batch_file` | Send `path` as one `gcodes/` path or a JSON array of up to 256 distinct job paths. Also available as `server.files.delete_batch_file`. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
@@ -109,6 +110,24 @@ response acknowledges the request. Check the actual stop, print status and
 heater targets before further action. The controller can latch a fault and
 cancel the job. An idle Box or ordinary printing returns a conflict. Use
 print cancellation for an ordinary job. Fault clearance stays local.
+
+### Rescan saved jobs
+
+Send `{"filename":"parts/Cube 1.gcode"}` to `POST /server/files/metascan`
+or use the same parameters with `server.files.metascan`. Use the name
+relative to `gcodes/`. The response has the same fields as the metadata
+query. The bridge verifies the saved printable bytes and scans the same
+bounded header and footer used on upload. It commits the metadata and
+previews together. The operation keeps the revision, modification time,
+queue tickets and G-code intact. A failed integrity check or a replaced
+revision leaves the current metadata alone. The bridge needs space for a
+temporary print copy and denies changes to mounted USB jobs.
+
+Only the selected G-code survives 3MF import. Rescanning preserves saved
+plate selection, object flags and archive artwork. Studio translation
+can remove source comments. The bridge retains stored fields and
+previews that cannot be regenerated from the translated commands.
+Upload the original again to recover missing source-only information.
 
 ### Batch removal
 

@@ -50,6 +50,7 @@ CONTROL = {
     "printer.breakmacro",
     "printer.emergency_stop",
     "printer.print.start",
+    "server.files.metascan",
     "server.files.move",
     "server.files.copy",
     "machine.timelapse.render",
