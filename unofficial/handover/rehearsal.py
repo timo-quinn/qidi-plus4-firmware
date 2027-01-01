@@ -413,13 +413,14 @@ def slicer_start(work, *, studio=False):
         assert not slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
         info = slicer_request(work, "/server/files/metadata?filename=test.gcode", studio=True)
         assert info["result"]["size"] > 0
-        assert (
-            slicer_request(work, "/printer/print/start?filename=test.gcode", b"", studio=True)[
-                "result"
-            ]
-            == "ok"
-        )
-        print("Verified slicer library restart and explicit Studio job start", flush=True)
+        queue = "/server/job_queue/"
+        pending = slicer_request(work, queue + "job?filenames=test.gcode", b"", studio=True)[
+            "result"
+        ]
+        assert pending["queue_state"] == "paused" and len(pending["queued_jobs"]) == 1
+        started = slicer_request(work, queue + "start", b"", studio=True)["result"]
+        assert started == {"queue_state": "paused", "queued_jobs": []}
+        print("Verified slicer library restart and explicit queued Studio job start", flush=True)
     else:
         assert slicer_request(work, "/server/files/upload", body)["print_started"]
 

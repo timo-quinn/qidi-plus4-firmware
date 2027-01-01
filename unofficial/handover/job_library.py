@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import struct
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -112,6 +113,10 @@ class Library:
                     job TEXT REFERENCES jobs(id) ON DELETE CASCADE,
                     path TEXT PRIMARY KEY, width INTEGER, height INTEGER, image BLOB NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS queue (
+                    ticket TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES jobs(id),
+                    position INTEGER NOT NULL, added REAL NOT NULL, claimed INTEGER NOT NULL DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS chunks (
                     job TEXT REFERENCES jobs(id) ON DELETE CASCADE,
                     position INTEGER, data BLOB NOT NULL, PRIMARY KEY(job, position)
@@ -201,6 +206,8 @@ class Library:
                 raise Failure(507, "Inbox full")
             if any(other.startswith(name + "/") or name.startswith(other + "/") for other in names):
                 raise Failure(409, "Name conflicts with directory or file")
+            if name in names:
+                self._unlocked(db, name)
             identity = uuid.uuid4().hex
             db.execute("DELETE FROM jobs WHERE name=?", (name,))
             db.execute(
@@ -253,8 +260,17 @@ class Library:
                         raise Failure(409, "Corrupt upload")
             yield path
 
+    @staticmethod
+    def _unlocked(db, name):
+        if db.execute(
+            "SELECT 1 FROM queue JOIN jobs ON jobs.id=queue.job WHERE jobs.name=?", (name,)
+        ).fetchone():
+            raise Failure(409, "Remove queued copies first")
+
     def delete(self, name):
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._unlocked(db, name)
             if not db.execute("DELETE FROM jobs WHERE name=?", (name,)).rowcount:
                 raise Failure(404, "Unknown upload")
         return {
@@ -298,3 +314,101 @@ class Library:
             "disk_usage": shutil.disk_usage(self.root)._asdict(),
             "root_info": self.root_info(writable),
         }
+
+
+class Queue:
+    """An attended queue with one durable dispatch claim per start request."""
+
+    def __init__(self, library):
+        self.library = library
+        self.starting = None
+
+    def status(self):
+        now = time.time()
+        jobs = []
+        with self.library.connect() as db:
+            for ticket, name, added, claimed in db.execute(
+                "SELECT ticket,name,added,claimed FROM queue JOIN jobs ON job=id ORDER BY position"
+            ):
+                item = {
+                    "filename": name,
+                    "job_id": ticket,
+                    "time_added": added,
+                    "time_in_queue": max(0, now - added),
+                }
+                if claimed and ticket != self.starting:
+                    item["start_uncertain"] = True
+                jobs.append(item)
+        return {"queued_jobs": jobs, "queue_state": "starting" if self.starting else "paused"}
+
+    def enqueue(self, names, reset):
+        with self.library.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if reset:
+                db.execute("DELETE FROM queue")
+            count, last = db.execute(
+                "SELECT count(*),coalesce(max(position),0) FROM queue"
+            ).fetchone()
+            if count + len(names) > 256:
+                raise Failure(409, "Queue full")
+            for offset, name in enumerate(names, 1):
+                row = db.execute("SELECT id FROM jobs WHERE name=?", (name,)).fetchone()
+                if not row:
+                    raise Failure(404, "Unknown upload")
+                db.execute(
+                    "INSERT INTO queue (ticket,job,position,added) VALUES (?,?,?,?)",
+                    (uuid.uuid4().hex.upper(), row[0], last + offset, time.time()),
+                )
+
+    def remove(self, tickets):
+        with self.library.connect() as db:
+            if tickets is None:
+                db.execute("DELETE FROM queue")
+            else:
+                db.executemany(
+                    "DELETE FROM queue WHERE ticket=?", ((ticket,) for ticket in tickets)
+                )
+
+    def jump(self, ticket):
+        with self.library.connect() as db:
+            if not db.execute(
+                "UPDATE queue SET position=(SELECT min(position)-1 FROM queue) WHERE ticket=?",
+                (ticket,),
+            ).rowcount:
+                raise Failure(404, "Unknown queue ticket")
+
+    def check_claims(self):
+        with self.library.connect() as db:
+            if db.execute("SELECT 1 FROM queue WHERE claimed=1").fetchone():
+                raise Failure(409, "Check printer and resolve the pending queue start")
+
+    def next_job(self):
+        with self.library.connect() as db:
+            row = db.execute(
+                "SELECT ticket,name,job FROM queue JOIN jobs ON job=id ORDER BY position LIMIT 1"
+            ).fetchone()
+            if not row:
+                raise Failure(409, "Empty queue")
+            return row
+
+    @contextlib.contextmanager
+    def dispatch(self, ticket):
+        # Persist before crossing the Klippy socket. A crash or a lost reply
+        # must never cause another dispatch of the same ticket.
+        with self.library.connect() as db:
+            changed = db.execute(
+                """
+                UPDATE queue SET claimed=1 WHERE ticket=?
+                AND ticket=(SELECT ticket FROM queue ORDER BY position LIMIT 1)
+                AND NOT EXISTS (SELECT 1 FROM queue WHERE claimed=1)
+            """,
+                (ticket,),
+            ).rowcount
+            if not changed:
+                raise Failure(409, "Check queue order and any uncertain starts")
+        self.starting = ticket
+        try:
+            yield
+            self.remove([ticket])
+        finally:
+            self.starting = None

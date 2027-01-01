@@ -323,3 +323,85 @@ def test_library_rejects_failed_replacement(client):
     assert request("/server/files/gcodes/Cube%201.gcode") == (200, JOB)
     assert request(target, upload(name="other.gcode", path="Cube 1.gcode"))[0] == 409
     assert request(target, upload(path=".thumbs"))[0] == 400
+
+
+def test_explicit_queue_is_ordered_and_locks_revisions(client):
+    request, calls, state, _ = client
+    path = "/server/job_queue/"
+    for name in ("A.gcode", "B.gcode"):
+        assert (
+            request("/server/files/upload", upload(b"; " + name.encode() + b"\n" + JOB, name=name))[
+                0
+            ]
+            == 201
+        )
+    result = request(path + "job", {"filenames": ["A.gcode", "A.gcode", "B.gcode"]})[1]["result"]
+    a, b, c = result["queued_jobs"]
+    assert result["queue_state"] == "paused" and len({i["job_id"] for i in (a, b, c)}) == 3
+    assert (
+        request(path + "job", {"filenames": ["A.gcode", "missing.gcode"], "reset": True})[0] == 404
+    )
+    assert request("/server/files/upload", upload(name="B.gcode", print="true"))[0] == 409
+    assert request("/server/files/gcodes/A.gcode", method="DELETE")[0] == 409
+    assert (
+        request(path + "jump?job_id=" + c["job_id"], {})[1]["result"]["queued_jobs"][0]["filename"]
+        == "B.gcode"
+    )
+    assert request(path + "job?job_ids=" + b["job_id"], method="DELETE")[0] == 200
+    assert request(path + "start", {})[0] == 409 and not calls
+    state["print_stats"]["state"] = "standby"
+    assert request(path + "start", {})[1]["result"]["queue_state"] == "paused"
+    [left] = request(path + "status")[1]["result"]["queued_jobs"]
+    assert left["job_id"] == a["job_id"]
+    assert request(path + "pause", {})[0] == 200
+    assert request(path + "job?all=true", method="DELETE")[1]["result"]["queued_jobs"] == []
+    assert calls == [("start", b"; B.gcode\n" + JOB)]
+
+
+def test_interrupted_queue_start_cannot_dispatch_twice(client, monkeypatch):
+    request, _, state, server = client
+    state["print_stats"]["state"] = "standby"
+    assert request("/server/files/upload", upload())[0] == 201
+    path = "/server/job_queue/"
+    assert request(path + "job?filenames=Cube%201.gcode", {})[0] == 200
+    attempts = []
+
+    def interrupted(*args):
+        attempts.append(True)
+        assert request(path + "status")[1]["result"]["queue_state"] == "starting"
+        raise OSError("lost reply")
+
+    monkeypatch.setattr(printctl, "operate", interrupted)
+    assert request(path + "start", {})[0] == 503
+    assert request(path + "start", {})[0] == 409 and len(attempts) == 1
+    assert request("/printer/print/start", {"filename": "Cube 1.gcode"})[0] == 409
+    assert len(attempts) == 1
+    assert request(path + "status")[1]["result"]["queued_jobs"][0]["start_uncertain"]
+    server.control = False
+    assert request(path + "job?all=true", method="DELETE")[0] == 403
+    assert request(path + "start", {})[0] == 403
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Persistent storage requires POSIX ownership")
+def test_uncertain_claim_survives_restart(client, tmp_path):
+    _, calls, status, _ = client
+    root = tmp_path / "retained"
+    root.mkdir(mode=0o700)
+    status["print_stats"]["state"] = "standby"
+    with slicer.Server(tmp_path, KEY, port=0, library=root, control=True) as server:
+        body = upload()
+        server.store(io.BytesIO(body), len(body), "sample")
+        server.queue.enqueue(["Cube 1.gcode"] * 2, False)
+        ticket, _, _ = server.queue.next_job()
+        with pytest.raises(OSError), server.queue.dispatch(ticket):
+            raise OSError("lost connection")
+    with slicer.Server(tmp_path, "0" * 64, port=0, library=root, control=True) as server:
+        first, second = server.queue.status()["queued_jobs"]
+        assert first["start_uncertain"]
+        server.queue.jump(second["job_id"])
+        with pytest.raises(slicer.Failure):
+            server.queue_request("start", {})
+        assert not calls
+        server.queue.remove([ticket])
+        assert server.queue_request("start", {})["queued_jobs"] == []
+        assert calls == [("start", JOB)]

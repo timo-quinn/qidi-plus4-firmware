@@ -65,8 +65,8 @@ mkdir -m 700 "$HOME/plus4-jobs"
 python3 -I -B /usr/local/lib/plus4-handover/slicer.py --library "$HOME/plus4-jobs"
 ```
 
-Use the same `--library` path each session. Only the prepared jobs and
-their metadata persist. Restarting always issues a fresh API key and never
+Use the same `--library` path each session. Prepared jobs, metadata and the queue
+persist. Restarting always issues a fresh API key and never
 initiates printing. Starting a saved job checks the commissioned profile
 digest, native or Studio import setting, print mode and stored byte digest.
 Reimport after a profile change. Recheck the actual filament, tooling,
@@ -110,6 +110,31 @@ A failed start can leave an uploaded file available. Check the status
 after an error or disconnect before attempting another start. In automatic
 mode a successful response acknowledges the initial feed request. Later
 stalls, filament faults and print failures still require monitoring.
+
+## Queue prepared jobs
+
+The bridge implements the [Moonraker job queue](https://moonraker.readthedocs.io/en/latest/external_api/job_queue/)
+with automatic transitions disabled. Each start requests one print. Clear
+the bed and repeat the normal preparation checks before starting another.
+A busy printer refuses the request. Finishing a job, reconnecting the
+slicer or restarting the bridge never releases the next job.
+
+| Request | Behaviour |
+| --- | --- |
+| `GET /server/job_queue/status` | Show ordered entries, elapsed times and `paused` or `starting`. Available in read-only mode. |
+| `POST /server/job_queue/job` | Send JSON such as `{"filenames":["case.gcode","case.gcode"],"reset":false}`. Up to 256 entries. A missing file rejects the entire batch. Use an array for names containing commas. |
+| `POST /server/job_queue/jump?job_id=ID` | Move one entry to the front. |
+| `DELETE /server/job_queue/job?job_ids=ID,ID` | Remove selected entries. Use `?all=true` to clear the queue. |
+| `POST /server/job_queue/start` | Check the first file and request a start through the commissioned controls. An accepted request removes one entry. |
+| `POST /server/job_queue/pause` | Keep the queue paused between starts. Use print controls to pause or cancel an active job. |
+
+Queue entries pin a specific upload. Remove all queued copies before
+replacing or deleting it. Run one bridge per library. If a start might
+have reached the printer without a confirmed reply, the ticket remains
+marked `start_uncertain` and blocks further bridge starts even across
+restarts with `--library`. Inspect the actual printer and current job
+before clearing that ticket. Never retry blindly. An accepted start
+does not establish that loading succeeded or the print finished.
 
 ## Import a Plus4 preset
 

@@ -21,18 +21,19 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
     from . import printctl, studio
-    from .job_library import MAX_JOB, RESERVE, Failure, Library, inspect_job
+    from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import printctl
     import studio
-    from job_library import MAX_JOB, RESERVE, Failure, Library, inspect_job
+    from job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 
 CHUNK = 65536
 MAX_FIELDS = 8192
 VERSION = "plus4-independent"
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
+QUEUE = "/server/job_queue/"
 
 
 def require(condition):
@@ -174,6 +175,7 @@ class Server(ThreadingHTTPServer):
         self.inbox = tempfile.TemporaryDirectory(dir=work)
         try:
             self.library = Library(Path(self.inbox.name), library)
+            self.queue = Queue(self.library)
             super().__init__(("127.0.0.1", port), Handler)
         except Exception:
             self.inbox.cleanup()
@@ -222,12 +224,48 @@ class Server(ThreadingHTTPServer):
             raise Failure(409, "Print profile unavailable")
         return ("studio/" if self.studio_profile else "native/") + mode + "/" + identity["profile"]
 
-    def start(self, name, expected=None):
+    def start(self, name, expected=None, ticket=None):
+        self.queue.check_claims()
         mode = self.mode()
         with self.library.select(name, self.profile(mode), expected) as path:
             if mode != self.mode():
                 raise Failure(409, "Print mode changed")
-            printctl.operate(self.work, mode, path)
+            if ticket is None:
+                printctl.operate(self.work, mode, path)
+            else:
+                with self.queue.dispatch(ticket):
+                    printctl.operate(self.work, mode, path)
+
+    def queue_request(self, action, params):
+        with self.exclusive():
+            if action == "job":
+                require("filenames" in params and params.keys() <= {"filenames", "reset"})
+                names = params["filenames"]
+                if isinstance(names, str):
+                    names = names.split(",")
+                require(
+                    isinstance(names, list)
+                    and 0 < len(names) <= 256
+                    and all(isinstance(n, str) and n for n in names)
+                )
+                reset = params.get("reset", False)
+                require(type(reset) is bool or reset in ("true", "false"))
+                self.queue.enqueue(names, reset in (True, "true"))
+            elif action == "jump":
+                require(set(params) == {"job_id"} and isinstance(params["job_id"], str))
+                self.queue.jump(params["job_id"])
+            elif action == "start":
+                require(not params)
+                state = self.snapshot()["status"]
+                if state["print_stats"]["state"] not in ("standby", "complete", "cancelled"):
+                    raise Failure(409, "Printer is busy")
+                ticket, name, identity = self.queue.next_job()
+                self.start(name, identity, ticket)
+            elif action == "pause":
+                require(not params)  # Paused between jobs by design.
+            else:
+                raise Failure(404, "Unknown queue operation")
+            return self.queue.status()
 
     def item(self, name):
         item = self.library.items(self.control).get(name)
@@ -375,6 +413,9 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith(FILES):
                 require(not params)
                 return self.download(unquote(path[len(FILES) :], errors="strict"))
+            if path == QUEUE + "status":
+                require(not params)
+                return 200, {"result": server.queue.status()}
             if path == "/server/files/roots":
                 require(not params)
                 return 200, {"result": [server.library.root_info(server.control)]}
@@ -401,6 +442,13 @@ class Handler(BaseHTTPRequestHandler):
         length = int(lengths[0]) if lengths else 0
         require(0 <= length <= MAX_JOB + MAX_FIELDS * 12)
         if self.command == "DELETE":
+            if path == QUEUE + "job":
+                require(not length and (params == {"all": "true"} or set(params) == {"job_ids"}))
+                tickets = None if "all" in params else params["job_ids"].split(",")
+                require(tickets is None or (len(tickets) <= 256 and all(tickets)))
+                with server.exclusive():
+                    server.queue.remove(tickets)
+                    return 200, {"result": server.queue.status()}
             if not path.startswith(FILES):
                 raise Failure(404, "Unknown endpoint")
             require(not length and not params)
@@ -420,6 +468,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(data, object_pairs_hook=unique)
             require(isinstance(body, dict) and not params.keys() & body.keys())
             params.update(body)
+        if path.startswith(QUEUE):
+            return 200, {"result": server.queue_request(path[len(QUEUE) :], params)}
         if path == "/printer/print/start":
             require(set(params) == {"filename"} and isinstance(params["filename"], str))
             with server.exclusive():
