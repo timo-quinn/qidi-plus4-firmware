@@ -1,8 +1,10 @@
 """One foreground printer, one trusted HTTPS job origin, no automatic retries."""
 
 import contextlib
+import hashlib
 import http.client
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -119,11 +121,76 @@ class Jobs:
         self.job = {}
         self.current = {}
         self.preview = None
+        self.binding = None
         self.pending = False
         self.stopped = -1
         self.cancelled = threading.Event()
         with server.library.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS cloud_requests (uid TEXT PRIMARY KEY)")
+
+    def reconnect(self, status):
+        """Called once, under the library lease, before starting any workers."""
+        broker = self.server.broker
+        identity = [self.base.geturl(), self.server.studio_profile]
+        contexts = [self.tls]
+        if broker and broker.jobs:
+            # Bind the routes and principals without persisting credentials.
+            profile = broker.profile
+            identity.extend(
+                profile[field]
+                for field in (
+                    "host",
+                    "port",
+                    "client_id",
+                    "username",
+                    "serial",
+                    "shard",
+                    "user",
+                    "focus_topic",
+                )
+            )
+            contexts.append(ssl.create_default_context(cafile=profile.get("ca")))
+        digest = hashlib.sha256(json.dumps(identity).encode())
+        for context in contexts:
+            digest.update(b"trust")
+            for cert in sorted(context.get_ca_certs(binary_form=True)):
+                digest.update(hashlib.sha256(cert).digest())
+        self.binding = digest.hexdigest()
+        stats = status["print_stats"]
+        uid = status["plus4_handover"].get("job_uid")
+        with self.server.library.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS cloud_link (
+                singleton INTEGER PRIMARY KEY, binding TEXT NOT NULL, uid TEXT NOT NULL,
+                revision TEXT NOT NULL, stamp INTEGER NOT NULL
+            )""")
+            if (
+                status["webhooks"]["state"] != "ready"
+                or stats["state"] not in ("paused", "printing")
+                or not uid
+                or uid == "native"
+            ):
+                return
+            row = db.execute(
+                """SELECT runs.metadata,link.stamp FROM cloud_link AS link
+                   JOIN cloud_requests ON cloud_requests.uid=link.uid
+                   JOIN runs ON runs.revision=link.revision
+                   WHERE link.singleton=1 AND link.binding=? AND link.uid=?
+                   AND runs.instance=? AND runs.source=? AND runs.status='in_progress'""",
+                (self.binding, uid, self.server.instance, stats["filename"]),
+            ).fetchone()
+        if not row:
+            return
+        metadata = json.loads(row[0])
+        if metadata.get("uid") != uid:
+            return
+        self.job = {
+            "uid": uid,
+            "filename": metadata["filename"],
+            "plateIndex": metadata["plateindex"],
+        }
+        self.current = dict(
+            self.job, jobState="started", progress="downloading_100%", timestamp=row[1]
+        )
 
     def plate_png(self, revision):
         with self.lock:
@@ -135,7 +202,7 @@ class Jobs:
         with self.lock:
             return self.current.copy()
 
-    def publish(self, state, progress, **fields):
+    def publish(self, state, progress, *, revision=None, **fields):
         record = dict(
             self.job,
             jobState=state,
@@ -143,6 +210,23 @@ class Jobs:
             timestamp=int(time.time()),
             **fields,
         )
+        if self.binding and revision:
+            try:
+                with self.server.library.connect() as db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO cloud_link VALUES(1,?,?,?,?)",
+                        (
+                            self.binding,
+                            self.job["uid"],
+                            revision,
+                            record["timestamp"],
+                        ),
+                    )
+            except sqlite3.Error:
+                # A persistence error cannot undo the accepted start.
+                logging.getLogger(__name__).warning(
+                    "Remote job started without a durable reconnection record"
+                )
         with self.lock:
             self.current = record
         self.server.events.publish("notify_slice_download_print", record)
@@ -299,7 +383,7 @@ class Jobs:
 
                 self.check()
                 printctl.operate(server.work, self.mode, path, staged=staged, remote=remote)
-                self.publish("started", 100)
+                self.publish("started", 100, revision=metadata["uuid"])
         except (
             Failure,
             ValueError,

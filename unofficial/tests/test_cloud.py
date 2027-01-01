@@ -369,7 +369,7 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
         shard="test",
         user="operator",
         bound=True,
-        mapping={"standby": ["summary", "idle"]},
+        mapping={"standby": ["summary", "idle"], "paused": ["summary", "paused"]},
         focus_topic="d/device",
     )
     path = tmp_path / "profile.json"
@@ -403,7 +403,8 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
 
     try:
         assert ready.wait(4)
-        with bench.server(source.origin, source.ca, mqtt_profile=path, mqtt_jobs=True) as server:
+        options = {"mqtt_profile": path, "mqtt_jobs": True, "reconnect_job": True}
+        with bench.server(source.origin, source.ca, **options) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
             try:
@@ -425,6 +426,29 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
                 scope = {"uid": "job-71"}
                 assert request("printer.print.pause", scope, 7)["result"] == "ok"
                 assert request("printer.print.pause", scope, 7)["error"]
+            finally:
+                server.shutdown()
+                thread.join(5)
+                assert not thread.is_alive()
+        active_remote(bench)
+        for change in ({"user": "different"}, {"focus_topic": "d/other"}, {"serial": "other"}):
+            path.write_text(json.dumps(dict(record, **change)))
+            with bench.server(source.origin, source.ca, **options) as other:
+                assert other.cloud.status() == {}
+                with pytest.raises(Failure):
+                    other.broker.dispatch("printer.print.resume", scope, 8)
+        path.write_text(json.dumps(record))
+        with bench.server(source.origin, source.ca, **options) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5
+                while inbox.get(timeout=5) != {"server": "online"}:
+                    assert time.monotonic() < deadline
+                restored = request("server.cloud.job", {}, 10)["result"]
+                assert restored["uid"] == "job-71" and "filename" not in restored
+                assert request("printer.print.pause", scope, 7)["error"]
+                assert [req["action"] for req in bench.controls] == ["pause"]
                 assert request("printer.print.resume", scope, 8)["result"] == "ok"
                 assert request("printer.print.cancel", scope, 9)["result"] == "ok"
                 assert [req["action"] for req in bench.controls] == ["pause", "resume", "cancel"]
@@ -546,3 +570,66 @@ def test_agent_broadcast_to_bound_user_over_tls(tmp_path, bench, loopback_broker
     finally:
         observer.disconnect()
         observer.loop_stop()
+
+
+def active_remote(bench, phase="paused"):
+    bench.state["plus4_handover"]["job_uid"] = "job-71"
+    bench.state["print_stats"].update(
+        state=phase, filename="tmp123.gcode", total_duration=60, print_duration=57, filament_used=33
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "printing",
+        "opt_out",
+        "not_enrolled",
+        "service",
+        "uid",
+        "source",
+        "finished",
+        "shutdown",
+        "origin",
+        "missing_ledger",
+        "wrong_revision",
+        "trust",
+        "storage_fault",
+    ],
+)
+def test_bind_only_running_remote_job_after_restart(source, bench, change):
+    with bench.server(source.origin, source.ca, reconnect_job=change != "not_enrolled") as server:
+        if change == "storage_fault":
+            with server.library.connect() as db:
+                db.execute("""CREATE TRIGGER no_link BEFORE INSERT ON cloud_link
+                    BEGIN SELECT RAISE(ABORT,'unavailable'); END""")
+        assert server.invoke("POST", START, params(source.origin)) == "ok"
+        result = finish(server)
+        assert result["jobState"] == "started"
+        with server.library.connect() as db:
+            if change == "missing_ledger":
+                db.execute("DELETE FROM cloud_requests")
+            if change == "wrong_revision":
+                db.execute("UPDATE runs SET revision='different'")
+    active_remote(bench, "printing" if change == "printing" else "paused")
+    if change == "service":
+        bench.state["plus4_handover"]["instance"] = "b" * 32
+    if change == "uid":
+        bench.state["plus4_handover"]["job_uid"] = "other"
+    if change == "source":
+        bench.state["print_stats"]["filename"] = "tmp999.gcode"
+    if change == "finished":
+        bench.state["print_stats"]["state"] = "complete"
+    if change == "shutdown":
+        bench.state["webhooks"]["state"] = "shutdown"
+    origin = source.origin if change != "origin" else "https://example.invalid"
+    with bench.server(
+        origin, source.ca if change != "trust" else None, reconnect_job=change != "opt_out"
+    ) as server:
+        assert server.invoke("GET", STATUS, {}) == (
+            result if change in ("none", "printing") else {}
+        )
+        assert not server.cloud.busy()
+        assert server.cloud.preview is None
+    assert len(source.requests) == len(bench.called) == 1 and not bench.controls

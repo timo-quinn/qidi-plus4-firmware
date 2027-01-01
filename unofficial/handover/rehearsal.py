@@ -851,9 +851,15 @@ def remote_start(work, lanes):
         origin = "https://127.0.0.1:" + str(source.server_port)
         library = work / "remote-library"
         library.mkdir(mode=0o700)
-        with Server(
-            work, "c" * 64, port=0, library=library, control=True, job_origin=origin, job_ca=cert
-        ) as bridge:
+        options = {
+            "port": 0,
+            "library": library,
+            "control": True,
+            "job_origin": origin,
+            "job_ca": cert,
+            "reconnect_job": True,
+        }
+        with Server(work, "c" * 64, **options) as bridge:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 source.timeout = 5
                 bridge.timeout = 5
@@ -901,6 +907,12 @@ def remote_start(work, lanes):
                 assert bridge.active_plate("2") == png
                 print("Verified active remote plate and PNG", flush=True)
             print("Verified remote plate start over loopback TLS", lanes, flush=True)
+        if not lanes:
+            with Server(work, "d" * 64, **options) as restarted:
+                assert restarted.invoke("GET", "/server/cloud/job", {}) == result
+                assert restarted.snapshot()["status"]["print_stats"]["state"] == "paused"
+                assert not restarted.cloud.busy()
+                print("Verified remote job reconnection without restarting or resuming", flush=True)
 
 
 def reporting_check(work, uid="native"):

@@ -118,9 +118,17 @@ the service, sample time, selected SD file and job identity. Resume only
 applies to an ordinary pause. It cannot confirm a filament change or
 clear a Box fault. During an active colour exchange, cancellation signals
 the exchange to stop at a check between operations. Confirm the actual
-printer state after every command. After bridge restart use local controls
-for an already running job. Arbitrary scripts and file management are
-unavailable on the broker.
+printer state after every command. Arbitrary scripts and file management
+are unavailable on the broker.
+
+By default, an active job needs local controls after a bridge restart.
+With [`--reconnect-job`](SLICER.md#reconnect-to-an-active-remote-job) and
+`--mqtt-jobs` on both launches, a matching active job accepts new scoped
+commands again. Keep the same broker host, port, client ID, username,
+device serial, shard, bound user, topic and trusted CA certificates.
+Switching broker command access on for the first time cannot grant it
+control over a previously started print. The original request IDs remain
+consumed. A recovered `server.cloud.job` response still omits the filename.
 
 ## Session interface
 

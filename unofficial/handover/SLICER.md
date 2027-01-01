@@ -193,6 +193,30 @@ For example, submit this JSON to `POST /printer/print/start` or as the
   samples in Klipper. Once dispatched, ordinary cancellation applies.
   Always verify the result before approaching or restarting the machine.
 
+#### Reconnect to an active remote job
+
+Use `--reconnect-job` on both bridge launches to recover the last accepted
+remote transfer after the bridge exits. This requires `--job-origin`,
+`--control` and the same private `--library`. Authenticate with the new
+bridge key. Read `/server/cloud/job` again after reconnecting. The bridge
+preserves the original `started` timestamp and plate number without
+sending another download notification. Preview images remain in memory
+and are lost when the bridge exits.
+
+The print service must still be ready and printing or paused on the same
+staged file. Its instance, job UID, request ledger, active history revision,
+origin, loaded CA certificates and Studio import setting must match. When
+[broker commands](REPORTING.md#broker-job-requests) are enabled, the
+broker binding must also match. Reconnection records only the UID,
+revision, acknowledgement time and a digest of the connection settings
+in the library. It never saves the signed URL or broker password.
+
+No download, start or resume command runs at startup. If the bridge exits
+before recording acceptance, the library write fails or a match is missing,
+use local controls and check the printer. An empty transfer status does
+not mean the printer stopped. Reconnection cannot resume an interrupted
+print after a host or Klipper restart.
+
 The [reporter](REPORTING.md) uses the remote job UID when Klipper
 selects the exact staged file. Use [broker job requests](REPORTING.md#broker-job-requests)
 for opt-in MQTT control. The bridge excludes download URLs from status

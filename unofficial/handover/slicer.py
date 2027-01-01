@@ -447,6 +447,7 @@ class Server(ThreadingHTTPServer):
         usb_directory=None,
         job_origin=None,
         job_ca=None,
+        reconnect_job=False,
         mqtt_profile=None,
         mqtt_jobs=False,
         mqtt_agent_events=(),
@@ -464,6 +465,8 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Broker job requests require a private MQTT profile")
         if job_origin is not None and (not control or library is None):
             raise ValueError("Remote printing requires control and a persistent private library")
+        if reconnect_job and not job_origin:
+            raise ValueError("Reconnection requires a remote job origin")
         if job_ca is not None and not job_origin:
             raise ValueError("Supply a job origin for the CA")
         if panel_levelling and not panel_start:
@@ -549,6 +552,8 @@ class Server(ThreadingHTTPServer):
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance, self.events)
             self.history.observe(initial, force=True)
+            if reconnect_job:
+                self.cloud.reconnect(initial["status"])
             if self.panel_socket:
                 channel = self.resources.enter_context(
                     socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -2075,6 +2080,11 @@ def main():
         action="store_true",
         help="Also accept fresh remote job requests on the assigned topic",
     )
+    parser.add_argument(
+        "--reconnect-job",
+        action="store_true",
+        help="Retain and reattach to a matching active remote job after bridge restart",
+    )
     args = parser.parse_args()
     if args.panel_reload and not args.control:
         parser.error("--panel-reload requires --control")
@@ -2109,6 +2119,7 @@ def main():
         usb_directory=args.usb,
         job_origin=args.job_origin,
         job_ca=args.job_ca,
+        reconnect_job=args.reconnect_job,
         mqtt_profile=args.mqtt_profile,
         mqtt_jobs=args.mqtt_jobs,
         mqtt_agent_events=args.mqtt_agent_events,
