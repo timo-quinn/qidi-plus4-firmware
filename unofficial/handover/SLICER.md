@@ -2341,7 +2341,9 @@ The 2.1.3 `go_to_network` routine at `0x6286cc` opens page 62.
 `refresh_page_network` at `0x643e94` sets the interface buttons and the
 `t7` address field. The default view hides the network name and account
 controls. Scanning and joining require [separate permission](#panel-wi-fi-setup).
-Changing LAN mode and pairing a cloud account remain unavailable.
+The optional [Link pairing flow](REPORTING.md#pair-a-link-account-from-the-panel)
+requires a separate authorised signer, HTTPS service and pinned broker.
+Changing LAN mode remains unavailable.
 
 ### Panel Wi-Fi setup
 

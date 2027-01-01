@@ -169,7 +169,7 @@ class Publisher:
         self.last[kind] = request
 
 
-def valid(image):
+def valid(image, side=SIDE):
     """Check the complete run stream before sending even the first serial fragment."""
     if not 48 <= len(image) <= MAX_IMAGE or len(image) % 4 or image.translate(None, ALPHABET):
         return False
@@ -177,7 +177,7 @@ def valid(image):
     version, w, h, marker, size, length, reserved, flags = struct.unpack_from("<8I", data)
     end = 32 + size + length
     if (
-        (version, w, h, marker, reserved, flags) != (3, SIDE, SIDE, MAGIC, 0, 0)
+        (version, w, h, marker, reserved, flags) != (3, side, side, MAGIC, 0, 0)
         or not 2 <= size <= 2048
         or size % 2
         or len(data) != end + 3 - end % 3
@@ -198,11 +198,22 @@ def valid(image):
             if not count:
                 return False
         pixels += count
-    return pixels == SIDE * SIDE
+    return pixels == side * side
 
 
 class Transfer:
     """One selected revision. Only fixed commands and ColPic symbols reach the UART."""
+
+    @classmethod
+    def qr(cls, folder, revision):
+        data = read(folder / ("pair-" + revision), MAX_IMAGE)
+        if not valid(data, 256):
+            raise ValueError("Invalid pairing artwork")
+        transfer = cls.__new__(cls)
+        transfer.image = data
+        transfer.offset = 0
+        transfer.visible = False
+        return transfer
 
     def __init__(self, folder, revision):
         self.folder = folder

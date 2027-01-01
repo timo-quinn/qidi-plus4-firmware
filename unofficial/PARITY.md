@@ -46,8 +46,13 @@ does not provision site-specific installers or QIDI services.
 
 The [Plus4 network guide](https://wiki.qidi3d.com/en/X-Plus4/Manual/wifi)
 describes pairing a signed-in QIDI Link app with a code displayed by the
-printer, then using that account in QIDI Studio. The local account tests
-exercise a separate credential store. Validation of that online flow
+printer, then using that account in QIDI Studio. The independent
+[panel pairing flow](handover/REPORTING.md#pair-a-link-account-from-the-panel)
+has been exercised against a synthetic signer, HTTPS event stream and TLS
+broker. A decoder read the QR reconstructed from page 28 writes. Replays
+covered callback failure, account mismatches, cancellation, local logout,
+storage errors and restart. The local dashboard accounts use a separate
+credential store. Validation of the online flow
 requires an authorised test device and account, confirmation that the
 app and desktop see the same device, and a check that unbinding ends
 remote access. Keep pairing codes and tokens out of test fixtures.

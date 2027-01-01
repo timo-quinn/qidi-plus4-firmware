@@ -598,6 +598,7 @@ class Server(ThreadingHTTPServer):
         job_ca=None,
         reconnect_job=False,
         mqtt_profile=None,
+        panel_pairing=None,
         device_report_profile=None,
         notifier_profile=None,
         mqtt_jobs=False,
@@ -716,9 +717,32 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Status queries require a private MQTT profile")
         if mqtt_models and not (mqtt_profile and model_config):
             raise ValueError("Model sharing requires public models and a private MQTT profile")
+        if panel_pairing and not (
+            panel_network
+            and mqtt_profile
+            and device_report_profile
+            and control
+            and not (
+                mqtt_control
+                or mqtt_jobs
+                or mqtt_materials
+                or mqtt_models
+                or mqtt_queries
+                or mqtt_agent_events
+            )
+        ):
+            raise ValueError(
+                "Panel pairing requires panel network, control, device reporting and a read-only broker"
+            )
         self.model_config = dashboard.model_config(
             model_config,
-            private=(mqtt_profile, device_report_profile, notifier_profile, *regions.values()),
+            private=(
+                None if panel_pairing and not os.path.lexists(mqtt_profile) else mqtt_profile,
+                device_report_profile,
+                panel_pairing,
+                notifier_profile,
+                *regions.values(),
+            ),
         )
         if mqtt_jobs and not mqtt_profile:
             raise ValueError("Broker job requests require a private MQTT profile")
@@ -753,7 +777,8 @@ class Server(ThreadingHTTPServer):
             )
         self.wifi = panel_wifi.Controller(work, wifi_save, forget=wifi_forget) if wifi else None
         self.panel_socket = (
-            wifi
+            panel_pairing is not None
+            or wifi
             or panel_adjust
             or panel_manual
             or panel_start
@@ -879,7 +904,15 @@ class Server(ThreadingHTTPServer):
                 self.resources.callback(self.cloud.close)
             self.broker = None
             self.reporter = None
-            if mqtt_profile:
+            self.pairing = None
+            if panel_pairing:
+                if __package__:
+                    from .pairing import Controller
+                else:
+                    from pairing import Controller
+                self.pairing = Controller(self, panel_pairing, device_report_profile, mqtt_profile)
+                self.resources.callback(self.pairing.close)
+            elif mqtt_profile:
                 if __package__:
                     from .mqtt_bridge import Broker
                 else:
@@ -962,6 +995,7 @@ class Server(ThreadingHTTPServer):
                 network=addresses,
                 icons=bool(self.pictures and self.pictures.icons),
                 job_mapping=self.job_mapping and self.panel_start,
+                pairing=self.pairing.snapshot() if self.pairing else None,
                 wifi_route=Path(self.inbox.name).name if self.wifi else "",
                 wifi=self.wifi.snapshot
                 if self.wifi and time.monotonic() < self.wifi.until
@@ -1026,6 +1060,28 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action in (
+            "pair-open",
+            "pair-live",
+            "pair-visible",
+            "pair-stop",
+            "pair-ask",
+            "pair-back",
+            "pair-drop",
+        ):
+            require(
+                self.pairing
+                and len(args) == 1
+                and math.isfinite(stamp)
+                and stamp > self.panel_stamp
+            )
+            if action != "pair-stop":
+                status = self.check_panel(panel, stamp, permission=True)
+                require(status["plus4_handover"].get("panel") == "connected")
+            self.pairing.handle(request, stamp, panel, action, args[0])
+            if action != "pair-stop":
+                self.panel_stamp = stamp
+            return
         if action in ("wifi-scan", "wifi-join", "wifi-forget"):
             require(self.wifi is not None)
 
@@ -1337,6 +1393,12 @@ class Server(ThreadingHTTPServer):
             except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
                 continue
 
+    def _paired_reports(self, stop):
+        while not stop.is_set():
+            if self.pairing.ready.wait(0.2):
+                self.pairing.activate(stop)
+                return
+
     def serve_forever(self, poll_interval=0.5):
         stop = threading.Event()
         monitor = threading.Thread(target=self._monitor, args=(stop,), daemon=True)
@@ -1346,10 +1408,10 @@ class Server(ThreadingHTTPServer):
             else None
         )
         # Binding loss must not stop local supervision or cancel a print.
-        remote_stop = threading.Event()
+        remote_stop = self.pairing.stop if self.pairing else threading.Event()
         reporter = (
             threading.Thread(target=self.reporter.run, args=(remote_stop,), daemon=True)
-            if self.reporter
+            if self.reporter and not self.pairing
             else None
         )
         broker = (
@@ -1357,6 +1419,8 @@ class Server(ThreadingHTTPServer):
             if self.broker
             else None
         )
+        if self.pairing:
+            broker = threading.Thread(target=self._paired_reports, args=(remote_stop,), daemon=True)
         notifications = None
         if self.notifier:
             notifications = threading.Thread(target=self.notifier.run, args=(stop,), daemon=True)
@@ -3382,6 +3446,11 @@ def main():
     )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
+        "--panel-pairing",
+        type=Path,
+        help="Provision a new read-only MQTT profile from Network on the 2.1.3 panel",
+    )
+    parser.add_argument(
         "--update-state",
         type=Path,
         help="Trusted local installer inventory for independently provisioned units",
@@ -3592,6 +3661,7 @@ def serve(args, work, key, expected):
         job_ca=args.job_ca,
         reconnect_job=args.reconnect_job,
         mqtt_profile=args.mqtt_profile,
+        panel_pairing=args.panel_pairing,
         notifier_profile=args.notifier_profile,
         device_report_profile=args.device_report_profile,
         mqtt_jobs=args.mqtt_jobs,

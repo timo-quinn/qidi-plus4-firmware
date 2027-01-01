@@ -57,6 +57,7 @@ RUNTIME = (
     "mqtt_bridge.py",
     "mqtt_report.py",
     "device_report.py",
+    "pairing.py",
     "notifier.py",
     "studio.py",
     "premount.sh",

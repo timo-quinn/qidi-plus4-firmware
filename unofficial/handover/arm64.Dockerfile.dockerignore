@@ -24,6 +24,7 @@
 !unofficial/handover/box_view.py
 !unofficial/handover/job_library.py
 !unofficial/handover/cloud.py
+!unofficial/handover/pairing.py
 !unofficial/handover/updates.py
 !unofficial/handover/usb.py
 !unofficial/handover/job_history.py

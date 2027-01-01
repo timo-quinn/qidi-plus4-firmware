@@ -8,6 +8,113 @@ The standalone client reads selected Klippy fields and accepts only requests for
 status updates. It has no job control, G-code execution, account
 enrolment or broker discovery.
 
+## Pair a Link account from the panel
+
+This opt-in bridge feature implements the 2.1.3 QR and account flow
+against an operator-provisioned service. It requires an **authorised
+signer**, a device identity, an HTTPS origin and a known TLS broker.
+The build includes no vendor keys, signer or QIDI binaries. The
+[tests](../tests/test_pairing.py) use a disposable HTTPS service and
+Mosquitto on loopback. QIDI Link, Studio and the vendor service have
+yet to be tested together. Leave this option off without the required
+authorisation. Anyone who can see a live code may try to claim the device.
+
+Install `qrcode==7.4.2` and `paho-mqtt==2.1.0` in the Linux bridge
+environment. Use a dedicated persistent directory owned by the service
+user with mode `0700` outside the checkout, runtime and shared files.
+Create the [device report profile](#periodic-https-device-reports) and
+a separate pairing file there, each with mode `0600`. The device profile
+selects the HTTPS origin, trust roots, region and interface priority for
+both enrolment and periodic reports. The first usable interface in that
+profile supplies the MAC and IPv4 address, regardless of the tab shown
+on the panel. The following pairing example uses a synthetic identity.
+
+```json
+{
+  "signer": "/run/plus4-signing/request.sock",
+  "broker": {
+    "host": "broker.example",
+    "port": 8883,
+    "serial": "example",
+    "client_id": "bench-printer",
+    "shard": "example",
+    "version": "test",
+    "ver": "one",
+    "mapping": {"standby": ["summary", "idle"]}
+  }
+}
+```
+
+Supply the [broker mapping](#connect-an-authorised-broker) for your
+service, optionally including `ca` and `focus_topic`. Leave out the user,
+binding, panel alias and credentials. Start the bridge with a **new**
+absolute MQTT file path in that directory. For example, add these flags
+to the [slicer bridge](SLICER.md#network-view-on-the-213-panel).
+
+```sh
+--control --panel-network --network-interface eth0 \
+--panel-pairing "$HOME/plus4-private/pair.json" \
+--device-report-profile "$HOME/plus4-private/device.json" \
+--mqtt-profile "$HOME/plus4-private/mqtt.json"
+```
+
+1. From idle Home open Network on the connected 2.1.3 panel. With a
+   usable address, tap the account control on page 62. The bridge requests
+   a code and opens the status stream before displaying the QR on page 28.
+2. Scan only from the intended account. Back cancels the local session.
+   The code expires locally after two minutes or four seconds without a
+   panel heartbeat. The bridge checks the displayed session, idle printer,
+   current network and callback result before accepting credentials.
+   If the process is interrupted after the callback, check the account at
+   the provider before retrying. A local failure cannot undo a server action.
+3. On success, page 105 shows a short nickname or `Linked`. The bridge
+   creates the private MQTT file without replacing any existing file,
+   starts read-only reporting and reuses that file on restart. The bearer
+   token is never saved. Job commands, broker controls, extra queries,
+   model and material sharing and agent forwarding are disabled in this mode.
+4. To stop reporting locally, open the account, tap logout and confirm
+   on page 107 within 15 seconds. Cancel keeps the session. Confirmation
+   stops reporting and saves a [binding-loss marker](#binding-loss).
+   If the panel shows `Retry logout`, fix storage and retry before restarting.
+   Without a durable marker the old file could reconnect on restart.
+   With the marker, the bridge still serves local clients and the account
+   button stays hidden. The credentials remain on disk. Revoke them and
+   remove the device separately at the provider. Use a fresh profile path
+   for an authorised new binding.
+
+### Signing and service contract
+
+Use a private Unix stream socket owned and served by the bridge user or
+root. For each POST the bridge sends one newline-terminated UTF-8 JSON
+object with `origin`, `path` and `body`. The last field is the exact request
+body as a string. The signer must authorise the origin, route and device.
+It returns one JSON line of at most 8192 bytes with exactly `X-Signature`,
+`X-Timestamp`, `X-DeviceId`, `X-Timezone` and `X-Nonce` as strings of 1–1024
+printable ASCII characters excluding spaces. The signer receives no
+bearer token. The bridge supplies the region and the 2.1.3 compatibility
+version `01.02.01.03`. The callback reports the configured build version.
+TLS verification is required. Redirects are refused.
+
+| HTTPS POST | Expected exchange |
+| --- | --- |
+| `/auth/v1/device/get/bindCode` | Send `serialNumber` and read the code from `data`. |
+| `/auth/v1/get/bind/status` | Send `serialNumber` and read `text/event-stream`. Handle `qr_invalid`, `qr_used`, `user_info` and `bind_success`. |
+| `/auth/v1/device/bind/callback` | Use the token from `user_info` once as a bearer credential. Send serial, MAC, IPv4, firmware version, region, `bind` and `directMqtt`. |
+
+The stream must supply a string `userId` and a token before success.
+The final `mqttIp` must match the configured host or host and port.
+The bridge checks any echoed serial and user ID and validates
+`mqttAccount` and `mqttPassword` before saving. No P2P licence or video
+session is provisioned.
+
+The 2.1.3 xindi export in `decompiled.c` covers the common headers
+(7333–7447), Network and QR drawing (49956–50247, 50818–50943,
+51757–51816), page transitions (159431–159489, 160721–160851),
+stream handlers (130311–130890), binding requests (144738–145646)
+and QR fragment including the spelling `regin` (145882–145938).
+The socket contract, session limits and local logout are independent
+implementation choices.
+
 ## Connect an authorised broker
 
 Use a separate account on a broker you administer or have explicit access

@@ -46,6 +46,7 @@ class Catalog(NamedTuple):
     wifi: object = None
     icons: bool = False
     tool_lists: object = None
+    pairing: object = None
 
 
 def publish(
@@ -70,6 +71,7 @@ def publish(
     wifi=None,
     icons=False,
     job_mapping=False,
+    pairing=None,
 ):
     tool_lists = {} if job_mapping else None
 
@@ -128,6 +130,7 @@ def publish(
                 wifi,
                 icons,
                 tool_lists,
+                pairing,
             ),
         ],
         ensure_ascii=False,
@@ -190,6 +193,28 @@ def read(work, status):
             and not (catalog.network and "wlan0" in catalog.network)
             or not panel_wifi.valid(catalog.wifi)
             or type(catalog.icons) is not bool
+            or catalog.pairing is not None
+            and not (
+                catalog.network
+                and isinstance(catalog.pairing, list)
+                and len(catalog.pairing) == 4
+                and re.fullmatch("[a-zA-Z0-9 ._-]{0,24}", catalog.pairing[3])
+                and re.fullmatch(r"tmp[a-z0-9_]{8}", catalog.pairing[0])
+                and re.fullmatch(r"(?:[a-f0-9]{32})?", catalog.pairing[1])
+                and catalog.pairing[2]
+                in (
+                    "idle",
+                    "opening",
+                    "scan",
+                    "used",
+                    "confirming",
+                    "paired",
+                    "revoked",
+                    "expired",
+                    "failed",
+                    "cancelled",
+                )
+            )
             or catalog.tool_lists is not None
             and (
                 not isinstance(catalog.tool_lists, dict)
@@ -244,6 +269,9 @@ class Browser:
         self.selection = None
         self.mapping = None
         self.request = None
+        self.pair_route = None
+        self.pair_id = None
+        self.pair_button = None
         self.notice = None
         self.until = 0
         self.route = None
@@ -907,7 +935,7 @@ def box_lines(status, materials, notice=None):
 
 
 SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32}
-SETTINGS_PAGES = (*SETTINGS_TABS.values(), 51, 52, *panel_wifi.PAGES)
+SETTINGS_PAGES = (*SETTINGS_TABS.values(), 28, 51, 52, 105, 107, *panel_wifi.PAGES)
 ADJUST_PAGES = (95, 14, 15, 16, 61)
 
 
@@ -935,6 +963,13 @@ NAV_RELEASES = {
     (58, 37, 32),
     (3, 1, 62),
     (62, 8, 22),
+    (62, 20, 28),
+    (62, 20, 105),
+    (105, 8, 107),
+    (105, 9, 62),
+    (107, 1, 105),
+    (107, 0, 105),
+    (28, 9, 62),
     (22, 10, 62),
     (23, 0, 22),
     (27, 0, 22),
@@ -955,6 +990,125 @@ NAV_RELEASES = {
     for key, target in (*SETTINGS_TABS.items(), (35, 4))
     if source != target
 }
+
+
+def stop_pairing(browser, stamp):
+    return [uuid.uuid4().hex, stamp, browser.panel, "pair-stop", browser.pair_id]
+
+
+def pairing_page(browser, catalog, session, work, source, widget, write, confirm):
+    from unofficial.screen.protocol import END
+
+    route, request, phase, alias = catalog.pairing
+    if phase == "paired" or source in (105, 107):
+        if source == 28:
+            write(b"vis cp0,0" + END)
+            write(b"cp0.close()" + END)
+            browser.transfer = None
+        target = 62
+        action = None
+        if phase == "paired":
+            if source == 62 or (source == 28 and widget is None and request == browser.pair_id):
+                browser.pair_route, browser.pair_id = route, request
+                target = 105
+            elif source in (105, 107) and (browser.pair_route, browser.pair_id) == (route, request):
+                if source == 105:
+                    if widget == 8:
+                        browser.until = time.monotonic() + 15
+                        action = "pair-ask"
+                        target = 107
+                    elif widget is None:
+                        target = 105
+                elif widget == 1:
+                    action = "pair-back"
+                    target = 105
+                elif time.monotonic() < browser.until and widget is None:
+                    target = 107
+                elif time.monotonic() < browser.until and widget == 0:
+                    action = "pair-drop"
+                    target = 105
+                    alias = "Stopping reports"
+                else:
+                    action = "pair-back"
+        if target != source:
+            write(f"page {target}".encode("ascii") + END)
+            confirm(target)
+        if action:
+            send_box(work, route, [uuid.uuid4().hex, session.stamp, browser.panel, action, request])
+        if target == 62:
+            browser.pair_id = browser.pair_route = None
+            lines = list(network_lines(browser, catalog, None))
+        elif target == 105:
+            lines = [f't8.txt="{alias}"']
+        else:
+            lines = []
+        for line in lines:
+            write(line.encode("ascii") + END)
+        return target, len(lines)
+    if source == 62:
+        browser.pair_route = route
+        browser.pair_id = uuid.uuid4().hex
+        browser.until = time.monotonic() + 5
+        browser.transfer = None
+        write(b"page 28" + END)
+        confirm(28)
+        for command in (
+            b"vis cp0,0",
+            b"cp0.close()",
+            b"vis p0,1",
+            b"vis p1,0",
+            b"vis t7,0",
+            b"vis t8,0",
+            b"tm0.en=0",
+            b"gm0.en=0",
+        ):
+            write(command + END)
+        send_box(work, route, [browser.pair_id, session.stamp, browser.panel, "pair-open", None])
+        return 28, 8
+
+    action = "pair-live"
+    count = 0
+    if (
+        widget is not None
+        or (request != browser.pair_id and time.monotonic() >= browser.until)
+        or (request == browser.pair_id and phase not in ("opening", "scan", "used", "confirming"))
+    ):
+        write(b"vis cp0,0" + END)
+        write(b"cp0.close()" + END)
+        if phase in ("idle", "opening", "scan", "used", "confirming") or request != browser.pair_id:
+            send_box(work, route, stop_pairing(browser, session.stamp))
+        browser.pair_id = browser.pair_route = browser.transfer = None
+        write(b"page 62" + END)
+        confirm(62)
+        lines = list(network_lines(browser, catalog, None))
+        for line in lines:
+            write(line.encode("ascii") + END)
+        return 62, len(lines) + 2
+    if request != browser.pair_id:
+        return 28, 0
+    if phase == "scan":
+        if not browser.transfer:
+            try:
+                browser.transfer = panel_images.Transfer.qr(work / route, request)
+            except (ValueError, OSError):
+                return 28, 0
+            write(b"vis p0,0" + END)
+            count += 1
+
+        def emit(command):
+            write(command + END)
+            return True
+
+        count += browser.transfer.send(emit)
+        if browser.transfer.visible:
+            action = "pair-visible"
+    elif browser.transfer:
+        write(b"vis cp0,0" + END)
+        write(b"cp0.close()" + END)
+        browser.transfer = None
+        count += 2
+    send_box(work, route, [uuid.uuid4().hex, session.stamp, browser.panel, action, request])
+    return 28, count
 
 
 def settings_lines(page, browser, catalog, widget):
@@ -987,7 +1141,16 @@ def network_lines(browser, catalog, widget):
         yield f't10.txt="{name}"'
     yield f"vis t9,{int(bool(name))}"
     yield f"vis t10,{int(bool(name))}"
-    for item in ("t3", "t6", "b10", "b20", "b21"):
+    browser.pair_button = None
+    if catalog.pairing and (
+        catalog.pairing[2] == "paired"
+        or ip
+        and catalog.pairing[2] in ("idle", "expired", "failed", "cancelled")
+    ):
+        browser.pair_button = (catalog.pairing[:3], selected, ip)
+        yield "b20.picc=312"
+    yield f"vis b20,{int(browser.pair_button is not None)}"
+    for item in ("t3", "t6", "b10", "b21"):
         yield f"vis {item},0"
     for index, name in ((6, "wlan0"), (7, "eth0")):
         yield f"vis b{index},{int(name in addresses)}"
@@ -1254,6 +1417,21 @@ def browse(
         )
         and session.browser.panel == status["plus4_panel"]["instance"]
     )
+    if source in (28, 105, 107) and (
+        not settings_valid
+        or not catalog.pairing
+        or session.browser.pair_route != catalog.pairing[0]
+        or status["plus4_handover"].get("panel") != "connected"
+        or widget == 33
+    ):
+        if source == 28:
+            write(b"vis cp0,0" + END)
+            write(b"cp0.close()" + END)
+            if session.browser.pair_route:
+                send_box(
+                    work, session.browser.pair_route, stop_pairing(session.browser, session.stamp)
+                )
+        settings_valid = False
     if source == 15:
         if not settings_valid:
             report["abort_mesh"] = session.browser.request
@@ -1331,6 +1509,23 @@ def browse(
             if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
                 raise ValueError("Interrupted levelling request")
             send_box(work, browser.route, message)
+    elif source in (28, 105, 107) or (
+        source == 62
+        and widget == 20
+        and catalog.pairing
+        and session.browser.pair_button
+        == (
+            catalog.pairing[:3],
+            session.browser.interface,
+            catalog.network.get(session.browser.interface),
+        )
+        and catalog.pairing[2] in ("idle", "expired", "failed", "cancelled", "paired")
+        and status["plus4_handover"].get("panel") == "connected"
+    ):
+        page, count = pairing_page(
+            session.browser, catalog, session, work, source, widget, write, confirm
+        )
+        session.page = page
     elif settings_page:
         page = source
         browser = session.browser
@@ -1543,6 +1738,9 @@ def refresh(session, port, work, stop, sample, keypad_input):
         if len(touches) >= 2:
             raise ValueError("Ambiguous file selection")
         packet = port.read(7)
+        if session.page == 28 and packet == b"\xfc" + END and not touches and not port.in_waiting:
+            touches.append(bytes([9, 1]))
+            break
         if session.page == 23 and packet[:1] == b"\x70" and not touches:
             keyboard = panel_wifi.keyboard(port, packet)
             break
@@ -1579,10 +1777,12 @@ def refresh(session, port, work, stop, sample, keypad_input):
         "box": None,
         "initialized": False,
     }
-    if session.page in (14, 16) and (
+    if session.page in (14, 16, 107) and (
         not 0 < session.stamp - previous <= 2 or session.confirmed != status.get("plus4_panel")
     ):
         session.browser.motion = None
+        if session.page == 107:
+            session.browser.until = 0
     if result is not None:
         report["entry"] = result["value"] if result.get("kind") == "setting" else -1
         report["events"] = [result.get("kind", "discard")]

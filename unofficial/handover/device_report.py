@@ -63,8 +63,8 @@ def binding_lost(body):
     return isinstance(data, dict) and type(data.get("code")) is int and data["code"] == 40004
 
 
-class Reporter:
-    def __init__(self, path, broker, broker_path):
+class Settings:
+    def __init__(self, path):
         config = mqtt_report.private_json(path)
         if not isinstance(config, dict) or not {
             "origin",
@@ -92,8 +92,22 @@ class Reporter:
         ):
             raise ValueError("Invalid device report settings")
         self.tls = ssl.create_default_context(cafile=config.get("ca"))
+
+
+def sync_parent(path):
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+class Reporter(Settings):
+    def __init__(self, path, broker, broker_path):
+        super().__init__(path)
         self.broker = broker
         self.marker = mqtt_report.revocation(broker_path)
+        self.marker_failed = False
         self.schedule = Schedule(time.monotonic(), broker.profile["bound"])
 
     def run(self, stop):
@@ -153,19 +167,19 @@ class Reporter:
     def block_reconnect(self):
         # Do not alter or copy credentials. An explicit operator rebind is required.
         try:
-            fd = os.open(self.marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(b"unbound\n")
-                f.flush()
-                os.fsync(f.fileno())
-            directory = os.open(self.marker.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        except FileExistsError:
-            pass
+                fd = os.open(self.marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass  # Even an empty marker blocks access. Retry the directory sync.
+            else:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(b"unbound\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+            sync_parent(self.marker)
+            self.marker_failed = False
         except OSError:
+            self.marker_failed = True
             print(
                 "Could not persist binding loss. Disable the MQTT profile before restart.",
                 file=sys.stderr,

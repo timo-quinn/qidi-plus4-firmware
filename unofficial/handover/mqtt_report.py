@@ -47,6 +47,7 @@ def validate(record):
     if not isinstance(record, dict) or not REQUIRED <= record.keys() <= REQUIRED | {
         "ca",
         "focus_topic",
+        "panel_alias",
     }:
         raise ValueError("Invalid report profile")
     for k, v in record.items():
@@ -56,6 +57,10 @@ def validate(record):
             raise ValueError("Missing report parameter")
     if (
         not re.fullmatch("[a-zA-Z0-9.-]{1,253}", record["host"])
+        or (
+            "panel_alias" in record
+            and not re.fullmatch("[a-zA-Z0-9 ._-]{1,24}", record["panel_alias"])
+        )
         or type(record["port"]) is not int
         or not 1 <= record["port"] <= 65535
         or type(record["bound"]) is not bool
