@@ -1248,6 +1248,31 @@ or WebSocket request within five seconds. A WebSocket ticket grants the
 same permissions as the issuing bridge. Keep URLs private and issue a new
 ticket on reconnect. Never put the API key in a URL.
 
+### Saved camera views
+
+In control mode with a camera configured, clients can create up to eight
+named views of the operator-selected feed. For example, send this JSON
+to `POST /server/webcams/item` or `server.webcams.post_item`.
+
+```json
+{"name":"Bed","stream_url":"/webcam/?action=stream","rotation":180,"flip_horizontal":true}
+```
+
+The response contains `webcam` with its assigned `uid`. Supply that ID
+with changed fields to update or rename a view. A POST using an existing
+name updates that view. Use `DELETE /server/webcams/item` or
+`server.webcams.delete_item` with `uid` or `name` to remove it.
+Connected clients receive `notify_webcams_changed` with the updated list.
+The configured `Plus4` entry remains read-only.
+
+Clients apply rotation (0, 90, 180 or 270 degrees), mirroring, visibility,
+aspect ratio and frame rate preferences. The feed and recording settings
+are unchanged. The only allowed service is `mjpegstreamer` with the local
+stream and snapshot paths above. Views cannot point to external URLs,
+select devices or enable capture. With `--library`, views persist across
+sessions and remain hidden while the camera is disabled. They are stored
+separately from the two tables covered by preference backups.
+
 ### Retaining jobs across sessions
 
 For a persistent library, provide an absolute path to a dedicated local

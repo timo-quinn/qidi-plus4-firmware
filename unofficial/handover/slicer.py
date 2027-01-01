@@ -635,6 +635,7 @@ class Server(ThreadingHTTPServer):
                     self, mqtt_profile, mqtt_jobs, mqtt_agent_events, materials=mqtt_materials
                 )
             self.preferences = Preferences(self.library)
+            self.views = camera.Views(self.library, self.events)
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance, self.events)
             self.history.observe(initial, force=True)
@@ -1501,7 +1502,11 @@ class Server(ThreadingHTTPServer):
         if method == "POST" and path == "/server/webcams/test":
             if not self.camera:
                 raise Failure(404, "Camera disabled")
-            return self.camera.describe(params, test=True)
+            return self.camera.test_view(self.views.item("GET", params))
+        if path == "/server/webcams/item" and self.camera:
+            if method != "GET" and not self.control:
+                raise Failure(403, "Read-only bridge")
+            return {"webcam": self.views.item(method, params)}
         if method == "GET":
             if path == "/machine/system_info":
                 require(not params)
@@ -1547,9 +1552,7 @@ class Server(ThreadingHTTPServer):
                 return self.tickets.issue()
             if path == "/server/webcams/list":
                 require(not params)
-                return {"webcams": [camera.INFO] if self.camera else []}
-            if path == "/server/webcams/item" and self.camera:
-                return self.camera.describe(params)
+                return {"webcams": self.views.listing() if self.camera else []}
             if path == "/printer/list_endpoints":
                 require(not params)
                 # Only the Klippy interfaces projected by this bridge. Query
@@ -2280,7 +2283,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.command == "POST"
                     or (
                         self.command == "DELETE"
-                        and path in (BATCH_DELETE, "/server/database/backup")
+                        and path
+                        in (BATCH_DELETE, "/server/database/backup", "/server/webcams/item")
                     )
                 )
                 and length <= (bridge_rpc.LIMIT if path == "/server/database/item" else MAX_FIELDS)

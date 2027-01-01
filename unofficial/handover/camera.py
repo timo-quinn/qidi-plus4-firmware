@@ -2,6 +2,7 @@
 
 import base64
 import http.client
+import json
 import os
 import re
 import secrets
@@ -9,6 +10,7 @@ import select
 import subprocess
 import threading
 import time
+import uuid
 
 if __package__:
     from .job_library import Failure
@@ -35,6 +37,105 @@ INFO = {
     "source": "config",
     "uid": "d7dafc6b-d11c-4562-a272-4fe4da905ec1",
 }
+
+
+def validate_view(item):
+    # The browser may transform its own image. Never accept a different
+    # device, upstream host, query parameters or client script here.
+    if (
+        set(item) != set(INFO)
+        or any(item[k] != INFO[k] for k in ("stream_url", "snapshot_url", "service", "extra_data"))
+        or item["source"] != "database"
+        or not isinstance(item["uid"], str)
+        or str(uuid.UUID(item["uid"])) != item["uid"]
+        or item["uid"] == INFO["uid"]
+        or not isinstance(item["name"], str)
+        or not re.fullmatch(r"[\w][\w .+-]{0,63}", item["name"])
+        or item["name"].strip() != item["name"]
+        or any(
+            not isinstance(item[k], str) or not re.fullmatch("[A-Za-z0-9_-]{1,48}", item[k])
+            for k in ("location", "icon")
+        )
+        or any(type(item[k]) is not bool for k in ("enabled", "flip_horizontal", "flip_vertical"))
+        or any(
+            type(item[k]) is not int or not 1 <= item[k] <= 60
+            for k in ("target_fps", "target_fps_idle")
+        )
+        or type(item["rotation"]) is not int
+        or item["rotation"] not in (0, 90, 180, 270)
+        or not isinstance(item["aspect_ratio"], str)
+        or not re.fullmatch("[1-9][0-9]{0,3}:[1-9][0-9]{0,3}", item["aspect_ratio"])
+    ):
+        raise Failure(400, "Invalid local camera view")
+    return item
+
+
+class Views:
+    """Saved client views of a single administrator-selected feed."""
+
+    def __init__(self, library, events):
+        self.library = library
+        self.events = events
+        self.lock = threading.Lock()
+        with library.connect() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS camera_views (uid TEXT PRIMARY KEY, data TEXT NOT NULL)"
+            )
+
+    @staticmethod
+    def _items(db):
+        views = [INFO]
+        for uid, data in db.execute("SELECT uid,data FROM camera_views ORDER BY uid LIMIT 9"):
+            item = validate_view(json.loads(data))
+            if item["uid"] != uid or len(views) > 8:
+                raise Failure(409, "Invalid saved views")
+            views.append(item)
+        return views
+
+    def listing(self):
+        with self.library.connect() as db:
+            return self._items(db)
+
+    def item(self, method, params):
+        key = "uid" if "uid" in params else "name"
+        if key not in params or (method != "POST" and set(params) != {key}):
+            raise Failure(400, "Choose a camera by name or UID")
+        with self.lock:
+            with self.library.connect() as db:
+                if method != "GET":
+                    db.execute("BEGIN IMMEDIATE")
+                views = self._items(db)
+                item = next((v for v in views if v[key] == params[key]), None)
+                if item is None and (
+                    key == "uid" or method != "POST" or "stream_url" not in params
+                ):
+                    raise Failure(404, "Unknown camera")
+                if method == "GET":
+                    return item
+                if item is INFO:
+                    raise Failure(403, "Configured camera is read-only")
+                if method == "DELETE":
+                    db.execute("DELETE FROM camera_views WHERE uid=?", (item["uid"],))
+                elif method == "POST":
+                    if item is None:
+                        if len(views) >= 9:
+                            raise Failure(409, "Delete a saved camera view first")
+                        item = dict(INFO, source="database", uid=str(uuid.uuid4()))
+                    item = validate_view({**item, **params})
+                    if any(
+                        v["name"].casefold() == item["name"].casefold() and v["uid"] != item["uid"]
+                        for v in views
+                    ):
+                        raise Failure(409, "Camera name already in use")
+                    db.execute(
+                        "INSERT OR REPLACE INTO camera_views VALUES(?,?)",
+                        (item["uid"], json.dumps(item, allow_nan=False)),
+                    )
+                else:
+                    raise Failure(400, "Unsupported camera request")
+                listing = self._items(db)
+            self.events.publish("notify_webcams_changed", {"webcams": listing})
+            return item
 
 
 class Tickets:
@@ -229,17 +330,13 @@ class Camera:
                 raise Failure(503, "No fresh camera frame")
             return self.stamp, self.image
 
-    def describe(self, params, test=False):
-        if params not in ({"uid": INFO["uid"]}, {"name": INFO["name"]}):
-            raise Failure(404, "Unknown camera")
-        if not test:
-            return {"webcam": INFO}
+    def test_view(self, item):
         try:
             self.frame()
             ok = True
         except Failure:
             ok = False
-        result = {k: INFO[k] for k in ("name", "stream_url", "snapshot_url")}
+        result = {k: item[k] for k in ("name", "stream_url", "snapshot_url")}
         return dict(result, snapshot_reachable=ok)
 
     def serve(self, handler, params):

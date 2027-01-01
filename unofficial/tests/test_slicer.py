@@ -4385,3 +4385,106 @@ def test_sensor_measurements_restart_all_parameters_after_null_monitor(client):
     assert request("/server/temperature_store?include_monitors=true")[1]["result"][chamber][
         "temperatures"
     ] == [22, None, 24, 25]
+
+
+def test_saved_webcam_views_and_live_notifications(client):
+    from websockets.sync.client import connect
+
+    from unofficial.handover import camera
+
+    request, calls, _, server = client
+    device = camera.Camera(lambda stop: iter([]))
+    server.camera = device
+    server.resources.callback(device.close)
+    base = "/server/webcams/"
+    args = {
+        "name": "Face",
+        "stream_url": camera.INFO["stream_url"],
+        "rotation": 90,
+        "flip_horizontal": True,
+    }
+    address = f"127.0.0.1:{server.server_port}"
+    with connect(
+        "ws://" + address + "/websocket",
+        origin="http://" + address,
+        proxy=None,
+        additional_headers={"X-Api-Key": KEY},
+        open_timeout=3,
+        close_timeout=2,
+    ) as ws:
+        ws.send(json.dumps(rpc("server.webcams.post_item", args)))
+        item = json.loads(ws.recv(timeout=3))["result"]["webcam"]
+        assert item["source"] == "database" and item["rotation"] == 90 and item["flip_horizontal"]
+        assert item["uid"] != camera.INFO["uid"]
+
+        def notice():
+            msg = json.loads(ws.recv(timeout=3))
+            assert msg["method"] == "notify_webcams_changed"
+            assert msg["params"] == [request(base + "list")[1]["result"]]
+            return msg["params"][0]["webcams"]
+
+        assert notice() == [camera.INFO, item]
+        assert request(base + "item?name=Face")[1]["result"]["webcam"] == item
+        update = {"uid": item["uid"], "name": "Desk", "rotation": 180, "enabled": False}
+        edited = request(base + "item", update)[1]["result"]["webcam"]
+        assert edited == dict(item, **update) and notice() == [camera.INFO, edited]
+        assert request(base + "item?name=Face")[0] == 404
+        assert request(base + "test", {"uid": item["uid"]})[1]["result"]["name"] == "Desk"
+        server.control = False
+        assert request(base + "item?name=Desk", method="DELETE")[0] == 403
+        assert request(base + "item", args)[0] == 403
+        server.control = True
+        ws.send(json.dumps(rpc("server.webcams.delete_item", {"uid": item["uid"]})))
+        assert json.loads(ws.recv(timeout=3))["result"]["webcam"] == edited
+        assert notice() == [camera.INFO]
+    assert not calls
+
+
+def test_config_camera_is_fixed_and_saved_views_are_local(client):
+    from unofficial.handover import camera
+
+    request, calls, _, server = client
+    device = camera.Camera(lambda stop: iter([]))
+    server.camera = device
+    server.resources.callback(device.close)
+    path = "/server/webcams/item"
+    assert request(path + "?name=Plus4", method="DELETE")[0] == 403
+    assert request(path, {"uid": camera.INFO["uid"], "rotation": 90})[0] == 403
+    base = {"name": "Local", "stream_url": camera.INFO["stream_url"]}
+    for fields in (
+        {"stream_url": "http://example.invalid/stream"},
+        {"snapshot_url": "file:///unknown"},
+        {"name": "Plus4"},
+        {"service": "webrtc"},
+        {"rotation": 45},
+        {"enabled": 1},
+        {"target_fps": 10000},
+        {"extra_data": {"source": "Other"}},
+        {"uid": "unknown"},
+        {"location": "<script>"},
+        {"name": "../remote"},
+    ):
+        assert request(path, dict(base, **fields))[0] >= 400
+    assert request("/server/webcams/list")[1]["result"]["webcams"] == [camera.INFO]
+    assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Persistent storage requires POSIX ownership")
+def test_saved_webcam_settings_persist_but_never_enable_capture(client, tmp_path):
+    from unofficial.handover import camera
+
+    folder = tmp_path / "saved"
+    folder.mkdir(mode=0o700)
+    path = "/server/webcams/"
+    with slicer.Server(
+        tmp_path, KEY, port=0, library=folder, control=True, camera_source="mjpeg"
+    ) as server:
+        saved = server.invoke(
+            "POST",
+            path + "item",
+            {"name": "Mirror", "stream_url": camera.INFO["stream_url"], "flip_vertical": True},
+        )
+    with slicer.Server(tmp_path, KEY, port=0, library=folder) as server:
+        assert server.invoke("GET", path + "list", {}) == {"webcams": []}
+    with slicer.Server(tmp_path, KEY, port=0, library=folder, camera_source="mjpeg") as server:
+        assert server.invoke("GET", path + "item", {"name": "Mirror"}) == saved
