@@ -332,3 +332,204 @@ def test_controller_fd_scan_rejects_missing_and_shared_ports(monkeypatch):
         ctl.check_ports(box, True)
     processes.clear()
     ctl.check_ports(box, False)
+
+
+@pytest.fixture
+def disk(bench, monkeypatch):
+    from contextlib import nullcontext
+
+    r = ctl.resident
+    folder = bench.home / "persistent"
+    folder.mkdir()
+    monkeypatch.setattr(r, "DISK", folder)
+    monkeypatch.setattr(r, "locked", lambda c: nullcontext())
+    monkeypatch.setattr(ctl, "trusted", lambda path: None)
+    monkeypatch.setattr(ctl, "sync_dir", lambda path: None)
+    monkeypatch.setattr(r, "boot_id", lambda: "1" * 36)
+    monkeypatch.setattr(ctl, "properties", lambda name: {"ActiveState": "inactive"})
+    monkeypatch.setattr(ctl, "recover_with_deadline", ctl.recover)
+    data = {
+        "token": TOKEN,
+        "active": ctl.snapshot(),
+        "box": ctl.health(),
+        "boot": "2" * 36,
+        "sha256": DIGEST,
+        "unit": r.UNIT,
+    }
+    return SimpleNamespace(api=r, data=data, path=folder / r.RECORD)
+
+
+@pytest.mark.parametrize(
+    ("phase", "clean", "expected"),
+    [
+        ("starting", True, False),
+        ("running", True, False),
+        ("recovering", True, False),
+        ("clean", False, False),
+        ("clean", True, True),
+    ],
+)
+def test_boot_consumes_intent_once(disk, bench, monkeypatch, phase, clean, expected):
+    r = disk.api
+    r.write(ctl, disk.data, phase)
+    monkeypatch.setattr(r, "witness", lambda c: clean)
+    calls = []
+    monkeypatch.setattr(r, "start", lambda c, sha, baseline: calls.append(sha))
+    bench.units[ctl.SCREEN] = False
+    r.dispatch(ctl, "boot", "")
+    assert bench.units == bench.original and not disk.path.exists()
+    r.dispatch(ctl, "boot", "")
+    assert calls == ([DIGEST] if expected else [])
+
+
+def test_recovery_failure_cannot_replay_clean_intent(disk, monkeypatch):
+    r = disk.api
+    r.write(ctl, disk.data, "clean")
+    monkeypatch.setattr(r, "witness", lambda c: True)
+
+    def fail(box):
+        raise ValueError("no confirmation")
+
+    with monkeypatch.context() as m:
+        m.setattr(ctl, "restored", fail)
+        with pytest.raises(ValueError, match="no confirmation"):
+            r.dispatch(ctl, "boot", "")
+    assert r.record(ctl)["phase"] == "recovering"
+    r.dispatch(ctl, "boot", "")
+    assert not disk.path.exists()
+
+
+def test_restore_revokes_before_shutdown_race(disk, monkeypatch):
+    r = disk.api
+    r.write(ctl, dict(disk.data, boot=r.boot_id()), "running")
+    monkeypatch.setattr(ctl, "properties", lambda unit: {"ActiveState": "active"})
+    monkeypatch.setattr(ctl, "systemctl", lambda *a: SimpleNamespace(stdout=b"stopping"))
+    monkeypatch.setenv("SERVICE_RESULT", "success")
+
+    def stop(*args):
+        assert r.record(ctl)["phase"] == "recovering"
+        assert r.ending(ctl, TOKEN)
+        raise OSError("client lost")
+
+    monkeypatch.setattr(ctl, "operate", stop)
+    with pytest.raises(OSError):
+        r.dispatch(ctl, "restore", "")
+    assert r.record(ctl)["phase"] == "recovering"
+
+
+@pytest.mark.parametrize("reason", ["boot", "sha", "box", "units", "proof"])
+def test_promote_requires_matching_qualified_trial(disk, monkeypatch, reason):
+    r = disk.api
+    baseline = dict(disk.data, boot=r.boot_id())
+    if reason == "boot":
+        baseline["boot"] = "3" * 36
+    elif reason == "sha":
+        baseline["sha256"] = "c" * 64
+    elif reason == "box":
+        baseline["box"] = "other"
+    elif reason == "units":
+        baseline["active"] = []
+    else:
+        monkeypatch.setattr(r, "witness", lambda c: False)
+    ctl.save("restored", baseline)
+    with pytest.raises(ValueError):
+        r.dispatch(ctl, "promote", DIGEST)
+    assert not disk.path.exists()
+
+
+def test_corrupt_intent_blocks_new_activation(disk):
+    disk.path.write_bytes(b"{")
+    for action in ("boot", "promote", "handover", "restore", "handover-status"):
+        with pytest.raises(ValueError):
+            disk.api.dispatch(ctl, action, DIGEST)
+    assert disk.path.read_bytes() == b"{"
+
+
+def test_disk_sync_failure_precedes_interruption(bench, disk, monkeypatch):
+    r = disk.api
+
+    def fail(path):
+        raise OSError("sync")
+
+    monkeypatch.setattr(ctl, "sync_dir", fail)
+    monkeypatch.setattr(r, "prerequisites", lambda *args: None)
+    ctl.save("request", dict(disk.data, boot=r.boot_id()))
+    with pytest.raises(OSError, match="sync"):
+        ctl.prepare(r.UNIT)
+    assert bench.units == bench.original and not bench.events
+    assert r.record(ctl)["phase"] == "starting"
+
+
+def test_witness_requires_this_boot_and_device(disk, monkeypatch):
+    import os
+
+    r = disk.api
+    proof = disk.path.parent / "proof"
+    monkeypatch.setattr(r, "PROOF", proof)
+    dev = r.DISK.stat().st_dev
+    suffix = f"{os.major(dev):x}:{os.minor(dev):x}" if hasattr(os, "major") else "1:2"
+    if not hasattr(os, "major"):
+        monkeypatch.setattr(r, "os", SimpleNamespace(major=lambda d: 1, minor=lambda d: 2))
+    assert not r.witness(ctl)
+    proof.write_text("other " + suffix)
+    assert not r.witness(ctl)
+    proof.write_text(r.boot_id() + " invalid")
+    assert not r.witness(ctl)
+    proof.write_text(r.boot_id() + " " + suffix)
+    assert r.witness(ctl)
+
+
+@pytest.mark.parametrize("result", ["watchdog", "timeout", "exit-code"])
+def test_failure_during_shutdown_never_rearms(disk, monkeypatch, result):
+    r = disk.api
+    r.write(ctl, dict(disk.data, boot=r.boot_id()), "running")
+    monkeypatch.setattr(ctl, "systemctl", lambda *a: SimpleNamespace(stdout=b"stopping"))
+    monkeypatch.setenv("SERVICE_RESULT", result)
+    assert r.ending(ctl, TOKEN)
+    assert r.record(ctl)["phase"] == "recovering"
+
+
+@pytest.mark.parametrize(
+    ("phase", "result"), [("starting", "exit-code"), ("running", "watchdog"), ("running", "signal")]
+)
+def test_resident_failure_restores_without_an_ssh_client(disk, bench, monkeypatch, phase, result):
+    r = disk.api
+    data = dict(disk.data, boot=r.boot_id())
+    r.write(ctl, data, phase)
+    ctl.save("ledger", data)
+    for name in bench.units:
+        bench.units[name] = False
+    monkeypatch.setattr(ctl, "systemctl", lambda *a: SimpleNamespace(stdout=b"running"))
+    monkeypatch.setenv("SERVICE_RESULT", result)
+    assert not r.ending(ctl, TOKEN)
+    assert r.record(ctl)["phase"] == "recovering"
+    ctl.recover(TOKEN)
+    assert bench.units == bench.original and not disk.path.exists()
+    assert not (bench.home / "restored").exists()
+
+
+def test_only_verified_timed_restore_can_qualify_promote(bench, monkeypatch):
+    monkeypatch.setattr(ctl.resident, "boot_id", lambda: "1" * 36)
+    monkeypatch.setenv("SERVICE_RESULT", "success")
+    ctl.prepare()
+    ctl.recover(TOKEN)
+    assert not (bench.home / "restored").exists()
+    ctl.save("request", {"sha256": DIGEST})
+    ctl.prepare()
+    ctl.save("verified", ctl.read("ledger"))
+    ctl.recover(TOKEN)
+    assert ctl.read("restored")["sha256"] == DIGEST
+
+
+def test_disabled_boot_recovery_blocks_promotion(disk, monkeypatch):
+    r = disk.api
+    monkeypatch.setattr(r, "witness", lambda c: True)
+    monkeypatch.setattr(ctl, "BASE", disk.path.parent)
+    monkeypatch.setattr(ctl, "INSTALLED", disk.path.parent)
+    for unit in (r.UNIT, r.BOOT):
+        (disk.path.parent / unit).touch()
+    monkeypatch.setattr(
+        ctl, "systemctl", lambda *args: SimpleNamespace(returncode=1, stdout=b"disabled")
+    )
+    with pytest.raises(ValueError, match="disabled"):
+        r.prerequisites(ctl, disk.data["active"])

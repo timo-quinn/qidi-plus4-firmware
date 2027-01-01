@@ -3,4 +3,9 @@
 !unofficial/handover/control.py
 !unofficial/handover/candidate.py
 !unofficial/handover/provision.py
+!unofficial/handover/plus4-boot.service
+!unofficial/handover/plus4-resident.service
 !unofficial/handover/plus4-handover.service
+!unofficial/handover/resident.py
+!unofficial/handover/premount.sh
+!unofficial/handover/initramfs-hook.sh

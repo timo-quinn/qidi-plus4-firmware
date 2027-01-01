@@ -1,0 +1,15 @@
+[Unit]
+Description=Recover Plus4 stock services before considering a clean resume
+After=local-fs.target klipper.service moonraker.service makerbase-client.service QIDILink-client.service
+RequiresMountsFor=/var/lib/plus4-handover
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py boot
+TimeoutStartSec=480
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

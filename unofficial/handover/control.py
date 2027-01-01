@@ -18,10 +18,12 @@ from pathlib import Path
 
 if __package__:
     from .. import remote_agent as agent
+    from . import resident
 else:
     # Installed under a root-owned administrator directory. Never import from HOME.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import remote_agent as agent
+    import resident
 
 BASE = Path("/usr/local/lib/plus4-handover")
 INSTALLED = Path("/etc/systemd/system")
@@ -42,12 +44,23 @@ def ensure(ok, reason):
         raise ValueError(reason)
 
 
-def save(name, value):
-    with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as handle:
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(name, value, directory=None):
+    folder = directory or STATE
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as handle:
         handle.write(json.dumps(value, sort_keys=True).encode())
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(handle.name, STATE / name)
+    os.replace(handle.name, folder / name)
+    if directory is not None:
+        sync_dir(folder)
 
 
 def read(name):
@@ -65,7 +78,7 @@ def systemctl(*args, timeout=12):
 
 
 def properties(name):
-    ensure(name in (*STOCK, UNIT), "unknown service")
+    ensure(name in (*STOCK, UNIT, resident.UNIT, resident.BOOT), "unknown service")
     result = systemctl(
         "show",
         "--property=ActiveState,SubState,LoadState,MainPID,User,InvocationID,FragmentPath,DropInPaths,NeedDaemonReload",
@@ -79,12 +92,12 @@ def properties(name):
     ):
         return {"ActiveState": "inactive"}
     ensure(result.returncode == 0 and fields.get("LoadState") == "loaded", "service unavailable")
-    if name == UNIT:
+    if name in (UNIT, resident.UNIT, resident.BOOT):
         ensure(
-            fields.get("FragmentPath") == "/etc/systemd/system/" + UNIT
+            fields.get("FragmentPath") == "/etc/systemd/system/" + name
             and not fields.get("DropInPaths")
             and fields.get("NeedDaemonReload") == "no"
-            and fields.get("User") == "mks",
+            and fields.get("User") == ("root" if name == resident.BOOT else "mks"),
             "unexpected handover unit",
         )
     return fields
@@ -307,11 +320,12 @@ def interlock(token, enable):
         ensure(str(path) in properties(name)["DropInPaths"].split(), "guard not loaded")
 
 
-def prepare():
+def prepare(unit=UNIT):
     token = invocation()
     ensure(not (STATE / "ledger").exists(), "pending stock recovery")
     request = read("request")
     (STATE / "request").unlink()
+    ensure(request.get("unit", UNIT) == unit, "wrong unit request")
     check_platform()
     verify_release(request["sha256"])
     active = snapshot()
@@ -320,7 +334,16 @@ def prepare():
     check_ports(box, True)
     candidate_config(box)
     # ExecStopPost can now compensate even if this process never returns.
-    save("ledger", {"token": token, "active": active, "box": box})
+    ledger = {
+        "token": token,
+        "active": active,
+        "box": box,
+        "sha256": request["sha256"],
+        "unit": unit,
+    }
+    if unit == resident.UNIT:
+        resident.begin(sys.modules[__name__], ledger, request)
+    save("ledger", ledger)
     interlock(token, True)
     ensure(snapshot() == active and health() == box, "stock changed while arming")
     for name in reversed(active):
@@ -393,11 +416,18 @@ def recover(token):
     ensure(snapshot() == active, "stock service mismatch")
     restored(box)
     ensure(snapshot() == active, "stock services changed during recovery")
+    if ledger.get("unit") == resident.UNIT:
+        resident.finish(sys.modules[__name__], token)
+    elif (STATE / "verified").exists():
+        verified = read("verified")
+        (STATE / "verified").unlink()
+        if verified == ledger and os.environ.get("SERVICE_RESULT") == "success":
+            save("restored", dict(ledger, boot=resident.boot_id()))
     (STATE / "ledger").unlink()
 
 
-def session_state():
-    service = properties(UNIT)
+def session_state(unit=UNIT):
+    service = properties(unit)
     state = service["ActiveState"]
     if state == "active":
         ensure(
@@ -407,7 +437,7 @@ def session_state():
         pid = int(service["MainPID"])
         ensure(pid > 1 and not snapshot(), "unexpected candidate ownership")
         check_ports(read("ledger")["box"], False, pid)
-        latest = properties(UNIT)
+        latest = properties(unit)
         ensure(
             all(
                 service[key] == latest[key]
@@ -421,52 +451,64 @@ def session_state():
         return "recovery-required"
     ensure(snapshot()[:2] == [KLIPPER, MOONRAKER], "stock unavailable")
     check_ports(health(), True)
-    ensure(properties(UNIT)["ActiveState"] in ("failed", "inactive"), "candidate transitioning")
+    ensure(properties(unit)["ActiveState"] in ("failed", "inactive"), "candidate transitioning")
     return "stock"
 
 
-def operate(action, sha):
+def operate(action, sha, unit=UNIT, request=None):
     if action == "handover":
-        ensure(session_state() == "stock", "handover already active or recovery outstanding")
+        ensure(session_state(unit) == "stock", "handover already active or recovery outstanding")
         ensure(re.fullmatch("[a-f0-9]{64}", sha), "trusted ZIP digest required")
-        save("request", {"sha256": sha})
+        for name in ("verified", "restored"):
+            if (STATE / name).exists():
+                (STATE / name).unlink()
+        save("request", dict(request or {}, sha256=sha, unit=unit))
         try:
-            result = systemctl("start", UNIT, timeout=275)
+            result = systemctl("start", unit, timeout=275)
             ensure(
-                result.returncode == 0 and session_state() == "diagnostics", "handover unconfirmed"
+                result.returncode == 0 and session_state(unit) == "diagnostics",
+                "handover unconfirmed",
             )
+            if unit == UNIT:
+                save("verified", read("ledger"))
+            else:
+                r = resident.record(sys.modules[__name__])
+                ensure(
+                    r and r["phase"] == "running" and r["token"] == read("ledger")["token"],
+                    "unconfirmed permanent state",
+                )
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             # A READY signal alone cannot prove exclusive controller ownership.
             if (STATE / "ledger").exists():
-                service = properties(UNIT)
+                service = properties(unit)
                 if (
                     service["ActiveState"] == "active"
                     and service["InvocationID"] == read("ledger")["token"]
                 ):
-                    systemctl("stop", UNIT, timeout=190)
+                    systemctl("stop", unit, timeout=190)
             raise
         finally:
             if (STATE / "request").exists():
                 (STATE / "request").unlink()
         return "diagnostics"
     if action == "restore":
-        service = properties(UNIT)
+        service = properties(unit)
         ensure(
             service["ActiveState"] in ("active", "inactive", "failed"),
             "wait for service transition",
         )
         if service["ActiveState"] == "active":
             ensure(service["InvocationID"] == read("ledger")["token"], "foreign invocation")
-            systemctl("stop", UNIT, timeout=190)
+            systemctl("stop", unit, timeout=190)
         elif (STATE / "ledger").exists():
             ensure(
-                properties(UNIT)["ActiveState"] in ("inactive", "failed"), "candidate still active"
+                properties(unit)["ActiveState"] in ("inactive", "failed"), "candidate still active"
             )
             recover_with_deadline(read("ledger")["token"])
-        ensure(session_state() == "stock", "stock recovery unconfirmed")
+        ensure(session_state(unit) == "stock", "stock recovery unconfirmed")
         return "stock"
     ensure(action == "handover-status", "unknown operation")
-    return session_state()
+    return session_state(unit)
 
 
 def main(args):
@@ -477,27 +519,39 @@ def main(args):
     STATE.mkdir(exist_ok=True)
     trusted(STATE)
     STATE.chmod(0o711)
-    if args == ["prepare"]:
-        service = properties(UNIT)
+    this = sys.modules[__name__]
+    if args == ["confirm"]:
+        resident.confirm(this)
+        return
+    if args in (["prepare"], ["prepare-resident"]):
+        unit = UNIT if args == ["prepare"] else resident.UNIT
+        service = properties(unit)
         ensure(
             service["ActiveState"] == "activating" and service["InvocationID"] == invocation(),
             "unauthorized preparation",
         )
-        prepare()
+        prepare(unit)
         return
     if args == ["recover"]:
-        recover_with_deadline(invocation())
+        token = invocation()
+        if not resident.ending(this, token):
+            recover_with_deadline(token)
         return
-    ensure(len(args) == (2 if args and args[0] == "handover" else 1), "unexpected arguments")
+    ensure(
+        len(args) == (2 if args and args[0] in ("handover", "promote") else 1),
+        "unexpected arguments",
+    )
     with (STATE / "control.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         sha = args[1] if len(args) == 2 else ""
-        state = operate(args[0], sha)
+        state = resident.dispatch(this, args[0], sha)
+        if args == ["boot"]:
+            return
         print(
             json.dumps(
                 {
                     "state": state,
-                    "active": state == "diagnostics",
+                    "active": state in ("diagnostics", "resident"),
                     "sha256": sha,
                     "version": VERSION,
                 }

@@ -46,7 +46,16 @@ def prepare(bundle, sha, out):
                 if name.startswith("host/klipper/klippy/"):
                     stamp = 946684802 if name == agent.HELPER else 946684800
                     os.utime(target, (stamp, stamp))
-        for name in ("candidate.py", "control.py", control.UNIT):
+        for name in (
+            "candidate.py",
+            "control.py",
+            "resident.py",
+            "premount.sh",
+            "initramfs-hook.sh",
+            control.UNIT,
+            control.resident.BOOT,
+            control.resident.UNIT,
+        ):
             shutil.copyfile(HERE / name, root / name)
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)

@@ -9,7 +9,7 @@ COPY --from=guest /usr/ /vm/usr/
 COPY --from=guest /etc/ /vm/etc/
 WORKDIR /vm
 RUN ln -s usr/bin bin && ln -s usr/lib lib && ln -s usr/lib64 lib64 && ln -s usr/sbin sbin && mkdir -p usr/local/lib/plus4-handover dev proc sys run tmp var/log var/lib root home/mks && chmod 1777 tmp && touch etc/machine-id
-COPY remote_agent.py handover/control.py handover/bench.py usr/local/lib/plus4-handover/
+COPY remote_agent.py handover/resident.py handover/control.py handover/bench.py usr/local/lib/plus4-handover/
 COPY handover/plus4-handover.service etc/systemd/system/
 RUN <<'SH'
 set -eu
@@ -38,7 +38,7 @@ SH
 RUN --network=none <<'SH'
 set -eu
 find . -print0 | cpio --null -o --format=newc | gzip -1 >/tmp/initrd.gz
-timeout 300 qemu-system-x86_64 -nodefaults -machine accel=tcg -cpu max -m 1600 -smp 2 -serial stdio -display none -no-reboot -nic none -kernel /vmlinuz -initrd /tmp/initrd.gz -append 'console=ttyS0 quiet rdinit=/lib/systemd/systemd systemd.unit=plus4-test.service systemd.show_status=no systemd.log_level=warning panic=1' > /tmp/log 2>&1 || true
+timeout 300 qemu-system-x86_64 -nodefaults -machine accel=tcg -cpu max -m 1600 -smp 2 -serial stdio -display none -no-reboot -nic none -kernel /vmlinuz -initrd /tmp/initrd.gz -append 'console=ttyS0 quiet rdinit=/lib/systemd/systemd plus4_test_guest=1 systemd.unit=plus4-test.service systemd.show_status=no systemd.log_level=warning panic=1' > /tmp/log 2>&1 || true
 tail -80 /tmp/log
 grep -q 'HANDOVER_PASS' /tmp/log
 SH

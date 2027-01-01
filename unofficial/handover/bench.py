@@ -23,7 +23,7 @@ def candidate():
             raise AssertionError("candidate network access")
     except OSError:
         pass
-    mode = CASE.read_text()
+    mode = CASE.read_text() if CASE.exists() else "resident"
     if mode == "startup-timeout":
         time.sleep(45)
     if mode == "startup-failure":
@@ -46,7 +46,9 @@ def shim():
     ctl.check_platform = platform
     ctl.verify_release = lambda digest: ctl.ensure(digest == ZIP_SHA, "digest")
     ctl.check_ports = lambda *args: None
-    ctl.last_idle = lambda box: ctl.ensure(CASE.read_text() != "partial-stop", "late print")
+    ctl.last_idle = lambda box: ctl.ensure(
+        not CASE.exists() or CASE.read_text() != "partial-stop", "late print"
+    )
 
     def health():
         assert ctl.snapshot()[:2] == [ctl.KLIPPER, ctl.MOONRAKER]
@@ -71,7 +73,9 @@ def suite():
         return ctl.properties(ctl.UNIT)["ActiveState"] in ("inactive", "failed")
 
     def wait(predicate):
-        until = time.monotonic() + 25
+        # Client loss can occur in prepare. Allow startup, the whole runtime
+        # and stock health verification to complete under CPU emulation.
+        until = time.monotonic() + 55
         while not predicate():
             if time.monotonic() > until:
                 raise RuntimeError("service transition timed out")
@@ -120,9 +124,12 @@ def suite():
         assert ctl.snapshot() == baseline
         assert not (ctl.STATE / "ledger").exists()
         assert call("handover-status") == "stock"
-        expected = {"watchdog": "watchdog", "expired": "timeout", "startup-timeout": "timeout"}.get(
-            case
-        )
+        expected = {
+            "watchdog": "watchdog",
+            "expired": "timeout",
+            "disconnect": "timeout",
+            "startup-timeout": "timeout",
+        }.get(case)
         if expected:
             result = ctl.systemctl("show", "--property=Result", "--value", ctl.UNIT)
             assert result.stdout.decode().strip() == expected, result.stdout
@@ -131,6 +138,8 @@ def suite():
 
 
 if __name__ == "__main__":
+    if "plus4_test_guest=1" not in Path("/proc/cmdline").read_text().split():
+        raise SystemExit("Requires the isolated Plus4 test guest")
     if sys.argv[1] == "candidate":
         candidate()
     elif sys.argv[1] == "suite":

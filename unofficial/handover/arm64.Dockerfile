@@ -5,7 +5,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 RUN apt-get update && apt-get install -y --no-install-recommends python3
 WORKDIR /src
 COPY unofficial/remote_agent.py unofficial/
-COPY unofficial/handover/*.py unofficial/handover/*.service unofficial/handover/
+COPY unofficial/handover/*.py unofficial/handover/*.service unofficial/handover/*.sh unofficial/handover/
 COPY --from=archive / /zip/
 RUN --network=none <<'SH'
 set -eu

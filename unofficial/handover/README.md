@@ -91,6 +91,89 @@ local recovery. Runtime records and guards disappear on reboot.
 A `stock` result verifies host services and controller ownership at the
 time of the check. Confirm the screen, Box and printer separately.
 
+## Persistent diagnostic activation
+
+Persistent mode keeps the same diagnostic configuration, private input,
+controller checks, startup deadline and watchdog. It removes the two-minute
+runtime limit for the resident unit. Stock Moonraker, the display client and
+printing remain unavailable while the resident unit owns the controllers.
+This is a supervised development mode. It cannot operate the printer for
+daily use. Keep an independent local way to recover the host and controllers.
+
+### Administrator prerequisites
+
+The offline output includes `resident.py`, two additional service units
+and the initramfs scripts. The companion must be provisioned as a
+consistent set. Replacing only the Python files on an older bench is
+unsupported.
+
+- Keep stock services enabled and keep `plus4-resident.service` static.
+  Put both extra unit files unchanged under `/etc/systemd/system/`. Only
+  `plus4-boot.service` needs enabling for recovery at multi-user boot.
+  Neither operation changes the installed stock units or bootloader.
+- Provide a real, root-owned mode 0700 directory at
+  `/var/lib/plus4-handover` on the persistent journaled ext4 root device.
+  The parent and directory must already be durable. Overlays, separate
+  state volumes and volatile filesystems are outside this setup.
+- A reviewed initramfs-tools image needs `initramfs-hook.sh` as an
+  executable build hook and `premount.sh` as an executable
+  `scripts/local-premount` script, for example under the names
+  `hooks/plus4-tools` and `scripts/local-premount/plus4-proof` in
+  `/etc/initramfs-tools/`. Keep scripts root-owned. The environment must
+  expose the unmounted block device as `ROOT`, preserve `/run` across
+  root switch and run the check **before** filesystem repair, journal
+  replay or mount. No image or boot files are installed by this project.
+  Verify the boot path on a spare host before enabling promotion.
+- The [pre-mount step](https://manpages.debian.org/bookworm/initramfs-tools-core/initramfs-tools.7.en.html)
+  uses `dumpe2fs` to reject a missing journal, unclean filesystem or
+  [pending recovery](https://www.kernel.org/doc/html/latest/filesystems/ext4/super.html).
+  It writes a root-only witness binding the kernel boot ID to the device.
+  The coordinator checks both against the current boot and state directory.
+  Missing evidence prevents automatic resume and new promotion.
+- Permit the same fixed administrator entry point with `promote` and
+  the trusted ZIP digest. Never delegate internal boot or unit hooks.
+
+### Operator sequence
+
+On an isolated, attended bench complete a timed handover and explicitly
+restore it before its deadline. A successful trial and verified stock
+restoration qualify one promotion on this boot for the same digest,
+Box device and service set. A file-only test cannot qualify promotion.
+
+```sh
+hlab printer firmware unofficial handover bench16 --sha256 "$TRUSTED_SHA256" --yes
+hlab printer firmware unofficial restore bench16 --yes
+hlab printer firmware unofficial promote bench16 --sha256 "$TRUSTED_SHA256" --yes
+hlab printer firmware unofficial handover-status bench16
+hlab printer firmware unofficial restore bench16 --yes
+```
+
+A `resident` receipt requires systemd readiness and exclusive controller
+ownership. Explicit restore persists revocation before stopping the
+candidate. The same restore command also retries failed recovery. A
+missing receipt means the state is unknown. Reconnect and inspect status
+before doing anything else.
+
+### Recovery after interruption
+
+Before any resident takeover, the coordinator writes the active stock set,
+Box path, archive digest, kernel boot ID and service invocation to
+`/var/lib/plus4-handover/intent.json`. It flushes the file, replaces it
+atomically and flushes the directory. An interruption in `starting`,
+`running` or `recovering` selects stock at the next boot. A successful
+service exit during an orderly manager shutdown can mark `clean`.
+The next boot consumes this permission before verifying stock recovery.
+Only `clean` plus the independent pre-mount witness allows a single new
+attempt. The host rechecks the archive, controller and idle guards.
+An interrupted recovery or failed start never requests another attempt.
+
+Inspect `journalctl -u plus4-boot -u plus4-resident -u plus4-handover`
+and preserve both the persistent record and runtime evidence if stock
+cannot be confirmed. Corruption, damaged storage, a missing recovery
+unit, a controller that needs reset or power loss during a physical
+operation can require local intervention. The mechanism assumes storage
+honours flushes. It cannot repair an unbootable host.
+
 ## Reproduce the isolated service tests
 
 ```sh
@@ -121,3 +204,24 @@ This verifies the provisioned tree, invokes the ARM64 runtime under QEMU
 as an unprivileged user, loads the Klippy extra and intercepts the first
 serial connection. It cannot measure actual hardware startup time or
 prove that a controller accepts the diagnostic configuration.
+
+## Reproduce the power-cycle tests
+
+```sh
+docker buildx build --platform linux/amd64 --output type=cacheonly \
+  -f unofficial/handover/power.Dockerfile unofficial
+```
+
+The isolated guest uses real systemd and a disposable ext4 disk for
+the recovery record. The test invokes the pre-mount script on that
+disk before mounting it. It substitutes the printer processes and
+device, archive and health checks as in the service tests above.
+
+The first boot qualifies and promotes the resident unit and shuts down.
+A second boot resumes automatically. The harness kills the emulator
+while the service runs and checks that the next boot stays on stock.
+It repeats from the clean disk snapshot with a cut after the clean
+marker and before unmount, then tests explicit revocation and repeated
+restore. No real block device is passed to QEMU. These tests exercise
+the recovery protocol independently of the printer's initramfs,
+flash storage, controller firmware and electrical behaviour.

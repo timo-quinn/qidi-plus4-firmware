@@ -8,6 +8,7 @@ unofficial/**
 !unofficial/REMOTE.md
 !unofficial/handover/*.py
 !unofficial/handover/*.service
+!unofficial/handover/*.sh
 !unofficial/configs/
 !unofficial/configs/README.md
 !unofficial/configs/smoke-test-printer.cfg
