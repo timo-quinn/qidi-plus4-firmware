@@ -157,6 +157,8 @@ def prepare(
             "resident.py",
             "printing.py",
             "printctl.py",
+            "slicer.py",
+            "studio.py",
             "premount.sh",
             "initramfs-hook.sh",
             control.UNIT,

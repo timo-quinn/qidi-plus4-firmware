@@ -1,0 +1,33 @@
+# Stock 2.1.3 compatibility
+
+The independent firmware and its [handover companion](handover/README.md)
+are development builds. The companion is assembled separately from the
+alpha.17 package. The stock reference is [Plus4 2.1.3](../docs/firmware/FIRMWARE-2.1.3.md).
+A successful replay establishes software behaviour with synthetic inputs.
+No row here certifies physical operation or endorsement by QIDI.
+
+| Area | Independent implementation and evidence | Missing or unverified |
+| --- | --- | --- |
+| Host and controllers | [Pinned builds](README.md), simulated MCU streams and [host handover](handover/README.md) with stock-first rollback | Clean operating system installation, production controller updates, cold boot, actual power interruption and field rollback |
+| Printing | [Commissioned profiles](printer/README.md), homing and mesh checks, heater limits, fans, virtual SD, pause, cancel and manual filament changes | Fully automated machine preparation, factory calibration and self-tests, chamber and probe qualification, job recovery after power loss |
+| Multicolour | [Automatic feed and service](handover/README.md#automatic-multicolour-printing), calibrated directional purge, active runout recovery and spare selection in file-output tests | Physical transport, cutter and encoder qualification, stock material presets, multiple live Boxes and automatic end-of-job unload |
+| Box accessories | [Box](box/README.md) input, reader, dryer model and cold fan diagnostics | Live tag interpretation, automatic insertion, heated drying and fault response on the actual hardware |
+| Touchscreen | [2.1.3 session replay](screen/README.md), status, controls, change prompts and cancellation | Requires the existing panel resource. File browser, complete settings, onboarding, network, calibration and accessory screens lack end-to-end coverage |
+| Desktop slicers | [Slicer bridge](handover/SLICER.md) probes, HTTP job and plate uploads, status, pause, resume and cancel. Selected 0.4 mm preset sequences can be translated offline | Desktop application verification, additional preset variants, LAN discovery and direct device integration, printer-side thumbnails, persistent library, queue and history |
+| Web and camera | [Read-only Moonraker queries](moonraker.py) and a limited commissioned HTTP bridge | Full Moonraker WebSocket and Fluidd sessions, camera, timelapse, Wi-Fi and network setup |
+| Mobile and remote services | [MQTT observations](../docs/firmware/FIRMWARE-2.1.3-MQTT.md) and [display daemon research](../docs/firmware/FIRMWARE-2.1.3-XINDI.md) document the stock stack | Account pairing, device registration, broker reporting, cloud jobs, notifications, P2P video, remote control and update service interoperability |
+
+## Verification boundaries
+
+Run `python -m pytest -q unofficial/tests` for synthetic coverage and follow
+the [handover tests](handover/README.md) for packaged Klippy replays.
+The [hardware checklist](HARDWARE.md) separates simulated evidence from
+measurements needed on a dedicated bench. Keep personal job files, device
+identifiers, credentials and calibration data outside the repository.
+
+Stock client compatibility requires testing the released applications.
+Stock service compatibility additionally requires authorised device and
+account provisioning and observation of the service accepting each
+operation. A local API response cannot prove cloud delivery. The handover
+keeps the stock cloud processes stopped and the independent code does
+not copy their credentials or distribute vendor binaries.

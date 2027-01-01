@@ -322,6 +322,53 @@ def panel_cycle(work, session, page, touch=None, destination=None):
     return dict(report, frames=frames)
 
 
+def slicer_request(work, path, body=None, *, studio=False):
+    import http.client
+    import json
+
+    from .slicer import Server
+
+    key = "1" * 64
+    with Server(work, key, port=0, control=True, studio_profile=studio) as server:
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=30)
+        headers = {"X-Api-Key": key}
+        if body:
+            headers["Content-Type"] = "multipart/form-data; boundary=example"
+        try:
+            conn.request("GET" if body is None else "POST", path, body, headers)
+            response = conn.getresponse()
+            result = json.loads(response.read())
+            assert response.status in (200, 201), result
+            return result
+        finally:
+            conn.close()
+            thread.join()
+
+
+def slicer_start(work, *, studio=False):
+    job = (work / "test.gcode").read_bytes()
+    if studio:
+        job = job.replace(
+            b"HOTEND=205\n",
+            b"HOTEND=205 CHAMBER=0 EXTRUDER=0\nSET_PRINT_STATS_INFO TOTAL_LAYER=1\nM83\nT0\n",
+        ).replace(
+            b"PRINT_END\n",
+            b"DISABLE_BOX_HEATER\nM141 S0\nM140 S0\nDISABLE_ALL_SENSOR\n"
+            b"G1 E-3 F1800\nG0 Z5 F600\nUNLOAD_FILAMENT T=0\nG0 Y290 F12000\n"
+            b"G0 X90 Y290 F12000\nG1 Z10 F600\nM104 S0\n",
+        )
+    body = (
+        b'--example\r\nContent-Disposition: form-data; name="root"\r\n\r\ngcodes\r\n'
+        b'--example\r\nContent-Disposition: form-data; name="print"\r\n\r\ntrue\r\n'
+        b'--example\r\nContent-Disposition: form-data; name="file"; filename="test.gcode"\r\n\r\n'
+        + job
+        + b"\r\n--example--\r\n"
+    )
+    assert slicer_request(work, "/server/files/upload", body, studio=studio)["print_started"]
+
+
 def exercise(work, process, guarded):
     def wait(predicate, timeout=20):
         deadline = time.monotonic() + timeout
@@ -345,8 +392,11 @@ def exercise(work, process, guarded):
     }
     if guarded in AUTOMATIC:
         time.sleep(2.5)
-        result = printctl.operate(work, "start-auto", work / "test.gcode")
-        assert result["phase"] == "initial_stable" and result["ticket"] is None
+        if guarded == "cascade":
+            slicer_start(work)
+        else:
+            result = printctl.operate(work, "start-auto", work / "test.gcode")
+            assert result["phase"] == "initial_stable" and result["ticket"] is None
         phases = set()
         proposals = []
         session = accessories.panel_session()
@@ -637,7 +687,10 @@ def exercise(work, process, guarded):
         print("Verified automatic file-output feed, guard and touchscreen light", flush=True)
     for end in (guarded,) if guarded else ("resume", "cancel"):
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
-        printctl.operate(work, "start", work / "test.gcode")
+        if not guarded and end == "cancel":
+            slicer_start(work, studio=True)
+        else:
+            printctl.operate(work, "start", work / "test.gcode")
         wait(lambda: status()["print_stats"]["state"] == "paused")
         paused = status()
         assert paused["plus4_job"]["ok"] and paused["pause_resume"]["is_paused"]
@@ -672,8 +725,19 @@ def exercise(work, process, guarded):
                 assert status()["pause_resume"]["is_paused"]
                 assert panel_cycle(work, session, 53, 0)["action"] == "cancel"
                 print("Verified touchscreen cancellation with dialog", flush=True)
+        elif end == "cancel":
+            result = slicer_request(
+                work, "/printer/objects/query?print_stats=state&display_status=progress"
+            )
+            view = result["result"]["status"]
+            assert (
+                view["print_stats"]["state"] == "paused"
+                and 0 <= view["display_status"]["progress"] <= 1
+            )
+            assert slicer_request(work, "/printer/print/cancel", b"")["result"] == "ok"
+            print("Verified slicer upload, paused progress and cancellation", flush=True)
         else:
-            printctl.operate(work, "resume-filament" if end == "resume" else "cancel")
+            printctl.operate(work, "resume-filament")
         expected = "complete" if end != "cancel" else "cancelled"
         wait(lambda expected=expected: status()["print_stats"]["state"] == expected)
         state = status()

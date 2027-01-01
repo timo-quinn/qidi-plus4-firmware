@@ -1,6 +1,6 @@
 # Plus4 Unofficial 0.1.0-alpha.17
 
-[Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
+[Stock compatibility](PARITY.md) · [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
 **For development and inspection only. Do not install or flash this alpha.**
 The X-7 V1.0 ARM64 package builds from upstream source without a QIDI firmware

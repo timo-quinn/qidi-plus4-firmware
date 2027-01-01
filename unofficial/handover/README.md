@@ -279,6 +279,13 @@ pause, file position, job and guard arming only. It expires after one
 attempt. Manual M600 changes still require `resume-filament`. A lost
 response may mean the action took effect. Check status before retrying.
 
+### Slicer connections
+
+The optional [slicer bridge](SLICER.md) provides a loopback API for
+trusted job uploads, status and limited controls in commissioned mode.
+The operator starts it separately. It never changes the resident unit's
+Unix-only socket restriction. Keep the stock network services stopped.
+
 ### Local operator controls
 
 Run `python3 -I -B /usr/local/lib/plus4-handover/printctl.py status` as
