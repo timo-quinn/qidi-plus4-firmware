@@ -92,6 +92,82 @@ def client(tmp_path, monkeypatch):
             thread.join()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Linux directory descriptors")
+def test_managed_usb_requests_and_mount_replacement(client, tmp_path, monkeypatch):
+    from unofficial.handover import usb
+
+    request, calls, status, server = client
+    root = tmp_path / "station"
+    jobs = root / "trusted"
+    jobs.mkdir(parents=True)
+    (jobs / "model.gcode").write_bytes(JOB)
+    table = f"/dev/disk/by-id/usb-example-part1 {root} vfat noauto,user,ro,nodev,nosuid,noexec 0 0"
+    commands = []
+    device = [None]
+    mounted = [None]
+
+    def records():
+        if not mounted[0]:
+            return ""
+        return f"{mounted[0]} 2 8:1 / {root} ro,nosuid,nodev,noexec - vfat /dev/sda1 ro"
+
+    def action(name, target):
+        assert target == root
+        commands.append(name)
+        mounted[0] = 10 if name == "mount" else None
+
+    monkeypatch.setattr(usb, "fstab", lambda: table)
+    monkeypatch.setattr(usb, "mount_table", records)
+    monkeypatch.setattr(usb, "mount_command", action)
+    monkeypatch.setattr(usb, "device_number", lambda path: device[0])
+    monkeypatch.setattr(usb, "mount_id", lambda fd: mounted[0])
+    api = "/machine/usb/"
+    assert request(api + "status")[0] == 403
+    server.usb = usb.Media(jobs, server, root)
+    media = server.usb
+    media.refresh()
+    assert not media.online and not media.versions and not commands
+    assert request(api + "status")[1]["result"] == {
+        "state": "absent",
+        "online": False,
+        "token": None,
+    }
+    assert request(api + "mount", {"device": "elsewhere"})[0] == 400 and not commands
+    assert request(api + "status", key="bad")[0] == 401
+    device[0] = "8:1"
+    media.refresh()
+    assert commands == ["mount"] and media.online
+    name = "USB/model.gcode"
+    assert request("/server/files/gcodes/" + name) == (200, JOB)
+    revision = media.versions[name][0]
+    result = request(
+        "/server/jsonrpc", {"jsonrpc": "2.0", "id": 1, "method": "machine.usb.status"}
+    )[1]["result"]
+    assert result["online"] and result["state"] == "mounted" and result["token"]
+    token = result["token"]
+    with media.lock:
+        assert request(api + "eject", {"token": token})[0] == 409
+    assert request(api + "eject", {"token": "stale"})[0] == 409
+    assert request(api + "eject", {"token": token})[1]["result"]["state"] == "ejected"
+    assert commands == ["mount", "umount"] and not media.online and not media.versions
+    assert request("/server/files/list")[1]["result"] == []
+    media.refresh()
+    assert not media.online and commands == ["mount", "umount"]
+    assert request(api + "mount", {})[1]["result"]["online"]
+    assert (
+        media.versions[name][0] != revision and request(api + "eject", {"token": token})[0] == 409
+    )
+    # The same pathname and file metadata now refer to a different kernel mount.
+    mounted[0] = 58
+    status["print_stats"]["state"] = "standby"
+    assert request("/printer/print/start", {"filename": name})[0] == 409 and not calls
+    assert media.volume.poll()
+    assert request("/printer/print/start", {"filename": name})[0] == 409 and not calls
+    media.refresh()
+    assert not media.volume.token and media.online
+    assert commands == ["mount", "umount", "mount"]
+
+
 def test_slicer_probes_and_filtered_progress(client):
     request, calls, _, _ = client
     assert request("/api/version")[1]["api"]

@@ -2326,8 +2326,8 @@ still need bench verification.
 To enable export, add `--control --panel-diagnostics /media/PLUS4`
 to the bridge on a commissioned panel host. Replace the path with the
 absolute root of a dedicated writable mounted volume. Use a different
-mount from the read-only job directory. The bridge never mounts or
-ejects a drive. The operator must provide write permission for the
+mount from the read-only job directory. The operator mounts the
+diagnostics drive separately and must provide write permission for the
 service user. The panel request cannot select a path.
 
 From Home on an idle printer, open Settings and press the log export
@@ -2354,8 +2354,9 @@ error. The independent bridge opens only the ready page 29. See the
 ### Mounted USB jobs
 
 Add `--usb /media/plus4/reviewed` with the absolute path of a dedicated
-folder on an already mounted drive. The operator controls mounting and
-ejection outside the bridge. Use a read-only mount with only trusted
+folder on an already mounted drive. By default the operator controls
+mounting and ejection outside the bridge. For automatic insertion see
+[Managed USB drives](#managed-usb-drives). Use a read-only mount with only trusted
 jobs. The folder may be absent when starting the bridge. The scanner
 checks again about three seconds after each pass. It does not run
 installers, follow symbolic links, traverse other filesystems or modify
@@ -2383,6 +2384,56 @@ incomplete scan. Correct invalid files on the source before retrying.
   For example, POST `{"source":"gcodes/USB/cube.gcode","dest":"gcodes/cube.gcode"}`
   to `/server/files/copy`. Copies preserve the import profile and previews.
   USB folder copies, moves, edits and deletions are unavailable.
+
+### Managed USB drives
+
+For an operator-selected Linux USB drive, use
+`--control --usb-mount /media/plus4 --usb /media/plus4/reviewed`.
+The mount point must already be a dedicated directory. The job folder
+may be the mount point itself or a directory under it. Keep the service
+runtime, job database and diagnostics drive separate. Run the bridge
+as an unprivileged account with permission to use the system mount tools.
+
+This option requires one matching entry in the root-owned `/etc/fstab`.
+An example for a dedicated FAT partition follows. Replace the example
+device link and numeric account IDs with local values. The bridge never
+edits this file.
+
+```text
+/dev/disk/by-id/usb-Example_Station-0:0-part1 /media/plus4 vfat noauto,user,ro,nosuid,nodev,noexec,uid=1000,gid=1000,umask=0077 0 0
+```
+
+Use plain paths without whitespace or escapes. For `vfat` and `exfat`
+the numeric ownership and mask options are optional. For `ext4` use
+`noload` in their place. Keep the six options before `uid` and both
+trailing zeros. Only connect trusted media. A device name alone cannot
+authenticate a drive.
+
+The scanner attempts one mount per observed insertion. It checks the
+partition number, filesystem, read-only flags and Linux mount ID before
+reading. A missing drive never falls back to the underlying directory.
+Reinsertion invalidates the old file selection. A matching pre-existing
+mount remains under operator control. On orderly shutdown the bridge
+tries to unmount a drive it mounted itself.
+
+The following bridge extensions require the operator API key.
+
+| HTTP | JSON-RPC | Behaviour |
+| --- | --- | --- |
+| `GET /machine/usb/status` | `machine.usb.status` | Return `state`, job folder availability in `online` and a per-mount `token`. Only bridge-owned mounts have a token. |
+| `POST /machine/usb/eject` | `machine.usb.eject` | Submit `{"token":"<current token>"}`. Wait for `ejected` before unplugging. The drive stays unmounted until an observed removal and reinsertion or an explicit mount request. |
+| `POST /machine/usb/mount` | `machine.usb.mount` | Send an empty object to retry after correcting a fault or to mount again after ejecting. |
+
+An in-progress scan or changed mount can return HTTP 409. Check status
+again. A fault or timeout does not confirm removal. Eject unmounts the
+filesystem without powering off a USB bus. The bridge never accepts a
+device name or path from these requests.
+
+The stock 2.1.3 `detect_disk` routine at `0x62adf0` requests a host
+automount service. Page 4 button 7 selects USB files. No separate
+panel eject gesture was identified. The [mount tests](../tests/test_usb_mount.py)
+use simulated devices and a Linux mount ID check. Actual insertion,
+permissions, physical removal and filesystem support need bench testing.
 
 ### Trusted uploads and printing
 

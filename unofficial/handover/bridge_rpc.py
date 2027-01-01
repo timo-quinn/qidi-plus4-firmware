@@ -41,6 +41,7 @@ READ = {
     "machine.system_info",
     "machine.peripherals.serial",
     "machine.peripherals.usb",
+    "machine.usb.status",
     "machine.peripherals.video",
     "server.gcode_store",
     "printer.gcode.help",
@@ -95,6 +96,8 @@ MAINTENANCE = (
 MAINTENANCE_PATHS = {"/" + name.replace(".", "/") for name in MAINTENANCE}
 CONTROL = {
     *MAINTENANCE,
+    "machine.usb.mount",
+    "machine.usb.eject",
     "machine.device_power.on",
     "machine.device_power.off",
     "machine.wled.on",
@@ -633,7 +636,7 @@ class Session:
                 raise Failure(409, "Profile save failed. Check the existing mesh before removal.")
         if (
             method in MAINTENANCE
-            or method.startswith("access.")
+            or method.startswith(("machine.usb.", "access."))
             or (self.live and method == "server.extensions.request")
         ):
             return self.server.invoke(verb, path, args, caller=self)

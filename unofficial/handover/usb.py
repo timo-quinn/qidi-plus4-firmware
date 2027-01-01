@@ -1,13 +1,16 @@
-"""Index an operator-selected folder of trusted jobs on already mounted Linux media."""
+"""Index trusted jobs from a folder or an explicitly configured Linux USB mount."""
 
 import contextlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 import zlib
@@ -23,6 +26,189 @@ else:
 
 
 MAX_CACHE = 512 * 1024**2
+READ_ONLY = {"ro", "nosuid", "nodev", "noexec"}
+
+
+def fstab():
+    path = Path("/etc/fstab")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+        raise ValueError("Expected a protected system mount table")
+    return path.read_text(encoding="utf8")
+
+
+def partition(table, target):
+    """Accept one fixed user-mountable USB partition with no path escapes."""
+    rows = [line.partition("#")[0].split() for line in table.splitlines()]
+    matches = [row for row in rows if len(row) > 1 and row[1] == str(target)]
+    if len(matches) != 1 or len(matches[0]) != 6:
+        raise ValueError("Expected one dedicated USB mount entry")
+    source, _, kind, options, dump, fsck = matches[0]
+    flags = set(options.split(","))
+    fixed = READ_ONLY | {"noauto", "user"}
+    if not (
+        re.fullmatch(r"/dev/disk/by-id/usb-[a-zA-Z0-9._+:-]+-part[1-9][0-9]*", source)
+        and sum(1 for row in rows if row and row[0] == source) == 1
+        and kind in {"vfat", "exfat", "ext4"}
+        and dump == fsck == "0"
+        and fixed <= flags
+        and (
+            flags - fixed == {"noload"}
+            if kind == "ext4"
+            else all(
+                re.fullmatch(r"(?:uid|gid|[udf]mask)=[0-9]+", option) for option in flags - fixed
+            )
+        )
+    ):
+        raise ValueError("Expected a read-only USB partition in fstab")
+    return Path(source), kind
+
+
+def device_number(path):
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISBLK(info.st_mode) or not path.is_symlink():
+        raise OSError("Expected a USB block device link")
+    return f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+
+
+def mount_table():
+    return Path("/proc/self/mountinfo").read_text(encoding="utf8", errors="replace")
+
+
+def mount_id(fd):
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii").splitlines():
+        if line.startswith("mnt_id:"):
+            return int(line.split()[1])
+    raise OSError("Missing mount identity")
+
+
+def mount_command(action, target):
+    if action not in ("mount", "umount") or os.geteuid() == 0:
+        raise OSError("Expected an unprivileged service account")
+    subprocess.run(
+        ["/usr/bin/" + action, "--", str(target)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+        check=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+
+
+class Volume:
+    """Own only an observed successful mount. A new insertion gets a new ticket."""
+
+    def __init__(self, target):
+        self.target = target
+        self.device, self.kind = partition(fstab(), target)
+        self.state = "absent"
+        self.current = None
+        self.token = None
+        self.attempted = False
+        self.failed_release = False
+
+    def inspect(self, number):
+        rows = [line.split() for line in mount_table().splitlines()]
+        matches = [row for row in rows if len(row) > 4 and row[4] == str(self.target)]
+        if not matches:
+            if any(len(row) > 2 and row[2] == number for row in rows):
+                raise ValueError("USB partition mounted elsewhere")
+            return None
+        (row,) = matches
+        separator = row.index("-")
+        if (
+            separator < 6
+            or len(row) < separator + 4
+            or row[2] != number
+            or row[3] != "/"
+            or row[separator + 1] != self.kind
+            or not READ_ONLY <= set(row[5].split(","))
+            or sum(1 for entry in rows if len(entry) > 2 and entry[2] == number) != 1
+        ):
+            raise ValueError("Unexpected USB mount")
+        return int(row[0]), number
+
+    def check_config(self):
+        if partition(fstab(), self.target) != (self.device, self.kind):
+            raise ValueError("USB mount configuration changed")
+
+    def poll(self):
+        try:
+            self.check_config()
+            number = device_number(self.device)
+            if not number:
+                if self.token and self.inspect(self.current[1]) == self.current:
+                    if self.failed_release:
+                        self.state = "fault"
+                        return False
+                    self.eject(self.token)
+                self.current = self.token = None
+                self.attempted = False
+                self.state = "absent"
+                return False
+            record = self.inspect(number)
+            if not record:
+                self.current = self.token = None
+                if self.attempted:
+                    if self.state != "ejected":
+                        self.state = "fault"
+                    return False
+                self.attempted = True
+                mount_command("mount", self.target)
+                record = self.inspect(number)
+                if not record or device_number(self.device) != number:
+                    raise ValueError("USB mount not confirmed")
+                self.token = secrets.token_hex(16)
+                self.failed_release = False
+            elif record != self.current:
+                self.token = None
+                self.attempted = True
+            self.current = record
+            self.state = "mounted"
+            return True
+        except (OSError, ValueError, subprocess.SubprocessError, Failure):
+            self.state = "fault"
+            return False
+
+    def verify(self, fd):
+        if (
+            self.state != "mounted"
+            or not self.current
+            or mount_id(fd) != self.current[0]
+            or device_number(self.device) != self.current[1]
+        ):
+            raise OSError("USB mount changed")
+        try:
+            if self.inspect(self.current[1]) != self.current:
+                raise ValueError
+        except ValueError:
+            raise OSError("USB mount changed") from None
+
+    def eject(self, token):
+        if not token or self.token != token or not self.current:
+            raise Failure(409, "Select a current bridge-owned USB mount")
+        try:
+            self.check_config()
+            if self.inspect(self.current[1]) != self.current:
+                raise ValueError("Mount changed")
+            mount_command("umount", self.target)
+            if self.inspect(self.current[1]) is not None:
+                raise ValueError("Still mounted")
+        except (ValueError, OSError, subprocess.SubprocessError):
+            self.state = "fault"
+            self.failed_release = True
+            raise Failure(409, "USB unmount not confirmed") from None
+        self.state = "ejected"
+        self.token = self.current = None
+
+    def close(self):
+        if self.token and not self.failed_release:
+            with contextlib.suppress(Failure):
+                self.eject(self.token)
 
 
 def reserved(name):
@@ -121,7 +307,7 @@ def export_diagnostics(server):
 
 
 class Media:
-    def __init__(self, root, server):
+    def __init__(self, root, server, mount=None):
         if (
             os.name != "posix"
             or not root.is_absolute()
@@ -139,6 +325,24 @@ class Media:
             raise ValueError("Move the local USB folder before enabling media access")
         self.root = root
         self.server = server
+        self.volume = None
+        self.lock = threading.Lock()
+        if mount is not None:
+            if (
+                not server.control
+                or not mount.is_absolute()
+                or mount == Path("/")
+                or mount.resolve() != mount
+                or not mount.is_dir()
+                or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(mount))
+                or (mount != root and mount not in root.parents)
+                or any(
+                    p is not None and (p.resolve() == mount or mount in p.resolve().parents)
+                    for p in (server.work, server.library.root, server.panel_diagnostics)
+                )
+            ):
+                raise ValueError("Choose a dedicated USB mount containing the job directory")
+            self.volume = Volume(mount)
         cache = Path(server.inbox.name) / "usb"
         cache.mkdir(mode=0o700)
         self.library = Library(cache)
@@ -147,6 +351,11 @@ class Media:
         self.versions = {}
         self.online = False
         self.skipped = 0
+
+    def file_key(self, info):
+        # Bind even an identical directory entry to the mount that supplied it.
+        # A poll can observe a new mount before the old SQLite rows are cleared.
+        return identity(info) + (self.volume.current if self.volume else None,)
 
     def entries(self):
         result = {}
@@ -183,11 +392,13 @@ class Media:
                             and 0 < info.st_size <= MAX_JOB
                             and item.name.lower().endswith((".gcode", ".3mf"))
                         ):
-                            result["/".join(path)] = identity(info)
+                            result["/".join(path)] = self.file_key(info)
                     except (OSError, Failure):
                         self.skipped += 1
 
         with directory(self.root) as fd:
+            if self.volume:
+                self.volume.verify(fd)
             walk(fd, ["USB"], os.fstat(fd).st_dev)
         return result
 
@@ -198,13 +409,22 @@ class Media:
             raise ValueError("Expected a media job")
         with directory(self.root.joinpath(*parts[1:-1])) as parent:
             info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-            if info.st_nlink != 1 or not stat.S_ISREG(info.st_mode) or identity(info) != expected:
+            if (
+                info.st_nlink != 1
+                or not stat.S_ISREG(info.st_mode)
+                or self.file_key(info) != expected
+            ):
                 raise ValueError("Media changed")
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         source = os.fdopen(fd, "rb")
-        if identity(os.fstat(fd)) != expected:
+        try:
+            if self.volume:
+                self.volume.verify(fd)
+            if self.file_key(os.fstat(fd)) != expected:
+                raise ValueError("Media changed")
+        except (ValueError, OSError):
             source.close()
-            raise ValueError("Media changed")
+            raise
         return source
 
     def verify(self, name, revision):
@@ -231,7 +451,9 @@ class Media:
                         raise ValueError("Incomplete media job")
                     target.write(chunk)
                     left -= len(chunk)
-                if source.read(1) or identity(os.fstat(source.fileno())) != expected:
+                if self.volume:
+                    self.volume.verify(source.fileno())
+                if source.read(1) or self.file_key(os.fstat(source.fileno())) != expected:
                     raise ValueError("Media changed during import")
             details = None
             if name.lower().endswith(".3mf"):
@@ -241,10 +463,15 @@ class Media:
             return self.server.prepare_upload(self.library, name, path, details=details)[1]
 
     def refresh(self, stop=None):
+        with self.lock:
+            self._refresh(stop)
+
+    def _refresh(self, stop=None, *, detached=False):
         self.skipped = 0
+        ready = not detached and (not self.volume or self.volume.poll())
         try:
-            entries = self.entries()
-            self.online = True
+            entries = self.entries() if ready else {}
+            self.online = ready
         except OSError:
             entries = {}
             self.online = False
@@ -328,6 +555,29 @@ class Media:
         with self.library.select(name, mode, revision) as path:
             target.publish(dest, path, mode, (json.loads(details), images))
         return {"action": "create_file", "item": dict(self.server.item(dest), root="gcodes")}
+
+    def request(self, method, path, params):
+        if not self.volume:
+            raise Failure(403, "Managed USB disabled")
+        if not self.lock.acquire(blocking=False):
+            raise Failure(409, "USB scan in progress")
+        try:
+            if method == "POST" and path == "/machine/usb/eject" and set(params) == {"token"}:
+                try:
+                    self.volume.eject(params["token"])
+                finally:
+                    if self.volume.state in ("fault", "ejected"):
+                        self._refresh(detached=True)
+            elif method == "POST" and path == "/machine/usb/mount" and not params:
+                self.volume.attempted = False
+                self._refresh()
+                if self.volume.state != "mounted":
+                    raise Failure(409, "USB mount not confirmed")
+            elif method != "GET" or path != "/machine/usb/status" or params:
+                raise Failure(400, "Invalid USB request")
+            return {"state": self.volume.state, "online": self.online, "token": self.volume.token}
+        finally:
+            self.lock.release()
 
     def monitor(self, stop):
         while not stop.is_set():

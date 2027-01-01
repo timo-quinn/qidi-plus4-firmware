@@ -590,6 +590,7 @@ class Server(ThreadingHTTPServer):
         panel_manual=False,
         panel_adjust=False,
         usb_directory=None,
+        usb_mount=None,
         job_origin=None,
         job_ca=None,
         reconnect_job=False,
@@ -832,7 +833,13 @@ class Server(ThreadingHTTPServer):
             self.library = Library(Path(self.inbox.name), library)
             self.accounts = None
             self.exports = {}
-            self.usb = usb.Media(usb_directory, self) if usb_directory else None
+            if usb_mount is not None and (
+                not usb_directory or os.name != "posix" or os.geteuid() == 0
+            ):
+                raise ValueError("--usb-mount requires --usb and an unprivileged Linux account")
+            self.usb = usb.Media(usb_directory, self, usb_mount) if usb_directory else None
+            if self.usb and self.usb.volume:
+                self.resources.callback(self.usb.volume.close)
             if library is not None:
                 # Only one process may reconcile a library with Klippy.
                 import fcntl
@@ -1865,6 +1872,11 @@ class Server(ThreadingHTTPServer):
                 ["USB scan incomplete. Check job formats, limits and storage."]
                 if self.usb and self.usb.skipped
                 else []
+            )
+            + (
+                ["USB mount unavailable. Check the device and read-only mount configuration."]
+                if self.usb and self.usb.volume and self.usb.volume.state == "fault"
+                else []
             ),
             "websocket_count": self.events.count(),
             "klippy_connected": state != "disconnected",
@@ -2035,6 +2047,11 @@ class Server(ThreadingHTTPServer):
             and path != "/printer/emergency_stop"
         ):
             raise Failure(409, "Maintenance in progress")
+        if path.startswith("/machine/usb/"):
+            if not (self.usb and self.control and caller and caller.admin):
+                raise Failure(403, "Managed USB requires the operator API key")
+            with self.exclusive() if method != "GET" else contextlib.nullcontext():
+                return self.usb.request(method, path, params)
         if path.startswith(("/machine/device_power/", "/machine/wled/")):
             return self.lights.request(method, path, params)
         if path.startswith("/access/") and path != "/access/oneshot_token":
@@ -3101,7 +3118,7 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, octoprint.probe(server, path, params, VERSION)
             if path == "/api/printer/command" or path.startswith(octoprint.RESOURCE):
                 return 200, octoprint.control(server, path, params)
-        if path.startswith("/access/") or path in bridge_rpc.MAINTENANCE_PATHS:
+        if path.startswith(("/access/", "/machine/usb/")) or path in bridge_rpc.MAINTENANCE_PATHS:
             caller = bridge_rpc.Session(server, admin=admin, token=token)
             return 200, {"result": server.invoke(self.command, path, params, caller=caller)}
         return 200, {"result": server.invoke(self.command, path, params)}
@@ -3221,6 +3238,11 @@ def main():
     )
     parser.add_argument(
         "--usb", type=Path, help="Read trusted jobs from a dedicated mounted directory"
+    )
+    parser.add_argument(
+        "--usb-mount",
+        type=Path,
+        help="Manage the read-only fstab mount holding --usb with --control",
     )
     parser.add_argument(
         "--job-origin", help="Allow reviewed remote starts from one trusted HTTPS origin"
@@ -3504,6 +3526,7 @@ def serve(args, work, key, expected):
         panel_levelling=args.panel_levelling,
         panel_adjust=args.panel_adjust,
         usb_directory=args.usb,
+        usb_mount=args.usb_mount,
         job_origin=args.job_origin,
         job_ca=args.job_ca,
         reconnect_job=args.reconnect_job,
