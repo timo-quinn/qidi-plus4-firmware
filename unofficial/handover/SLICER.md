@@ -1450,6 +1450,7 @@ reconnecting. This keeps the stock **Re-Print** tab current during a session.
 | `GET /server/history/job?uid=ID` | Get one job, its print times, reported filament use and original metadata. |
 | `DELETE /server/history/job?uid=ID` | Delete one finished record. Use `?all=true` for all finished jobs. Active jobs and totals remain. |
 | `GET /server/history/totals` | Count finished and interrupted jobs and report cumulative durations, longest times and filament use. |
+| `POST /server/history/update/one_job_id` | Correct one field of a finished history record. |
 | `POST /server/history/reset_totals` | Return previous totals and reset the counters. History entries remain. |
 
 Control mode is required for changes. The bridge records the original
@@ -1486,6 +1487,33 @@ and service instance. After a service restart an unfinished record is
 the only progress available. A power cut can lose pending writes, and a
 long outage can overrun the 128-run window. History cannot resume jobs
 or verify physical extrusion.
+
+### Correct a finished history entry
+
+Use `server.history.update.one_job_id` over JSON-RPC or POST the same
+parameters to `/server/history/update/one_job_id` with `--control`.
+The stock 2.1.3 display's `update_history_item` (20379–20439) sends
+three strings. The matching Moonraker handler is in `history.py`
+(379–412). A successful response contains `{"result":"success"}` inside
+the normal result envelope.
+
+```json
+{"job_id":"00002A","update_fields":"filament_used","update_value":"271.5"}
+```
+
+Use a hexadecimal ID from the history list. Fields include `user`,
+`filename`, `status`, `start_time`, `end_time`, `total_duration`,
+`print_duration` and `filament_used`. Keep the end at or after the
+start and printing time within total duration. Only terminal outcomes
+are accepted. Active jobs and service identity are protected.
+
+Refresh the list after editing. Filters and ordering follow corrected
+start times. A changed filename is a display label with `exists` false
+until the original name is restored and its upload is still available.
+Corrections stay in the bridge library alongside the original measurements.
+They leave the selected file, upload metadata, native run log and
+cumulative totals unchanged. Removing a history record also removes its
+corrections.
 
 ## Timelapse recording
 

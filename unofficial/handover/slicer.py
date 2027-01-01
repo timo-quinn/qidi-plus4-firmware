@@ -1720,6 +1720,9 @@ class Server(ThreadingHTTPServer):
                 self.events.publish("notify_filelist_changed", deleted)
                 return deleted
         require(method == "POST")
+        if path == "/server/history/update/one_job_id":
+            self.history.observe(report, force=True)
+            return self.history.update(params)
         if path == "/server/history/reset_totals":
             require(not params)
             self.history.observe(report, force=True)

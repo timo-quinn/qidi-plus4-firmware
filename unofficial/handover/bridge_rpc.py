@@ -63,6 +63,7 @@ CONTROL = {
     "printer.multi_color_controller.set_filament_info",
     "printer.gcode.script",
     "server.history.reset_totals",
+    "server.history.update.one_job_id",
     "server.job_queue.pause",
     "server.job_queue.start",
     "server.job_queue.jump",

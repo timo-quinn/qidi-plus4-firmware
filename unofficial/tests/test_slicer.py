@@ -3936,3 +3936,94 @@ def test_zip_integrity_failure_discards_partial_export(client):
     assert request(ZIP, args)[0] == 409
     assert set(os.listdir(server.inbox.name)) == before and not calls
     assert request("/server/files/config/check.zip")[0] == 404
+
+
+def test_stock_history_corrections_are_display_only(client):
+    request, calls, status, server = client
+    base = "/server/history/"
+    assert request("/server/files/upload", upload(print="true"))[0] == 201
+    stats = status["print_stats"]
+    stats.update(
+        filename="tmp0.gcode",
+        state="printing",
+        total_duration=10,
+        print_duration=5,
+        filament_used=12,
+    )
+    [entry] = request(base + "list")[1]["result"]["jobs"]
+    uid = entry["job_id"]
+    route = base + "update/one_job_id"
+    changes = {
+        "user": "O'Connor",
+        "filename": "jobs/Prototype.gcode",
+        "status": "cancelled",
+        "start_time": 100,
+        "end_time": 130,
+        "total_duration": 30,
+        "print_duration": 19,
+        "filament_used": 18.5,
+    }
+
+    def payload(key, value):
+        return {"job_id": uid, "update_fields": key, "update_value": str(value)}
+
+    params = payload("user", changes["user"])
+    assert request(route, params)[0] == 409
+    stats["state"] = "complete"
+    totals = request(base + "totals")[1]["result"]
+    server.control = False
+    assert request(route, params)[0] == 403
+    server.control = True
+    for key, value in changes.items():
+        assert request(route, payload(key, value)) == (200, {"result": {"result": "success"}})
+    [row] = request(base + "list?since=99&before=120")[1]["result"]["jobs"]
+    assert all(row[k] == v for k, v in changes.items())
+    assert not row["exists"] and row["metadata"] == entry["metadata"]
+    assert server.history.label("tmp0.gcode") == "Cube 1.gcode"
+    reopened = slicer.History(server.library, server.instance)
+    assert reopened.jobs({"uid": uid}, single=True)["job"] == row
+    with server.library.connect() as db:
+        assert db.execute(
+            "SELECT name,status,elapsed,filament FROM runs WHERE serial=?", (int(uid, 16),)
+        ).fetchone() == ("Cube 1.gcode", "completed", 10, 12)
+    assert request(base + "totals")[1]["result"] == totals and len(calls) == 1
+    method = "server.history.update.one_job_id"
+    assert request("/server/jsonrpc", rpc(method, payload("filename", "Cube 1.gcode")))[1][
+        "result"
+    ] == {"result": "success"}
+    item = base + "job?uid=" + uid
+    assert request(item)[1]["result"]["job"]["exists"]
+    assert request(item, method="DELETE")[0] == 200
+    assert request(route, params)[0] == 404
+    with server.library.connect() as db:
+        assert not db.execute("SELECT * FROM run_edits").fetchall()
+
+
+def test_stock_history_refuses_bad_corrections(client):
+    request, calls, status, _ = client
+    status["print_stats"].update(
+        state="complete", total_duration=10, print_duration=5, filament_used=12
+    )
+    [entry] = request("/server/history/list")[1]["result"]["jobs"]
+    for field, value in (
+        ("status", "in_progress"),
+        ("filename", "../x.gcode"),
+        ("instance_id", "other"),
+        ("print_duration", "nan"),
+        ("total_duration", 1),
+        ("print_duration", 11),
+        ("end_time", 10),
+        ("filament_used", -1),
+        ("start_time", True),
+        ("user", "a\nb"),
+        ("other", 1),
+    ):
+        assert (
+            request(
+                "/server/history/update/one_job_id",
+                {"job_id": entry["job_id"], "update_fields": field, "update_value": value},
+            )[0]
+            == 400
+        )
+    assert request("/server/history/list")[1]["result"]["jobs"] == [entry]
+    assert not calls

@@ -9,10 +9,10 @@ import time
 
 if __package__:
     from . import run_log
-    from .job_library import Failure
+    from .job_library import Failure, validate_parts
 else:
     import run_log
-    from job_library import Failure
+    from job_library import Failure, validate_parts
 
 STATES = {
     "printing": "in_progress",
@@ -61,6 +61,11 @@ class History:
                     UNIQUE(instance,source)
                 );
                 CREATE INDEX IF NOT EXISTS run_status ON runs(status);
+                CREATE TABLE IF NOT EXISTS run_edits (
+                    run INTEGER PRIMARY KEY, user TEXT, filename TEXT, outcome TEXT,
+                    start_time REAL, end_time REAL, total_duration REAL,
+                    print_duration REAL, filament_used REAL
+                );
                 CREATE TABLE IF NOT EXISTS run_totals (
                     singleton INTEGER PRIMARY KEY, jobs INTEGER, elapsed REAL, duration REAL,
                     filament REAL, longest REAL, longest_print REAL
@@ -126,9 +131,18 @@ class History:
             ).fetchone()
             return item[0] if item else source
 
-    SELECT = """SELECT serial,runs.name,metadata,status,started,ended,elapsed,duration,filament,jobs.id IS NOT NULL
-               FROM runs LEFT JOIN jobs ON jobs.id=runs.revision
-               WHERE status NOT IN ('staged','removed')"""
+    # Apply corrections only to client-facing history. The SD selection,
+    # terminal record, upload snapshot and cumulative totals retain their identities.
+    SELECT = """SELECT * FROM (
+        SELECT serial,coalesce(filename,runs.name),metadata,coalesce(outcome,status),
+               coalesce(start_time,started) AS started,coalesce(end_time,ended),
+               coalesce(total_duration,elapsed),coalesce(print_duration,duration),
+               coalesce(filament_used,filament),
+               jobs.id IS NOT NULL AND (filename IS NULL OR filename=runs.name),user
+        FROM runs LEFT JOIN jobs ON jobs.id=runs.revision
+                  LEFT JOIN run_edits ON run=serial
+        WHERE status NOT IN ('staged','removed')
+    ) WHERE 1"""
 
     @contextlib.contextmanager
     def _observation(self):
@@ -273,7 +287,7 @@ class History:
 
     @staticmethod
     def _job(row):
-        number, name, metadata, status, start, end, elapsed, duration, filament, exists = row
+        number, name, metadata, status, start, end, elapsed, duration, filament, exists, user = row
         return {
             "job_id": uid(number),
             "filename": name,
@@ -285,7 +299,7 @@ class History:
             "total_duration": elapsed,
             "print_duration": duration,
             "filament_used": filament,
-            "user": None,
+            "user": user,
             "auxiliary_data": [],
         }
 
@@ -320,6 +334,73 @@ class History:
                 for row in db.execute(sql + " LIMIT ? OFFSET ?", (*args, limit, start))
             ]
             return {"count": len(rows), "jobs": rows}
+
+    def update(self, params):
+        if set(params) != {"job_id", "update_fields", "update_value"}:
+            raise ValueError("Expected a single history field")
+        number = serial(params["job_id"])
+        field, value = params["update_fields"], params["update_value"]
+        if field == "user":
+            if not isinstance(value, str) or not value.isprintable() or len(value) > 128:
+                raise ValueError("Invalid user label")
+        elif field == "filename":
+            if not isinstance(value, str) or not value.lower().endswith(".gcode"):
+                raise ValueError("Expected a G-code filename")
+            validate_parts(value.split("/"))
+        elif field == "status":
+            if value not in (
+                "completed",
+                "cancelled",
+                "error",
+                "interrupted",
+                "klippy_shutdown",
+                "klippy_disconnect",
+            ):
+                raise ValueError("Expected a terminal outcome")
+        elif field in (
+            "start_time",
+            "end_time",
+            "total_duration",
+            "print_duration",
+            "filament_used",
+        ):
+            if type(value) not in (str, int, float):
+                raise ValueError("Expected a measurement")
+            value = timestamp(value)
+            if not 0 <= value < 2**53:
+                raise ValueError("Invalid measurement")
+        else:
+            raise ValueError("Invalid history field")
+        with self.lock, self.library.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(self.SELECT + " AND serial=?", (number,)).fetchone()
+            if not row:
+                raise Failure(404, "Unknown job")
+            job = self._job(row)
+            if job["status"] == "in_progress":
+                raise Failure(409, "Job still active")
+            job[field] = value
+            if job["print_duration"] > job["total_duration"] or (
+                job["end_time"] is not None and job["end_time"] < job["start_time"]
+            ):
+                raise ValueError("Inconsistent history times")
+            db.execute(
+                """INSERT OR REPLACE INTO run_edits
+                (run,user,filename,outcome,start_time,end_time,total_duration,print_duration,filament_used)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (
+                    number,
+                    job["user"],
+                    job["filename"],
+                    job["status"],
+                    job["start_time"],
+                    job["end_time"],
+                    job["total_duration"],
+                    job["print_duration"],
+                    job["filament_used"],
+                ),
+            )
+        return {"result": "success"}
 
     def totals(self, *, reset=False):
         with self.library.connect() as db:
@@ -375,4 +456,5 @@ class History:
                               started=NULL,ended=NULL,elapsed=0,duration=0,filament=0 WHERE serial=?""",
                 ((n,) for n in numbers),
             )
+            db.executemany("DELETE FROM run_edits WHERE run=?", ((n,) for n in numbers))
             return {"deleted_jobs": [uid(n) for n in numbers]}
