@@ -1,5 +1,6 @@
 """Local job browser and preview for the commissioned 2.1.3 panel."""
 
+import ipaddress
 import json
 import os
 import re
@@ -33,6 +34,7 @@ class Catalog(NamedTuple):
     box_route: str = ""
     reload_route: str = ""
     diagnostics_route: str = ""
+    network: object = None
 
 
 def publish(
@@ -49,6 +51,7 @@ def publish(
     box_route="",
     reload_route="",
     diagnostics_route="",
+    network=None,
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -87,6 +90,7 @@ def publish(
                 box_route,
                 reload_route,
                 diagnostics_route,
+                network,
             ),
         ],
         ensure_ascii=False,
@@ -142,6 +146,16 @@ def read(work, status):
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.box_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.reload_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.diagnostics_route)
+            or catalog.network is not None
+            and (
+                not isinstance(catalog.network, dict)
+                or not set(catalog.network) <= {"eth0", "wlan0"}
+                or any(
+                    ip is not None
+                    and (not isinstance(ip, str) or str(ipaddress.IPv4Address(ip)) != ip)
+                    for ip in catalog.network.values()
+                )
+            )
             or type(catalog.levelling) is not bool
             or not isinstance(catalog.response, list)
             or catalog.recording is not None
@@ -652,6 +666,26 @@ def box_lines(status, materials, notice=None):
     return lines
 
 
+def network_lines(browser, addresses, widget):
+    # Buttons select a view only. Never change the active Linux interface.
+    selected = {6: "wlan0", 7: "eth0"}.get(widget, getattr(browser, "interface", None))
+    if selected not in addresses:
+        selected = next(
+            (name for name in ("wlan0", "eth0") if addresses.get(name)), next(iter(addresses))
+        )
+    browser.interface = selected
+    ip = addresses[selected]
+    yield f't7.txt="{ip or "NULL"}"'
+    yield f"vis t11,{int(not ip)}"
+    yield f"vis t12,{int(bool(ip) and selected == 'eth0')}"
+    for item in ("t3", "t6", "t9", "t10", "b8", "b10", "b20", "b21"):
+        yield f"vis {item},0"
+    for index, name in ((6, "wlan0"), (7, "eth0")):
+        yield f"vis b{index},{int(name in addresses)}"
+        yield f"b{index}.picc={248 if selected == name else 249}"
+        yield f"b{index}.picc2={245 if selected == name else 249}"
+
+
 def browse(
     session,
     port,
@@ -664,7 +698,7 @@ def browse(
     work=None,
     *,
     box_page=False,
-    diagnostics=False,
+    settings_page=None,
 ):
     from unofficial.screen import actions, bench
     from unofficial.screen.protocol import END, PAGE_QUERY
@@ -678,10 +712,10 @@ def browse(
     materials_page = material_page(status) if box_page else None
     if opening:
         session.browser = Browser()
-        if diagnostics:
+        if settings_page:
             session.browser.route = catalog.diagnostics_route
             session.browser.panel = status["plus4_panel"]["instance"]
-        destination = 29 if diagnostics else materials_page if box_page else 4
+        destination = settings_page or (materials_page if box_page else 4)
         write(f"page {destination}".encode("ascii") + END)
 
     def confirm(page):
@@ -689,8 +723,8 @@ def browse(
         if port.read(5) != bytes([102, page]) + END:
             raise ValueError("Unconfirmed library page")
 
-    if diagnostics:
-        source = 29 if opening else session.page
+    if settings_page:
+        source = settings_page
     elif box_page:
         source = materials_page if opening else session.page
     else:
@@ -699,9 +733,11 @@ def browse(
     if (
         not catalog
         or report.get("widget") == 33
-        or diagnostics
+        or settings_page
         and (
             catalog.diagnostics_route != session.browser.route
+            or source == 62
+            and not catalog.network
             or session.browser.panel != status["plus4_panel"]["instance"]
             or source in (51, 52)
             and report.get("widget") == 0
@@ -738,10 +774,15 @@ def browse(
             navigate=destination,
         )
         session.browser = None
-    elif diagnostics:
+    elif settings_page:
         page = source
         browser = session.browser
-        if source == 29:
+        widget = report.get("widget")
+        if source == 62 and widget == 2 and catalog.diagnostics_route:
+            page = 29
+        elif source == 29 and widget == 1 and catalog.network and not browser.request:
+            page = 62
+        elif source == 29:
             if browser.request:
                 if catalog.response[:1] == [browser.request]:
                     page = 51 if catalog.response[1:] == ["accepted"] else 52
@@ -766,6 +807,10 @@ def browse(
             confirm(page)
         session.page = page
         count = 0
+        if page == 62:
+            for line in network_lines(browser, catalog.network, widget):
+                write(line.encode("ascii") + END)
+                count += 1
     elif box_page:
         page = source
         widget = report.get("widget")
@@ -864,6 +909,9 @@ def refresh(session, port, work, stop, sample):
         if (
             (session.page, packet)
             in (
+                (62, bytes([101, 3, 1, 0]) + END),
+                (62, bytes([101, 29, 1, 0]) + END),
+                (29, bytes([101, 62, 2, 0]) + END),
                 (29, bytes([101, 3, 37, 0]) + END),
                 (51, bytes([101, 29, 6, 0]) + END),
                 (52, bytes([101, 29, 6, 0]) + END),
@@ -880,7 +928,7 @@ def refresh(session, port, work, stop, sample):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page not in (29, 51, 52, 113, 114, 133)
+                session.page not in (29, 51, 52, 62, 113, 114, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
@@ -929,5 +977,5 @@ def refresh(session, port, work, stop, sample):
         False,
         work,
         box_page=session.page in (113, 114, 133),
-        diagnostics=session.page in (29, 51, 52),
+        settings_page=session.page if session.page in (29, 51, 52, 62) else None,
     )

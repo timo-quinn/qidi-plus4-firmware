@@ -520,6 +520,7 @@ class Server(ThreadingHTTPServer):
         panel_box_service=False,
         panel_reload=False,
         panel_diagnostics=None,
+        panel_network=False,
         usb_directory=None,
         job_origin=None,
         job_ca=None,
@@ -580,7 +581,10 @@ class Server(ThreadingHTTPServer):
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
         self.key, self.work, self.control = key, work, control
-        self.panel_files = panel_files or self.panel_socket or panel_thumbnails
+        if panel_network and not {"wlan0", "eth0"}.intersection(network_interfaces):
+            raise ValueError("Panel network view requires eth0 or wlan0")
+        self.panel_network = panel_network
+        self.panel_files = panel_files or self.panel_socket or panel_thumbnails or panel_network
         self.panel_start = panel_start
         self.panel_levelling = panel_levelling
         self.panel_response = []
@@ -685,6 +689,21 @@ class Server(ThreadingHTTPServer):
 
     def refresh_panel(self):
         if self.panel_files:
+            addresses = None
+            if self.panel_network:
+                links = self.host.system_info()["system_info"]["network"]
+                addresses = {
+                    name: next(
+                        (
+                            row["address"]
+                            for row in links.get(name, {}).get("ip_addresses", [])
+                            if row["family"] == "ipv4" and not row["is_link_local"]
+                        ),
+                        None,
+                    )
+                    for name in ("wlan0", "eth0")
+                    if name in self.host.interfaces
+                }
             catalog.publish(
                 self.work,
                 self.instance,
@@ -699,6 +718,7 @@ class Server(ThreadingHTTPServer):
                 box_route=Path(self.inbox.name).name if self.panel_box_service else "",
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
+                network=addresses,
             )
             if self.pictures:
                 self.pictures.refresh(self.library, self.usb)
@@ -2533,6 +2553,11 @@ def main():
         metavar="MOUNT",
         help="Allow the confirmed idle panel to export a filtered report on this mounted volume",
     )
+    parser.add_argument(
+        "--panel-network",
+        action="store_true",
+        help="Show selected wlan0 and eth0 IPv4 addresses on the 2.1.3 panel",
+    )
     args = parser.parse_args()
     if args.panel_diagnostics and not args.control:
         parser.error("--panel-diagnostics requires --control")
@@ -2566,6 +2591,7 @@ def main():
         panel_box_service=args.panel_box_service,
         panel_reload=args.panel_reload,
         panel_diagnostics=args.panel_diagnostics,
+        panel_network=args.panel_network,
         panel_levelling=args.panel_levelling,
         usb_directory=args.usb,
         job_origin=args.job_origin,

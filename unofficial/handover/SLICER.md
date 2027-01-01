@@ -1507,6 +1507,26 @@ channel. No stock encoder or conversion script is distributed.
 replay check host output. Physical rendering, transfer timing and panel
 buffer capacity remain unverified.
 
+### Network view on the 2.1.3 panel
+
+Add `--panel-network` and [choose interfaces](#network-interface-reporting)
+with `--network-interface wlan0`, `--network-interface eth0` or both.
+This makes the selected addresses visible to authenticated dashboard
+clients and anyone at the panel. No `--control` permission is needed.
+The panel uses the bridge host's addresses, so run it on the printer.
+
+From idle Home, tap the network icon. Page 62 shows the first selected
+non-link-local IPv4 address for Wi-Fi or Ethernet. `NULL` means there is
+no usable address for the selected interface. Buttons 6 and 7 change
+the view only. Home returns to page 3. With diagnostic export enabled,
+the System and Network tabs switch between pages 29 and 62.
+
+The 2.1.3 `go_to_network` routine at `0x6286cc` opens page 62.
+`refresh_page_network` at `0x643e94` sets the interface buttons and the
+`t7` address field. The independent view hides the network name and
+account controls. It cannot scan, join or select networks or change
+the printer's LAN mode.
+
 ### USB diagnostics from the 2.1.3 panel
 
 To enable export, add `--control --panel-diagnostics /media/PLUS4`

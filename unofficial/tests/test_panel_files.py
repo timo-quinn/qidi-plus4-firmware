@@ -1024,3 +1024,73 @@ def test_diagnostic_ack_timeout_does_not_resubmit(replay, monkeypatch):
         assert tick(29, 6)[0] == 29
     assert tick(29, 6, 52)[0] == 52
     assert len(sent) == 1 and sent[0][3:] == ["panel-diagnostics", True]
+
+
+def test_read_only_network_page_uses_fresh_approved_ips(replay, monkeypatch):
+    tick, server, _ = replay
+    from unofficial.handover import dashboard
+
+    def link(name, ip):
+        return {
+            "ifname": name,
+            "link_type": "ether",
+            "operstate": "UP",
+            "address": "02:00:00:00:00:01",
+            "addr_info": [{"family": "inet", "local": ip}],
+        }
+
+    records = [link("eth0", "192.0.2.2"), link("wlan0", "192.0.2.3"), link("other", "192.0.2.4")]
+    monkeypatch.setattr(dashboard, "ip_snapshot", lambda: json.dumps(records))
+    assert tick(3, 1)[0] == 3
+    server.host = dashboard.Host(["eth0", "wlan0", "other"])
+    server.panel_network = True
+    server.refresh_panel()
+    page, frames = tick(3, 1, 62)
+    assert page == 62 and b't7.txt="192.0.2.3"' in frames
+    assert b"vis b10,0" in frames and b"vis b20,0" in frames
+    assert not any(b"02:00:" in line or b"192.0.2.4" in line for line in frames)
+    page, frames = tick(62, 7)
+    assert page == 62 and b't7.txt="192.0.2.2"' in frames
+    records.pop(0)
+    server.host.network_due = 0
+    server.refresh_panel()
+    assert b't7.txt="NULL"' in tick(62)[1]
+    assert b't7.txt="192.0.2.3"' in tick(62, 6)[1]
+    for widget in (2, 8, 10, 20, 21):
+        assert tick(62, widget)[0] == 62
+    assert tick(62, 33, 3)[0] == 3
+    assert not server.panel_response
+
+
+def test_panel_network_requires_a_named_printer_interface(tmp_path):
+    with pytest.raises(ValueError, match="eth0"):
+        slicer.Server(tmp_path, "a" * 64, port=0, panel_network=True, network_interfaces=["lo"])
+
+
+@pytest.mark.parametrize("bad", ['192.0.2.1"', "192.0.2.1\npage 8", "fe80::1", 1234])
+def test_panel_network_rejects_invalid_display_value(replay, bad):
+    tick, server, _ = replay
+    from unofficial.handover import panel_files
+
+    panel_files.publish(server.work, server.instance, server.library, network={"eth0": bad})
+    assert tick(3, 1)[0] == 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["logs"], indirect=True)
+def test_network_and_diagnostic_tabs_require_their_own_gestures(replay, monkeypatch):
+    from unofficial.handover import dashboard
+
+    tick, server, status = replay
+    status["plus4_handover"]["panel"] = "connected"
+    server.panel_network = True
+    server.host = dashboard.Host(["eth0"])
+    monkeypatch.setattr(dashboard, "ip_snapshot", lambda: "[]")
+    server.refresh_panel()
+    page, frames = tick(3, 1, 62)
+    assert page == 62 and b"vis b6,0" in frames and b"vis b7,1" in frames
+    assert tick(62, 6)[0] == 62 and not server.panel_response
+    assert tick(62, 2, 29)[0] == 29
+    assert tick(29, 1, 62)[0] == 62
+    assert tick(62, 33, 3)[0] == 3
+    assert not server.panel_response

@@ -479,25 +479,25 @@ def cycle(session, port, work, stop):
             "type_id": 1,
             "intent": "box.open" if box_page else "files.open",
         }
-        settings = dict(press, widget=37, intent="settings.open")
-        if not box_page and getattr(session, "gestures", []) in (
-            [settings],
-            [settings, dict(settings, type_id=0)],
-        ):
-            catalog = panel_files.read(work, current["status"])
-            if catalog and catalog.diagnostics_route:
-                return panel_files.browse(
-                    session,
-                    display,
-                    current["status"],
-                    current["deadline"],
-                    stop,
-                    report,
-                    catalog,
-                    True,
-                    work,
-                    diagnostics=True,
-                )
+        if not box_page:
+            for widget, intent, page in ((37, "settings.open", 29), (1, "network.open", 62)):
+                button = dict(press, widget=widget, intent=intent)
+                if session.gestures not in ([button], [button, dict(button, type_id=0)]):
+                    continue
+                catalog = panel_files.read(work, current["status"])
+                if catalog and (catalog.diagnostics_route if page == 29 else catalog.network):
+                    return panel_files.browse(
+                        session,
+                        display,
+                        current["status"],
+                        current["deadline"],
+                        stop,
+                        report,
+                        catalog,
+                        True,
+                        work,
+                        settings_page=page,
+                    )
         if getattr(session, "gestures", []) in ([press], [press, dict(press, type_id=0)]):
             catalog = panel_files.read(work, current["status"])
             if catalog and (not box_page or panel_files.material_page(current["status"])):
