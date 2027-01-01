@@ -61,8 +61,10 @@ MAPPED = {"tools", "selected", "missing", "wrong_first", "passive_heat"}
 def check_prompt(status, message):
     frames = screen.render(status, 17, panel="2.1.3")
     expected = f't5.txt="{message}"'.encode("ascii") + b"\xff\xff\xff"
-    if [frame for frame in frames if frame.startswith(b"t5.")] != [expected]:
-        raise RuntimeError(f"Missing page 17 title: {message}")
+    titles = [frame for frame in frames if frame.startswith(b"t5.")]
+    if titles != [expected]:
+        stage = status.get("plus4_tools", {}).get("change_stage")
+        raise RuntimeError(f"Missing page 17 title: {message}, got {titles!r} at stage {stage!r}")
     sample = {
         "now": 1,
         "reply_hex": "66 11 ff ff ff",

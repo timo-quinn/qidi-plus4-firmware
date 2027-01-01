@@ -4,6 +4,21 @@ import json
 from pathlib import Path
 
 
+def snapshot_time(reactor, wait, tools=None):
+    # SD stops before queued moves drain. Wait only for that transition,
+    # never for a particular sensor state or the prompt under test.
+    now = reactor.monotonic()
+    deadline = now + 5.0
+    while tools and tools.pending and tools._pause_mode(now) == "settling":
+        if now >= deadline:
+            raise RuntimeError("Native tool pause did not settle")
+        reactor.pause(min(now + 0.1, deadline))
+        now = reactor.monotonic()
+    # The indicator poll runs every 200 ms and remains off until paused.
+    reactor.pause(now + wait)
+    return reactor.monotonic()
+
+
 def load_config(config):
     printer = config.get_printer()
     start = printer.get_start_args()
@@ -33,7 +48,10 @@ def load_config(config):
         # reactor's PWM queue. Give pending output callbacks a chance to run.
         reactor = printer.get_reactor()
         wait = 0.35 if printer.lookup_object("plus4_box_indicators", None) else 0.05
-        now = reactor.pause(reactor.monotonic() + wait)
+        tools = None
+        if filename in ("final.json", "second.json"):
+            tools = printer.lookup_object("plus4_tools", None)
+        now = snapshot_time(reactor, wait, tools)
         status = {}
         for name in json.loads(Path("objects.json").read_bytes()):
             obj = printer.lookup_object(name, None)
