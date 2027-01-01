@@ -29,7 +29,7 @@ class Accessories:
         self.panel = config.get("panel", None)
         self.state = "starting" if self.panel else "disabled"
         self.stop = threading.Event()
-        self.resume = None
+        self.resume = self.quiet = None
         self.loader = None
         self.colours = None
         if config.get("colours", None):
@@ -86,6 +86,7 @@ class Accessories:
             self.tags = StationaryTags(printer, self, self.reader_map)
         if self.panel:
             self.resume = ResumeGate(printer, self)
+            self.quiet = QuietGate(printer, self)
             if self.panel != "2.1.3":
                 raise config.error("Expected a confirmed 2.1.3 panel")
             for event in ("klippy:shutdown", "klippy:disconnect"):
@@ -139,6 +140,7 @@ class Accessories:
             "feed": feed,
             "colour": colour,
             "resume": self.resume.status(eventtime) if self.resume else None,
+            "quiet": self.quiet.active(eventtime) if self.quiet else None,
         }
 
     def start(self):
@@ -175,6 +177,79 @@ class Accessories:
             # activation. Later faults must never terminate a running print.
             self.state = "fault"
             logging.getLogger(__name__).exception("Panel disconnected")
+
+
+class QuietGate:
+    """Keep quiet mode separate from a manually selected half-speed print."""
+
+    def __init__(self, printer, devices):
+        self.printer = printer
+        self.devices = devices
+        self.job = None
+        printer.lookup_object("webhooks").register_endpoint("plus4/panel_quiet", self.handle)
+
+    def active(self, now):
+        if self.job is not None:
+            lookup = self.printer.lookup_object
+            if (
+                lookup("plus4_panel").get_status(now)["job"] != self.job
+                or lookup("gcode_move").get_status(now)["speed_factor"] != 0.5
+            ):
+                self.job = None
+        return self.job is not None
+
+    def handle(self, req):
+        fields = req.get_dict("event")
+        with self.printer.lookup_object("gcode").get_mutex():
+            accepted = not req.get_client_connection().is_closed() and self.toggle(fields)
+        req.send({"accepted": accepted})
+
+    def toggle(self, fields):
+        now = self.printer.get_reactor().monotonic()
+        lookup = self.printer.lookup_object
+        panel = lookup("plus4_panel")
+        service = self.devices
+        factor = lookup("gcode_move").get_status(now)["speed_factor"]
+        target = 100 if self.active(now) else 50
+        if (
+            fields.keys() != {"instance", "job", "sample", "value", "action", "factor"}
+            or fields["instance"] != panel.instance
+            or type(fields["job"]) is not int
+            or fields["job"] <= 0
+            or fields["job"] != panel.get_status(now)["job"]
+            or type(fields["sample"]) not in (int, float)
+            or not max(panel.last, now - 1.5) < fields["sample"] <= now
+            or now - panel.last < 1.5
+            or fields["action"] != "speed.percent"
+            or type(fields["value"]) is not int
+            or fields["value"] != target
+            or type(fields["factor"]) not in (int, float)
+            or type(factor) not in (int, float)
+            or not 0.5 <= fields["factor"] <= 1
+            or fields["factor"] != factor
+            or self.printer.get_state_message()[1] != "ready"
+            or service.state != "connected"
+            or service.thermal_wait is not None
+            or service.preparation["phase"] not in ("idle", "complete", "started")
+            or (
+                service.colours
+                and (service.colours.phase != "printing" or service.colours.tools.pending)
+            )
+            or (service.loader and service.loader.phase not in ("idle", "confirmed"))
+        ):
+            return False
+
+        # Reuse the pinned panel's SD, pause, M600, preflight and Box guard checks.
+        class Refused(Exception):
+            pass
+
+        try:
+            panel.apply(now, fields, Refused)
+        except Refused:
+            return False
+        panel.last = now
+        self.job = fields["job"] if target == 50 else None
+        return True
 
 
 class ResumeGate:
@@ -402,6 +477,70 @@ class AutomaticTitle:
         return getattr(self.port, name)
 
 
+def quiet_button(session, port, work, stop, report, current, previous, before):
+    from unofficial.screen import actions, bench
+    from unofficial.screen.protocol import END
+
+    last = getattr(session, "quiet_view", None)
+    session.quiet_view = None
+    if report["page"] != 17 or not report["properties"] or not session.confirmed:
+        return
+    status = current["status"]
+    data = status.get("plus4_handover", {})
+    quiet = data.get("quiet")
+    factor = status.get("gcode_move", {}).get("speed_factor")
+    if type(quiet) is not bool or type(factor) not in (int, float) or not 0.5 <= factor <= 1:
+        return
+
+    def interrupted():
+        return port.in_waiting or stop.is_set() or bench.monotonic() >= current["deadline"]
+
+    for cmd in ("b13.picc=304", "b13.picc2=73") if quiet else ("b13.picc=303", "b13.picc2=305"):
+        if interrupted():
+            return
+        frame = cmd.encode("ascii") + END
+        if port.write(frame) != len(frame):
+            raise OSError("Short quiet button update")
+        report["properties"] += 1
+    colour = data.get("colour")
+    if (
+        report["action"]
+        or data.get("panel") != "connected"
+        or data.get("thermal_wait") is not None
+        or (colour and colour.get("phase") != "printing")
+        or status.get("plus4_tools", {}).get("pending_tool")
+        or (quiet and factor != 0.5)
+    ):
+        return
+    setting = {
+        "kind": "setting",
+        "page": 17,
+        "intent": "speed.percent",
+        "value": 100 if quiet else 50,
+    }
+    event = actions.proposal([setting], 17, session.confirmed, status, session.stamp)
+    if not event:
+        return
+    session.quiet_view = (session.confirmed, quiet, factor)
+    press = {"kind": "touch", "page": 17, "widget": 13, "type_id": 1, "intent": "quiet.toggle"}
+    if (
+        previous != session.confirmed
+        or last != session.quiet_view
+        or not 0 < session.stamp - before <= 2
+        or session.stamp - session.last_action < 2
+        or getattr(session, "gestures", []) not in ([press], [press, dict(press, type_id=0)])
+        or interrupted()
+    ):
+        return
+    session.quiet_view = None
+    session.last_action = session.stamp
+    result = printctl.request(
+        work, "plus4/panel_quiet", timeout=2, event=dict(event, factor=factor)
+    )
+    if result == {"accepted": True}:
+        report["action"] = "quiet"
+
+
 def cycle(session, port, work, stop):
     from unofficial.screen import bench
     from unofficial.screen.status import OBJECTS
@@ -464,6 +603,7 @@ def cycle(session, port, work, stop):
         return panel_files.refresh(session, display, work, stop, sample)
     confirmed = session.confirmed
     report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
+    quiet_button(session, port, work, stop, report, current, confirmed, before)
     if (
         report["page"] in (3, 35)
         and report["properties"]

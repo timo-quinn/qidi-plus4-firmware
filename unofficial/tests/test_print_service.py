@@ -2266,3 +2266,226 @@ def test_replay_builds_include_all_provisioned_runtime_files():
     assert not {
         f for f in files if not any(fnmatchcase("handover/" + f, pattern) for pattern in copy)
     }
+
+
+def test_quiet_press_needs_confirmed_speed_and_single_job(monkeypatch, tmp_path):
+    from unofficial.screen.protocol import END
+    from unofficial.screen.session import _Transcript
+
+    session = accessories.panel_session()
+    now = [10.0]
+    monkeypatch.setattr(
+        accessories,
+        "time",
+        SimpleNamespace(
+            clock_gettime=lambda _: now[0], CLOCK_MONOTONIC_RAW=14, monotonic=time.monotonic
+        ),
+    )
+    speed = {"speed_factor": 1.0}
+    devices = {"quiet": False, "panel": "connected", "colour": None, "thermal_wait": None}
+    status = {
+        "webhooks": {"state": "ready"},
+        "plus4_panel": {"instance": "c" * 32, "profile": "2.1.3", "job": 7},
+        "plus4_handover": devices,
+        "print_stats": {"state": "printing", "filename": "part.gcode"},
+        "virtual_sdcard": {"is_active": True, "progress": 0.3},
+        "pause_resume": {"is_paused": False},
+        "plus4_job": {"checked": True, "ok": True},
+        "gcode_macro M600": {"pending": False},
+        "gcode_move": speed,
+        "extruder": {"temperature": 205, "target": 205},
+        "heater_bed": {"temperature": 55, "target": 55},
+        "temperature_sensor chamber_probe": {"temperature": 25},
+    }
+    calls = []
+
+    def request(work, method, **kw):
+        if method == "objects/query":
+            return {
+                "eventtime": now[0],
+                "status": dict(status, plus4_panel=status["plus4_panel"].copy()),
+            }
+        assert method == "plus4/panel_quiet"
+        calls.append(kw["event"])
+        return {"accepted": True}
+
+    monkeypatch.setattr(printctl, "request", request)
+    press = bytes([101, 17, 13, 1]) + END
+    release = bytes([101, 17, 13, 0]) + END
+
+    def tick(gesture=b"", delay=1):
+        now[0] += delay
+        frames = []
+
+        class Display(_Transcript):
+            def write(self, frame):
+                frames.append(frame)
+                return super().write(frame)
+
+        display = Display({"reply_hex": "6611ffffff", "events_hex": gesture.hex()})
+        report = accessories.cycle(session, display, tmp_path, threading.Event())
+        return report["action"], frames
+
+    assert b"b13.picc=303" + END in tick()[1]
+    assert tick(press + release)[0] == "quiet"
+    assert calls[-1]["value"] == 50 and calls[-1]["job"] == 7
+    speed["speed_factor"] = 0.5
+    devices["quiet"] = True
+    action, frames = tick(press)
+    assert action is None and b"b13.picc=304" + END in frames and b"b13.picc2=73" + END in frames
+    assert tick(release)[0] is None
+    assert tick(press)[0] == "quiet" and calls[-1]["value"] == 100
+    devices["quiet"] = False
+    assert tick()[0] is None
+    assert tick(press + press)[0] is None
+    assert tick(press, 3)[0] is None
+    status["plus4_panel"]["job"] = 8
+    assert tick(press)[0] is None
+    assert tick(press)[0] == "quiet" and calls[-1]["value"] == 50
+    devices["colour"] = {"phase": "cutting", "automatic": True}
+    tick()
+    assert tick(press)[0] is None
+    devices["colour"] = None
+    status["print_stats"]["state"] = "paused"
+    status["pause_resume"]["is_paused"] = True
+    status["virtual_sdcard"]["is_active"] = False
+    tick()
+    assert tick(press)[0] is None
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "valid",
+        "manual",
+        "job",
+        "lag",
+        "bad-action",
+        "closed",
+        "replay",
+        "feed",
+        "cut",
+        "tool",
+        "warmup",
+        "panel",
+        "paused",
+        "guard",
+        "request",
+        "m600",
+        "unchecked",
+        "stopping",
+    ],
+)
+def test_quiet_gate_rechecks_job_and_speed_inside_gcode_mutex(change):
+    from contextlib import contextmanager
+
+    from unofficial.screen.plus4_panel import Panel
+
+    locked = []
+    calls = []
+    clock = [5.0]
+
+    @contextmanager
+    def lock():
+        locked.append(True)
+        try:
+            yield
+        finally:
+            locked.pop()
+
+    speed = {"speed_factor": 1.0}
+
+    def issue(command):
+        assert locked
+        calls.append(command)
+        speed["speed_factor"] = {"M220 S50": 0.5, "M220 S100": 1.0}[command]
+
+    stats = SimpleNamespace(print_start_time=1.1, get_status=lambda _: {"state": "printing"})
+    objects = {
+        "print_stats": stats,
+        "webhooks": SimpleNamespace(register_endpoint=lambda *args: None),
+        "gcode": SimpleNamespace(get_mutex=lock, run_script_from_command=issue),
+        "gcode_move": SimpleNamespace(get_status=lambda _: speed),
+        "virtual_sdcard": SimpleNamespace(is_active=lambda: True, must_pause_work=False),
+        "pause_resume": SimpleNamespace(is_paused=False, pause_command_sent=False),
+        "gcode_macro M600": SimpleNamespace(
+            get_status=lambda _: {"pending": change == "m600" and bool(calls)}
+        ),
+        "plus4_box_guard": SimpleNamespace(
+            get_status=lambda _: {"latched": change == "guard" and bool(calls)}
+        ),
+        "plus4_job": SimpleNamespace(
+            get_status=lambda _: {"checked": True, "ok": not (change == "unchecked" and calls)}
+        ),
+    }
+    printer = SimpleNamespace(
+        lookup_object=objects.get,
+        get_reactor=lambda: SimpleNamespace(monotonic=lambda: clock[0]),
+        get_state_message=lambda: ("ok", "ready"),
+    )
+    panel = objects["plus4_panel"] = Panel(SimpleNamespace(get_printer=lambda: printer))
+    devices = SimpleNamespace(
+        state="connected",
+        preparation={"phase": "complete"},
+        thermal_wait=None,
+        loader=None,
+        colours=SimpleNamespace(phase="printing", tools=SimpleNamespace(pending=None)),
+    )
+    gate = accessories.QuietGate(printer, devices)
+    fields = {
+        "sample": 4.9,
+        "job": 1100000,
+        "instance": panel.instance,
+        "factor": 1.0,
+        "action": "speed.percent",
+        "value": 50,
+    }
+    replies = []
+    req = SimpleNamespace(
+        get_dict=lambda _: fields,
+        send=replies.append,
+        get_client_connection=lambda: SimpleNamespace(
+            is_closed=lambda: change == "closed" and bool(calls)
+        ),
+    )
+    gate.handle(req)
+    assert replies.pop() == {"accepted": True} and gate.active(5)
+    assert calls == ["M220 S50"]
+    clock[0] = 7.0
+    fields.update(factor=0.5, sample=6.9, value=100)
+    if change == "manual":
+        speed["speed_factor"] = 0.95
+        assert not gate.active(6)
+        speed["speed_factor"] = 0.5
+    elif change == "job":
+        stats.print_start_time = 1.2
+    elif change == "lag":
+        fields["sample"] = 5.1
+    elif change == "bad-action":
+        fields["action"] = "flow.percent"
+    elif change == "replay":
+        fields["sample"] = 4.9
+    elif change == "feed":
+        devices.loader = SimpleNamespace(phase="to_path")
+    elif change == "cut":
+        devices.colours.phase = "cutting"
+    elif change == "tool":
+        devices.colours.tools.pending = "T1"
+    elif change == "warmup":
+        devices.thermal_wait = "extruder"
+    elif change == "panel":
+        devices.state = "fault"
+    elif change == "paused":
+        objects["pause_resume"].is_paused = True
+    elif change == "request":
+        objects["pause_resume"].pause_command_sent = True
+    elif change == "stopping":
+        objects["virtual_sdcard"].must_pause_work = True
+    gate.handle(req)
+    assert replies.pop() == {"accepted": change == "valid"}
+    if change == "valid":
+        assert not gate.active(7)
+        assert calls == ["M220 S50", "M220 S100"]
+    else:
+        assert calls == ["M220 S50"]

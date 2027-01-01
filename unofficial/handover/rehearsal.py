@@ -1241,6 +1241,23 @@ def exercise(work, process, guarded):
             ]["exclude_object"]
 
         wait(lambda: len(parts()["objects"]) == 2)
+
+        def speed():
+            return api(work, "objects/query", objects={"gcode_move": ["speed_factor"]})["status"][
+                "gcode_move"
+            ]["speed_factor"]
+
+        session = accessories.panel_session()
+        assert speed() == 1
+        assert b"b13.picc=303\xff\xff\xff" in panel_cycle(work, session, 17)["frames"]
+        attempt = panel_cycle(work, session, 17, 13)
+        assert attempt["action"] == "quiet" and speed() == 0.5, attempt
+        assert b"b13.picc=304\xff\xff\xff" in panel_cycle(work, session, 17)["frames"]
+        time.sleep(1.1)
+        assert panel_cycle(work, session, 17)["action"] is None
+        time.sleep(1.0)
+        assert panel_cycle(work, session, 17, 13)["action"] == "quiet" and speed() == 1
+        print("Verified paired Quiet reduced and restored active SD speed", flush=True)
         for script in (
             "EXCLUDE_OBJECT NAME=LID.STL_1",
             "M220 S95",
@@ -2606,6 +2623,7 @@ def exercise(work, process, guarded):
                 page["properties"] >= 7
                 and b't5.txt="Check Box runout"\xff\xff\xff' in page["frames"]
             ), page
+            assert panel_cycle(work, session, 17, 13)["action"] is None
             print("Verified Box runout pause and touchscreen warning", flush=True)
             if guarded == "recover":
                 assert not panel_cycle(work, session, 17, 1)["action"]
@@ -2876,7 +2894,10 @@ def simulate(payload, work, guarded):
     options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
     if guarded and (work / "prepare").exists():
         options["box_environment"] = True
-    if any((work / name).exists() for name in ("panel-warmup", "panel-level", "panel-resume")):
+    if any(
+        (work / name).exists()
+        for name in ("panel-warmup", "panel-level", "panel-resume", "dashboard-tune")
+    ):
         options["panel"] = "2.1.3"
     if guarded == "recover":
         options["feed"] = {

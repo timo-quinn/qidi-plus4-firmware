@@ -322,8 +322,20 @@ features. Older profiles keep their original behaviour.
 
 The [paired controls](../screen/README.md#paired-controls-on-213) include
 pause and a separate cancellation dialog. Initialization requires a panel
-ready event while idle. A touch cannot confirm a loaded spool, move
-filament or select a new file. To resume an ordinary supervised pause,
+ready event while idle. The base controls cannot confirm a loaded spool,
+move filament or select a new file.
+
+During a verified SD print the Quiet button on page 17 requests 50%
+speed. Wait for the highlighted icon and the new speed before pressing
+again. A second press in Quiet mode requests 100%, even if the job was
+running at a different percentage before the first press. Only a Quiet
+request for the same job can enable this return to full speed. Selecting
+50% manually does not enable it. A different observed speed clears Quiet.
+Both actions require matching consecutive panel samples and an active
+print. Pauses, heater waits, Box faults, tool changes and stale requests
+prevent switching. No fan, driver or Z setting changes with this button.
+
+To resume an ordinary supervised pause,
 first check the printer and clearances and re-arm the lane if needed.
 Use `permit-resume --yes` once. This authorizes the paired panel for
 15 seconds without moving the printer. Wait for a fresh printing-page
@@ -1449,6 +1461,12 @@ a normal job and a recovered runout. They check reverse step packets,
 raw XYZ, the panel title, cleared path, disarmed guard and heater targets.
 The other end cases simulate a blocked inlet, late encoder pulse, abort
 during the lift and a final position outside the measured area.
+
+The `dashboard-tune` replay also presses page 17 button 13 during SD
+dispatch and checks 50% and 100% speed before ordinary dashboard tuning.
+The 2.1.3 `xindi` click handler calls `set_printer_speed` with those two
+values. Its print refresh uses `b13` picture pairs 303/305 and 304/73.
+Physical button appearance and timing still require panel testing.
 
 The `panel-resume` replay checks that a single-spool job stays paused
 before permission and on a touch arriving with the first refresh. A
