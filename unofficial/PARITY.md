@@ -28,8 +28,15 @@ remains external. Separate packaged Klipper replays check SD printing,
 tuning, manual control, panel and dashboard warmup cancellation and
 shutdown with file-output MCUs. The native two-object replay exercised
 the stock dashboard command through HTTP and checked simulated motion
-for both the excluded and remaining parts. The dashboard object dialog
-has not been exercised in Chromium.
+for both the excluded and remaining parts.
+In Chromium the stock History tab showed a corrected filename and
+`100.0 kB` for a simulated 102,400-byte SD job. The client displayed
+`0.1 kB` for a legacy entry with a null size.
+The stock Exclude Object dialog in Chromium listed both synthetic parts.
+After confirmation the bridge received `EXCLUDE_OBJECT NAME=LID.STL_1`.
+The simulated status update disabled that row and left the current
+part highlighted. The browser replay used a synthetic manual command
+receiver. The separate packaged replay exercised the Klipper command.
 Separate packaged checks exercised the QIDIStudio part fan command and
 relative retract, SD bed warmup, material temperature waits and the
 Klipper status stack. Client requests used synthetic fixtures.

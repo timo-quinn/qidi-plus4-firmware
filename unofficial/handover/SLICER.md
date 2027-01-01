@@ -1486,8 +1486,17 @@ Control mode is required for changes. The bridge records the original
 library revision before sending the start command. An upload or a feed
 request alone creates no visible print. Paused jobs stay `in_progress`.
 After a replacement or deletion, `exists` is false for the old revision.
-Local prints started outside the bridge have Klippy's staged filename
-and no library metadata.
+Local prints started outside the bridge have Klippy's staged filename.
+The native log records the SD file size at print start. Polling alone
+uses a size only when the selected path matches the current job. The
+history response includes `metadata.size` in bytes without the private
+path. Original upload metadata takes precedence.
+
+Older seven-field run records remain readable. New records append a
+byte count or `null`. Upgrade the resident service and bridge together.
+An older reader cannot recover these extended records. When the size
+is unknown the API reports `null`. Stock Fluidd displays its minimum
+`0.1 kB` for this case. This is not a measured size.
 
 The commissioned print service records native SD starts, completion,
 cancellation, errors and Klippy shutdown independently of the bridge.

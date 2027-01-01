@@ -2529,6 +2529,7 @@ def exercise(work, process, guarded):
                 objects={"plus4_handover": ["instance"], "plus4_run_log": None},
             )
             row = current["status"]["plus4_run_log"]["recent"]
+            assert row[0][7] == (work / "printer_data/gcodes" / row[0][1]).stat().st_size
             assert len(row) == 1 and row[0][2] == (
                 "cancelled" if end == "cancel" else "completed"
             ), row

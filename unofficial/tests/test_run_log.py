@@ -248,3 +248,41 @@ def test_early_history_notifications_and_out_of_order_refresh(tmp_path):
     assert len(notices) == 1 and notices[0][0] == "notify_history_changed"
     assert notices[0][1]["action"] == "finished" and notices[0][1]["job"]["status"] == "completed"
     assert h.jobs({})["jobs"][0] == notices[0][1]["job"]
+
+
+def test_native_file_size_history_and_legacy_records(printer, tmp_path):
+    p, stats, _, objects = printer
+    objects["virtual_sdcard"] = SimpleNamespace(file_size=12345)
+    log = run_log.install(p, FIRST)
+    stats.note_start()
+    objects["virtual_sdcard"].file_size = 0
+    stats._note_finish("complete")
+    h = history(tmp_path)
+    h.observe(report(log))
+    assert h.jobs({})["jobs"][0]["metadata"] == {"size": 12345}
+    legacy = [FIRST, SOURCE, "completed", 200, 20, 14, 28]
+    assert next(run_log.decode([legacy])).size is None
+    for bad in [-1, True, 1.5, "123", 2**63]:
+        with pytest.raises(ValueError):
+            list(run_log.decode([[*legacy, bad]]))
+
+
+@pytest.mark.parametrize(
+    "path,size,expected",
+    [
+        ("/private/" + SOURCE, 1500, 1500),
+        ("/private/other.gcode", 1535, None),
+        (None, 0, None),
+        ("/private/" + SOURCE, True, None),
+    ],
+)
+def test_local_history_size_uses_only_the_selected_file(tmp_path, path, size, expected):
+    h = history(tmp_path)
+    data = report(run_log.RunLog(FIRST))
+    data["status"]["print_stats"] = dict(Stats().get_status(0), state="complete")
+    data["status"]["virtual_sdcard"] = {"file_size": size, "file_path": path}
+    h.observe(data)
+    [row] = h.jobs({})["jobs"]
+    assert row["metadata"] == {"size": expected}
+    assert h.selection(SOURCE) == {}
+    assert "/private" not in json.dumps(row)

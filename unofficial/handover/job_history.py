@@ -118,7 +118,7 @@ class History:
         """Return the immutable upload metadata for this SD selection, if known."""
         with self.library.connect() as db:
             row = db.execute(
-                "SELECT metadata FROM runs WHERE instance=? AND source=? AND status!='removed'",
+                "SELECT metadata FROM runs WHERE instance=? AND source=? AND revision IS NOT NULL AND status!='removed'",
                 (self.instance, source),
             ).fetchone()
             return json.loads(row[0]) if row else {}
@@ -196,7 +196,12 @@ class History:
                     ).lastrowid
                 db.execute("UPDATE runs SET started=? WHERE serial=?", (run.started, number))
                 end = run.started + run.elapsed
-                metrics = run[4:]
+                if run.size is not None:
+                    db.execute(
+                        "UPDATE runs SET metadata=? WHERE serial=? AND metadata='{}'",
+                        (json.dumps({"size": run.size}), number),
+                    )
+                metrics = run[4:7]
                 if run.outcome == "interrupted":
                     end = None
                     if row and row[2] > run.elapsed:
@@ -261,11 +266,22 @@ class History:
                     return
             self._interrupt(db, self.instance, source, changes)
             if not row:
-                # Local printctl selections also use one new path per print.
+                # Only associate a live byte count with the same staged SD file.
+                sd = status.get("virtual_sdcard", {})
+                size = sd.get("file_size")
+                path = sd.get("file_path")
+                if self.active and self.active.source == source and self.active.size is not None:
+                    size = self.active.size
+                elif not (
+                    isinstance(path, str)
+                    and path.rsplit("/", 1)[-1] == source
+                    and run_log.valid_size(size)
+                ):
+                    size = None
                 number = db.execute(
                     """INSERT INTO runs(instance,source,name,metadata,status)
-                       VALUES(?,?,?,'{}','staged')""",
-                    (self.instance, source, source),
+                       VALUES(?,?,?,?,'staged')""",
+                    (self.instance, source, source, json.dumps({"size": size}) if size else "{}"),
                 ).lastrowid
             else:
                 number = row[0]
@@ -292,7 +308,7 @@ class History:
             "job_id": uid(number),
             "filename": name,
             "exists": bool(exists),
-            "metadata": json.loads(metadata),
+            "metadata": json.loads(metadata) or {"size": None},
             "status": status,
             "start_time": start,
             "end_time": end,

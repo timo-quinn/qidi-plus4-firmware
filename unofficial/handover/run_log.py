@@ -1,5 +1,7 @@
 """Bounded private record of native SD runs, independent of bridge uptime."""
 
+from __future__ import annotations
+
 import json
 import logging
 import math
@@ -27,6 +29,11 @@ class Run(NamedTuple):
     elapsed: float
     duration: float
     filament: float
+    size: int | None = None
+
+
+def valid_size(size):
+    return type(size) is int and 0 < size < 2**53
 
 
 def decode(rows):
@@ -34,7 +41,7 @@ def decode(rows):
         raise ValueError("Invalid history window")
     seen = set()
     for row in rows:
-        if not isinstance(row, (list, tuple)) or len(row) != 7:
+        if not isinstance(row, (list, tuple)) or len(row) not in (7, 8):
             raise ValueError("Invalid print record")
         run = Run(*row)
         if (
@@ -44,7 +51,8 @@ def decode(rows):
             or not re.fullmatch(r"tmp[a-z0-9_]{8}\.gcode", run.source)
             or run.outcome
             not in (*OUTCOMES.values(), "klippy_shutdown", "interrupted", "in_progress")
-            or not all(type(n) in (int, float) and 0 <= n < 1e12 for n in run[3:])
+            or not all(type(n) in (int, float) and 0 <= n < 1e12 for n in run[3:7])
+            or (run.size is not None and not valid_size(run.size))
             or run.duration > run.elapsed
             or run[:2] in seen
         ):
@@ -160,7 +168,7 @@ class RunLog:
         if self.writer:
             self.changed.set()
 
-    def start(self, source):
+    def start(self, source, size=None):
         if (
             isinstance(source, str)
             and re.fullmatch(r"tmp[a-z0-9_]{8}\.gcode", source)
@@ -168,7 +176,18 @@ class RunLog:
                 row.instance == self.instance and row.source == source for row in self.recent
             )
         ):
-            self.save(Run(self.instance, source, "in_progress", time.time(), 0, 0, 0))
+            self.save(
+                Run(
+                    self.instance,
+                    source,
+                    "in_progress",
+                    time.time(),
+                    0,
+                    0,
+                    0,
+                    size if valid_size(size) else None,
+                )
+            )
 
     def finish(self, stats, outcome):
         if not self.recent or self.recent[-1].outcome != "in_progress":
@@ -204,7 +223,11 @@ def install(printer, instance, profile=None, directory=Path("/var/lib/plus4-box"
         start()
         if fresh:
             try:
-                log.start(stats.filename)
+                try:
+                    size = printer.lookup_object("virtual_sdcard").file_size
+                except (KeyError, AttributeError):
+                    size = None
+                log.start(stats.filename, size)
             except Exception:
                 LOGGER.exception("Could not record print start")
 
