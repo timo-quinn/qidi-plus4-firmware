@@ -365,6 +365,45 @@ def test_more_controls_disabled_by_default(replay):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["more", True], indirect=True)
+def test_sound_preference_object_and_macros(replay):
+    tick, server, _ = replay
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    sound = "output_pin sound"
+    objects = stream.call("printer.objects.list", {})["objects"]
+    commands = server.invoke("GET", "/printer/gcode/help", {})
+    selection = {"objects": {sound: ["value"]}}
+    initial = stream.call("printer.objects.subscribe", selection)["status"]
+    if not server.more:
+        assert sound not in objects and not initial
+        assert "BEEP_ON" not in commands and "BEEP_OFF" not in commands
+        with pytest.raises(slicer.Failure):
+            stream.call("printer.gcode.script", {"script": "beep_on"})
+        return
+    assert sound in objects and "output_pin beeper" not in objects
+    assert initial == {sound: {"value": 1.0}}
+    assert {"BEEP_ON", "BEEP_OFF"} <= set(commands)
+    for bad in ("beep_on\nM112", "beep_off VALUE=1", "SET_PIN PIN=sound VALUE=0", "BEEP"):
+        with pytest.raises(slicer.Failure):
+            stream.call("printer.gcode.script", {"script": bad})
+    assert stream.call("printer.gcode.script", {"script": "beep_off"}) == "ok"
+    assert stream.update()["params"][0] == {sound: {"value": 0.0}}
+    assert server.invoke("POST", "/printer/gcode/script", {"script": "BEEP_OFF"}) == "ok"
+    assert stream.update() is None
+    server.refresh_panel()
+    assert b"b7.picc=107" in tick(3, 37, 33)[1]
+    tick(33, 7)
+    assert reply(server) == "accepted"
+    assert stream.update()["params"][0] == {sound: {"value": 1.0}}
+    server.invoke(
+        "POST", "/server/database/config/update", {"section": "general", "key": "sound", "value": 0}
+    )
+    assert stream.call("printer.objects.query", selection)["status"] == {sound: {"value": 0.0}}
+    assert stream.call("printer.gcode.script", {"script": "BEEP_ON"}) == "ok"
+    assert server.more.snapshot()["sound"] is True
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
 @pytest.mark.parametrize("replay", ["more"], indirect=True)
 @pytest.mark.parametrize(
     "material,page,case",

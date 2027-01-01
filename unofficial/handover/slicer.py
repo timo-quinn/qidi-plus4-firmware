@@ -2456,6 +2456,11 @@ class Server(ThreadingHTTPServer):
             if path == "/printer/gcode/help":
                 require(not params)
                 commands = self.console.help(self.control)
+                if self.control and self.more:
+                    commands.update(
+                        BEEP_ON="Enable the job sound preference",
+                        BEEP_OFF="Mute the job sound preference",
+                    )
                 if self.control and self.dashboard_levelling:
                     commands.update(
                         BED_MESH_CALIBRATE="Calibrate cold bed after tramming if needed",
@@ -2552,6 +2557,11 @@ class Server(ThreadingHTTPServer):
                     projected = self.box_view.observe(
                         report, studio=studio or self.studio_box_status
                     )
+                if self.more and (path.endswith("/list") or "output_pin sound" in params):
+                    # xindi reads this flag separately from general.sound.
+                    # It describes the preference, never the beeper waveform.
+                    projected = dict(projected)
+                    projected["output_pin sound"] = {"value": float(self.more.snapshot()["sound"])}
                 fields = params.get("print_stats")
                 if fields == "" or (
                     fields and {"filename", "plateindex"}.intersection(fields.split(","))
@@ -2812,6 +2822,15 @@ class Server(ThreadingHTTPServer):
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
                 command = params["script"].strip().upper()
+                if self.more and command in ("BEEP_ON", "BEEP_OFF"):
+                    require(params["script"].isascii() and params["script"].upper() == command)
+                    self.preferences.config(
+                        "POST",
+                        "update",
+                        {"section": "general", "key": "sound", "value": int(command == "BEEP_ON")},
+                    )
+                    self.console.record(command)
+                    return "ok"
                 if command.startswith("BED_MESH_PROFILE "):
                     command = "BED_MESH_PROFILE"
                 if command in bridge_rpc.LEVELLING:

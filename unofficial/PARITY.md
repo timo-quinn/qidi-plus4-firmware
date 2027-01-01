@@ -299,7 +299,9 @@ bench checks.
 
 [More settings and material notices](handover/SLICER.md#more-settings-and-material-notices)
 cover page 33, shared client sound preferences, file pictures and the
-two material groups. The packaged replay dismissed a PETG notice,
+two material groups. A local subscription replay checked that the stock
+`beep_off` command and a panel press both updated `output_pin sound.value`.
+The packaged replay dismissed a PETG notice,
 interrupted an ABS notice with runout after USB removal and checked the
 scheduled beeper edges on completion and cancellation. It rejected
 stale, mismatched and duplicate signals. Physical sound and panel timing

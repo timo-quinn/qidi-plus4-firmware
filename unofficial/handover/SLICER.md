@@ -2338,6 +2338,15 @@ idle printer and panel. A concurrent client edit can invalidate a press.
 | Material notices | Switches both groups off when either is enabled. Tap again to enable both. |
 | File pictures | Switches [file-list icons](#file-list-icons) on or off. Only available with both `--panel-thumbnails` and `--panel-file-icons` on a bench. Home and preview images are independent. |
 
+With More enabled, local clients can query or subscribe to
+`output_pin sound`. Its `value` is the same preference as `general.sound`,
+reported as 1.0 or 0.0. The bridge accepts the single commands `beep_on`
+and `beep_off` through `printer.gcode.script` or `POST /printer/gcode/script`.
+They set that preference and never drive a pin or start a tone. Neither
+the instantaneous beeper level nor a general pin write is exposed here.
+The 2.1.3 xindi export sends those macros at lines 42226–42261 and reads
+the numeric flag at 72560–72580 and 77954–77963.
+
 Use a persistent `--library` to retain changes across restarts. Only Sound
 is part of client preference backups. The startup wizard and factory
 restore controls are hidden. In stock 2.1.3, widget 8 opens the restore
