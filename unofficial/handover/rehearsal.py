@@ -486,8 +486,14 @@ def load_config(config):
             hotend = printer.lookup_object("extruder")
             original = hotend.get_status
 
+            hold_heat = (Path.cwd() / "material-abort").exists()
+
             def measured(t):
                 data = original(t)
+                # Keep this cancellation fixture below the replacement target
+                # while the HTTP client connects, even on a busy test host.
+                if hold_heat and data["target"] == 215:
+                    return dict(data, temperature=205.0)
                 return dict(data, temperature=data["target"] or 22.0)
 
             hotend.get_status = measured
@@ -1276,8 +1282,31 @@ def exercise(work, process, guarded):
             def service(command, lane=1):
                 script = command + "_FILAMENT_CONTROL SLOT=" + str(lane)
                 targets = []
-                reply = slicer_request(work, "/printer/gcode/script", {"script": script})
-                assert reply["result"] == "ok"
+                if case == "standalone-panel":
+                    from .slicer import Server as PanelService
+
+                    with PanelService(
+                        work,
+                        "b" * 64,
+                        port=0,
+                        control=True,
+                        manual_controls=True,
+                        panel_box_service=True,
+                    ) as bridge:
+                        bridge.refresh_panel()
+                        session = accessories.panel_session()
+                        panel_cycle(work, session, 3)
+                        panel_cycle(work, session, 3, 34, 35)
+                        assert panel_cycle(work, session, 35, 13, 114)["page"] == 114
+                        frame = panel_cycle(work, session, 114, 11 + lane)
+                        assert any(f.startswith(b't6.txt="Sel 2"') for f in frame["frames"]), frame
+                        panel_cycle(work, session, 114, 3 if command == "LOAD" else 4)
+                        wait(lambda: bridge.panel_response, 3)
+                        assert bridge.panel_response[1] == "accepted", bridge.panel_response
+                        print("Verified page 114", command, flush=True)
+                else:
+                    reply = slicer_request(work, "/printer/gcode/script", {"script": script})
+                    assert reply["result"] == "ok"
                 phases = set()
 
                 def done():
@@ -1407,6 +1436,33 @@ def exercise(work, process, guarded):
                 return value
 
             assert reload_state() == 1
+            from .slicer import Server as SettingsBridge
+
+            with SettingsBridge(work, "b" * 64, port=0, control=True, panel_reload=True) as bridge:
+                bridge.refresh_panel()
+                session = accessories.panel_session()
+                panel_cycle(work, session, 3)
+                panel_cycle(work, session, 3, 34, 35)
+                panel_cycle(work, session, 35, 13, 114)
+                page = panel_cycle(work, session, 114, 20, 133)
+                assert page["page"] == 133 and any(
+                    f.startswith(b"b5.picc=403") for f in page["frames"]
+                )
+                for value in (0, 1):
+                    bridge.panel_response = []
+                    panel_cycle(work, session, 133, 6)
+                    wait(lambda: bridge.panel_response, 3)
+                    assert bridge.panel_response[1] == "accepted", bridge.panel_response
+                    bridge.refresh_panel()
+                    page = panel_cycle(work, session, 133)
+                    assert any(
+                        f.startswith(f"b5.picc={402 + value}".encode()) for f in page["frames"]
+                    )
+                    assert reload_store.Preference(work / "box-preferences", SHA).read() is bool(
+                        value
+                    )
+                    assert reload_state() == value
+                print("Verified page 133 persisted reload with client and MQTT status", flush=True)
             disabled = (work / "reload-off").exists()
             for value in (0,) if disabled else (0, 1):
                 body = {"script": f'SET_ENABLE_AUTO_RELOAD ENABLE="{value}"'}
@@ -1524,6 +1580,9 @@ def exercise(work, process, guarded):
                     ), report
                     print("Verified material wait on panel", flush=True)
                     if (work / "material-abort").exists():
+                        assert data["extruder"]["temperature"] == 205
+                        time.sleep(2.2)
+                        assert status()["plus4_handover"]["colour"]["phase"] == "material_wait"
                         assert slicer_request(work, "/printer/print/cancel", {})["result"] == "ok"
                 if phase == "end_parking" and guarded == "end-abort":
                     stopped = slicer_request(work, "/printer/multi_color_controller/flow_stop", {})
@@ -2159,6 +2218,7 @@ def exercise(work, process, guarded):
 
 STATION_CASES = (
     "standalone",
+    "standalone-panel",
     "standalone-abort",
     "standalone-slip",
     "standalone-blocked",
@@ -2539,6 +2599,7 @@ def simulate(payload, work, guarded):
         if (work / "standalone").exists():
             expected = {
                 "standalone": {("PB9", 1): 236, ("PB9", 0): 176},
+                "standalone-panel": {("PB9", 1): 236, ("PB9", 0): 176},
                 "standalone-abort": {("PB9", 1): 118},
                 "standalone-slip": {("PB9", 1): 236},
                 "standalone-blocked": {("PB9", 1): 236, ("PB9", 0): 118},

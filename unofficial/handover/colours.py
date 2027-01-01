@@ -455,22 +455,31 @@ class Colours:
         if mutex.test():
             raise req.error("Command in progress")
         with mutex:
-            if action in ("box-load", "box-unload"):
+            if action in ("box-load", "box-unload", "panel-box-load", "panel-box-unload"):
+                panel = action.startswith("panel-")
                 if req.get_client_connection().is_closed():
                     raise req.error("Box service client disconnected")
                 try:
                     self.station = station.Station(
                         self,
                         req.get_str("slot"),
-                        action == "box-load",
+                        action in ("box-load", "panel-box-load"),
                         req.get_float("print_time"),
                         now,
+                        panel=req.get_str("panel") if panel else None,
+                        evidence=req.get_dict("evidence") if panel else None,
                     )
                 except ValueError as exc:
                     raise req.error(str(exc)) from exc
-            elif action == "auto-reload":
+            elif action in ("auto-reload", "panel-reload"):
                 try:
-                    self.set_reload(req.get_str("enable"), now)
+                    enable = req.get_str("enable")
+                    if action == "panel-reload":
+                        station.check_panel(self, req.get_str("panel"), now)
+                        require(
+                            self.auto_reload is (enable == "0"), "Panel reload preference changed"
+                        )
+                    self.set_reload(enable, now)
                 except ValueError as exc:
                     raise req.error(str(exc)) from exc
             elif action == "reset-colour":

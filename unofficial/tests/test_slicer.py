@@ -2557,6 +2557,9 @@ def test_stock_material_command_and_subscription_invalidate_on_hidden_replacemen
     status["plus4_box box1"]["lane_changes"][1] += 2
     cleared = sub.update()["params"][0]
     assert cleared["multi_color_controller"]["box"]["box0_filament_info_1_filament_id"] == ""
+    # QIDIStudio retains the previous colour unless element zero is a string.
+    assert cleared["multi_color_controller"]["box"]["box0_filament_info_1_color_rgb_str"] == [""]
+    assert cleared["box_extras"]["boxes"][0]["filament_info"][1]["color_rgb_str"] == []
     assert not calls
 
 
@@ -2817,7 +2820,8 @@ def test_box_adapter_preserves_stock_schema_and_unknown_measurements(material_cl
                 assert flat[prefix + f"slots_{lane}_vendor"] is None
                 assert flat[prefix + f"slots_{lane}_type"] is None
                 assert flat[prefix + f"slots_{lane}_temp"] is None
-                assert flat[prefix + f"filament_info_{lane}_color_rgb_str"] == []
+                assert flat[prefix + f"filament_info_{lane}_color_rgb_str"] == [""]
+                assert box["filament_info"][lane]["color_rgb_str"] == []
         assert flat["box0_box_inserted_1"] == (1 if online else None)
         assert flat["box0_hall_pulses"] == (9 if online else None)
 
@@ -2857,6 +2861,17 @@ def test_external_spool_preset_is_visible_without_announcing_box(material_client
     assert request("/printer/gcode/script", {"script": command})[0] == 409
     status["filament_switch_sensor filament"]["filament_detected"] = True
     assert "PLA01" not in json.dumps(request(BOX_QUERY)[1])
+    cleared = request(BOX_QUERY)[1]["result"]["status"]["multi_color_controller"]["extra"][
+        "filament_info"
+    ]
+    assert cleared["color_rgb_str"] == [""]
+    assert all(
+        cleared[key] == "" for key in ("filament_id", "filament_type", "filament_str", "vendor_str")
+    )
+    assert all(
+        cleared[key] == 0 for key in ("min_temp", "max_temp", "box_min_temp", "box_max_temp")
+    )
+    assert cleared["filament_per"] is None
 
 
 @pytest.mark.parametrize(

@@ -521,7 +521,17 @@ panel continue to read the native sensors. The `box_v1` adapter exposes
 441 keys in `multi_color_controller.box`. Each Box contributes 107,
 including the original `test_date` spellings and indexed counter arrays.
 Five `buffer_*` keys and eight shared fields complete the dictionary.
-Colour lists stay intact. This layout follows the
+Labelled colour lists stay intact. To clear a discarded label, the
+`multi_color_controller` view sends `[""]` for the colour. The nested
+`box_extras` data keeps an empty list. The
+[QIDIStudio reader](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L705-L723)
+keeps its previous colour when a list is empty. For the
+[external spool](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1127-L1139)
+the bridge also clears name, type, vendor, identifier and temperature
+ranges explicitly. The cleared ranges are display placeholders and
+cannot set heater targets.
+
+The layout follows the
 [captured nested schema and field count](../../analysis/firmware/2.1.1/live-runtime-summary.json)
 and the 2.1.3 `BoxAdapterV1.get_status`, `_flatten_boxes_and_buffer`
 and `_flatten_into` routines.
@@ -642,19 +652,73 @@ and preserves `color_rgb_str` as a list. See the
 #### Box page on the 2.1.3 panel
 
 With `--panel-files` and one connected Box, open Controls and tap the
-Box button. The read-only view hides empty lanes and marks present spools
+Box button. The view defaults to read-only. It hides empty lanes and marks present spools
 without a current label with `?`. It checks the label against fresh sensor
 counters independently of the bridge. Tap Back to return to Controls.
-The page cannot load, unload, eject or read tags. A missing catalogue or
-lost Box ends the view.
+A missing catalogue or lost Box ends the view. Spool ejection, tag reads
+and the external spool selector remain unsupported.
+
+For attended service, first commission the [standalone route](#standalone-box-controls)
+and meet the same cold, idle and positioning requirements. Add
+`--panel-box-service --control --manual` to the local bridge. This also
+shares the file catalogue and enables authenticated manual client controls.
+Panel print starts require their own switch.
+
+1. Select a present lane and check the field reads `Sel 1` through `Sel 4`.
+   These are the four lanes in order, corresponding to client slots 0 to 3.
+2. Within ten seconds, press Load or Unload in a separate touch. **Load
+   can cut and withdraw the currently loaded material before feeding the
+   selected spool.** Unload requires the currently guarded lane.
+3. Stay with the printer. `Wait` and `Sent` indicate a pending request or
+   acknowledgement. The active lane can show `Feed`, `Heat`, `Cut`, `Out`
+   or `Purge`. If `Check` appears, inspect the local service status.
+   Verify the result using `box_extras.loaded_slot`. Returning to Controls
+   does not cancel. Keep [flow stop](#stock-local-print-options) or
+   `printctl.py abort-change --yes` available.
+
+The display drops selection on a changed label, lane, path, encoder,
+tool timestamp, paired identity, bridge route or ambiguous gesture.
+The bridge rejects old requests. Klippy checks the selection against
+the live sensors before accepting, then monitors panel connection and
+identity throughout the operation. A lost acknowledgement is never retried.
 
 In the 2.1.3 display decompilation, Control page 35 widget 13 opens
 `SlotParamsSetConfirm` (lines 158648–158651). Lines 93440–93448 choose
 page 114 when a Box is present. Lines 99046–99061 and 103907–104475
 in `RefreshSlot` assign `t5`, `t6`, `t13` and `t14` to the four lanes
 after the external spool. Widget 1 goes back to page 35 (160986–160990).
+The page dispatcher (160991–161050) assigns selectors 11–14 to `p6`–`p9`.
+`UpdateSlotOperationUI` (111602–111652) numbers them 1–4 on the first
+Box. Widgets 3 and 4 call the load and unload handlers (111664–111716
+and 111755–111777), which subtract one for the command slot. Widget 2
+has a separate eject handler and widget 10 selects the external spool.
 The independent renderer converts RGB to RGB565 and chooses contrasting
 text locally. Physical appearance and touch timing still need bench checks.
+
+#### Automatic reload on the 2.1.3 panel
+
+From the Box page, open Settings. The automatic reload switch shows the
+current [commissioned spare preference](#automatic-reload). It is hidden
+without a spare plan. The RFID and automatic insertion switches stay
+hidden. Return to the lane list using the Box button or to Controls
+using Back.
+
+For attended changes, use `--control --panel-reload`. This shares the
+file catalogue. Print starts and lane service have separate permissions.
+Tap the switch once on a cold, idle printer with a clear path and no
+selected file. The display follows the controller's confirmed setting.
+An intervening client change invalidates the previous view. The bridge
+sends one request, and Klippy checks the paired panel and the expected
+old value before writing the same preference used by QIDIStudio.
+If the switch does not change, check the printer and preference storage
+before trying again. Enabling this option allows a future automatic feed
+from a commissioned spare.
+
+The display dispatcher maps page 114 widget 20 to page 133 (161070–161072)
+and widget 6 there to `auto_reload_detect` (161964–161984). The handler
+inverts the current value (111732–111745). The renderer (105569–105608)
+uses `b5.picc` and `b5.picc2` with picture 403 for enabled and 402 for
+disabled. Only the existing panel resources supply these images.
 
 ### Local dashboard
 

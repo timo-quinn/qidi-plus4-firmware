@@ -11,10 +11,23 @@ else:
 BOX = "plus4_box box1"
 
 
+def check_panel(c, panel, now):
+    if panel is None:
+        return
+    require(
+        panel
+        and c.devices.panel == "2.1.3"
+        and c.devices.state == "connected"
+        and c.lookup("plus4_panel").get_status(now)
+        == {"profile": "2.1.3", "instance": panel, "job": 0},
+        "Box service panel disconnected or changed",
+    )
+
+
 class Station:
     """An explicitly requested lane, never an automatically chosen spare."""
 
-    def __init__(self, c, slot, loading, stamp, now):
+    def __init__(self, c, slot, loading, stamp, now, *, panel=None, evidence=None):
         require(
             c.automatic
             and "standalone" in c.automatic
@@ -66,6 +79,13 @@ class Station:
             and data["present"][int(self.requested[-1])] is True,
             "Check spool and stable Box",
         )
+        self.panel = panel
+        if panel is not None:
+            check_panel(c, self.panel, now)
+            require(
+                evidence == printing.box_evidence(data, stamp, c.guard.slot),
+                "Box changed since panel selection",
+            )
         self.present = list(data["present"])
         self.edges = data["motion_edges"]
         self.epoch = c.guard.epoch
@@ -101,6 +121,7 @@ class Station:
         c = self.c
         now = c.reactor.monotonic()
         guard = c.guard
+        check_panel(c, self.panel, now)
         require(
             not c.abort
             and now < self.deadline

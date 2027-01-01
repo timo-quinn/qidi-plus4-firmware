@@ -442,6 +442,8 @@ class Server(ThreadingHTTPServer):
         panel_thumbnails=False,
         panel_start=False,
         panel_levelling=False,
+        panel_box_service=False,
+        panel_reload=False,
         usb_directory=None,
         job_origin=None,
         job_ca=None,
@@ -466,7 +468,12 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Supply a job origin for the CA")
         if panel_levelling and not panel_start:
             raise ValueError("Panel levelling requires panel start")
-        if panel_start and (
+        if panel_box_service and not manual_controls:
+            raise ValueError("Panel Box service requires manual controls")
+        self.panel_box_service = panel_box_service
+        self.panel_reload = panel_reload
+        self.panel_socket = panel_start or panel_box_service or panel_reload
+        if self.panel_socket and (
             not control
             or os.name != "posix"
             or work.stat().st_uid != os.geteuid()
@@ -476,7 +483,7 @@ class Server(ThreadingHTTPServer):
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
         self.key, self.work, self.control = key, work, control
-        self.panel_files = panel_files or panel_start or panel_thumbnails
+        self.panel_files = panel_files or self.panel_socket or panel_thumbnails
         self.panel_start = panel_start
         self.panel_levelling = panel_levelling
         self.panel_response = []
@@ -542,14 +549,14 @@ class Server(ThreadingHTTPServer):
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance, self.events)
             self.history.observe(initial, force=True)
-            if self.panel_start:
+            if self.panel_socket:
                 channel = self.resources.enter_context(
                     socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
                 )
                 channel.bind(str(Path(self.inbox.name) / "panel.sock"))
                 channel.settimeout(0.2)
             super().__init__(("127.0.0.1", port), Handler)
-            if self.panel_start:
+            if self.panel_socket:
                 worker = threading.Thread(target=self._panel_loop, args=(channel,), daemon=True)
                 worker.start()
                 self.resources.callback(worker.join)
@@ -570,6 +577,8 @@ class Server(ThreadingHTTPServer):
                 self.pictures.folder.name if self.pictures else "",
                 self.box_view.panel_labels(),
                 levelling=self.panel_levelling,
+                box_route=Path(self.inbox.name).name if self.panel_box_service else "",
+                reload_route=Path(self.inbox.name).name if self.panel_reload else "",
             )
             if self.pictures:
                 self.pictures.refresh(self.library, self.usb)
@@ -586,7 +595,7 @@ class Server(ThreadingHTTPServer):
             if len(data) <= 1024 and not self.closing.is_set():
                 self.panel_request(data)
 
-    def check_panel(self, instance, stamp):
+    def check_panel(self, instance, stamp, *, permission=None):
         sample = printctl.request(
             self.work,
             "objects/query",
@@ -602,7 +611,7 @@ class Server(ThreadingHTTPServer):
         )
         status = sample["status"]
         require(
-            self.panel_start
+            (self.panel_start if permission is None else permission)
             and self.control
             and not self.closing.is_set()
             and status["plus4_handover"]["instance"] == self.instance
@@ -615,11 +624,70 @@ class Server(ThreadingHTTPServer):
             and 0 <= sample["eventtime"] - stamp < 2
         )
 
+    def panel_service(self, message):
+        request, stamp, panel, action, *args = message
+        require(
+            all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
+            and type(stamp) in (int, float)
+        )
+        if action == "panel-reload":
+            require(len(args) == 1 and type(args[0]) is bool)
+            with self.exclusive():
+                require(stamp > self.panel_stamp)
+                self.check_panel(panel, stamp, permission=self.panel_reload)
+                self.panel_stamp = stamp
+                result = printctl.request(
+                    self.work,
+                    "plus4/colour",
+                    action=action,
+                    instance=self.instance,
+                    panel=panel,
+                    sample=stamp,
+                    enable="0" if args[0] else "1",
+                    timeout=3,
+                )
+                require(result.get("auto_reload") is (not args[0]))
+            return
+        slot, evidence = args
+        require(
+            self.panel_box_service
+            and self.manual_controls
+            and action in ("panel-box-load", "panel-box-unload")
+            and isinstance(slot, str)
+            and re.fullmatch("slot[0-3]", slot)
+            and isinstance(evidence, dict)
+            and type(evidence.get("print_time")) in (int, float)
+        )
+        with self.exclusive():
+            require(stamp > self.panel_stamp)
+            self.check_panel(
+                panel, stamp, permission=self.panel_box_service and self.manual_controls
+            )
+            self.panel_stamp = stamp
+            accepted = printctl.request(
+                self.work,
+                "plus4/colour",
+                action=action,
+                slot=slot,
+                instance=self.instance,
+                sample=stamp,
+                print_time=evidence["print_time"],
+                panel=panel,
+                evidence=evidence,
+                timeout=3,
+            )
+            require(accepted.get("phase") == "box_start" and accepted.get("operation_slot") == slot)
+
     def panel_request(self, data):
         request = None
         result = "declined"
         try:
             message = json.loads(data)
+            if isinstance(message, list) and len(message) in (5, 6):
+                request = message[0]
+                self.panel_service(message)
+                self.panel_response = [request, "accepted"]
+                return
             require(isinstance(message, list) and len(message) == 7)
             request, stamp, panel, name, revision, action, enabled = message
             require(
@@ -1938,6 +2006,16 @@ def main():
         help="Allow paired print starts and recording switches with --control",
     )
     parser.add_argument(
+        "--panel-reload",
+        action="store_true",
+        help="Allow changes to the automatic reload preference on the paired screen with --control",
+    )
+    parser.add_argument(
+        "--panel-box-service",
+        action="store_true",
+        help="Allow attended Box loading and unloading on the paired panel with --control --manual",
+    )
+    parser.add_argument(
         "--panel-levelling",
         action="store_true",
         help="Allow attended cold preparation from the paired preview with --panel-start",
@@ -1982,6 +2060,10 @@ def main():
         help="Also accept fresh remote job requests on the assigned topic",
     )
     args = parser.parse_args()
+    if args.panel_reload and not args.control:
+        parser.error("--panel-reload requires --control")
+    if args.panel_box_service and not args.manual:
+        parser.error("--panel-box-service requires --manual")
     if args.manual and not args.control:
         parser.error("--manual requires --control")
     if args.panel_levelling and not args.panel_start:
@@ -2005,6 +2087,8 @@ def main():
         panel_files=args.panel_files,
         panel_thumbnails=args.panel_thumbnails,
         panel_start=args.panel_start,
+        panel_box_service=args.panel_box_service,
+        panel_reload=args.panel_reload,
         panel_levelling=args.panel_levelling,
         usb_directory=args.usb,
         job_origin=args.job_origin,

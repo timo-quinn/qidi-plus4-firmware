@@ -190,6 +190,26 @@ def busy(service):
     )
 
 
+def empty_material():
+    return {
+        "filament_id": "",
+        "filament_str": "",
+        "filament_type": "",
+        "vendor_str": "",
+        "min_temp": 0,
+        "max_temp": 0,
+        "box_min_temp": 0,
+        "box_max_temp": 0,
+        "color_rgb_str": [],
+        "filament_per": None,
+    }
+
+
+def clear_external():
+    # QIDIStudio ignores missing fields and empty colour arrays on updates.
+    return dict(empty_material(), color_rgb_str=[""])
+
+
 def record(index, box, labels, climate):
     connected = bool(box)
     result = {
@@ -232,19 +252,7 @@ def record(index, box, labels, climate):
         result[f"filament_inserted_{lane}"] = None
         slot = 4 * index + lane
         shared = {"index": slot, "info_from_rfid": 0, "read_rfid_state": 0}
-        info = dict(
-            shared,
-            filament_id="",
-            filament_str="",
-            filament_type="",
-            vendor_str="",
-            min_temp=0,
-            max_temp=0,
-            box_min_temp=0,
-            box_max_temp=0,
-            color_rgb_str=[],
-            filament_per=None,
-        )
+        info = dict(shared, **empty_material())
         rgb = None
         if connected and lane in labels:
             info.update(labels[lane][1])
@@ -263,7 +271,9 @@ def flatten(extras, count):
             for field, item in value.items():
                 key = f"{prefix}_{field}"
                 if field == "color_rgb_str":
-                    result[key] = item
+                    # Clear a previously displayed colour in QIDIStudio
+                    # without changing the nested BoxExtras representation.
+                    result[key] = item or [""]
                 else:
                     emit(key, item)
         elif isinstance(value, list):
@@ -424,7 +434,10 @@ class BoxView:
             "load_retry_num": 0,
         }
         if external:
-            controller["extra"] = {"identity": "external", "filament_info": self.external or {}}
+            controller["extra"] = {
+                "identity": "external",
+                "filament_info": self.external or clear_external(),
+            }
             if not self.seen:
                 return {"multi_color_controller": controller}
         boxes = [record(0, box, self.labels, status.get("aht10 box1", {}))]

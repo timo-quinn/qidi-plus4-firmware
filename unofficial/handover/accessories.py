@@ -366,9 +366,12 @@ def cycle(session, port, work, stop):
             work,
             "objects/query",
             timeout=0.75,
-            objects=dict.fromkeys(
-                (*OBJECTS, "plus4_panel", "output_pin caselight", "plus4_handover")
-            ),
+            objects={
+                **dict.fromkeys(
+                    (*OBJECTS, "plus4_panel", "output_pin caselight", "plus4_handover")
+                ),
+                "toolhead": ["print_time"],
+            },
         )
         stamp = result["eventtime"]
         deadline_origin = time.monotonic()

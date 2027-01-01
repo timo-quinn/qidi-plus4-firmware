@@ -267,3 +267,59 @@ def test_switch_pins_both_lanes_before_authorising_any_cut(change):
     with pytest.raises(ValueError):
         c.station.advance()
     assert not c.commands
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "ok",
+        "counter",
+        "path",
+        "loaded",
+        "encoder",
+        "job",
+        "identity",
+        "connection",
+        "profile",
+        "missing",
+    ],
+)
+def test_panel_evidence_and_disconnect(change, cause):
+    c = change
+    c.devices.panel = "2.1.3"
+    c.devices.state = "connected"
+    c.hardware["plus4_panel"] = status(profile="2.1.3", instance="c" * 32, job=0)
+    box = c.hardware[colours.BOX].data
+    evidence = printing.box_evidence(box, 7, None)
+    if cause == "counter":
+        box["lane_changes"][1] += 2
+    elif cause == "path":
+        box["path_changes"] += 2
+    elif cause == "encoder":
+        box["motion_edges"] += 2
+    elif cause == "loaded":
+        evidence["loaded"] = "slot0"
+    elif cause == "job":
+        c.hardware["plus4_panel"].data["job"] = 1
+    elif cause == "identity":
+        c.hardware["plus4_panel"].data["instance"] = "d" * 32
+    elif cause == "connection":
+        c.devices.state = "fault"
+    elif cause == "profile":
+        c.devices.panel = None
+    elif cause == "missing":
+        evidence = {}
+
+    def create():
+        return station.Station(c, "slot1", True, 7, 10, panel="c" * 32, evidence=evidence)
+
+    if cause != "ok":
+        with pytest.raises(ValueError, match="panel"):
+            create()
+        assert c.phase == "idle" and not c.commands
+        return
+    c.station = create()
+    c.devices.state = "fault"
+    with pytest.raises(ValueError, match="panel"):
+        c.station.advance()
+    assert not c.commands

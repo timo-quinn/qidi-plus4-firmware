@@ -22,6 +22,17 @@ def require(value, message):
         raise ValueError(message)
 
 
+def box_evidence(box, print_time, loaded):
+    return {
+        "print_time": print_time,
+        "loaded": loaded,
+        "present": list(box["present"]),
+        "lane_changes": list(box["lane_changes"]),
+        "path_changes": box.get("path_changes"),
+        "motion_edges": box.get("motion_edges"),
+    }
+
+
 def trace_source(machine, box, slot):
     return digest(json.dumps([machine, box, slot], separators=(",", ":")).encode())
 

@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from . import panel_images
+    from . import panel_images, printing
 else:
     import panel_images
+    import printing
 
 CATALOG = "panel-library.json"
 LIMIT = 4 * 1024**2
@@ -29,6 +30,8 @@ class Catalog(NamedTuple):
     pictures: str = ""
     materials: object = None
     levelling: bool = False
+    box_route: str = ""
+    reload_route: str = ""
 
 
 def publish(
@@ -42,6 +45,8 @@ def publish(
     pictures="",
     materials=None,
     levelling=False,
+    box_route="",
+    reload_route="",
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -77,6 +82,8 @@ def publish(
                 pictures,
                 materials,
                 levelling,
+                box_route,
+                reload_route,
             ),
         ],
         ensure_ascii=False,
@@ -129,6 +136,8 @@ def read(work, status):
             )
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.pictures)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.box_route)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.reload_route)
             or type(catalog.levelling) is not bool
             or not isinstance(catalog.response, list)
             or catalog.recording is not None
@@ -159,6 +168,8 @@ class Browser:
         self.pictures = ""
         self.level = False
         self.levelling = False
+        self.box = BoxSelection()
+        self.settings = BoxSettings()
 
     def available(self, catalog):
         name, revision = self.selection
@@ -345,7 +356,156 @@ def box_available(status):
     )
 
 
-def box_lines(status, materials):
+BOX_PROGRESS = {
+    "box_start": "Start",
+    "box_feed": "Feed",
+    "box_settle": "Wait",
+    "box_heat": "Heat",
+    "box_purge": "Purge",
+    "box_cut": "Cut",
+    "box_withdraw": "Out",
+    "box_clear": "Clear",
+    "box_return": "Back",
+    "box_done": "Wait",
+}
+
+
+class BoxSettings:
+    """Page 133 renders only the confirmed spare-lane preference."""
+
+    def __init__(self):
+        self.view = self.pending = None
+        self.until = 0
+
+    def update(self, status, catalog, report, stamp):
+        service = status["plus4_handover"]
+        colour = service.get("colour") or {}
+        enabled = colour.get("auto_reload") if colour.get("automatic") is True else None
+        # The stock RFID and automatic insertion buttons are not implemented.
+        lines = ["vis b3,0", "vis b4,0"]
+        previous, self.view = self.view, None
+        if type(enabled) is not bool:
+            return lines + ["vis b5,0"], None
+        image = 403 if enabled else 402
+        lines.extend([f"b5.picc={image}", f"b5.picc2={image}", "vis b5,1"])
+        panel = status["plus4_panel"]["instance"]
+        if (
+            catalog.reload_route
+            and service.get("panel") == "connected"
+            and colour.get("phase") in ("idle", "ended")
+            and status["virtual_sdcard"].get("file_path") is None
+        ):
+            self.view = (catalog.reload_route, panel, enabled)
+        if self.pending:
+            if catalog.response[:1] == [self.pending] or stamp >= self.until:
+                self.pending = None
+            return lines, None
+        if self.view and previous == self.view and report.get("widget") == 6:
+            self.pending = uuid.uuid4().hex
+            self.until = stamp + 5
+            return lines, [self.pending, stamp, panel, "panel-reload", enabled]
+        return lines, None
+
+
+def send_box(work, route, message):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+            channel.setblocking(False)
+            channel.sendto(json.dumps(message).encode(), str(work / route / "panel.sock"))
+    except OSError:
+        pass  # Lost acknowledgements never trigger automatic retries.
+
+
+class BoxSelection:
+    """Accept a second press only against the exact view the operator selected."""
+
+    def __init__(self):
+        self.view = self.selected = self.request = None
+        self.until = 0
+
+    def snapshot(self, status, catalog):
+        service = status["plus4_handover"]
+        guard = status.get("plus4_box_guard", {})
+        colour = service.get("colour") or {}
+        box = status["plus4_box box1"]
+        loaded = guard.get("slot")
+        tool = status.get("toolhead", {}).get("print_time")
+        if (
+            not catalog.box_route
+            or service.get("panel") != "connected"
+            or colour.get("standalone") is not True
+            or colour.get("phase") not in ("idle", "ended")
+            or status["virtual_sdcard"].get("file_path") is not None
+            or type(tool) not in (int, float)
+            or not 0 <= tool < float("inf")
+            or guard.get("latched") is not False
+            or "slot" not in guard
+            or loaded not in (None, "slot0", "slot1", "slot2", "slot3")
+            or guard.get("state") != ("armed" if loaded else "disarmed")
+            or any(
+                type(box.get(k)) is not int or box[k] < 0 for k in ("path_changes", "motion_edges")
+            )
+        ):
+            return None
+        return (
+            catalog.box_route,
+            status["plus4_panel"]["instance"],
+            printing.box_evidence(box, tool, loaded),
+            catalog.materials,
+        )
+
+    def update(self, status, catalog, report, stamp):
+        view = self.snapshot(status, catalog)
+        previous, self.view = self.view, view
+        widget = report.get("widget")
+        if catalog.box_route:
+            colour = status["plus4_handover"].get("colour") or {}
+            phase = colour.get("phase")
+            slot = colour.get("operation_slot")
+            if phase == "fault" and colour.get("fault_phase") in BOX_PROGRESS:
+                self.selected = self.request = None
+                return (None, "Check")
+            if phase in BOX_PROGRESS and slot in ("slot0", "slot1", "slot2", "slot3"):
+                self.selected = self.request = None
+                return (int(slot[-1]), BOX_PROGRESS[phase])
+        if self.request:
+            lane, request = self.request
+            if catalog.response[:1] == [request] and len(catalog.response) == 2:
+                self.request = None
+                return (lane, "Sent" if catalog.response[1] == "accepted" else "Check")
+            if stamp < self.until:
+                return (lane, "Wait")
+            self.request = None
+            return (lane, "Check")
+        if not view or view != previous or report.get("discard"):
+            self.selected = None
+            return None
+        if stamp >= self.until:
+            self.selected = None
+        evidence = view[2]
+        if widget is not None:
+            lane, self.selected = self.selected, None
+            if 11 <= widget <= 14 and evidence["present"][widget - 11]:
+                self.selected = widget - 11
+                self.until = stamp + 10
+            elif widget in (3, 4) and lane is not None:
+                slot = f"slot{lane}"
+                if (widget == 4) == (slot == evidence["loaded"]):
+                    self.request = (lane, uuid.uuid4().hex)
+                    self.until = stamp + 5
+                    return (lane, "Wait")
+        if self.selected is not None:
+            return (self.selected, f"Sel {self.selected + 1}")
+        return None
+
+    def message(self, stamp, widget):
+        _, panel, evidence, _ = self.view
+        lane, request = self.request
+        action = "panel-box-load" if widget == 3 else "panel-box-unload"
+        return [request, stamp, panel, action, f"slot{lane}", evidence]
+
+
+def box_lines(status, materials, notice=None):
     """Page 114. Only the four verified Box fields, excluding the external spool."""
     box = status["plus4_box box1"]
     lines = []
@@ -368,6 +528,8 @@ def box_lines(status, materials):
             r, g, b = bytes.fromhex(value[2][1:])
             background = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
             foreground = 0 if 299 * r + 587 * g + 114 * b >= 128000 else 65535
+        if notice and notice[0] in (None, lane):
+            label = notice[1]
         lines.extend(
             (
                 f"{field}.bco={background}",
@@ -400,7 +562,10 @@ def browse(
         if port.read(5) != bytes([102, page]) + END:
             raise ValueError("Unconfirmed library page")
 
-    source = 114 if box_page else 5 if session.browser.selection else 4
+    if box_page:
+        source = 114 if opening else session.page
+    else:
+        source = 5 if session.browser.selection else 4
     confirm(source)
     if (
         not catalog
@@ -438,10 +603,33 @@ def browse(
         )
         session.browser = None
     elif box_page:
-        lines = box_lines(status, catalog.materials)
+        page = source
+        widget = report.get("widget")
+        if (source, widget) in ((114, 20), (133, 2)):
+            page = 133 if source == 114 else 114
+            write(f"page {page}".encode("ascii") + END)
+            confirm(page)
+            session.browser = Browser()
+            report.pop("widget", None)
+        message = None
+        if page == 133:
+            route = catalog.reload_route
+            lines, message = session.browser.settings.update(status, catalog, report, session.stamp)
+        else:
+            route = catalog.box_route
+            selection = session.browser.box
+            pending = selection.request
+            notice = selection.update(status, catalog, report, session.stamp)
+            lines = box_lines(status, catalog.materials, notice)
+            if selection.request and not pending:
+                message = selection.message(session.stamp, widget)
         for line in lines:
             write(line.encode("ascii") + END)
-        session.page = page = 114
+        if message:
+            if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
+                raise ValueError("Interrupted Box selection")
+            send_box(work, route, message)
+        session.page = page
         count = len(lines)
     else:
         browser = session.browser
@@ -506,8 +694,12 @@ def refresh(session, port, work, stop, sample):
         packet = port.read(7)
         # A release can arrive on the next poll after the confirmed page change.
         if (
-            session.page == 114
-            and packet == bytes([101, 35, 13, 0]) + END
+            (session.page, packet)
+            in (
+                (114, bytes([101, 35, 13, 0]) + END),
+                (133, bytes([101, 114, 20, 0]) + END),
+                (114, bytes([101, 133, 2, 0]) + END),
+            )
             and not touches
             and not port.in_waiting
         ):
@@ -516,7 +708,7 @@ def refresh(session, port, work, stop, sample):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page != 114
+                session.page not in (114, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
@@ -543,6 +735,17 @@ def refresh(session, port, work, stop, sample):
         and 0 < session.stamp - previous <= 2
     ):
         report["widget"] = touches[0][0]
+    elif session.page == 114 and (
+        session.confirmed != status.get("plus4_panel")
+        or not 0 < session.stamp - previous <= 2
+        or touches
+        and not (
+            len(touches) == 1
+            and touches[0][1] == 0
+            and touches[0][0] - 11 == session.browser.box.selected
+        )
+    ):
+        report["discard"] = True
     return browse(
         session,
         port,
@@ -553,5 +756,5 @@ def refresh(session, port, work, stop, sample):
         catalog,
         False,
         work,
-        box_page=session.page == 114,
+        box_page=session.page in (114, 133),
     )

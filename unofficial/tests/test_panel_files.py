@@ -57,7 +57,9 @@ def replay(tmp_path, monkeypatch, request):
         port = Display(
             {
                 "reply_hex": (bytes([102, page]) + END).hex(),
-                "events_hex": (bytes([101, page, widget, 1]) + END).hex()
+                "events_hex": (
+                    widget if isinstance(widget, bytes) else bytes([101, page, widget, 1]) + END
+                ).hex()
                 if widget is not None
                 else "",
                 "navigation_hex": (bytes([102, nav]) + END).hex() if nav else "",
@@ -69,6 +71,8 @@ def replay(tmp_path, monkeypatch, request):
 
     level = getattr(request, "param", False) == "level"
     control = level or getattr(request, "param", False) is True
+    box = getattr(request, "param", False) == "box"
+    reload_control = getattr(request, "param", False) == "reload"
     pictures = getattr(request, "param", False) == "pictures"
     if pictures:
         pytest.importorskip("PIL.Image")
@@ -78,8 +82,11 @@ def replay(tmp_path, monkeypatch, request):
         port=0,
         panel_files=True,
         panel_thumbnails=pictures,
-        control=control,
+        control=control or box or reload_control,
+        panel_reload=reload_control,
         panel_start=control,
+        manual_controls=box,
+        panel_box_service=box,
         panel_levelling=level,
     ) as server:
         job = tmp_path / "fixture"
@@ -571,3 +578,257 @@ def test_level_change_invalidates_preview(replay):
     server.refresh_panel()
     assert tick(5, 1, 4)[0] == 4
     assert not server.panel_response
+
+
+def test_panel_box_requires_manual_control(tmp_path):
+    with pytest.raises(ValueError, match="manual"):
+        slicer.Server(tmp_path, "a" * 64, port=0, control=True, panel_box_service=True)
+
+
+@pytest.fixture
+def box_requests(slots, replay, monkeypatch):
+    tick, status = slots
+    _, server, _ = replay
+    status["plus4_handover"].update(panel="connected", colour={"phase": "idle", "standalone": True})
+    status["toolhead"] = {"print_time": 15.0}
+    status["plus4_box box1"]["path_changes"] = 2
+    original = printctl.request
+    requests = []
+
+    def client(work, method, **params):
+        if method != "plus4/colour":
+            return original(work, method, **params)
+        requests.append(params)
+        return {"phase": "box_start", "operation_slot": params["slot"]}
+
+    monkeypatch.setattr(printctl, "request", client)
+    assert tick(35, 13, 114)[0] == 114
+    return tick, server, status, requests
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["box"], indirect=True)
+@pytest.mark.parametrize("widget,lane", [(3, 1), (3, 2), (4, 1)])
+def test_panel_box_two_distinct_presses(box_requests, widget, lane):
+    tick, server, status, requests = box_requests
+    assert not server.panel_start
+    if widget == 4:
+        status["plus4_box_guard"].update(state="armed", slot="slot1")
+        tick(114)
+    field = "t6" if lane == 1 else "t13"
+    assert f'{field}.txt="Sel {lane + 1}"'.encode() in tick(114, 11 + lane)[1]
+    assert not requests
+    tick(114, widget)
+    for _ in range(100):
+        if server.panel_response:
+            break
+        time.sleep(0.01)
+    assert server.panel_response[1:] == ["accepted"]
+    tick(114, widget)
+    assert len(requests) == 1
+    req = requests[0]
+    assert req["instance"] == "a" * 32 and req["panel"] == "c" * 32
+    assert req["action"] == ("panel-box-load" if widget == 3 else "panel-box-unload")
+    assert req["slot"] == f"slot{lane}" and req["print_time"] == 15
+    assert req["evidence"]["lane_changes"] == [0, 1, 3, 0]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["box"], indirect=True)
+@pytest.mark.parametrize(
+    "change",
+    [
+        "unselected",
+        "eject",
+        "external",
+        "box2",
+        "stale",
+        "counter",
+        "path",
+        "encoder",
+        "tool",
+        "panel",
+        "busy",
+        "wrong_lane",
+        "offline",
+        "empty",
+        "bridge",
+    ],
+)
+def test_panel_box_discards_selection(box_requests, change):
+    tick, server, status, requests = box_requests
+    box = status["plus4_box box1"]
+    if change != "unselected":
+        tick(114, 12)
+    if change in ("eject", "external", "box2", "empty"):
+        tick(114, {"eject": 2, "external": 10, "box2": 17, "empty": 11}[change])
+    elif change == "stale":
+        for _ in range(11):
+            tick(114)
+    elif change == "counter":
+        box["lane_changes"][1] += 2
+    elif change == "path":
+        box["path_changes"] += 2
+    elif change == "encoder":
+        box["motion_edges"] += 1
+    elif change == "tool":
+        status["toolhead"]["print_time"] += 1
+    elif change == "panel":
+        status["plus4_panel"] = {**status["plus4_panel"], "instance": "d" * 32}
+    elif change == "busy":
+        status["plus4_handover"]["colour"]["phase"] = "box_feed"
+    elif change == "offline":
+        status["plus4_handover"]["panel"] = "fault"
+    elif change == "bridge":
+        server.panel_box_service = False
+        server.refresh_panel()
+    tick(114, 4 if change == "wrong_lane" else 3)
+    tick(114, 3)
+    time.sleep(0.03)
+    assert not requests and not server.panel_response
+
+
+def test_panel_box_read_only_by_default(box_requests):
+    tick, _, _, requests = box_requests
+    assert b't6.txt="PLA"' in tick(114, 12)[1]
+    tick(114, 3)
+    assert not requests
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["box"], indirect=True)
+@pytest.mark.parametrize(
+    "event",
+    [
+        bytes([101, 114, 10, 0]) + END,
+        bytes([101, 114, 12, 0]) + END + bytes([101, 114, 3, 1]) + END,
+    ],
+)
+def test_panel_box_ambiguous_events_cancel_selection(box_requests, event):
+    tick, server, _, requests = box_requests
+    tick(114, 12)
+    assert b't6.txt="Sel 2"' not in tick(114, event)[1]
+    tick(114, 3)
+    time.sleep(0.04)
+    assert not requests and not server.panel_response
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["box"], indirect=True)
+def test_panel_box_progress_and_fault_are_not_load_confirmation(box_requests):
+    tick, _, status, requests = box_requests
+    colour = status["plus4_handover"]["colour"]
+    colour.update(phase="box_heat", operation_slot="slot1")
+    assert b't6.txt="Heat"' in tick(114, 12)[1]
+    colour.update(phase="box_purge")
+    assert b't6.txt="Purge"' in tick(114, 3)[1]
+    colour.update(phase="fault", operation_slot=None, fault_phase="box_purge")
+    assert b't6.txt="Check"' in tick(114, 3)[1]
+    assert not requests
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["box"], indirect=True)
+def test_panel_service_denies_file_start_and_old_box_request(box_requests):
+    tick, server, _, requests = box_requests
+    tick(114, 12)
+    assert b't6.txt="Sel 2"' in tick(114, bytes([101, 114, 12, 0]) + END)[1]
+    tick(114, 3)
+    for _ in range(100):
+        if server.panel_response:
+            break
+        time.sleep(0.01)
+    assert len(requests) == 1
+    req = requests[0]
+    server.panel_request(
+        json.dumps(["d" * 32, req["sample"], "c" * 32, req["action"], req["slot"], req["evidence"]])
+    )
+    assert server.panel_response == ["d" * 32, "declined"]
+    tick(114)
+    server.panel_request(
+        json.dumps(
+            [
+                "e" * 32,
+                req["sample"] + 1,
+                "c" * 32,
+                "sample0.gcode",
+                server.library.metadata("sample0.gcode")["uuid"],
+                "start",
+                None,
+            ]
+        )
+    )
+    assert server.panel_response == ["e" * 32, "declined"]
+    assert len(requests) == 1
+
+
+def test_panel_reload_requires_control(tmp_path):
+    with pytest.raises(ValueError, match="control"):
+        slicer.Server(tmp_path, "b" * 64, port=0, panel_reload=True)
+
+
+@pytest.fixture
+def setting(slots, replay, monkeypatch):
+    tick, status = slots
+    _, server, _ = replay
+    colour = {"phase": "idle", "automatic": True, "auto_reload": True}
+    status["plus4_handover"].update(colour=colour, panel="connected")
+    original = printctl.request
+    calls = []
+
+    def client(work, method, **params):
+        if method != "plus4/colour":
+            return original(work, method, **params)
+        calls.append(params)
+        colour["auto_reload"] = params["enable"] == "1"
+        return colour
+
+    monkeypatch.setattr(printctl, "request", client)
+    assert tick(35, 13, 114)[0] == 114
+    return tick, server, colour, calls
+
+
+def test_panel_reload_view_is_read_only(setting):
+    tick, _, colour, calls = setting
+    page, frames = tick(114, 20, 133)
+    assert page == 133 and b"b5.picc=403" in frames and b"b5.picc2=403" in frames
+    assert b"vis b3,0" in frames and b"vis b4,0" in frames
+    for widget in (4, 5, 6):
+        assert tick(133, widget)[0] == 133
+    assert not calls and colour["auto_reload"]
+    colour["auto_reload"] = None
+    assert b"vis b5,0" in tick(133, 6)[1]
+    assert tick(133, 2, 114)[0] == 114
+    assert tick(114, 20, 133)[0] == 133
+    assert tick(133, 1, 35)[0] == 35
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["reload"], indirect=True)
+def test_panel_reload_tracks_actual_setting_and_denies_stale_presses(setting):
+    tick, server, colour, calls = setting
+    assert not server.panel_start and not server.manual_controls
+    tick(114, 20, 133)
+    colour["auto_reload"] = False
+    assert b"b5.picc=402" in tick(133, 6)[1]
+    colour["phase"] = "box_start"
+    tick(133, 6)
+    colour["phase"] = "idle"
+    tick(133, 6)
+    for widget in (4, 5):
+        tick(133, widget)
+    time.sleep(0.04)
+    assert not calls
+    for i in range(2):
+        server.panel_response = []
+        tick(133, 6)
+        for _ in range(100):
+            if server.panel_response:
+                break
+            time.sleep(0.01)
+        assert server.panel_response[1:] == ["accepted"]
+        assert len(calls) == i + 1 and calls[i]["enable"] == str(1 - i)
+        assert calls[i]["panel"] == "c" * 32 and calls[i]["action"] == "panel-reload"
+        server.refresh_panel()
+        assert f"b5.picc={403 - i}".encode() in tick(133, 6)[1]
+        assert len(calls) == i + 1
