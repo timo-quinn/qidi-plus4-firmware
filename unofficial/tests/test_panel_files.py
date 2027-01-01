@@ -1,6 +1,9 @@
-"""Paired 2.1.3 page-four replay. The library cannot command the printer."""
+"""Paired 2.1.3 browser, preview and opt-in start replays."""
 
+import json
+import os
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +14,7 @@ from unofficial.screen.session import _Transcript
 
 
 @pytest.fixture
-def replay(tmp_path, monkeypatch):
+def replay(tmp_path, monkeypatch, request):
     status = {
         "webhooks": {"state": "ready"},
         "plus4_panel": {"profile": "2.1.3", "instance": "c" * 32, "job": 0},
@@ -26,6 +29,8 @@ def replay(tmp_path, monkeypatch):
     clock = [10]
 
     def read(work, method, **args):
+        if method == "plus4/ownership":
+            return {"profile": "0" * 64, "sealed": False}
         assert method == "objects/query"
         return {"status": status, "eventtime": clock[0]}
 
@@ -62,11 +67,14 @@ def replay(tmp_path, monkeypatch):
         assert report["action"] is None
         return report["page"], frames
 
-    with slicer.Server(tmp_path, "a" * 64, port=0, panel_files=True) as server:
+    control = getattr(request, "param", False)
+    with slicer.Server(
+        tmp_path, "a" * 64, port=0, panel_files=True, control=control, panel_start=control
+    ) as server:
         job = tmp_path / "fixture"
         job.write_bytes(b"M0\n")
         for label in ['jobs/a"bad.gcode'] + [f"sample{i}.gcode" for i in range(7)]:
-            server.library.publish(label, job, "test", ({}, []))
+            server.library.publish(label, job, "native/start/" + "0" * 64, ({}, []))
         server.refresh_panel()
         assert tick(3)[0] == 3
         yield tick, server, status
@@ -83,7 +91,12 @@ def test_files_page_browse_and_no_print(replay):
     _, inside = tick(4, 0)
     assert b't0.txt="a_bad.gcode"' in inside and b't1.txt=""' in inside
     assert all(frame.count(b'"') in (0, 2) for frame in inside)
-    assert tick(4, 0)[0] == 4
+    page, preview = tick(4, 0, 5)
+    assert (
+        page == 5 and b't1.txt="jobs/a_bad.gcode"' in preview and b't2.txt="Read only"' in preview
+    )
+    assert tick(5, 1)[0] == 5
+    assert tick(5, 0, 4)[0] == 4
     assert b't0.txt="jobs"' in tick(4, 8)[1]
     assert tick(4, 33, 3)[0] == 3
 
@@ -132,3 +145,180 @@ def test_panel_interrupt_before_first_row(replay):
     tick(3, 35, 4)
     with pytest.raises(ValueError, match="Unexpected file browser event"):
         tick(4, 128)
+
+
+def test_new_upload_under_the_same_name_invalidates_selection(replay, tmp_path):
+    tick, server, _ = replay
+    tick(3, 35, 4)
+    server.library.publish(
+        "sample0.gcode", tmp_path / "fixture", "test", ({"estimated_time": 3600}, [])
+    )
+    server.refresh_panel()
+    assert tick(4, 1)[0] == 4
+    page, frames = tick(4, 1, 5)
+    assert (
+        page == 5 and b't1.txt="sample0.gcode"' in frames and b't2.txt="1h0m / Read only"' in frames
+    )
+    server.library.publish("sample0.gcode", tmp_path / "fixture", "test", ({}, []))
+    server.refresh_panel()
+    assert tick(5, 1, 4)[0] == 4
+
+
+@pytest.mark.parametrize(
+    ("comment", "seconds"),
+    [
+        ("; estimated printing time (normal mode) = 1d 1h 2m 30s", 90150),
+        ("; model printing time: 41m 55s; total estimated time: 43m 10s", 2590),
+        ("; model printing time: 10m", 600),
+        (";TIME:987", 987),
+        (";TIME:-1", None),
+        ("; estimated printing time (normal mode) = 9m bad", None),
+    ],
+)
+def test_slicer_estimate_for_preview_and_metadata(tmp_path, comment, seconds):
+    job = tmp_path / "part.gcode"
+    job.write_text(comment + "\n")
+    assert slicer.inspect_job(job)[0].get("estimated_time") == seconds
+
+
+def test_panel_start_requires_explicit_control(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="control"):
+        slicer.Server(tmp_path, "a" * 64, port=0, panel_start=True)
+
+
+def reply(server):
+    deadline = time.monotonic() + 3
+    while not server.panel_response and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.panel_response
+    return server.panel_response[1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+def test_panel_request_starts_exact_revision_once_and_acknowledges(replay, monkeypatch):
+    tick, server, _ = replay
+    started = []
+
+    def operate(work, action, source, *, staged):
+        staged("tmpsd.gcode")
+        started.append((action, source.read_bytes()))
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    tick(3, 35, 4)
+    assert b't1.txt="sample0.gcode"' in tick(4, 1, 5)[1]
+    assert not started
+    assert b't2.txt="Requested"' in tick(5, 1)[1]
+    assert reply(server) == "accepted"
+    server.refresh_panel()
+    assert b't2.txt="Starting"' in tick(5, 1)[1]
+    assert started == [("start", b"M0\n")]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+@pytest.mark.parametrize("changed", ["replacement", "instance", "stale", "duplicate", "unknown"])
+def test_bridge_rechecks_identity_and_timestamp_before_dispatch(
+    replay, monkeypatch, tmp_path, changed
+):
+    tick, server, status = replay
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    calls = []
+    monkeypatch.setattr(printctl, "operate", lambda *a, **kw: calls.append(a))
+    if changed == "replacement":
+        server.library.publish(
+            "sample0.gcode", tmp_path / "fixture", "native/start/" + "0" * 64, ({}, [])
+        )
+        tick(5, 1)
+        assert reply(server) == "declined"
+    else:
+        panel = status["plus4_panel"]["instance"]
+        data = [
+            "d" * 32,
+            13,
+            panel,
+            "sample0.gcode",
+            server.library.metadata("sample0.gcode")["uuid"],
+            "start",
+            None,
+        ]
+        if changed == "instance":
+            data[2] = "f" * 32
+        elif changed == "stale":
+            data[1] = 9
+        elif changed == "duplicate":
+            server.panel_stamp = 13
+        else:
+            data[5] = "gcode"
+        server.panel_request(json.dumps(data).encode())
+        assert server.panel_response[1] == "declined"
+    assert not calls
+
+
+def test_runout_on_first_move_follows_checked_job_from_preview(replay):
+    tick, _, status = replay
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    status.update(
+        plus4_panel=dict(status["plus4_panel"], job=7), plus4_job={"checked": True, "ok": True}
+    )
+    status["print_stats"].update(state="paused", filename="work.gcode")
+    status["pause_resume"]["is_paused"] = True
+    status["virtual_sdcard"]["progress"] = 0.03
+    status["extruder"]["target"] = 205
+    status["heater_bed"]["target"] = 55
+    assert tick(5, 1, 17)[0] == 17
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+def test_recording_switch_is_acknowledged_and_separate_from_print(replay, tmp_path):
+    from unofficial.handover import timelapse
+
+    tick, server, _ = replay
+    storage = tmp_path / "recording"
+    storage.mkdir(mode=0o700)
+    server.recorder = server.resources.enter_context(timelapse.Recorder(storage, object()))
+    server.refresh_panel()
+    tick(3, 35, 4)
+    assert b"b3.picc=25" in tick(4, 1, 5)[1]
+    tick(5, 3)
+    assert reply(server) == "updated"
+    server.refresh_panel()
+    assert b"b3.picc=24" in tick(5)[1]
+    assert not server.recorder.settings["enabled"]
+    server.panel_response = []
+    server.recorder.configure({"enabled": True})
+    tick(5, 3)
+    assert reply(server) == "declined"
+    assert server.recorder.settings["enabled"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+def test_staged_job_cannot_start_if_printer_changed(replay, monkeypatch):
+    tick, server, status = replay
+    submitted = []
+
+    def operate(work, action, source, *, staged):
+        status["virtual_sdcard"]["is_active"] = True
+        staged("temporary.gcode")
+        submitted.append(action)
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    tick(5, 1)
+    assert reply(server) == "declined" and not submitted
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+def test_ambiguous_display_path_stays_read_only(replay):
+    tick, server, _ = replay
+    tick(3, 35, 4)
+    tick(4, 0)
+    assert b't2.txt="Read only"' in tick(4, 0, 5)[1]
+    assert b't2.txt="Read only"' in tick(5, 1)[1]
+    assert server.panel_response == []

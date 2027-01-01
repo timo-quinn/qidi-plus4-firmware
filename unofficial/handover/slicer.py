@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -181,11 +182,22 @@ class Server(ThreadingHTTPServer):
         camera_source=None,
         recording=None,
         panel_files=False,
+        panel_start=False,
     ):
+        if panel_start and (
+            not control
+            or os.name != "posix"
+            or work.stat().st_uid != os.geteuid()
+            or work.stat().st_mode & 0o077
+        ):
+            raise ValueError("Panel start requires control mode and a private service runtime")
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
         self.key, self.work, self.control = key, work, control
-        self.panel_files = panel_files
+        self.panel_files = panel_files or panel_start
+        self.panel_start = panel_start
+        self.panel_response = []
+        self.panel_stamp = -1
         self.studio_profile = studio_profile
         self.instance = None
         initial = self.snapshot()
@@ -218,14 +230,122 @@ class Server(ThreadingHTTPServer):
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance)
             self.history.observe(initial, force=True)
+            if self.panel_start:
+                channel = self.resources.enter_context(
+                    socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                )
+                channel.bind(str(Path(self.inbox.name) / "panel.sock"))
+                channel.settimeout(0.2)
             super().__init__(("127.0.0.1", port), Handler)
+            if self.panel_start:
+                worker = threading.Thread(target=self._panel_loop, args=(channel,), daemon=True)
+                worker.start()
+                self.resources.callback(worker.join)
         except Exception:
             self.resources.close()
             raise
 
     def refresh_panel(self):
         if self.panel_files:
-            catalog.publish(self.work, self.instance, self.library)
+            catalog.publish(
+                self.work,
+                self.instance,
+                self.library,
+                Path(self.inbox.name).name if self.panel_start else "",
+                self.recorder.settings["enabled"] if self.recorder else None,
+                self.panel_response,
+            )
+
+    def _panel_loop(self, channel):
+        # The private datagram socket has no durable queue or retry path.
+        while not self.closing.is_set():
+            try:
+                data = channel.recv(1025)
+            except socket.timeout:  # noqa: UP041 - distinct on Python 3.7
+                continue
+            except OSError:
+                return
+            if len(data) <= 1024 and not self.closing.is_set():
+                self.panel_request(data)
+
+    def check_panel(self, instance, stamp):
+        sample = printctl.request(
+            self.work,
+            "objects/query",
+            timeout=1,
+            objects={
+                "plus4_handover": ["instance"],
+                "plus4_panel": None,
+                "webhooks": ["state"],
+                "print_stats": ["state"],
+                "pause_resume": ["is_paused"],
+                "virtual_sdcard": ["is_active", "file_path"],
+            },
+        )
+        status = sample["status"]
+        require(
+            self.panel_start
+            and self.control
+            and not self.closing.is_set()
+            and status["plus4_handover"]["instance"] == self.instance
+            and status["plus4_panel"] == {"profile": "2.1.3", "instance": instance, "job": 0}
+            and status["webhooks"]["state"] == "ready"
+            and status["print_stats"]["state"] in ("standby", "complete", "cancelled")
+            and status["pause_resume"]["is_paused"] is False
+            and status["virtual_sdcard"]["is_active"] is False
+            and status["virtual_sdcard"].get("file_path") is None
+            and 0 <= sample["eventtime"] - stamp < 2
+        )
+
+    def panel_request(self, data):
+        request = None
+        result = "declined"
+        try:
+            message = json.loads(data)
+            require(isinstance(message, list) and len(message) == 7)
+            request, stamp, panel, name, revision, action, enabled = message
+            require(
+                all(
+                    isinstance(v, str) and re.fullmatch("[0-9a-f]{32}", v)
+                    for v in (request, panel, revision)
+                )
+                and type(stamp) in (int, float)
+                and stamp > self.panel_stamp
+                and isinstance(name, str)
+                and catalog.label(name) == name
+                and action in ("start", "record")
+            )
+            with self.exclusive():
+                self.check_panel(panel, stamp)
+                self.panel_stamp = stamp
+                if action == "record":
+                    require(
+                        self.recorder
+                        and type(enabled) is bool
+                        and self.library.metadata(name)["uuid"] == revision
+                    )
+                    with self.recorder.lock:
+                        require(self.recorder.settings["enabled"] is enabled)
+                        self.recorder.configure({"enabled": not enabled})
+                    result = "updated"
+                else:
+                    self.start(
+                        name, revision, before_dispatch=lambda: self.check_panel(panel, stamp)
+                    )
+                    result = "accepted"
+        except (
+            Failure,
+            ValueError,
+            RuntimeError,
+            KeyError,
+            TypeError,
+            OverflowError,
+            OSError,
+            sqlite3.Error,
+        ):
+            pass
+        if isinstance(request, str) and re.fullmatch("[0-9a-f]{32}", request):
+            self.panel_response = [request, result]
 
     def _monitor(self, stop):
         # Observe local and panel controls even with no HTTP clients. Keep
@@ -312,7 +432,7 @@ class Server(ThreadingHTTPServer):
             raise Failure(409, "Print profile unavailable")
         return ("studio/" if self.studio_profile else "native/") + mode + "/" + identity["profile"]
 
-    def start(self, name, expected=None, ticket=None):
+    def start(self, name, expected=None, ticket=None, *, before_dispatch=None):
         self.queue.check_claims()
         self.history.observe(self.snapshot(), force=True)
         mode = self.mode()
@@ -321,6 +441,8 @@ class Server(ThreadingHTTPServer):
             raise Failure(409, "Upload changed")
 
         def staged(source):
+            if before_dispatch:
+                before_dispatch()
             self.history.stage(source, metadata)
 
         with self.library.select(name, self.profile(mode), metadata["uuid"]) as path:
@@ -863,7 +985,14 @@ def main():
     parser.add_argument(
         "--panel-files", action="store_true", help="Share local job names with a paired display"
     )
+    parser.add_argument(
+        "--panel-start",
+        action="store_true",
+        help="Allow paired print starts and recording switches with --control",
+    )
     args = parser.parse_args()
+    if args.panel_start and not args.control:
+        parser.error("--panel-start requires --control")
     work = printctl.WORK
     if os.geteuid() == 0 or work.stat().st_uid != os.geteuid() or work.stat().st_mode & 0o077:
         parser.error("Run as print service owner with private runtime directory")
@@ -879,6 +1008,7 @@ def main():
         camera_source=args.camera,
         recording=args.timelapse,
         panel_files=args.panel_files,
+        panel_start=args.panel_start,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")

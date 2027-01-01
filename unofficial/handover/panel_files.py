@@ -1,22 +1,41 @@
-"""Read-only local file browser for the commissioned 2.1.3 panel."""
+"""Local job browser and preview for the commissioned 2.1.3 panel."""
 
 import json
 import os
 import re
+import socket
 import tempfile
 import time
+import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 CATALOG = "panel-library.json"
 LIMIT = 3 * 1024**2
 
 
-def publish(work, instance, library):
+class Catalog(NamedTuple):
+    jobs: dict
+    folders: list
+    route: str
+    recording: object
+    response: list
+
+
+def publish(work, instance, library, route="", recording=None, response=None):
     with library.connect() as db:
         db.execute("BEGIN")
-        jobs = [name for (name,) in db.execute("SELECT name FROM jobs ORDER BY name")]
+        jobs = {
+            name: [revision, json.loads(details).get("estimated_time")]
+            for name, revision, details in db.execute(
+                "SELECT name,id,details FROM jobs ORDER BY name"
+            )
+        }
         folders = [name for (name,) in db.execute("SELECT name FROM folders ORDER BY name")]
-    data = json.dumps([instance, time.monotonic(), jobs, folders], ensure_ascii=False).encode()
+    data = json.dumps(
+        [instance, time.monotonic(), Catalog(jobs, folders, route, recording, response or [])],
+        ensure_ascii=False,
+    ).encode()
     if len(data) > LIMIT:
         raise ValueError("Oversized panel library")
     with tempfile.TemporaryDirectory(dir=work) as directory:
@@ -42,20 +61,32 @@ def read(work, status):
         with path.open("rb") as source:
             if os.fstat(source.fileno()).st_size > LIMIT:
                 return None
-            instance, stamp, jobs, folders = json.loads(source.read(LIMIT + 1))
+            instance, stamp, record = json.loads(source.read(LIMIT + 1))
+            catalog = Catalog(*record)
+            jobs, folders = catalog.jobs, catalog.folders
         if (
             not instance
             or instance != status["plus4_handover"]["instance"]
             or not 0 <= time.monotonic() - stamp < 8
+            or not isinstance(jobs, dict)
+            or not isinstance(folders, list)
+            or len(jobs) > 256
+            or len(folders) > 256
+            or not all(isinstance(n, str) for n in folders)
             or not all(
-                isinstance(items, list)
-                and len(items) <= 256
-                and all(isinstance(n, str) for n in items)
-                for items in (jobs, folders)
+                isinstance(value, list)
+                and len(value) == 2
+                and re.fullmatch("[a-f0-9]{32}", value[0])
+                and (value[1] is None or type(value[1]) is int and 0 < value[1] < 100000000)
+                for value in jobs.values()
             )
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.route)
+            or not isinstance(catalog.response, list)
+            or catalog.recording is not None
+            and type(catalog.recording) is not bool
         ):
             return None
-        return jobs, folders
+        return catalog
     except (KeyError, OSError, ValueError, TypeError, RecursionError):
         return None
 
@@ -69,19 +100,88 @@ class Browser:
         self.folder = ""
         self.index = 0
         self.rows = None
+        self.selection = None
+        self.request = None
+        self.notice = None
+        self.until = 0
+        self.route = None
+
+    def available(self, catalog):
+        name, revision = self.selection
+        return catalog.jobs.get(name, [None])[0] == revision and self.route == catalog.route
+
+    def preview(self, catalog):
+        name, _ = self.selection
+        seconds = catalog.jobs[name][1]
+        estimate = f"{seconds // 3600}h{seconds // 60 % 60}m" if seconds else ""
+        if self.request and catalog.response[:1] == [self.request] and len(catalog.response) == 2:
+            # Never render arbitrary data from a response as a serial command.
+            if catalog.response[1] == "updated":
+                self.request = self.notice = None
+            elif catalog.response[1] == "declined":
+                self.notice = "Check setup"
+            elif catalog.response[1] == "accepted":
+                self.notice = "Starting"
+        note = self.notice
+        if not self.route or label(name) != name:
+            note = "Read only"
+        elif not note and time.monotonic() >= self.until:
+            note = "Reselect"
+        timing = " / ".join(v for v in (estimate, note) if v) or "-"
+        self.display_recording = catalog.recording
+        normal, pressed = (25, 22) if catalog.recording else (24, 23)
+        return [
+            f't1.txt="{label(name)}"',
+            f't2.txt="{timing}"',
+            f"b3.picc={normal}",
+            f"b3.picc2={pressed}",
+            "b2.picc=24",
+            "b2.picc2=23",
+        ]
+
+    def submit(self, work, catalog, widget, panel, stamp):
+        name, revision = self.selection
+        if (
+            self.request
+            or not self.route
+            or label(name) != name
+            or time.monotonic() >= self.until
+            or self.display_recording is not catalog.recording
+            or widget not in (1, 3)
+            or (widget == 3 and catalog.recording is None)
+        ):
+            return
+        self.request = uuid.uuid4().hex
+        self.notice = "Check status"
+        data = [
+            self.request,
+            stamp,
+            panel["instance"],
+            name,
+            revision,
+            "start" if widget == 1 else "record",
+            catalog.recording,
+        ]
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+                channel.setblocking(False)
+                channel.sendto(json.dumps(data).encode(), str(work / self.route / "panel.sock"))
+                self.notice = "Requested"
+        except OSError:
+            pass  # Never retry a print request, even on a lost reply.
 
     def entries(self, catalog):
-        jobs, folders = catalog
+        jobs, folders = catalog.jobs, catalog.folders
         dirs = set()
         files = []
-        for name in jobs + folders:
+        for name in [*jobs, *folders]:
             if name.startswith(self.folder):
                 child, slash, _ = name[len(self.folder) :].partition("/")
                 if slash or name in folders:
                     dirs.add(child)
                 else:
-                    files.append(child)
-        return [(name, True) for name in sorted(dirs)] + [(name, False) for name in files]
+                    files.append((child, jobs[name][0]))
+        return [(name, None) for name in sorted(dirs)] + files
 
     def render(self, catalog, widget):
         rows = self.entries(catalog)
@@ -101,8 +201,14 @@ class Browser:
             elif widget in (9, 10):
                 self.index += 1 if widget == 10 else -1
             elif 0 <= widget < 6 and self.index * 6 + widget < len(rows):
-                name, folder = rows[self.index * 6 + widget]
-                if folder:
+                name, revision = rows[self.index * 6 + widget]
+                if revision:
+                    self.selection = (self.folder + name, revision)
+                    self.route = catalog.route
+                    self.until = time.monotonic() + 60
+                    self.notice = self.request = None
+                    return self.preview(catalog)
+                else:
                     self.folder += name + "/"
                     self.index = 0
         self.rows = self.entries(catalog)
@@ -111,8 +217,8 @@ class Browser:
         shown = self.rows[self.index * 6 :][:6]
         for row in range(6):
             if row < len(shown):
-                name, folder = shown[row]
-                normal, pressed = (18, 19) if folder else (15, 16)
+                name, revision = shown[row]
+                normal, pressed = (15, 16) if revision else (18, 19)
             else:
                 name, normal, pressed = "", 13, 13
             lines.extend(
@@ -128,7 +234,7 @@ class Browser:
         return lines
 
 
-def browse(session, port, status, deadline, stop, report, catalog, opening):
+def browse(session, port, status, deadline, stop, report, catalog, opening, work=None):
     from unofficial.screen import actions, bench
     from unofficial.screen.protocol import END, PAGE_QUERY
 
@@ -141,12 +247,31 @@ def browse(session, port, status, deadline, stop, report, catalog, opening):
     if opening:
         session.browser = Browser()
         write(b"page 4" + END)
-    write(PAGE_QUERY)
-    if port.read(5) != b"\x66\x04" + END:
-        raise ValueError("Unconfirmed library page")
+
+    def confirm(page):
+        write(PAGE_QUERY)
+        if port.read(5) != bytes([102, page]) + END:
+            raise ValueError("Unconfirmed library page")
+
+    source = 5 if session.browser.selection else 4
+    confirm(source)
     if not catalog or report.get("widget") == 33:
         # Reuse the home page's paired idle-to-print checks before leaving the browser.
         destination = actions.follow_job(session.confirmed, 3, status) or 3
+        # A runout can pause the SD worker before the first printing sample.
+        panel = status["plus4_panel"]
+        if (
+            session.confirmed
+            and session.confirmed["instance"] == panel["instance"]
+            and session.confirmed["job"] == 0
+            and panel["job"] > 0
+            and status["print_stats"]["state"] == "paused"
+            and status["virtual_sdcard"]["is_active"] is False
+            and status["pause_resume"]["is_paused"] is True
+            and status.get("plus4_job", {}).get("checked") is True
+            and status["plus4_job"].get("ok") is True
+        ):
+            destination = 17
         page, count = bench._refresh(
             port,
             session.panel,
@@ -159,11 +284,31 @@ def browse(session, port, status, deadline, stop, report, catalog, opening):
         )
         session.browser = None
     else:
-        lines = session.browser.render(catalog, report.get("widget"))
+        browser = session.browser
+        widget = report.get("widget")
+        if source == 5:
+            if widget in (0, 35) or not browser.available(catalog):
+                browser.selection = None
+                lines = browser.render(catalog, None)
+            else:
+                if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
+                    raise ValueError("Interrupted file selection")
+                if widget in (2, 4) and not browser.request:
+                    # The commissioned profile owns levelling and the Box mode.
+                    browser.notice = "Fixed profile"
+                    browser.until = 0
+                browser.submit(work, catalog, widget, status["plus4_panel"], session.stamp)
+                lines = browser.preview(catalog)
+        else:
+            lines = browser.render(catalog, widget)
+        page = 5 if browser.selection else 4
+        if source != page:
+            write(f"page {page}".encode("ascii") + END)
+            confirm(page)
         for line in lines:
             write(line.encode("ascii") + END)
-        page, count = 4, len(lines)
-        session.page = 4
+        count = len(lines)
+        session.page = page
     session.confirmed = status["plus4_panel"]
     report.update(page=page, properties=count)
     return report
@@ -179,8 +324,8 @@ def refresh(session, port, work, stop, sample):
         packet = port.read(7)
         if (
             len(packet) != 7
-            or packet[:2] != b"\x65\x04"
-            or packet[2] not in (*range(11), 33)
+            or packet[:2] != bytes([101, session.page])
+            or packet[2] not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             or packet[3] not in (0, 1)
             or packet[4:] != END
         ):
@@ -204,4 +349,4 @@ def refresh(session, port, work, stop, sample):
         and 0 < session.stamp - previous <= 2
     ):
         report["widget"] = touches[0][0]
-    return browse(session, port, status, deadline, stop, report, catalog, False)
+    return browse(session, port, status, deadline, stop, report, catalog, False, work)

@@ -857,3 +857,37 @@ def test_cold_load_handles_decimal_steps_without_passing_decimal_to_klipper(load
     assert loader.steps == [0.3, 0.6, 0.9, 1.2, 1.5, False]
     assert loader.loader.phase == "awaiting_confirmation"
     assert type(loader.loader.travel) is float
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX staging permissions")
+def test_staging_refusal_removes_unsent_private_copy(tmp_path, monkeypatch):
+    src = tmp_path / "part.gcode"
+    src.write_bytes(b"PRINT_START\nPRINT_END\n")
+    folder = tmp_path / "printer_data/gcodes"
+    folder.mkdir(parents=True)
+
+    def request(work, method, **kwargs):
+        assert method == "objects/query"
+        return {
+            "status": {
+                "webhooks": {"state": "ready"},
+                "print_stats": {"state": "standby"},
+                "pause_resume": {"is_paused": False},
+                "virtual_sdcard": {"file_path": None, "is_active": False},
+                "idle_timeout": {"state": "Ready"},
+                "gcode_macro M600": {"pending": False},
+                "bed_mesh": {"mesh_matrix": [[0]]},
+                "toolhead": {"homed_axes": "xyz"},
+                "z_tilt": {"applied": True},
+            }
+        }
+
+    monkeypatch.setattr(printctl, "request", request)
+
+    def reject(name):
+        assert (folder / name).read_bytes() == src.read_bytes()
+        raise ValueError("expired")
+
+    with pytest.raises(ValueError, match="expired"):
+        printctl.operate(tmp_path, "start", src, staged=reject)
+    assert not list(folder.iterdir())

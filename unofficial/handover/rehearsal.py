@@ -895,6 +895,31 @@ def exercise(work, process, guarded):
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         if not guarded and end == "cancel":
             slicer_start(work, studio=True)
+        elif guarded == "cancel":
+            with Server(work, "b" * 64, port=0, control=True, panel_start=True) as browser:
+                browser.library.publish(
+                    "parts/test.gcode",
+                    work / "test.gcode",
+                    browser.profile("start"),
+                    ({"estimated_time": 3900}, []),
+                )
+                browser.refresh_panel()
+                assert panel_cycle(work, session, 3)["page"] == 3
+                assert panel_cycle(work, session, 3, 35, 4)["page"] == 4
+                assert panel_cycle(work, session, 4, 0)["page"] == 4
+                preview = panel_cycle(work, session, 4, 0, 5)
+                assert b't1.txt="parts/test.gcode"\xff\xff\xff' in preview["frames"]
+                assert b't2.txt="1h5m"\xff\xff\xff' in preview["frames"]
+                assert status()["print_stats"]["state"] == "standby"
+                assert panel_cycle(work, session, 5, 1)["page"] == 5
+                wait(lambda: browser.panel_response)
+                assert browser.panel_response[1] == "accepted", browser.panel_response
+                wait(lambda: status()["print_stats"]["state"] == "paused")
+                assert panel_cycle(work, session, 5, None, 17)["page"] == 17
+                print(
+                    "Verified paired preview, explicit start and transition to paused job",
+                    flush=True,
+                )
         else:
             printctl.operate(work, "start", work / "test.gcode")
         wait(lambda: status()["print_stats"]["state"] == "paused")

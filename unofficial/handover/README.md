@@ -291,7 +291,7 @@ The optional [slicer bridge](SLICER.md) provides a loopback API for
 trusted job uploads, an optional persistent library with previews, queue,
 history, live WebSocket status, optional [camera access](SLICER.md#live-camera),
 [layer and timed recordings](SLICER.md#timelapse-recording),
-[panel file browsing](SLICER.md#browse-on-the-213-panel)
+[panel file browsing and opt-in starts](SLICER.md#browse-on-the-213-panel)
 and limited controls in commissioned mode.
 The operator starts it separately. It never changes the resident unit's
 Unix-only socket restriction. Keep the stock network services stopped.

@@ -256,7 +256,12 @@ def operate(work, action, source=None, *, staged=None):
             raise ValueError("Use start-colour only with a commissioned colour profile")
         name = stage(work, source)
         if staged is not None:
-            staged(name)
+            try:
+                staged(name)
+            except Exception:
+                # No SD command has been submitted. Discard only this new copy.
+                (work / "printer_data/gcodes" / name).unlink()
+                raise
         if action != "start":
             return colour_request(work, action, name)
         command = "SDCARD_PRINT_FILE FILENAME=" + name

@@ -193,7 +193,8 @@ Other folders are inferred from child paths. Each library holds up to 256
 explicit folders and 256 jobs. None of these operations access USB media.
 
 The scanner reads up to 2 MiB of the selected G-code before Studio conversion. It
-recognises selected slicer, diameter and layer comments and up to four
+recognises selected slicer, diameter and layer comments, printing time estimates
+and up to four
 `thumbnail begin` PNG blocks, each up to 1024 by 1024 pixels and 512 KiB
 of base64. It checks the header and size without decoding image pixels.
 Archive artwork, proprietary panel formats, range requests and a full
@@ -205,7 +206,8 @@ With a commissioned 2.1.3 display, add `--panel-files` to share job and
 folder names from this bridge. This is optional even when `--library` is
 enabled. It works in read-only mode. The bridge periodically writes an
 owner-only `panel-library.json` in the private runtime directory.
-It contains names, a service instance identifier and a monotonic timestamp.
+It contains names, upload identifiers, time estimates, a service instance
+identifier, a monotonic timestamp and optional panel control state.
 Treat the file as private even after the bridge stops. The display ignores
 it after eight seconds or a service change.
 
@@ -215,13 +217,43 @@ or return to the local root or the main page. Folder names precede
 filenames. Rows clear when a list shrinks. The browser replaces characters
 outside a small ASCII set and limits labels to 40 characters. Similar
 names can look alike. A changed list must be displayed again before a
-row press is accepted. Pressing a file cannot start a job. Start reviewed
-jobs from the bridge or the local print tool. USB, thumbnails and file
-details remain outside this panel view.
+row press is accepted. Select a file to open page 5. It displays the
+logical path and, for recognised slicer comments, the estimated print time.
+Back returns to the listing. The recording indicator follows the bridge's
+recorder. USB media and proprietary panel thumbnails are not supported.
+
+For an attended, commissioned printer only, `--control --panel-start`
+enables the Print button and includes `--panel-files`. Using `--control`
+with `--panel-files` alone leaves the panel browser read-only. Review the
+entire job, prepare the machine as described below and verify that the
+bed is clear before pressing Print. Only enable this on a printer whose
+panel and service account are accessible exclusively to trusted operators.
+
+- Select the job, check its full path, then press Print within 60 seconds.
+  Truncated or sanitised paths stay read-only. Replacing the upload, moving
+  it or restarting the bridge invalidates the selection. The Box and
+  levelling buttons cannot change the commissioned profile. Using either
+  requires going back and reselecting the job.
+- The panel thread sends one request on a private Unix datagram socket.
+  The bridge checks the panel identity, idle state and two-second sample
+  limit on receipt and after staging. This can reject large jobs on slow
+  media. Normal profile, job digest, Box, mesh and Klippy checks apply.
+  The display follows a checked job to the print page, including a job
+  that pauses immediately for runout.
+- `Requested` means the request was sent. `Starting` means the bridge
+  accepted it. Neither guarantees motion. For `Check status`, `Check setup`
+  or a missing transition, inspect the printer and job status before
+  reselecting. A request is never resent automatically.
+- With the recorder configured, the recording button switches the persistent
+  `enabled` setting for the bridge. Check its new state before pressing Print.
+  The switch does not start or stop a print.
 
 This mapping comes from the 2.1.3 `xindi` host export. See `go_to_file_list`
 and `refresh_page_files_list` for the page and row properties and the
 page 4 branch at `decompiled.c` lines 157414–157579 for navigation.
+`get_sub_dir_files_list` selects page 5. `refresh_page_preview` sets the name,
+estimated time and recording indicator. Lines 162268–162527 distinguish
+Back, Print, bed levelling, recording and Box selection.
 [Transcript tests](../tests/test_panel_files.py) and the packaged cancellation
 replay verify the host frames. The physical panel layout and UART timing
 still need a bench check.
