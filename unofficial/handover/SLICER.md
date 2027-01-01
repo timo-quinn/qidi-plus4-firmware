@@ -543,6 +543,9 @@ plate handling and missing values here are local conventions.
 
 ### Box status and material labels
 
+Assigned labels stay local unless the bridge explicitly enables
+[MQTT material sharing](REPORTING.md#share-assigned-material-labels).
+
 A commissioned printer with Box 1 supplies the following views through
 `printer.objects.list`, `printer.objects.query` and WebSocket subscriptions.
 For example, request

@@ -140,9 +140,11 @@ class Session:
             raise OSError("MQTT publish rejected")
         return result
 
-    def connect(self, *, shard, user):
+    def connect(self, *, shard, user, materials=None):
         self.reset()
         self.up, self.user = route("up/", shard), route("u/", user)
+        if materials is not None and self.user:
+            self.box = materials
         if self.up:
             self.publish(self.up, {"server": "online"}, retain=True)
 
@@ -296,7 +298,14 @@ class Session:
             return False
         full = self.full or (self.period and now - self.last_full >= self.period)
         current = {}
-        derived = self.project_box(sample) if self.objects.keys() & BOX_FIELDS.keys() else {}
+        try:
+            derived = self.project_box(sample) if self.objects.keys() & BOX_FIELDS.keys() else {}
+        except box_view.Failure as exc:
+            # The HTTP monitor can see a newer lane change while this query
+            # is in flight. Retry with a fresh sample, preserving full sync.
+            if exc.status == 409:
+                return False
+            raise
         for name, fields in self.objects.items():
             source = derived if name in BOX_FIELDS else sample["status"]
             values = source.get(name, {})

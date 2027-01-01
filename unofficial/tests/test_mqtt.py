@@ -376,3 +376,24 @@ def test_focus_print_phase_and_fan_alias_do_not_send_macro_text(monkeypatch):
     }
     with pytest.raises(ValueError):
         bridge.reporting.selection({"print_stats_manager": ["sub_status"]})
+
+
+def test_material_reports_require_explicit_bound_subscription(monkeypatch):
+    from unofficial.handover import mqtt_bridge
+
+    record = profile()
+    monkeypatch.setattr(bridge, "read", lambda path: record)
+    server = SimpleNamespace(control=True, box_view=SimpleNamespace(presets=True))
+    assert mqtt_bridge.Broker(server, None, False).materials is None
+    assert mqtt_bridge.Broker(server, None, False, materials=True).materials is server.box_view
+    server.control = False
+    with pytest.raises(ValueError):
+        mqtt_bridge.Broker(server, None, False, materials=True)
+    server.control = True
+    server.box_view.presets = None
+    with pytest.raises(ValueError):
+        mqtt_bridge.Broker(server, None, False, materials=True)
+    server.box_view.presets = True
+    del record["focus_topic"]
+    with pytest.raises(ValueError):
+        mqtt_bridge.Broker(server, None, False, materials=True)

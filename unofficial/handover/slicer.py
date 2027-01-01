@@ -450,6 +450,7 @@ class Server(ThreadingHTTPServer):
         reconnect_job=False,
         mqtt_profile=None,
         mqtt_jobs=False,
+        mqtt_materials=False,
         mqtt_agent_events=(),
         dashboard_zip=None,
         filament_catalog=None,
@@ -461,6 +462,8 @@ class Server(ThreadingHTTPServer):
         self.manual_controls = manual_controls
         if mqtt_agent_events and not mqtt_profile:
             raise ValueError("Agent forwarding requires a private MQTT profile")
+        if mqtt_materials and not mqtt_profile:
+            raise ValueError("Material reports require a private MQTT profile")
         if mqtt_jobs and not mqtt_profile:
             raise ValueError("Broker job requests require a private MQTT profile")
         if job_origin is not None and (not control or library is None):
@@ -547,7 +550,9 @@ class Server(ThreadingHTTPServer):
                     from .mqtt_bridge import Broker
                 else:
                     from mqtt_bridge import Broker
-                self.broker = Broker(self, mqtt_profile, mqtt_jobs, mqtt_agent_events)
+                self.broker = Broker(
+                    self, mqtt_profile, mqtt_jobs, mqtt_agent_events, materials=mqtt_materials
+                )
             self.preferences = Preferences(self.library)
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance, self.events)
@@ -2076,6 +2081,11 @@ def main():
         help="Forward this agent broadcast to the bound MQTT user (repeatable)",
     )
     parser.add_argument(
+        "--mqtt-materials",
+        action="store_true",
+        help="Include manual spool labels in the bound user's Box subscriptions",
+    )
+    parser.add_argument(
         "--mqtt-jobs",
         action="store_true",
         help="Also accept fresh remote job requests on the assigned topic",
@@ -2122,6 +2132,7 @@ def main():
         reconnect_job=args.reconnect_job,
         mqtt_profile=args.mqtt_profile,
         mqtt_jobs=args.mqtt_jobs,
+        mqtt_materials=args.mqtt_materials,
         mqtt_agent_events=args.mqtt_agent_events,
         dashboard_zip=args.dashboard,
         filament_catalog=args.filament_catalog,

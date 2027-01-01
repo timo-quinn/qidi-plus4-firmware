@@ -199,7 +199,11 @@ def connected(profile, stop, query, *, broker=None):
             if now >= due:
                 sample_data = query()
                 if not started:
-                    session.connect(shard=profile["shard"], user=profile["user"])
+                    session.connect(
+                        shard=profile["shard"],
+                        user=profile["user"],
+                        materials=broker.materials if broker else None,
+                    )
                     started = True
                     if broker:
                         broker.online = True

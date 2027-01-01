@@ -19,7 +19,7 @@ else:
 
 
 class Broker:
-    def __init__(self, server, path, jobs, agent_events=()):
+    def __init__(self, server, path, jobs, agent_events=(), *, materials=False):
         self.server = server
         self.profile = mqtt_report.read(path)
         if jobs and (not self.profile.get("focus_topic") or not server.cloud or not server.control):
@@ -27,6 +27,13 @@ class Broker:
                 "Broker job requests need a bound device topic and a trusted job origin"
             )
         self.jobs = jobs
+        if materials and not (
+            server.control and self.profile.get("focus_topic") and server.box_view.presets
+        ):
+            raise ValueError(
+                "Material reports need control, filament presets and a bound device topic"
+            )
+        self.materials = server.box_view if materials else None
         if agent_events and not (server.control and self.profile["bound"] and self.profile["user"]):
             raise ValueError("Agent forwarding requires control and a bound user")
         self.routes = set()

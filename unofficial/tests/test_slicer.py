@@ -8,6 +8,7 @@ import os
 import sqlite3
 import threading
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -798,7 +799,6 @@ def test_invalid_camera_never_returns_html_or_stream_control(client):
 
 @pytest.mark.skipif(os.name != "posix", reason="Recording directory ownership")
 def test_timelapse_settings_and_recorded_files(client, tmp_path):
-    from types import SimpleNamespace
 
     from unofficial.handover import timelapse
 
@@ -1809,7 +1809,7 @@ def test_dashboard_preserves_distinct_utf8_filenames(client):
     from urllib.parse import quote
 
     request, calls, _, _ = client
-    for name, data in (("café.gcode", JOB), ("café 红.gcode", JOB + b";end\n")):
+    for name, data in (("cafÃ©.gcode", JOB), ("cafÃ© çº¢.gcode", JOB + b";end\n")):
         body = dashboard_form(data).replace(b"Demo.gcode", name.encode())
         status, reply = request("/server/files/upload", body)
         assert status == 201 and reply["item"]["path"] == name
@@ -2118,7 +2118,6 @@ def test_qidiclient_library_across_plates_and_deletion(client):
 
 
 def test_moonraker_service_deltas_are_distinct_from_klipper_updates(client):
-    from types import SimpleNamespace
 
     _, _, _, server = client
     stream = slicer.bridge_rpc.Session(server, live=True)
@@ -3340,3 +3339,135 @@ def test_history_recovers_private_record_and_reports_storage_fault(client):
     code, data = request("/printer/objects/query?plus4_run_log")
     assert code == 400 or (code == 200 and data["result"]["status"] == {})
     assert not calls
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_material_focus_stale_samples_removal_and_reset(material_client, external):
+    from unofficial.handover import reporting
+
+    request, calls, status, server = material_client
+    sent = []
+    client = SimpleNamespace(
+        publish=lambda topic, payload, **kw: sent.append((topic, json.loads(payload)))
+    )
+    session = reporting.Session(client, serial="test", version="1", ver="1", clock=lambda: 1)
+    if external:
+        status.pop("plus4_box box1")
+        status["plus4_handover"]["slot"] = None
+        status["filament_switch_sensor filament"]["filament_detected"] = True
+    assert (
+        request(
+            "/printer/gcode/script",
+            {"script": LABEL.replace("SLOT=1", "SLOT=16") if external else LABEL},
+        )[0]
+        == 200
+    )
+    field = "extra" if external else "box"
+    params = {"expireAt": 10000, "objects": {"multi_color_controller": [field]}}
+    session.connect(shard="", user="viewer", materials=server.box_view)
+    token = session.focus("focus.start", params)
+    report = server.snapshot()
+    assert not session.report(token, 0, dict(report, eventtime=41))
+    assert session.report(token, 1, report)
+    topic, frame = sent.pop()
+    assert topic == "u/viewer" and "PLA01" in str(frame) and "#123ABC" in str(frame)
+    assert "filament_dev" not in str(frame) and "session" not in str(frame)
+    session.connect(shard="", user="other")
+    different = session.focus("focus.start", params)
+    session.report(different, 2, report)
+    assert "PLA01" not in str(sent) and "#123ABC" not in str(sent)
+    session.connect(shard="", user="viewer", materials=server.box_view)
+    token = session.focus("focus.start", params)
+    assert session.report(token, 3, report)
+    if external:
+        status["filament_switch_sensor filament"]["filament_detected"] = False
+    else:
+        status["plus4_box box1"]["lane_changes"][1] += 2
+    assert session.report(token, 4, server.snapshot())
+    cleared = sent[-1][1]["data"]["status"]["multi_color_controller"][field]
+    assert "PLA01" not in str(cleared)
+    assert (
+        cleared["filament_info"]["color_rgb_str"]
+        if external
+        else cleared["box0_filament_info_1_color_rgb_str"]
+    ) == [""]
+    assert "PLA01" not in str(request(BOX_QUERY)[1]) and not calls
+
+
+def test_material_label_over_bound_tls_subscription(material_client, loopback_broker, tmp_path):
+    import queue
+    import time
+
+    import paho.mqtt.client as mqtt
+
+    _, calls, status, _ = material_client
+    profile = dict(
+        loopback_broker,
+        host="127.0.0.1",
+        client_id="printer",
+        username="fixture",
+        password="disposable",
+        serial="sample",
+        version="2",
+        ver="v1",
+        shard="test",
+        user="viewer",
+        bound=True,
+        focus_topic="d/sample",
+        mapping={"standby": ["summary", "idle"]},
+    )
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(profile))
+    path.chmod(0o600)
+    observer = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="viewer")
+    observer.tls_set(ca_certs=profile["ca"])
+    observer.username_pw_set("fixture", "disposable")
+    inbox = queue.Queue()
+    ready = threading.Event()
+    observer.on_connect = lambda c, *args: c.subscribe("u/viewer", qos=1)
+    observer.on_subscribe = lambda *args: ready.set()
+    observer.on_message = lambda c, u, m: inbox.put(json.loads(m.payload))
+    observer.connect(profile["host"], profile["port"])
+    observer.loop_start()
+    try:
+        assert ready.wait(4)
+        with slicer.Server(
+            tmp_path,
+            KEY,
+            port=0,
+            control=True,
+            mqtt_profile=path,
+            mqtt_materials=True,
+            filament_presets=tmp_path / "presets.json",
+        ) as server:
+            worker = threading.Thread(target=server.serve_forever, args=(0.05,))
+            worker.start()
+            try:
+                deadline = time.monotonic() + 5
+                while not server.broker.online and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert server.broker.online and not server.broker.jobs
+                server.invoke("POST", "/printer/gcode/script", {"script": LABEL})
+                params = {
+                    "action": "focus.start",
+                    "expireAt": int(time.time() * 1000) + 12000,
+                    "objects": {"multi_color_controller": ["box"], "box_extras": ["boxes"]},
+                }
+                observer.publish("d/sample", json.dumps(params), qos=1).wait_for_publish(3)
+                first = inbox.get(timeout=5)["data"]["status"]
+                assert first["multi_color_controller"]["box"][
+                    "box0_filament_info_1_color_rgb_str"
+                ] == ["#123ABC"]
+                assert first["box_extras"]["boxes"][0]["filament_info"][1]["filament_id"] == "PLA01"
+                status["plus4_box box1"]["lane_changes"][1] += 2
+                delta = inbox.get(timeout=5)["data"]["status"]
+                assert delta["multi_color_controller"]["box"][
+                    "box0_filament_info_1_color_rgb_str"
+                ] == [""]
+                assert "PLA01" not in str(delta) and not calls
+            finally:
+                server.shutdown()
+                worker.join(5)
+    finally:
+        observer.disconnect()
+        observer.loop_stop()
