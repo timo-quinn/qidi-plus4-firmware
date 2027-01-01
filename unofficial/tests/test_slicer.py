@@ -2292,11 +2292,13 @@ def test_jpeg_preview_survives_copy_with_correct_extension(client, kind):
     assert not calls
 
 
-def test_rejected_post_discards_late_body_before_socket_close(client, monkeypatch):
+@pytest.mark.parametrize("code", [401, 403])
+def test_rejected_post_discards_late_body_before_socket_close(client, monkeypatch, code):
     import socket
 
     _, calls, _, server = client
-    path = "/printer/multi_color_controller/flow_stop"
+    path = "/printer/multi_color_controller/flow_stop" if code == 401 else "/server/jsonrpc"
+    key = "bad" if code == 401 else KEY
     finished = threading.Event()
     unread = []
     finish = slicer.Handler.finish
@@ -2315,14 +2317,14 @@ def test_rejected_post_discards_late_body_before_socket_close(client, monkeypatc
     with socket.create_connection(server.server_address, timeout=2) as sock:
         sock.sendall(
             (
-                f"POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: bad\r\n"
+                f"POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: {key}\r\nOrigin: null\r\n"
                 "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
             ).encode()
         )
         # The response must not wait for a body. A second TCP packet can
         # still arrive while the peer is getting the rejection.
         data = sock.recv(1024)
-        assert data.startswith(b"HTTP/1.1 401")
+        assert data.startswith(f"HTTP/1.1 {code}".encode())
         sock.sendall(b"{}")
         sock.shutdown(socket.SHUT_WR)
         while True:
@@ -2330,7 +2332,7 @@ def test_rejected_post_discards_late_body_before_socket_close(client, monkeypatc
             if not block:
                 break
             data += block
-        assert json.loads(data.split(b"\r\n\r\n", 1)[1])["error"]["code"] == 401
+        assert json.loads(data.split(b"\r\n\r\n", 1)[1])["error"]["code"] == code
     assert finished.wait(1)
     assert unread == [b""]
     assert not calls

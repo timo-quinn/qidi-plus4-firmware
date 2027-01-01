@@ -1781,6 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self):
         self.close_connection = True
+        self.checking_headers = True
         server = self.server
         keys = self.headers.get_all("X-Api-Key", [])
         authorized = len(keys) == 1 and hmac.compare_digest(keys[0].encode(), server.key.encode())
@@ -1834,6 +1835,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Failure(403, "Matching loopback origin required")
         if "Transfer-Encoding" in self.headers or (upgrade and "Content-Length" in self.headers):
             raise Failure(403, "Unsupported transport")
+        self.checking_headers = False
         if upgrade:
             return bridge_rpc.websocket(self, authorized)
         if server.dashboard and self.command == "GET":
@@ -1942,12 +1944,12 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, KeyError, RuntimeError, sqlite3.Error):
             code, body = 503, {"error": {"code": 503, "message": "Check printer before retrying"}}
         self.reply(code, body)
-        if code == 401 and self.command in ("POST", "DELETE"):
+        if self.checking_headers and code in (401, 403) and self.command in ("POST", "DELETE"):
             self.discard_rejected_body()
 
     def discard_rejected_body(self):
         # Headers and JSON often arrive on separate TCP packets. Closing
-        # with unread data can reset the connection and lose the 401.
+        # with unread data can reset the connection and lose the rejection.
         lengths = self.headers.get_all("Content-Length", [])
         if (
             len(lengths) != 1

@@ -265,8 +265,37 @@ It ignores padding and uses the seven-field layout found in the 2.1.3
 `udp_server` with a
 [legacy name and model](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/Utils/Udp.cpp#L808-L836)
 and the address in the third field. No serial number, MAC, account or
-key is sent. This covers the slicer lookup only. It does not provide
-Bonjour, a device registration service or cloud pairing.
+key is sent. Discovery does not register a device or pair a cloud account.
+
+#### Bonjour lookup with a port
+
+For the OctoPrint network lookup, use `--bonjour-port` with the actual
+HTTP port of the existing tunnel or gateway. This selects a separate
+two-minute listener on UDP 5353. For a tunnel on the workstation, run
+
+```sh
+python3 -I -B unofficial/handover/discovery.py --interface 192.168.12.5/24 --name Bench-4 --bonjour-port 10088
+```
+
+Verify that the resulting entry points to `127.0.0.1:10088`. Use
+`--client` only with an existing gateway as described above. If UDP
+5353 is busy or the host does not deliver local multicast, use legacy
+lookup or enter the endpoint manually. Leave the system discovery
+service running.
+
+The helper joins `224.0.0.251` on the specified local interface. Only
+the exact `_octoprint._tcp.local` PTR question with class ANY from the
+selected address receives a unicast response. The response contains
+the service name, advertised IPv4 address, port, root path, model and
+OctoPrint compatibility version. Records have a ten-second lifetime.
+There are no unsolicited announcements, hostname resolver or forwarding
+service. The same source filter, response limit and authentication
+precautions as for legacy lookup apply.
+
+The [QIDIStudio question](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/Utils/Bonjour.cpp#L498-L537)
+and [QIDISlicer question](https://github.com/QIDITECH/QIDISlicer/blob/988f4198021ce0b5907636a146f83481aa7daf89/src/slic3r/Utils/Bonjour.cpp#L490-L530)
+use the same packet. QIDISlicer can share UDP 5353 with the helper on
+Linux. Other operating systems can restrict simultaneous listeners.
 
 ### JSON-RPC and live status
 

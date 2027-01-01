@@ -4,6 +4,8 @@ import argparse
 import ipaddress
 import re
 import socket
+import struct
+import sys
 import time
 
 PORT = 8989
@@ -34,18 +36,21 @@ class Responder:
         self.local = str(local.ip)
         self.peer = str(peer)
         self.bind_address = self.local if network.is_loopback else ""
-        address = self.local if client is not None else "127.0.0.1"
+        self.address = self.local if client is not None else "127.0.0.1"
         # Legacy identity, address in field three, no hardware or account identifiers.
-        self.packet = f"mkswifi:{name}@Plus4,,{address},,,0,0".encode("ascii")
+        self.packet = f"mkswifi:{name}@Plus4,,{self.address},,,0,0".encode("ascii")
         self.next_reply = 0.0
+
+    def matches(self, data):
+        # QIDISlicer's fixed-length datagram includes the terminating NUL.
+        # Never interpret, retain, log or echo the trailing bytes.
+        return data == QUERY or (len(data) == 72 and data.startswith(QUERY + b"\0"))
 
     def reply(self, data, peer, now):
         host, port = peer
         if host != self.peer or port < 1024 or port == PORT or now < self.next_reply:
             return None
-        # QIDISlicer's fixed-length datagram includes the terminating NUL.
-        # Never interpret, retain, log or echo the trailing bytes.
-        if data != QUERY and not (len(data) == 72 and data.startswith(QUERY + b"\0")):
+        if not self.matches(data):
             return None
         self.next_reply = now + 0.5
         return self.packet
@@ -83,6 +88,70 @@ class Responder:
                 return
 
 
+def label(value):
+    return bytes([len(value)]) + value
+
+
+SERVICE = b"\x0a_octoprint\x04_tcp\x05local\0"
+QUESTION = SERVICE + struct.pack("!HH", 12, 255)
+LOOKUP = struct.pack("!6H", 0, 0, 1, 0, 0, 0) + QUESTION
+
+
+def resource(owner, kind, data):
+    return owner + struct.pack("!HHIH", kind, 1, 10, len(data)) + data
+
+
+class Bonjour(Responder):
+    """One unicast DNS-SD reply format for the QIDI clients' PTR lookup."""
+
+    def __init__(self, interface, name, client, port):
+        super().__init__(interface, name, client)
+        if (
+            type(port) is not int
+            or port == 5353
+            or not (1024 <= port <= 65535 or port in (80, 443))
+        ):
+            raise ValueError("Use the bridge or gateway HTTP port")
+        instance = label(name.encode("ascii")) + SERVICE
+        host = label(("plus4-" + self.address.replace(".", "-")).encode("ascii")) + b"\x05local\0"
+        # The clients read SRV, TXT and IPv4 from this same response.
+        # Match the bridge's OctoPrint API compatibility version.
+        properties = label(b"path=/") + label(b"model=Plus4") + label(b"version=1.5.0")
+        self.packet = (
+            struct.pack("!6H", 0, 0x8400, 1, 1, 0, 3)
+            + QUESTION
+            + resource(SERVICE, 12, instance)
+            + resource(instance, 33, struct.pack("!HHH", 0, 0, port) + host)
+            + resource(instance, 16, properties)
+            + resource(host, 1, socket.inet_aton(self.address))
+        )
+
+    def matches(self, data):
+        return data == LOOKUP
+
+    def listen(self, port=5353):
+        # On Linux share only the group address. QIDISlicer binds the
+        # wildcard port and must receive unicast replies on its own socket.
+        group = "224.0.0.251"
+        listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            elif sys.platform == "linux":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("" if hasattr(socket, "SO_EXCLUSIVEADDRUSE") else group, port))
+            listener.setsockopt(
+                socket.IPPROTO_IP,
+                socket.IP_ADD_MEMBERSHIP,
+                socket.inet_aton(group) + socket.inet_aton(self.local),
+            )
+            listener.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 255)
+            return listener
+        except BaseException:
+            listener.close()
+            raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--interface", required=True, help="Local private IPv4 address/prefix")
@@ -90,9 +159,17 @@ def main():
     parser.add_argument(
         "--client", help="Only on an existing gateway, the workstation IPv4 address"
     )
+    parser.add_argument(
+        "--bonjour-port",
+        type=int,
+        help="Answer the slicer Bonjour lookup with this HTTP port instead of the legacy UDP lookup",
+    )
     args = parser.parse_args()
     try:
-        responder = Responder(args.interface, args.name, args.client)
+        if args.bonjour_port is None:
+            responder = Responder(args.interface, args.name, args.client)
+        else:
+            responder = Bonjour(args.interface, args.name, args.client, args.bonjour_port)
         with responder.listen() as listener:
             print("Answering QIDI discovery for one workstation for 120 seconds.", flush=True)
             responder.serve(listener)
