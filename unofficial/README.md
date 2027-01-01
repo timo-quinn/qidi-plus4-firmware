@@ -1,4 +1,4 @@
-# Plus4 Unofficial 0.1.0-alpha.16
+# Plus4 Unofficial 0.1.0-alpha.17
 
 [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
@@ -26,7 +26,12 @@ panel client and macros together. Older stacks lack the resume file check
 or cancellation cleanup. The paired controls can now cancel a print
 after two separate touches. Keep controls off during initial panel tests.
 
-**New in alpha.16.** [Remote staging through hlab inventory](REMOTE.md)
+**New in alpha.17.** [Native hlab trials](REMOTE.md#temporary-service-trial)
+can start a temporary Klippy process with three file transports. The user
+service manager ends the trial after two minutes. No printer service is
+replaced or restarted. Production activation remains unqualified.
+
+**Alpha.16.** [Remote staging through hlab inventory](REMOTE.md)
 checks one stock 2.1.3 Plus4 and can place an inactive Klippy bundle in
 a private directory. The separate ARM64 runtime leaves system Python and
 glibc alone. The `--retained-box` option accepts a stock Box 1.1.1 for
@@ -313,7 +318,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.16 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.17 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -328,10 +333,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.16
+cd artifacts/unofficial/0.1.0-alpha.17
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.16-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.16-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.17-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.17-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -411,4 +416,4 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
 requests, pushes to `main` and manual runs. It uploads the three verified
 files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.16` publishes a GitHub prerelease.
+`plus4-v0.1.0-alpha.17` publishes a GitHub prerelease.

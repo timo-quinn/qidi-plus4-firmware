@@ -10,6 +10,10 @@ from .plus4_firmware import VERSION, verify
 
 
 def files(stack, arm):
+    for board in ("mainboard", "toolhead", "box"):
+        name = f"plus4-{board}-klipper.dict"
+        yield "replay/" + name, stack / "firmware" / name
+    yield "host/klipper/klippy/extras/plus4_trial.py", stack / "recipe/unofficial/trial.py"
     for folder in ("recipe", "host/klipper"):
         for path in sorted((stack / folder).rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts:

@@ -1,4 +1,4 @@
-"""Read-only probe and inactive staging receiver. Stock Python 3.7, stdlib only."""
+"""Probe, inactive staging and temporary file-only trials. Stock Python 3.7, stdlib only."""
 
 import configparser
 import hashlib
@@ -51,13 +51,22 @@ REQUIRED = EXECUTABLES | {
     HELPER,
     "host/klipper/LICENSE",
     "recipe/unofficial/stack.py",
+    "recipe/unofficial/trial.py",
+    "host/klipper/klippy/extras/plus4_trial.py",
+    "replay/plus4-mainboard-klipper.dict",
+    "replay/plus4-toolhead-klipper.dict",
+    "replay/plus4-box-klipper.dict",
     "recipe/LICENSE",
     "recipe/NOTICE",
 }
 
 
 def metadata(version):
-    return {"version": version, "architecture": "arm64", "scope": "retained-controllers-inactive"}
+    return {
+        "version": version,
+        "architecture": "arm64",
+        "scope": "retained-controllers-diagnostics",
+    }
 
 
 def validate(status):
@@ -116,7 +125,7 @@ def query(port, names):
 def preflight(home, port):
     if (
         platform.machine() != "aarch64"
-        or os.geteuid() == 0
+        or not unprivileged()
         or Path("/dev_info.txt").read_text().strip() != "QIDI@x-plus_4"
     ):
         raise Refusal("Expected an unprivileged Plus4 ARM64 session")
@@ -170,6 +179,7 @@ def members(archive, version):
             or {".", "..", ""} & set(name.split("/"))
             or not (
                 name == "release.json"
+                or name in REQUIRED
                 or name.startswith(("recipe/", "host/klipper/", "runtime/usr/"))
             )
             or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
@@ -232,11 +242,12 @@ def verify_tree(folder, archive, names):
         raise Refusal("Klippy helper is older than its sources")
 
 
-def stage(home, version, sha, stream, recheck):
+def stage(home, version, sha, stream, recheck, *, verify_only=False):
     if not re.fullmatch(r"0\.1\.0-alpha\.[0-9]+", version):
         raise Refusal("Invalid release name")
     parent = home / ".plus4-unofficial"
-    parent.mkdir(mode=0o700, exist_ok=True)
+    if not verify_only:
+        parent.mkdir(mode=0o700, exist_ok=True)
     private_dir(parent)
     dest = parent / version
     with tempfile.TemporaryFile(dir=parent) as buf:
@@ -256,6 +267,8 @@ def stage(home, version, sha, stream, recheck):
             if dest.exists() or dest.is_symlink():
                 verify_tree(dest, archive, names)
                 return "unchanged"
+            if verify_only:
+                raise Refusal("Stage the bundle before activation")
             with tempfile.TemporaryDirectory(dir=parent) as temp:
                 root = Path(temp) / "payload"
                 root.mkdir(mode=0o700)
@@ -279,6 +292,181 @@ def stage(home, version, sha, stream, recheck):
     return "staged"
 
 
+def manager(*args, timeout=10):
+    return subprocess.run(
+        ["/usr/bin/systemctl", "--user", *args],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=timeout,
+    )
+
+
+def unit_name(token):
+    return "plus4-unofficial-" + token + ".service"
+
+
+def unit_state(token):
+    result = manager(
+        "show",
+        "--property=LoadState,ActiveState,SubState,Description,Transient,Type,PrivateDevices",
+        unit_name(token),
+    )
+    fields = dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
+    if (
+        result.returncode in (0, 4)
+        and fields.get("LoadState") == "not-found"
+        and fields.get("ActiveState") == "inactive"
+    ):
+        return "inactive"
+    if result.returncode or fields.get("LoadState") != "loaded":
+        raise Refusal("Cannot verify user service manager state")
+    if (
+        fields.get("Transient") != "yes"
+        or fields.get("Description") != "Plus4 diagnostics " + token
+    ):
+        raise Refusal("Unrecognized trial unit, refusing control")
+    state = fields.get("ActiveState")
+    if state in ("inactive", "failed"):
+        return "inactive"
+    if (
+        state == "active"
+        and fields.get("SubState") == "running"
+        and fields.get("Type") == "notify"
+        and fields.get("PrivateDevices") == "yes"
+    ):
+        return "running"
+    return "pending"
+
+
+def stop_trial(token):
+    if unit_state(token) != "inactive":
+        manager("stop", unit_name(token))
+        if unit_state(token) != "inactive":
+            raise Refusal("Rollback unconfirmed, inspect the trial status")
+    return "inactive"
+
+
+def start_trial(root, token):
+    # The manager owns the deadline even if SSH disconnects before READY=1.
+    runtime = root / "runtime/usr"
+    lib = runtime / "lib/aarch64-linux-gnu"
+    name = unit_name(token)
+    props = (
+        "Type=notify",
+        "NotifyAccess=main",
+        "TimeoutStartSec=45",
+        "RuntimeMaxSec=120",
+        "TimeoutStopSec=5",
+        "KillMode=control-group",
+        "Restart=no",
+        "PrivateDevices=yes",
+        "NoNewPrivileges=yes",
+        "UMask=0077",
+        "RuntimeDirectory=" + name[:-8],
+        "RuntimeDirectoryMode=0700",
+    )
+    cmd = [
+        "/usr/bin/systemd-run",
+        "--user",
+        "--collect",
+        "--unit=" + name,
+        "--description=Plus4 diagnostics " + token,
+        *("--property=" + p for p in props),
+        "--setenv=PYTHONHOME=" + str(runtime),
+        "--setenv=PYTHONPATH="
+        + ":".join(
+            map(
+                str,
+                (
+                    runtime / "lib/python3/dist-packages",
+                    root / "recipe",
+                    root / "host/klipper/klippy",
+                ),
+            )
+        ),
+        str(lib / "ld-linux-aarch64.so.1"),
+        "--library-path",
+        f"{lib}:{lib}/blas:{lib}/lapack",
+        str(runtime / "bin/python3.12"),
+        "-s",
+        "-B",
+        "-S",
+        "-P",
+        str(root / "recipe/unofficial/trial.py"),
+        str(os.stat("/dev").st_dev),
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=55,
+            check=False,
+        )
+        if result.returncode or unit_state(token) != "running":
+            raise Refusal("Diagnostics did not signal readiness")
+    except (Refusal, OSError, subprocess.SubprocessError):
+        stop_trial(token)
+        raise
+    return "running"
+
+
+def trial(home, version, action, recheck=None):
+    import secrets
+
+    parent = home / ".plus4-unofficial"
+    if not parent.exists() and not parent.is_symlink() and action in ("status", "rollback"):
+        return "inactive"
+    private_dir(parent)
+    # Lock the private directory across read, start or stop. No stale lock file.
+    import fcntl
+
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        record = parent / "trial.id"
+        if record.is_symlink():
+            raise Refusal("Invalid trial record")
+        if record.exists():
+            if not record.is_file() or record.stat().st_size != 32:
+                raise Refusal("Invalid trial record")
+            token = record.read_text()
+            if not re.fullmatch("[0-9a-f]{32}", token):
+                raise Refusal("Invalid trial identifier")
+            if action == "rollback":
+                return stop_trial(token)
+            state = unit_state(token)
+            if action == "status":
+                if state == "pending":
+                    raise Refusal("Trial is transitioning or isolation is unconfirmed")
+                return state
+            if state != "inactive":
+                raise Refusal("Existing trial still active")
+        elif action in ("status", "rollback"):
+            return "inactive"
+        if action != "activate" or not recheck:
+            raise Refusal("Expected verified activation")
+        root = parent / version
+        if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(root)):
+            raise Refusal("Unsupported trial path")
+        recheck()
+        token = secrets.token_hex(16)
+        with tempfile.TemporaryDirectory(dir=parent) as tmp:
+            pending = Path(tmp) / "id"
+            pending.write_text(token)
+            pending.replace(record)
+        return start_trial(root, token)
+    finally:
+        os.close(fd)
+
+
+def unprivileged():
+    return os.geteuid() != 0
+
+
 def main(action, port, version, sha):
     os.umask(0o077)
     home = Path.home()
@@ -286,14 +474,28 @@ def main(action, port, version, sha):
     def check():
         preflight(home, int(port))
 
-    check()
+    if action in ("activate", "status", "rollback") and not unprivileged():
+        raise Refusal("Trials require an unprivileged SSH account")
+    if version != "0.1.0-alpha.17":
+        raise Refusal("Unsupported host version")
+    if action in ("check", "stage", "activate"):
+        check()
     if action == "check":
         state = "eligible"
     elif action == "stage":
         state = stage(home, version, sha, sys.stdin.buffer, check)
+    elif action == "activate":
+        stage(home, version, sha, sys.stdin.buffer, check, verify_only=True)
+        state = trial(home, version, action, check)
+    elif action in ("rollback", "status"):
+        state = trial(home, version, action)
     else:
         raise Refusal("Unknown action")
-    print(json.dumps({"state": state, "version": version, "active": False, "sha256": sha}))
+    print(
+        json.dumps(
+            {"state": state, "version": version, "active": state == "running", "sha256": sha}
+        )
+    )
 
 
 if __name__ == "__main__":

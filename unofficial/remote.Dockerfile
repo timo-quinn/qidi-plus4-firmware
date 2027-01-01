@@ -42,6 +42,38 @@ prepare(dest, devices=["/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SAMPLE-i
 assert verify(dest)["retained_box"]
 print("Passed staged ARM64 host and retained Box diagnostics")
 PY
+export TRIAL_HOME="$PYTHONHOME" TRIAL_PATH="$PYTHONPATH"
+unset PYTHONHOME PYTHONPATH
+python3 - qemu-aarch64 -L "$PWD/runtime" "$libs/ld-linux-aarch64.so.1" \
+    --library-path "$libs:$libs/blas:$libs/lapack" "$TRIAL_HOME/bin/python3.12" -s -B -S -P <<'PY'
+import os, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+with tempfile.TemporaryDirectory() as work:
+    root=Path(work)
+    address=str(root/"notify")
+    with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sock:
+        sock.bind(address)
+        sock.settimeout(1)
+        env=dict(os.environ,PYTHONHOME=os.environ["TRIAL_HOME"], PYTHONPATH=os.environ["TRIAL_PATH"],NOTIFY_SOCKET=address,RUNTIME_DIRECTORY=work)
+        # Docker provides an isolated /dev. Use a distinct synthetic parent device number.
+        with subprocess.Popen([*sys.argv[1:], "recipe/unofficial/trial.py","-1"],env=env) as process:
+            try:
+                deadline=time.monotonic()+320
+                while True:
+                    if process.poll() is not None or time.monotonic()>deadline:
+                        raise RuntimeError("Trial exited or stalled before readiness")
+                    try:
+                        assert sock.recv(512)==b"READY=1"
+                        break
+                    except socket.timeout:
+                        continue
+                time.sleep(1)
+                assert process.poll() is None
+                assert all((root/("packets"+suffix)).is_file() for suffix in ("","-U_1","-mcu_box1"))
+                print("Klippy trial notified readiness with all three file transports")
+            finally:
+                process.kill()
+PY
 SH
 
 FROM scratch

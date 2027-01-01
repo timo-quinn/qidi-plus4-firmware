@@ -1,6 +1,6 @@
 # Use the verified release directory as the build context. No host binfmt changes.
 # docker buildx build --platform linux/amd64 -f unofficial/arm64.Dockerfile \
-#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.16
+#   --output type=cacheonly artifacts/unofficial/0.1.0-alpha.17
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates qemu-user

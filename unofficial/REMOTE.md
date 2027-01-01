@@ -1,13 +1,13 @@
 # Remote installation with retained controllers
 
-## Alpha.16 scope
+## Alpha.17 scope
 
 The first step toward a remote host installation is **inactive staging**.
 Only the explicit `stage` action writes a bundle. The existing system,
 configuration, controllers, Beacon and display stay in service. Nothing
-selects this copy at boot or runs the staged code on the target. There is
-no service handover, timed rollback, working replacement Moonraker service
-or hardware qualification yet. Keep the stock system running.
+selects this copy at boot. A separate explicit native command can start
+a bounded, file-only service. There is no live device handover, working
+replacement Moonraker service or hardware qualification yet.
 
 ### Build and rehearse offline
 
@@ -17,9 +17,9 @@ directory. From the repository root run
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/remote.Dockerfile \
-  --output type=local,dest=artifacts/unofficial/host-alpha.16 \
-  artifacts/unofficial/0.1.0-alpha.16
-(cd artifacts/unofficial/host-alpha.16 && sha256sum -c SHA256SUMS)
+  --output type=local,dest=artifacts/unofficial/host-alpha.17 \
+  artifacts/unofficial/0.1.0-alpha.17
+(cd artifacts/unofficial/host-alpha.17 && sha256sum -c SHA256SUMS)
 ```
 
 The additional [build](remote.Dockerfile) downloads ARM64 dependencies
@@ -27,10 +27,13 @@ from Ubuntu Noble. Archive versions can change. Keep the resulting ZIP and
 its trusted digest together in private build records. The public release
 workflow does not publish this separate runtime. The [packer](remote_bundle.py)
 includes independent Klippy, the recipe, licensing files and an isolated
-Python 3.12 runtime. It excludes controller images, protocol dictionaries,
+Python 3.12 runtime. Three dictionaries from this independent build are
+included for replay. It excludes flash images, vendor dictionaries,
 Moonraker server code and printer captures. It rehearses staging twice in
 a temporary home, then runs the staged loader, Python, helper and retained
-diagnostics renderer under QEMU with networking disabled.
+diagnostics renderer under QEMU with networking disabled. The final check
+waits for Klippy readiness over a private notification socket and checks all
+three packet files. It simulates a separate parent device namespace.
 
 For local profile review, the example device below is synthetic.
 
@@ -57,7 +60,7 @@ commands contact the target. Only use them after arranging bench access.
 ```sh
 python3 -m unofficial.remote check bench16
 python3 -m unofficial.remote stage bench16 \
-  --bundle artifacts/unofficial/host-alpha.16/plus4-host-0.1.0-alpha.16-arm64.zip \
+  --bundle artifacts/unofficial/host-alpha.17/plus4-host-0.1.0-alpha.17-arm64.zip \
   --sha256 "$TRUSTED_SHA256"
 ```
 
@@ -86,12 +89,54 @@ paths and sizes, rejects links, verifies the extracted files and rechecks
 preflight before renaming the private directory into place. It assigns fixed
 Klippy timestamps so the packaged helper stays newer than its sources and
 Klipper can load it without invoking a compiler. The destination
-is `.plus4-unofficial/0.1.0-alpha.16` under the SSH user's home. A matching
+is `.plus4-unofficial/0.1.0-alpha.17` under the SSH user's home. A matching
 repeat reports `unchanged`. Differences block replacement. After a lost
 connection, repeat with the same trusted ZIP to check the result. An
 interrupted transfer may leave temporary files. Inspect them separately.
 To discard a staged copy, verify the exact inactive directory and remove
-only that version. There is no active software to roll back at this stage.
+only that version after confirming the trial is inactive.
+
+## Temporary service trial
+
+Use a matching native `hlab` build with the following commands from the
+firmware checkout. These examples are for an authorized, idle bench.
+They use a saved inventory entry, strict SSH and the reviewed receiver.
+The Go client checks the receiver digest before sending it. Provide the
+same trusted host ZIP for staging and activation.
+
+```sh
+bundle=artifacts/unofficial/host-alpha.17/plus4-host-0.1.0-alpha.17-arm64.zip
+hlab printer firmware unofficial check bench16
+hlab printer firmware unofficial stage bench16 --bundle "$bundle" --sha256 "$TRUSTED_SHA256" --yes
+hlab printer firmware unofficial activate bench16 --bundle "$bundle" --sha256 "$TRUSTED_SHA256" --yes
+hlab printer firmware unofficial status bench16
+hlab printer firmware unofficial rollback bench16 --yes
+```
+
+Activation requires an existing byte-matched tree, another idle check and a
+working systemd user manager with private devices. Older user managers may
+lack the required isolation. Stop on refusal. Never weaken isolation or run
+as root. The trial starts a separate Klippy with no command producer, sockets
+for printer clients or physical serial transport. It uses synthetic devices,
+an anonymous input pipe and three packet files under the unit's private
+runtime directory. Readiness comes from Klippy's ready callback. There are
+no live sensor readings. The receiver checks the transient unit identity
+against a random private record and serializes control requests.
+
+The [service manager](https://manpages.debian.org/buster/systemd/systemd.service.5.en.html)
+bounds startup to 45 seconds, runtime after readiness to 120 seconds
+and stop time to 5 seconds. On startup failure the receiver attempts an
+immediate stop. After a disconnect the manager still owns the deadline.
+Automatic rollback ends the diagnostics process and discards the ephemeral
+runtime directory. The inactive bundle and last trial ID stay in place.
+Stock services and boot settings never change. This does not qualify
+rollback of a live printer service replacement.
+
+Status and explicit rollback need SSH and the matching receiver, even if
+Moonraker is unavailable. Rollback can be repeated. A transport failure,
+unrecognized unit or manager error leaves the state unconfirmed. Recheck
+status before retrying. Keep the private trial record intact. Verify the
+manager, actual expiry and device isolation on a bench before relying on them.
 
 ## Alpha.15 feasibility study
 

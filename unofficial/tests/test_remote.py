@@ -349,3 +349,188 @@ def test_extraction_keeps_precompiled_helper_current(tmp_path):
     os.utime(source, (helper.stat().st_mtime + 10,) * 2)
     with pytest.raises(ValueError, match="helper"):
         stage(tmp_path, data)
+
+
+class Manager:
+    def __init__(self):
+        self.calls = []
+        self.unit = None
+        self.fail = False
+        self.ready = True
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        assert "--user" in cmd
+        if cmd[0].endswith("systemd-run"):
+            self.unit = next(v.split("=", 1)[1] for v in cmd if v.startswith("--unit="))
+            self.desc = next(v.split("=", 1)[1] for v in cmd if v.startswith("--description="))
+            if self.fail:
+                raise subprocess.TimeoutExpired(cmd, 1)
+            return subprocess.CompletedProcess(cmd, 0, b"")
+        if "stop" in cmd:
+            assert self.unit and self.unit == cmd[-1]
+            self.unit = None
+            return subprocess.CompletedProcess(cmd, 0, b"")
+        assert "show" in cmd
+        if not self.unit:
+            return subprocess.CompletedProcess(
+                cmd, 4, b"LoadState=not-found\nActiveState=inactive\n"
+            )
+        assert cmd[-1] == self.unit
+        state = "active" if self.ready else "activating"
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            f"LoadState=loaded\nActiveState={state}\nSubState=running\nTransient=yes\nDescription={self.desc}\nType=notify\nPrivateDevices=yes\n".encode(),
+        )
+
+
+@pytest.fixture
+def manager(monkeypatch, tmp_path):
+    if os.name != "posix":
+        pytest.skip("Linux user service manager")
+    m = Manager()
+    monkeypatch.setattr(subprocess, "run", m)
+    stage(tmp_path, bundle())
+    return m
+
+
+def test_owned_trial_only(manager, tmp_path):
+    assert agent.trial(tmp_path, VERSION, "activate", lambda: None) == "running"
+    launch = next(cmd for cmd in manager.calls if cmd[0].endswith("systemd-run"))
+    for flag in [
+        "RuntimeMaxSec=120",
+        "TimeoutStartSec=45",
+        "TimeoutStopSec=5",
+        "Type=notify",
+        "KillMode=control-group",
+        "PrivateDevices=yes",
+        "Restart=no",
+    ]:
+        assert "--property=" + flag in launch
+    assert agent.trial(tmp_path, VERSION, "status") == "running"
+    with pytest.raises(ValueError):
+        agent.trial(tmp_path, VERSION, "activate", lambda: None)
+    manager.desc = "another service"
+    with pytest.raises(ValueError):
+        agent.trial(tmp_path, VERSION, "rollback")
+    assert not any("stop" in cmd for cmd in manager.calls)
+
+
+@pytest.mark.parametrize("expiry", [False, True])
+def test_rollback_independent_of_moonraker(manager, tmp_path, monkeypatch, capsys, expiry):
+    agent.trial(tmp_path, VERSION, "activate", lambda: None)
+    if expiry:
+        manager.unit = None
+    monkeypatch.setattr(agent, "preflight", lambda *a: pytest.fail("queried printer"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(os, "umask", lambda *a: None)
+    # Exercise non-root main guard while preserving real fixture ownership.
+    monkeypatch.setattr(agent, "unprivileged", lambda: True)
+    for action in ("rollback", "rollback", "status"):
+        agent.main(action, "7125", VERSION, "")
+        assert json.loads(capsys.readouterr().out)["state"] == "inactive"
+    assert sum("stop" in cmd for cmd in manager.calls) == int(not expiry)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_failed_start_is_stopped(manager, tmp_path, timeout):
+    manager.ready = False
+    manager.fail = timeout
+    with pytest.raises((ValueError, subprocess.TimeoutExpired)):
+        agent.trial(tmp_path, VERSION, "activate", lambda: None)
+    assert manager.unit is None and any("stop" in cmd for cmd in manager.calls)
+
+
+def test_no_activation_with_drift(manager, tmp_path):
+    data = bundle()
+    (tmp_path / ".plus4-unofficial" / VERSION / "release.json").write_text("{}")
+    with pytest.raises(ValueError):
+        agent.stage(
+            tmp_path, VERSION, digest(data), io.BytesIO(data), lambda: None, verify_only=True
+        )
+    assert not manager.calls
+
+
+def test_manager_failure_is_not_inactive(manager, tmp_path, monkeypatch):
+    agent.trial(tmp_path, VERSION, "activate", lambda: None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, b""))
+    with pytest.raises(ValueError):
+        agent.trial(tmp_path, VERSION, "rollback")
+
+
+def test_activation_requires_existing_stage_and_idle_recheck(manager, tmp_path):
+    data = bundle()
+    other = tmp_path / ".plus4-unofficial" / VERSION
+    other.rename(tmp_path / "saved")
+    with pytest.raises(ValueError, match="Stage"):
+        agent.stage(
+            tmp_path, VERSION, digest(data), io.BytesIO(data), lambda: None, verify_only=True
+        )
+    assert not other.exists()
+    (tmp_path / "saved").rename(other)
+
+    def busy():
+        raise ValueError("busy")
+
+    with pytest.raises(ValueError, match="busy"):
+        agent.trial(tmp_path, VERSION, "activate", busy)
+    assert not manager.calls
+
+
+def test_trial_refuses_exposed_devices(monkeypatch):
+    import sys
+
+    from unofficial import trial
+
+    if os.name != "posix":
+        pytest.skip("Linux device namespaces")
+    monkeypatch.setattr(sys, "argv", ["trial", str(os.stat("/dev").st_dev)])
+    with pytest.raises(SystemExit, match="isolation"):
+        trial.main()
+
+
+def test_disconnect_before_ready_leaves_host_deadline_and_identity(manager, tmp_path, monkeypatch):
+    class Disconnected(BaseException):
+        pass
+
+    def disconnect(cmd, **kwargs):
+        result = manager(cmd, **kwargs)
+        if cmd[0].endswith("systemd-run"):
+            assert "--property=TimeoutStartSec=45" in cmd and "--property=RuntimeMaxSec=120" in cmd
+            raise Disconnected
+        return result
+
+    monkeypatch.setattr(subprocess, "run", disconnect)
+    with pytest.raises(Disconnected):
+        agent.trial(tmp_path, VERSION, "activate", lambda: None)
+    assert agent.trial(tmp_path, VERSION, "status") == "running"
+    manager.unit = None  # Host collected the transient unit while the client was away.
+    assert agent.trial(tmp_path, VERSION, "status") == "inactive"
+
+
+def test_unconfirmed_stop_is_not_success(manager, tmp_path, monkeypatch):
+    agent.trial(tmp_path, VERSION, "activate", lambda: None)
+
+    def refuse(cmd, **kwargs):
+        if "stop" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, b"")
+        return manager(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    with pytest.raises(ValueError, match="unconfirmed"):
+        agent.trial(tmp_path, VERSION, "rollback")
+    assert agent.trial(tmp_path, VERSION, "status") == "running"
+
+
+def test_concurrent_control_is_refused(manager, tmp_path):
+    import fcntl
+
+    fd = os.open(tmp_path / ".plus4-unofficial", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            agent.trial(tmp_path, VERSION, "activate", lambda: None)
+    finally:
+        os.close(fd)
+    assert not manager.calls
