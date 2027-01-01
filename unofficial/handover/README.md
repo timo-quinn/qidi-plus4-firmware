@@ -4,7 +4,7 @@ This experimental companion to the alpha.17 ARM64 host ZIP exercises a
 temporary switch from the stock service stack to diagnostic Klippy.
 The [file-only trial](../REMOTE.md) remains the first test. Handover
 disconnects the stock screen client, API and Klippy and opens the real
-mainboard, toolhead and Box transports. The optional
+mainboard, toolhead and, when configured, Box transports. The optional
 [commissioned printing mode](#commissioned-single-spool-printing)
 uses a separate approval path. The diagnostic configuration
 omits printing and heater controls. The diagnostic process has a private input
@@ -48,7 +48,9 @@ Never grant general Python, shell or systemctl privileges for this test.
 
 The target must be a saved stock ARM64 Plus4 on SOC 2.1.3, with stock
 Klippy running as `mks`, local Moonraker on 7125, the expected UART pair
-and one retained 1.1.1 Box. The host needs Python 3.7 or later, systemd
+and, by default, one retained 1.1.1 Box. For a machine with only the
+two printer controllers, see [Printing without a Box](#printing-without-a-box).
+The host needs Python 3.7 or later, systemd
 with notification, watchdog and invocation ID support and an SSH account
 with noninteractive access to the reviewed coordinator. `hlab` calls
 `sudo -n /usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py`
@@ -73,7 +75,7 @@ hlab printer firmware unofficial restore bench16 --yes
    before stopping Klipper. Require all ports free.
 3. Run packaged Klippy as `mks`. Require matching controller reports
    and an active reactor for readiness. The coordinator checks that
-   the same main process owns all three ports before confirming
+   the same main process owns every configured controller port before confirming
    `diagnostics`. Allow 90 seconds for startup including preparation,
    then 120 seconds of runtime with a 15-second watchdog.
 4. On startup failure, shutdown, watchdog expiry, runtime expiry or
@@ -145,7 +147,7 @@ unsupported.
 On an isolated, attended bench complete a timed handover and explicitly
 restore it before its deadline. A successful trial and verified stock
 restoration qualify one promotion on this boot for the same digest,
-Box device and service set. A file-only test cannot qualify promotion.
+controller configuration and service set. A file-only test cannot qualify promotion.
 
 ```sh
 hlab printer firmware unofficial handover bench16 --sha256 "$TRUSTED_SHA256" --yes
@@ -164,7 +166,7 @@ before doing anything else.
 ### Recovery after interruption
 
 Before any resident takeover, the coordinator writes the active stock set,
-Box path, archive digest, kernel boot ID and service invocation to
+Box path (or `none`), archive digest, kernel boot ID and service invocation to
 `/var/lib/plus4-handover/intent.json`. It flushes the file, replaces it
 atomically and flushes the directory. An interruption in `starting`,
 `running` or `recovering` selects stock at the next boot. A successful
@@ -206,6 +208,28 @@ and [Klipper commissioning checks](https://www.klipper3d.org/Config_checks.html)
 Keep independent stop and recovery access. A successful diagnostics
 trial cannot certify a print profile or prove that an MCU will accept it.
 
+### Printing without a Box
+
+Use `--no-box` when assembling the companion for a stock system configured
+with **only** the two printer UART controllers. Use the option for the
+initial diagnostic assembly too. In the commissioned example below replace
+`--box "$BOX_DEVICE"` with `--no-box`. You can still include `--panel 2.1.3`.
+The external spool must already be loaded for printing. Lane, sensor,
+reader, drive and multicolour options for a Box are incompatible.
+
+Keep the generated `uart-only` file with the root-owned installation.
+The coordinator checks the stock MCU list, firmware identities, UART
+paths and baud rates, heater readings and exclusive port ownership. A
+reported Box or a QIDI Box entry in `/dev/serial/by-id` prevents takeover.
+The manifest, restored trial and recovery record bind this mode to `none`.
+Do not switch profiles or attach hardware during handover or recovery.
+A missing Box on a normally provisioned host still fails preflight.
+
+This option belongs to the companion. The separate alpha.17 file-only
+trial still requires a Box. It cannot validate this installation. The
+packaged tests use synthetic devices. The two-controller handover still
+needs attended verification on a suitable bench.
+
 ### Prepare the print service offline
 
 Use the same administrator prerequisites as persistent diagnostics,
@@ -223,7 +247,7 @@ python3 -m unofficial.handover.provision \
 ```
 
 The output reports `profile_sha256` for `commission.json`. It binds
-the verified settings, host ZIP, machine ID and Box path. Independently
+the verified settings, host ZIP, machine ID and Box path or `none`. Independently
 review the manifest and companion code before provisioning. A digest
 identifies those settings and does not establish their accuracy. Keep
 the installed manifest root-owned and readable by the local service.
@@ -243,7 +267,7 @@ hlab printer firmware unofficial handover-status bench16
 
 A `print-service` receipt confirms service ownership. Activation does
 not select or start a job. At every start, the service regenerates the
-configuration, checks the operations and passive Box profiles, and uses
+configuration, checks the operations profile and any passive Box profile, and uses
 a fresh virtual SD directory under `/run/plus4-diagnostics`.
 
 ### Box and panel options
@@ -306,8 +330,8 @@ job, open file and position. Klipper still checks the selected file, axes,
 hotend and filament before restoring coordinates. A lost response may
 mean the action took effect. Check status before retrying.
 
-- For an external spool, the enabled inlet switch must detect filament
-  and the online Box monitor must report a clear shared path. A reported
+- For an external spool, the enabled inlet switch must detect filament.
+  If a Box is configured, its monitor must be online and report a clear path. A reported
   inlet transition, shared path transition or encoder edge invalidates
   the permission even if the final reading is unchanged. These checks
   cannot identify the material or prove that the nozzle is clear.
@@ -1322,7 +1346,9 @@ during the lift and a final position outside the measured area.
 The `panel-resume` replay checks that a single-spool job stays paused
 before permission and on a touch arriving with the first refresh. A
 subsequent touch resumes the same file and the job finishes without
-Box drive packets. The `recover` replay covers the armed Box path.
+Box drive packets. The `panel-external` replay runs the same job without
+a Box dictionary or monitor, checks the page 113 label and verifies that
+only the two printer controllers produce packet files. The `recover` replay covers the armed Box path.
 
 The `cancel` and `recover` replays stop the panel bridge before the
 job ends, clear the SD file and reopen the same library twice. They check

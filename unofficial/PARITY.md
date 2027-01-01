@@ -8,7 +8,7 @@ No row here certifies physical operation or endorsement by QIDI.
 
 | Area | Independent implementation and evidence | Missing or unverified |
 | --- | --- | --- |
-| Host and controllers | [Pinned builds](README.md), simulated MCU streams and [host handover](handover/README.md) with stock-first rollback | Clean operating system installation, production controller updates, cold boot, actual power interruption and field rollback |
+| Host and controllers | [Pinned builds](README.md), simulated MCU streams and [host handover](handover/README.md) with stock-first rollback and [explicit two-controller commissioning](handover/README.md#printing-without-a-box) | Clean operating system installation, production controller updates, cold boot, actual power interruption and field rollback |
 | Printing | [Commissioned profiles](printer/README.md), [attended cold homing, Z tilt and mesh sequence](handover/README.md#attended-cold-preparation), [attended preparation and single-spool start](handover/README.md#attended-preparation-and-start) or [automatic Box start](handover/README.md#attended-box-preparation-and-start), heater limits, fans, virtual SD, pause, cancel and manual filament changes | Physical mesh-to-station travel, thermal compensation, factory calibration and self-tests, chamber and probe qualification, job recovery after power loss |
 | Multicolour | [Standalone QIDIStudio load, change, unload and opt-in eject](handover/SLICER.md#standalone-box-controls), [automatic feed and service](handover/README.md#automatic-multicolour-printing), [per-tool nozzle targets and purge lengths](handover/README.md#commissioned-materials), calibrated directional purge, active runout recovery, [QIDIStudio automatic reload and persistent spare selection policy](handover/SLICER.md#automatic-reload) and [automatic final unloading](handover/README.md#automatic-unloading-at-print-end) with [client flow stop](handover/SLICER.md#stock-local-print-options) in file-output tests | Physical transport, cutter and encoder qualification, physical verification of material transitions, physical spool ejection and winding, automatic spool identification and multiple live Boxes |
 | Box accessories | [Box](box/README.md) input, [opt-in cold insertion and parking](handover/README.md#automatic-spool-insertion), [manual](handover/SLICER.md#read-a-stationary-spool) and [opt-in stationary reads on startup and insertion](handover/SLICER.md#automatic-stationary-reads) from a retained Box, [opt-in climate and thermistor monitoring](handover/README.md#box-and-panel-options), [local material catalogue import](handover/SLICER.md#qidi-client-library-and-materials), [client refill groups](handover/SLICER.md#refill-groups), [441-field Box status with V1 compatibility defaults and manual 0.4 mm preset labels for Box and external spools](handover/SLICER.md#box-status-and-material-labels), dryer model and cold fan diagnostics | Physical buffer and secondary switch readings, warning display, physical antenna mapping, rotating scans and identification of two spools sharing a reader, physical insertion and parking, heated drying and fault response on the actual hardware |
@@ -62,9 +62,11 @@ A subscription test compared two refill groups, a relabelled third
 member and removal between polls. The broker replay checked matching
 labels and group removal in both Box views.
 Panel session tests checked page 113 without a Box and page 114 with a
-passive Box, including external spool removal and stale labels. The
-packaged page 114 replay assigned an external label through the bridge,
-checked the type and RGB565 colour, then returned to Controls.
+passive Box, including external spool removal and stale labels. Both
+packaged replays assigned an external label through the bridge, checked
+the type and RGB565 colour, returned to Controls and resumed a paused
+job after permission. Page 113 used only the two printer dictionaries
+and produced no Box packet file. Physical handover remains unverified.
 All used synthetic material data.
 The external 2.1.3 material catalogue also passed an offline import and
 reparse check with 43 populated materials, 24 colours and two vendors.

@@ -32,6 +32,7 @@ def load_config(config):
     printer = config.get_printer()
     args = printer.get_start_args()
     profile = config.get("profile", None) if hasattr(config, "get") else None
+    uart_only = hasattr(config, "get") and config.get("uart_only", "False") == "True"
     if profile:
         import printing
         import run_log
@@ -73,7 +74,11 @@ def load_config(config):
         return eventtime + 3
 
     def ready():
-        for name, (version, chip, clock, _) in BOARDS.items():
+        if uart_only and {name for name, _ in printer.lookup_objects("mcu")} != {"mcu", "mcu U_1"}:
+            raise config.error("Expected only the two UART controllers")
+        for name, (version, chip, clock, uart) in BOARDS.items():
+            if uart_only and not uart:
+                continue
             info = printer.lookup_object(name).get_status(reactor.monotonic())
             cfg = info["mcu_constants"]
             if (
@@ -117,20 +122,29 @@ def print_config(
     printer.render(measured, **settings)
     prepare(config, commission_from=measured, operations=True, panel_controls=bool(panel))
     verify(config)
-    prepare(
-        monitor, devices=[device], probe="beacon", retained_box=True, environment=box_environment
-    )
-    verify(monitor)
-    if reader_map is not None:
-        from unofficial.box.config import render_config
-
-        (config / "box.cfg").write_text(
-            render_config([device], environment=box_environment, retained_rfid=True)
-        )
+    if device == "none":
+        if any((slot, feed, source, colours, box_environment, reader_map, automatic_tags)):
+            raise ValueError("Unexpected accessory without a Box")
     else:
-        (config / "box.cfg").write_bytes((monitor / "box.cfg").read_bytes())
+        prepare(
+            monitor,
+            devices=[device],
+            probe="beacon",
+            retained_box=True,
+            environment=box_environment,
+        )
+        verify(monitor)
+        if reader_map is not None:
+            from unofficial.box.config import render_config
+
+            (config / "box.cfg").write_text(
+                render_config([device], environment=box_environment, retained_rfid=True)
+            )
+        else:
+            (config / "box.cfg").write_bytes((monitor / "box.cfg").read_bytes())
     with (config / "printer.cfg").open("a") as f:
-        f.write("\n[include box.cfg]\n")
+        if device != "none":
+            f.write("\n[include box.cfg]\n")
         if slot:
             distance = (colours or {}).get("automatic", {}).get("motion_distance")
             f.write("[plus4_box_guard]\n")
@@ -153,7 +167,11 @@ def print_config(
                 f.write("[plus4_tools]\n")
                 for tool, lane in colours["tools"].items():
                     f.write(f"{tool.lower()}: {lane}\n")
+        if device == "none":
+            f.write("\n")
         f.write("[plus4_handover]\nprofile: " + profile + "\n")
+        if device == "none":
+            f.write("uart_only: True\n")
         if slot:
             f.write("slot: " + slot + "\n")
             if reader_map is not None:
@@ -194,7 +212,7 @@ def main():
     os.chdir(WORK)
     request = json.loads(Path("/run/plus4-recovery/device").read_bytes())
     device = request["box"]
-    if not BOX.fullmatch(device):
+    if device != "none" and not BOX.fullmatch(device):
         raise SystemExit("Unsupported Box")
     if "profile" in request:
         sys.path.insert(0, str(BASE))
@@ -225,10 +243,15 @@ def main():
         klippy.main()
         return
     cfg = WORK / "config"
-    prepare(cfg, devices=[device], probe="beacon", retained_box=True)
+    if device == "none":
+        prepare(cfg, probe="beacon")
+    else:
+        prepare(cfg, devices=[device], probe="beacon", retained_box=True)
     verify(cfg)
     with (cfg / "printer.cfg").open("a") as f:
         f.write("\n[plus4_handover]\n")
+        if device == "none":
+            f.write("uart_only: True\n")
     # -i keeps G-code on a private pipe. Omitting -o selects real MCU links.
     reader, writer = os.pipe()
     try:

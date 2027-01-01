@@ -382,6 +382,13 @@ def accessories(doc):
         },
         "unknown commissioning field",
     )
+    if doc.get("box") == "none":
+        require(
+            not set(doc).intersection(
+                {"slot", "feed", "colours", "box_environment", "reader_map", "automatic_tags"}
+            ),
+            "Unexpected accessory without a Box",
+        )
     if "automatic_tags" in doc:
         require(
             doc["automatic_tags"] is True and "reader_map" in doc,
@@ -468,7 +475,7 @@ def provision(
 ):
     from .. import printer, remote_agent
 
-    require(remote_agent.BOX.fullmatch(box), "unknown retained Box")
+    require(box == "none" or remote_agent.BOX.fullmatch(box), "unknown retained Box")
     printer.verify(source)
     settings = json.loads((source / "profile.json").read_bytes())["settings"]
     doc = {

@@ -534,3 +534,121 @@ def test_concurrent_control_is_refused(manager, tmp_path):
     finally:
         os.close(fd)
     assert not manager.calls
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "busy",
+        "pause",
+        "sd",
+        "state",
+        "target",
+        "hot",
+        "chamber",
+        "board",
+        "serial",
+        "baud",
+        "clock",
+        "version",
+        "extra",
+        "box",
+        "unmarked",
+        "invalid",
+    ],
+)
+def test_uart_only_handover_requires_exact_stock_evidence(tmp_path, monkeypatch, fault):
+    from unofficial.handover import control as ctl
+
+    data = snapshot()
+    for heater in data["heaters"]["available_heaters"]:
+        data[heater]["temperature"] = 23
+    settings = data["configfile"]["settings"]
+    del settings["mcu mcu_box1"]
+    if fault != "box":
+        data["mcu mcu_box1"] = {}
+    if fault == "busy":
+        data["print_stats"]["state"] = "printing"
+    if fault == "state":
+        data["webhooks"]["state"] = "error"
+    if fault == "pause":
+        data["pause_resume"]["is_paused"] = True
+    if fault == "sd":
+        data["virtual_sdcard"]["is_active"] = True
+    if fault == "target":
+        data["heater_bed"]["target"] = 5
+    if fault == "hot":
+        data["extruder"]["temperature"] = 48
+    if fault == "chamber":
+        data["heaters"]["available_heaters"].pop()
+    if fault == "board":
+        del settings["mcu u_1"]
+    if fault == "extra":
+        settings["mcu mcu_box1"] = {}
+    if fault == "serial":
+        settings["mcu u_1"]["serial"] = "/dev/ttyS2"
+    if fault == "baud":
+        settings["mcu"]["baud"] = 115200
+    if fault == "clock":
+        data["mcu"]["mcu_constants"]["CLOCK_FREQ"] = 1
+    if fault == "version":
+        data["mcu U_1"]["mcu_version"] = "other"
+    monkeypatch.setattr(ctl, "BASE", tmp_path)
+    monkeypatch.setattr(ctl, "trusted", lambda _: None)
+    monkeypatch.setattr(ctl.agent, "query", lambda *a: data)
+    if fault != "unmarked":
+        (tmp_path / "uart-only").write_bytes(b"bad" if fault == "invalid" else b"v1\n")
+    if fault:
+        with pytest.raises(ValueError):
+            ctl.health()
+    else:
+        assert ctl.health() == "none"
+        with pytest.raises(agent.Refusal):
+            agent.validate(data)
+
+
+@pytest.mark.parametrize("printing", [False, True])
+def test_explicit_uart_only_provision(tmp_path, printing):
+    from unofficial import printer
+    from unofficial.handover import provision
+
+    archive = tmp_path / "host.zip"
+    archive.write_bytes(bundle())
+    with zipfile.ZipFile(archive, "a") as z:
+        z.writestr(
+            "recipe/unofficial/remote_agent.py",
+            Path(agent.__file__).read_bytes().replace(b"\r\n", b"\n"),
+        )
+    args = archive, digest(archive.read_bytes()), tmp_path / "provisioned"
+    for opts in (
+        {"box": "none"},
+        {"box": "test", "no_box": True},
+        {"slot": "slot0", "no_box": True},
+        {"box_environment": True, "no_box": True},
+    ):
+        with pytest.raises(ValueError, match="--no-box"):
+            provision.prepare(*args, **opts)
+        assert not args[2].exists()
+    options = {}
+    if printing:
+        source = tmp_path / "profile"
+        printer.render(
+            source,
+            stage="commission",
+            part_fan="stock",
+            x_offset=0,
+            y_offset=0,
+            z_offset=1,
+            calibration={
+                heater: {"pid_kp": 10, "pid_ki": 1, "pid_kd": 20}
+                for heater in ("extruder", "heater_bed")
+            },
+        )
+        options = {"profile": source, "machine": "a" * 32, "panel": "2.1.3"}
+    provision.prepare(*args, no_box=True, **options)
+    assert (args[2] / "uart-only").read_bytes() == b"v1\n"
+    manifest = args[2] / "commission.json"
+    assert manifest.exists() is printing
+    if printing:
+        assert json.loads(manifest.read_bytes())["box"] == "none"

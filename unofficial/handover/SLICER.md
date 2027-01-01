@@ -902,8 +902,8 @@ A missing catalogue or lost Box ends the view. [Stationary tag reads](#read-a-st
 require separate commissioning.
 
 An external-spool profile shows its inlet beside the four lanes on page
-114. Page 113 shows just the inlet in replays without a Box. The current
-installer still requires a retained Box. A clear inlet reads `Empty`.
+114. With [`--no-box`](README.md#printing-without-a-box), the same Controls
+button opens page 113 with just the inlet. A clear inlet reads `Empty`.
 A detected spool shows its assigned type and colour, or `?` without a
 current label. If the panel observes removal, loss of switch evidence or
 an occupied Box path, it suppresses that assignment. Assign the spool again

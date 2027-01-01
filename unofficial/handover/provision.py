@@ -112,6 +112,7 @@ def prepare(
     profile=None,
     machine=None,
     box=None,
+    no_box=False,
     panel=None,
     slot=None,
     calibration=None,
@@ -121,6 +122,18 @@ def prepare(
     reader_map=None,
     automatic_tags=False,
 ):
+    if (
+        type(no_box) is not bool
+        or box == "none"
+        or no_box
+        and (
+            box is not None
+            or box_environment
+            or automatic_tags
+            or any(value is not None for value in (reader_map, slot, calibration, trace, colours))
+        )
+    ):
+        raise ValueError("Use --no-box alone for a printer without a Box")
     if out.exists() or out.is_symlink():
         raise FileExistsError("Use a new output directory")
     if not bundle.is_file() or bundle.stat().st_size > agent.MAX_BYTES:
@@ -192,6 +205,8 @@ def prepare(
             shutil.copyfile(HERE / name, root / name)
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)
+        if no_box:
+            (root / "uart-only").write_bytes(b"v1\n")
         if (
             box_environment
             or automatic_tags
@@ -201,9 +216,11 @@ def prepare(
                 for item in (profile, machine, box, panel, slot, calibration, trace, colours)
             )
         ):
+            if no_box:
+                box = "none"
             if not all((profile, machine, box)):
                 raise ValueError(
-                    "Print provisioning requires a commissioned profile, machine ID and Box"
+                    "Print provisioning requires a commissioned profile, machine ID and --box or --no-box"
                 )
             feed = qualify(calibration, trace, machine, box, slot) if calibration or trace else None
             printing.provision(
@@ -237,7 +254,11 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--commissioned-profile", type=Path)
     parser.add_argument("--machine-id")
-    parser.add_argument("--box")
+    topology = parser.add_mutually_exclusive_group()
+    topology.add_argument("--box")
+    topology.add_argument(
+        "--no-box", action="store_true", help="Require just the two stock UART controllers"
+    )
     parser.add_argument(
         "--box-environment", action="store_true", help="Read Box climate and both thermistors"
     )
@@ -263,6 +284,7 @@ if __name__ == "__main__":
         profile=args.commissioned_profile,
         machine=args.machine_id,
         box=args.box,
+        no_box=args.no_box,
         panel=args.panel,
         box_environment=args.box_environment,
         reader_map=args.box_reader_map,

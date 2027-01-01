@@ -148,10 +148,34 @@ def stock_pid():
     return pid
 
 
+def uart_only():
+    # This administrator choice applies to diagnostics, printing and recovery.
+    # An absent or unresponsive USB controller is never an opt-in.
+    marker = BASE / "uart-only"
+    if not marker.is_symlink() and not marker.exists():
+        return False
+    trusted(BASE)
+    trusted(marker)
+    ensure(marker.is_file() and marker.read_bytes() == b"v1\n", "invalid UART-only marker")
+    return True
+
+
+def valid_device(box):
+    return uart_only() if box == "none" else agent.BOX.fullmatch(box)
+
+
 def check_ports(box, stock, candidate_pid=None, panel=False):
-    ensure(agent.BOX.fullmatch(box), "unknown Box path")
+    ensure(valid_device(box), "unknown Box path")
     devices = {}
-    paths = ["/dev/ttyS0", "/dev/ttyS2", box]
+    paths = ["/dev/ttyS0", "/dev/ttyS2"]
+    if box == "none":
+        try:
+            attached = os.listdir("/dev/serial/by-id")
+        except FileNotFoundError:
+            attached = []
+        ensure(not any("QIDI_BOX" in name.upper() for name in attached), "unexpected attached Box")
+    else:
+        paths.append(box)
     if panel:
         paths.append("/dev/ttyS1")
     for path in paths:
@@ -182,11 +206,62 @@ def check_ports(box, stock, candidate_pid=None, panel=False):
     ensure(all(owners == expected for owners in devices.values()), "controller ownership mismatch")
 
 
+def validate_uarts(status):
+    # The pinned alpha.17 receiver checks a three-controller set only.
+    # Keep it byte-identical and verify this smaller set independently.
+    ensure(
+        status.get("webhooks", {}).get("state") == "ready"
+        and status.get("print_stats", {}).get("state") in ("standby", "complete", "cancelled")
+        and status.get("pause_resume", {}).get("is_paused") is False
+        and status.get("virtual_sdcard", {}).get("is_active") is False
+        and status.get("idle_timeout", {}).get("state") in ("Idle", "Ready"),
+        "Printer must be ready and idle",
+    )
+    heaters = status.get("heaters", {}).get("available_heaters")
+    ensure(
+        isinstance(heaters, list)
+        and 3 <= len(heaters) <= 32
+        and {"extruder", "heater_bed", "heater_generic chamber"} <= set(heaters),
+        "Missing heater inventory",
+    )
+    for name in heaters:
+        target = status.get(name, {}).get("target")
+        ensure(type(target) in (int, float) and target == 0, "Every heater target must be zero")
+    raw = status.get("configfile", {}).get("settings", {})
+    settings = {k.lower(): v for k, v in raw.items()}
+    ensure(
+        len(settings) == len(raw)
+        and {k for k in settings if k == "mcu" or k.startswith("mcu ")} == {"mcu", "mcu u_1"}
+        and status.get("mcu mcu_box1", {}) == {},
+        "Expected only the two UART controllers",
+    )
+    for name in ("mcu", "mcu U_1"):
+        version, chip, clock, port = agent.BOARDS[name]
+        cfg = settings[name.lower()]
+        obj = status.get(name, {})
+        constants = obj.get("mcu_constants", {})
+        ensure(
+            cfg.get("serial") == port
+            and str(cfg.get("baud")) == "500000"
+            and obj.get("mcu_version") == version
+            and constants.get("MCU") == chip
+            and str(constants.get("CLOCK_FREQ")) == str(clock)
+            and str(constants.get("PWM_MAX")) == "255",
+            "Retained controller mismatch for " + name,
+        )
+
+
 def cool(status):
-    agent.validate(status)
+    direct = uart_only()
+    if direct:
+        validate_uarts(status)
+    else:
+        agent.validate(status)
     for name in status["heaters"]["available_heaters"]:
         temp = status[name].get("temperature")
         ensure(type(temp) in (float, int) and 0 < temp < 45, "missing or elevated temperature")
+    if direct:
+        return "none"
     settings = {k.lower(): v for k, v in status["configfile"]["settings"].items()}
     return settings["mcu mcu_box1"]["serial"]
 
@@ -415,7 +490,7 @@ def recover(token):
         "invalid stock service record",
     )
     box = ledger["box"]
-    ensure(agent.BOX.fullmatch(box), "invalid Box in ledger")
+    ensure(valid_device(box), "invalid Box in ledger")
     # A timed-out stop client does not cancel a pending job in PID 1.
     settle_until = time.monotonic() + 25
     while True:

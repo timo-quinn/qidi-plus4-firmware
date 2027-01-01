@@ -22,6 +22,7 @@ class Accessories:
         self.preparation = {"phase": "idle", "step": None}
         self.timelapse = {"filename": None, "frame": 0}
         self.slot = config.get("slot", None)
+        self.uart_only = config.get("uart_only", "False") == "True"
         self.tags = None
         self.reader_map = config.get("reader_map", None)
         self.source = config.get("trace_source", None)
@@ -125,6 +126,7 @@ class Accessories:
             "box_activity": activity,
             "lanes": lanes,
             "slot": self.slot,
+            "uart_only": self.uart_only,
             "trace_source": self.source,
             "reader_map": self.reader_map,
             "reader_settings": reader_settings,
@@ -210,18 +212,23 @@ class ResumeGate:
         job = lookup("plus4_job").get_status(now)
         if self.external:
             switch = self.inlet.get_status(now)
-            box = lookup("plus4_box box1").get_status(now)
-            changes, edges = box.get("path_changes"), box.get("motion_edges")
             if (
                 self.devices.slot is not None
                 or switch.get("enabled") is not True
                 or switch.get("filament_detected") is not True
-                or box.get("online") is not True
-                or box.get("path_occupied") is not False
-                or not all(type(n) is int and n >= 0 for n in (changes, edges))
             ):
                 return None
-            supply = (self.inlet_epoch, changes, edges)
+            supply = self.inlet_epoch
+            if not getattr(self.devices, "uart_only", False):
+                box = lookup("plus4_box box1").get_status(now)
+                changes, edges = box.get("path_changes"), box.get("motion_edges")
+                if (
+                    box.get("online") is not True
+                    or box.get("path_occupied") is not False
+                    or not all(type(n) is int and n >= 0 for n in (changes, edges))
+                ):
+                    return None
+                supply = (self.inlet_epoch, changes, edges)
         else:
             guard = lookup("plus4_box_guard")
             if guard.slot != self.devices.slot or guard.reason is not None:

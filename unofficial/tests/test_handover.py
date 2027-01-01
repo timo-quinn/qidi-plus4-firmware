@@ -165,7 +165,8 @@ def test_guard_interruption_retains_ledger(bench, monkeypatch):
     assert (bench.home / "ledger").is_file()
 
 
-def test_readiness_requires_live_controllers_and_watchdog(monkeypatch):
+@pytest.mark.parametrize("uart_only", [False, True])
+def test_readiness_requires_live_controllers_and_watchdog(monkeypatch, uart_only):
     from unofficial.handover import candidate
 
     callbacks = {}
@@ -190,8 +191,16 @@ def test_readiness_requires_live_controllers_and_watchdog(monkeypatch):
         request_exit=signals.append,
         lookup_object=lambda name: SimpleNamespace(get_status=lambda t: controllers[name]),
     )
-    config = SimpleNamespace(get_printer=lambda: printer, error=ValueError)
+    printer.lookup_objects = lambda kind: list(controllers.items())
+    config = SimpleNamespace(
+        get_printer=lambda: printer, error=ValueError, get={"uart_only": str(uart_only)}.get
+    )
     candidate.load_config(config)
+    if uart_only:
+        with pytest.raises(ValueError, match="UART"):
+            callbacks["klippy:ready"]()
+        assert not timers
+        del controllers["mcu mcu_box1"]
     assert not signals
     callbacks["klippy:ready"]()
     assert not signals
@@ -328,6 +337,15 @@ def test_controller_fd_scan_rejects_missing_and_shared_ports(monkeypatch):
         ctl.check_ports(box, False, 45)
     processes.pop()
     processes[0].devices.pop()
+    monkeypatch.setattr(ctl, "uart_only", lambda: True)
+    attached = []
+    ctl.os.listdir = lambda path: attached
+    ctl.check_ports("none", True)
+    ctl.check_ports("none", False, 45)
+    attached.append("usb-Klipper_QIDI_BOX_V1_1.1.1_SAMPLE-if00")
+    with pytest.raises(ValueError, match="attached"):
+        ctl.check_ports("none", True)
+    attached.clear()
     with pytest.raises(ValueError, match="ownership"):
         ctl.check_ports(box, True)
     processes.clear()
@@ -612,5 +630,22 @@ def test_print_rollback_holds_screen_until_uart_free(bench, monkeypatch):
     assert bench.units[ctl.KLIPPER] and bench.units[ctl.MOONRAKER] and not bench.units[ctl.SCREEN]
     assert (bench.home / "ledger").exists()
     monkeypatch.setattr(ctl, "check_ports", lambda *args: None)
+    ctl.recover(TOKEN)
+    assert bench.units == bench.original
+
+
+def test_uart_only_restore_requires_original_topology(bench, disk, monkeypatch):
+    monkeypatch.setattr(ctl, "BASE", bench.home)
+    (bench.home / "uart-only").write_bytes(b"v1\n")
+    monkeypatch.setattr(ctl, "health", lambda: "none")
+    ctl.prepare()
+    assert ctl.read("ledger")["box"] == "none"
+    disk.api.write(ctl, dict(disk.data, box="none"), "clean")
+    assert disk.api.record(ctl)["box"] == "none"
+    (bench.home / "uart-only").write_bytes(b"bad")
+    with pytest.raises(ValueError):
+        ctl.recover(TOKEN)
+    assert not any(bench.units.values())
+    (bench.home / "uart-only").write_bytes(b"v1\n")
     ctl.recover(TOKEN)
     assert bench.units == bench.original

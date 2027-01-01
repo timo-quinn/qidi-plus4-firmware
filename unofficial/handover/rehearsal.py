@@ -526,7 +526,9 @@ def load_config(config):
             gcode.register_command("G4", lose_lane)
         else:
             status(SWITCH, enabled=True, filament_detected=True)
-            if (Path.cwd() / "panel-level").exists() or (Path.cwd() / "panel-resume").exists():
+            if not devices.uart_only and (
+                (Path.cwd() / "panel-level").exists() or (Path.cwd() / "panel-resume").exists()
+            ):
                 printer.lookup_object(MONITOR).on_sample(epoch, 0x3F)
         if manual:
             status("heater_generic chamber", temperature=22.0)
@@ -2357,12 +2359,14 @@ def exercise(work, process, guarded):
                 session = accessories.panel_session()
                 panel_cycle(work, session, 3)
                 panel_cycle(work, session, 3, 34, 35)
-                spool = panel_cycle(work, session, 35, 13, 114)
+                page = 113 if (work / "panel-external").exists() else 114
+                assert (MONITOR in api(work, "objects/list")["objects"]) == (page == 114)
+                spool = panel_cycle(work, session, 35, 13, page)
                 assert b't1.txt="PLA"\xff\xff\xff' in spool["frames"]
                 assert b"t1.bco=2016\xff\xff\xff" in spool["frames"]
-                assert panel_cycle(work, session, 114, 1, 35)["page"] == 35
+                assert panel_cycle(work, session, page, 1, 35)["page"] == 35
                 assert not view.panel_response
-                print("Verified external spool label on passive Box page", flush=True)
+                print("Verified external spool label on page", page, flush=True)
             ordinary = work / "ordinary.gcode"
             ordinary.write_bytes((work / "test.gcode").read_bytes().replace(b"M600\n", b"PAUSE\n"))
             printctl.operate(work, "start", ordinary)
@@ -2620,6 +2624,10 @@ def simulate(payload, work, guarded):
     if guarded in ("dashboard", "octoprint"):
         (work / guarded).touch()
         guarded = False
+    uart_only = guarded == "panel-external"
+    if uart_only:
+        (work / guarded).touch()
+        guarded = "panel-resume"
     if guarded == "panel-resume":
         (work / guarded).touch()
         guarded = False
@@ -2807,7 +2815,7 @@ def simulate(payload, work, guarded):
                 (work / "spare-loss").touch()
             if guarded in ("no-grip", "blocked-tail", "spare-bounce"):
                 (work / guarded).touch()
-    config = candidate.print_config(work, profile, BOX, SHA, **options)
+    config = candidate.print_config(work, profile, "none" if uart_only else BOX, SHA, **options)
     if (work / "standalone").exists() and (work / "standalone").read_text().startswith(
         ("standalone-tags", "standalone-insert")
     ):
@@ -2914,7 +2922,8 @@ def simulate(payload, work, guarded):
         "packets",
     ]
     for prefix, board in (("", "toolhead"), ("U_1=", "mainboard"), ("mcu_box1=", "box")):
-        args += ["-d", prefix + str(payload / "replay" / f"plus4-{board}-klipper.dict")]
+        if board != "box" or not uart_only:
+            args += ["-d", prefix + str(payload / "replay" / f"plus4-{board}-klipper.dict")]
     with subprocess.Popen(
         [*args, str(config)],
         cwd=work,
@@ -2924,6 +2933,11 @@ def simulate(payload, work, guarded):
             exercise(work, proc, guarded)
         finally:
             proc.terminate()
+    if uart_only:
+        assert not (work / "packets-mcu_box1").exists()
+        assert all((work / name).stat().st_size > 0 for name in ("packets", "packets-U_1"))
+        print("Verified only mainboard and toolhead packet streams", flush=True)
+        return
     from unofficial.simulate import _box_messages, box_parser
 
     protocol, parser = box_parser(work / "packets", payload / "replay")
@@ -3026,6 +3040,7 @@ if __name__ == "__main__":
         "dashboard-tune",
         "panel-warmup",
         "panel-resume",
+        "panel-external",
         "remote-auto",
     ):
         with tempfile.TemporaryDirectory() as tmp:

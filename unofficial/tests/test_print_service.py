@@ -816,6 +816,8 @@ def test_manual_trace_must_replay_one_uninterrupted_lane(loader, tmp_path, fault
         "replay",
         "valid",
         "external-valid",
+        "external-direct",
+        "external-direct-replaced",
         "external-disabled",
         "external-missing",
         "external-replaced",
@@ -869,6 +871,9 @@ def test_touchscreen_permission_bound_to_one_pause(change):
         helper.note_filament_present = edge
         objects[SWITCH] = SimpleNamespace(get_status=lambda _: sensor, runout_helper=helper)
         objects[MONITOR] = SimpleNamespace(get_status=lambda _: box)
+    if change.startswith("external-direct"):
+        devices.uart_only = True
+        del objects[MONITOR]
     gate = accessories.ResumeGate(printer, devices)
     params = {"job": 2000000, "sample": 4.9, "action": "permit", "instance": "service"}
     req = SimpleNamespace(
@@ -887,7 +892,7 @@ def test_touchscreen_permission_bound_to_one_pause(change):
         sensor["filament_detected"] = False
     if change == "external-path":
         box["path_occupied"] = True
-    if change == "external-replaced":
+    if change in ("external-replaced", "external-direct-replaced"):
         helper.note_filament_present(5.1, False)
         assert not sensor["filament_detected"]
         helper.note_filament_present(5.5, True)
@@ -920,13 +925,15 @@ def test_touchscreen_permission_bound_to_one_pause(change):
         devices.state = "fault"
     if change != "replay":
         params["sample"] = clock[0] - 0.1
-    if change in ("valid", "external-valid"):
+    if change in ("valid", "external-valid", "external-direct"):
         gate.handle(req)
         assert issued == ["RESUME"]
         params["sample"] = 6.0
     with pytest.raises(ValueError):
         gate.handle(req)
-    assert issued == (["RESUME"] if change in ("valid", "external-valid") else [])
+    assert issued == (
+        ["RESUME"] if change in ("valid", "external-valid", "external-direct") else []
+    )
 
 
 def test_cold_load_handles_decimal_steps_without_passing_decimal_to_klipper(loader):
@@ -2215,3 +2222,33 @@ def test_stock_step_counter_is_scoped_to_the_visible_macro_phase(gate):
     assert send(sub, SUB_STATUS="Done") == 1
     gate.obj["print_stats"].update(state="printing", filename="tmp.gcode")
     assert manager.get_status(1)["current_step"] == 0
+
+
+def test_uart_only_manifest_and_render(profile, tmp_path):
+    printing.provision(tmp_path, tmp_path / "profile", HOST, MACHINE, "none", panel="2.1.3")
+    data = (tmp_path / printing.MANIFEST).read_bytes()
+    sha = printing.digest(data)
+    settings = printing.validate(data, sha, HOST, MACHINE, "none")
+    with pytest.raises(ValueError, match="identity"):
+        printing.validate(data, sha, HOST, MACHINE, BOX)
+    config = candidate.print_config(tmp_path, settings, "none", sha, panel="2.1.3")
+    assert "uart_only: True" in config.read_text()
+    assert "box.cfg" not in config.read_text()
+    assert not (config.parent / "box.cfg").exists()
+    assert "[include printer/operations.cfg]" in config.read_text()
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"slot": "slot0"},
+        {"box_environment": True},
+        {"feed": {}},
+        {"colours": {}},
+        {"reader_map": "1212"},
+        {"automatic_tags": True},
+    ],
+)
+def test_uart_only_refuses_box_options(profile, option):
+    with pytest.raises(ValueError, match="without a Box"):
+        printing.accessories(dict(json.loads(profile), box="none", **option))

@@ -900,6 +900,7 @@ def test_external_spool_page_follows_assignment_and_rejects_stale_label(
     _, server, _ = replay
     status["plus4_handover"]["slot"] = None
     if not passive:
+        status["plus4_handover"]["uart_only"] = True
         del status["plus4_box box1"]
         del status["plus4_box_guard"]
         server.box_view = slicer.box_view.BoxView(tmp_path / "synthetic.json")
@@ -940,6 +941,8 @@ def test_external_spool_page_requires_confirmed_topology_and_switch(slots):
     switch["enabled"] = False
     assert tick(35, 13)[0] == 35
     switch["enabled"] = True
+    assert tick(35, 13)[0] == 35
+    status["plus4_handover"]["uart_only"] = True
     assert tick(35, 13, 113)[0] == 113
     assert b't1.txt="Empty"' in tick(113, bytes([101, 35, 13, 0]) + END)[1]
     switch["enabled"] = False

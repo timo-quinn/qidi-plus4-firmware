@@ -51,7 +51,7 @@ def record(c):
         and re.fullmatch("[a-f0-9]{32}", r["token"])
         and re.fullmatch("[a-f0-9]{64}", r["sha256"])
         and re.fullmatch("[a-f0-9-]{36}", r["boot"])
-        and c.agent.BOX.fullmatch(r["box"])
+        and c.valid_device(r["box"])
         and r["active"] == [n for n in c.STOCK if n in r["active"]]
         and r["active"][:2] == list(c.STOCK[:2]),
         "invalid durable recovery record",

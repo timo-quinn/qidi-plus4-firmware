@@ -367,6 +367,7 @@ def material_page(status):
     switch = status.get("filament_switch_sensor filament", {})
     if (
         external_profile(status)
+        and status["plus4_handover"].get("uart_only") is True
         and switch.get("enabled") is True
         and type(switch.get("filament_detected")) is bool
         and not any(
