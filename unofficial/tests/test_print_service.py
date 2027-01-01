@@ -895,7 +895,8 @@ def test_cold_load_handles_decimal_steps_without_passing_decimal_to_klipper(load
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX staging permissions")
-def test_staging_refusal_removes_unsent_private_copy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["start", "prepare-start", "prepare-auto"])
+def test_staging_refusal_removes_unsent_private_copy(tmp_path, monkeypatch, action):
     src = tmp_path / "part.gcode"
     src.write_bytes(b"PRINT_START\nPRINT_END\n")
     folder = tmp_path / "printer_data/gcodes"
@@ -924,7 +925,7 @@ def test_staging_refusal_removes_unsent_private_copy(tmp_path, monkeypatch):
         raise ValueError("expired")
 
     with pytest.raises(ValueError, match="expired"):
-        printctl.operate(tmp_path, "start", src, staged=reject)
+        printctl.operate(tmp_path, action, src, staged=reject)
     assert not list(folder.iterdir())
 
 
@@ -972,7 +973,7 @@ def preparation(gate, monkeypatch, tmp_path):
         replies = []
         gate.handlers[method](
             SimpleNamespace(
-                get_str=params.__getitem__,
+                get_str=params.get,
                 get_float=params.__getitem__,
                 error=ValueError,
                 send=replies.append,
@@ -1288,7 +1289,8 @@ def test_integrated_preparation_rejects_before_motion(preparation, monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    "change", ["position", "modified", "disconnected", "replaced", "no-change"]
+    "change",
+    ["position", "modified", "disconnected", "replaced", "no-change", "lost-panel", "new-panel"],
 )
 def test_prepare_start_requires_same_untouched_selection(
     preparation, monkeypatch, tmp_path, change
@@ -1311,6 +1313,10 @@ def test_prepare_start_requires_same_untouched_selection(
     sd._reset_file = lambda: setattr(sd, "current_file", None)
     check = SimpleNamespace(chamber=False, _lines=lambda f, size: iter(f))
     objects = {"virtual_sdcard": sd, "plus4_job": check}
+    panel = {"instance": "c" * 32, "profile": "2.1.3", "job": 0}
+    objects["plus4_panel"] = SimpleNamespace(get_status=lambda t: panel)
+    gate.device.state = "connected"
+    gate.device.panel = "2.1.3"
     lookup = gate.printer.lookup_object
     gate.printer.lookup_object = lambda key, *a: objects.get(key) or lookup(key, *a)
 
@@ -1331,6 +1337,10 @@ def test_prepare_start_requires_same_untouched_selection(
                     gate.closed = True
                 elif change == "replaced":
                     sd.current_file = object()
+                elif change == "lost-panel":
+                    gate.device.state = "fault"
+                elif change == "new-panel":
+                    panel["instance"] = "d" * 32
 
         gate.after = after
         if change == "no-change":
@@ -1338,7 +1348,12 @@ def test_prepare_start_requires_same_untouched_selection(
             assert gate.commands[-1] == "M24"
         else:
             with pytest.raises(ValueError):
-                printctl.operate(tmp_path, "prepare-start", staged)
+                printctl.operate(
+                    tmp_path,
+                    "prepare-start",
+                    staged,
+                    panel=printctl.PanelStart(MACHINE, "c" * 32, gate.sample),
+                )
             assert "M24" not in gate.commands
             assert gate.commands[-1] == "BED_MESH_CLEAR"
             assert (sd.current_file is not None) == (change == "replaced")
@@ -1741,3 +1756,23 @@ def test_commission_box_environment_is_explicit_and_passive(profile, tmp_path):
         assert f"sensor_pin: mcu_box1:{pin}" in box
     assert not any(t in box for t in ("step_pin", "heater_pin", "output_pin", "plus4_box_air"))
     assert "[plus4_box_guard]" not in path.read_text()
+
+
+@pytest.mark.parametrize("instance,stamp", [(MACHINE, -3), ("a" * 32, 0.5)])
+def test_panel_preparation_preserves_original_sample_and_owner(
+    preparation, tmp_path, monkeypatch, instance, stamp
+):
+    monkeypatch.setattr(printctl, "stage", lambda *args: "tmp123.gcode")
+    with pytest.raises(ValueError, match="Stale or unrelated"):
+        printctl.operate(
+            tmp_path,
+            "prepare-start",
+            tmp_path / "test.gcode",
+            panel=printctl.PanelStart(instance, "c" * 32, stamp),
+        )
+    assert not preparation.commands
+
+
+def test_remote_cannot_request_cold_start(tmp_path):
+    with pytest.raises(ValueError, match="local only"):
+        printctl.operate(tmp_path, "prepare-auto", tmp_path / "test.gcode", remote={})

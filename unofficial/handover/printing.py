@@ -492,7 +492,7 @@ class Preparation:
         self.started = None
         self.cancel = False
         self.client = None
-        self.selection = self.supply = None
+        self.selection = self.supply = self.panel = None
         printer.register_event_handler("probe:update_results", self.probe)
 
     def probe(self, results):
@@ -550,6 +550,7 @@ class Preparation:
         try:
             client = req.get_client_connection()
             self.started, self.cancel = now, False
+            self.panel = req.get_str("panel", "") if start else ""
             self.check(device, client)
             self.client = client
             state = device.preparation
@@ -631,7 +632,7 @@ class Preparation:
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise req.error("Preparation refused or interrupted") from exc
         finally:
-            self.started = self.client = self.selection = self.supply = None
+            self.started = self.client = self.selection = self.supply = self.panel = None
             mutex.unlock(None, None, None)
 
     def check(self, device, client, step=None, *, probing=False, selecting=False):
@@ -650,6 +651,14 @@ class Preparation:
             and lookup("pause_resume").pause_command_sent is False,
             "Preparation interrupted",
         )
+        if self.panel:
+            require(
+                device.panel == "2.1.3"
+                and device.state == "connected"
+                and lookup("plus4_panel").get_status(now)
+                == {"profile": "2.1.3", "instance": self.panel, "job": 0},
+                "Preparation panel disconnected or changed",
+            )
         if device.slot:
             guard = lookup("plus4_box_guard").get_status(now)
             require(

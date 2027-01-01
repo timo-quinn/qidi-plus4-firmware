@@ -1002,6 +1002,38 @@ def exercise(work, process, guarded):
         assert view()["gcode_move"]["position"][3] == before["position"][3]
         print("Verified dashboard extrusion, retract, mode restoration and cooldown", flush=True)
         return
+
+    def panel_prepare(bridge, cancel=False):
+        bridge.prepare_upload(bridge.library, "Level.gcode", work / "test.gcode")
+        bridge.refresh_panel()
+        session = accessories.panel_session()
+        assert panel_cycle(work, session, 3)["page"] == 3
+        assert panel_cycle(work, session, 3, 35, 4)["page"] == 4
+        assert panel_cycle(work, session, 4, 0, 5)["page"] == 5
+        on = panel_cycle(work, session, 5, 2)
+        assert b"b2.picc=25\xff\xff\xff" in on["frames"]
+        assert status()["virtual_sdcard"]["file_path"] is None
+        assert panel_cycle(work, session, 5, 1)["page"] == 5
+        if cancel:
+            wait(
+                lambda: (work / "first-probe").exists() or bridge.panel_response[1:] == ["declined"]
+            )
+            assert bridge.panel_response[1:] == ["preparing"], bridge.panel_response
+            bridge.refresh_panel()
+            progress = panel_cycle(work, session, 5)
+            assert b't2.txt="Probing"\xff\xff\xff' in progress["frames"], progress
+            assert not api(work, "plus4/ownership", action="seal")["sealed"]
+            assert bridge.invoke("POST", "/printer/print/cancel", {}) == "ok"
+            (work / "release-probe").touch()
+        wait(lambda: bridge.panel_response and bridge.panel_response[1] != "preparing", 40)
+        assert bridge.panel_response[1] == ("declined" if cancel else "accepted"), (
+            bridge.panel_response
+        )
+        print("Verified panel levelling", "cancel" if cancel else "start", flush=True)
+
+    panel_level = (work / "panel-level").exists()
+    if panel_level:
+        from .slicer import Server as PanelBridge
     if (work / "prepare").exists():
         action = "prepare-auto" if guarded else "prepare-start"
         if guarded:
@@ -1020,18 +1052,27 @@ def exercise(work, process, guarded):
         assert refused["toolhead"]["homed_axes"] == ""
         assert refused["virtual_sdcard"]["file_path"] is None
         print("Verified cold rejection of unmapped tool before homing", flush=True)
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            task = pool.submit(printctl.operate, work, action, work / "test.gcode")
-            wait(lambda: (work / "first-probe").exists())
-            assert not api(work, "plus4/ownership", action="seal")["sealed"]
-            assert printctl.operate(work, "abort-prepare") == {"phase": "stopping", "step": "mesh"}
-            (work / "release-probe").touch()
-            try:
-                task.result()
-            except RuntimeError as error:
-                assert "Klippy rejected" in str(error)
-            else:
-                raise AssertionError("Preparation continued after cancellation")
+        if panel_level:
+            with PanelBridge(
+                work, "b" * 64, control=True, port=0, panel_start=True, panel_levelling=True
+            ) as bridge:
+                panel_prepare(bridge, cancel=True)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                task = pool.submit(printctl.operate, work, action, work / "test.gcode")
+                wait(lambda: (work / "first-probe").exists())
+                assert not api(work, "plus4/ownership", action="seal")["sealed"]
+                assert printctl.operate(work, "abort-prepare") == {
+                    "phase": "stopping",
+                    "step": "mesh",
+                }
+                (work / "release-probe").touch()
+                try:
+                    task.result()
+                except RuntimeError as error:
+                    assert "Klippy rejected" in str(error)
+                else:
+                    raise AssertionError("Preparation continued after cancellation")
         stopped = status()
         assert stopped["plus4_handover"]["preparation"] == {"phase": "fault", "step": "mesh"}
         assert stopped["bed_mesh"]["mesh_matrix"] == [[]]
@@ -1059,7 +1100,15 @@ def exercise(work, process, guarded):
         finally:
             os.close(fd)
     if (work / "prepare").exists() and not guarded:
-        assert printctl.operate(work, "prepare-start", work / "test.gcode")["phase"] == "started"
+        if panel_level:
+            with PanelBridge(
+                work, "b" * 64, control=True, port=0, panel_start=True, panel_levelling=True
+            ) as bridge:
+                panel_prepare(bridge)
+        else:
+            assert (
+                printctl.operate(work, "prepare-start", work / "test.gcode")["phase"] == "started"
+            )
         wait(lambda: status()["print_stats"]["state"] == "paused")
         assert status()["gcode_macro M600"]["pending"]
         printctl.operate(work, "resume-filament")
@@ -1084,7 +1133,14 @@ def exercise(work, process, guarded):
                 encoding="ascii",
             )
             with Bridge(
-                work, "a" * 64, control=True, port=0, panel_files=True, filament_presets=presets
+                work,
+                "a" * 64,
+                control=True,
+                port=0,
+                panel_files=True,
+                filament_presets=presets,
+                panel_start=panel_level,
+                panel_levelling=panel_level,
             ) as bridge:
                 assert (
                     bridge.invoke(
@@ -1105,7 +1161,11 @@ def exercise(work, process, guarded):
                 assert panel_cycle(work, panel, 114, 3)["action"] is None
                 assert panel_cycle(work, panel, 114, 1, 35)["page"] == 35
                 print("Verified stock Box page and return with no feed", flush=True)
-                result = printctl.operate(work, "prepare-auto", work / "test.gcode")
+                if panel_level:
+                    panel_prepare(bridge)
+                    result = status()["plus4_handover"]["preparation"]
+                else:
+                    result = printctl.operate(work, "prepare-auto", work / "test.gcode")
                 view = bridge.invoke(
                     "GET",
                     "/printer/objects/query",
@@ -1770,6 +1830,9 @@ def simulate(payload, work, guarded):
     if guarded in ("remote", "remote-auto"):
         (work / "remote").touch()
         guarded = "auto" if guarded == "remote-auto" else False
+    if guarded in ("panel-level", "panel-level-auto"):
+        (work / "panel-level").touch()
+        guarded = "prepare-auto" if guarded == "panel-level-auto" else "prepare"
     if guarded in ("prepare", "prepare-auto"):
         (work / "prepare").touch()
         guarded = "auto" if guarded == "prepare-auto" else False
@@ -1796,7 +1859,7 @@ def simulate(payload, work, guarded):
     options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
     if guarded and (work / "prepare").exists():
         options["box_environment"] = True
-    if (work / "panel-warmup").exists():
+    if (work / "panel-warmup").exists() or (work / "panel-level").exists():
         options["panel"] = "2.1.3"
     if guarded == "recover":
         options["feed"] = {
@@ -2090,6 +2153,8 @@ if __name__ == "__main__":
         "recover",
         "prepare",
         "prepare-auto",
+        "panel-level",
+        "panel-level-auto",
         "remote",
         "remote-controls",
         "dashboard",

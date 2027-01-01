@@ -700,9 +700,9 @@ panel and service account are accessible exclusively to trusted operators.
 
 - Select the job, check its full path, then press Print within 60 seconds.
   Truncated or sanitised paths stay read-only. Replacing the upload, moving
-  it or restarting the bridge invalidates the selection. The Box and
-  levelling buttons cannot change the commissioned profile. Using either
-  requires going back and reselecting the job.
+  it or restarting the bridge invalidates the selection. Pressing Box or
+  a disabled levelling button requires going back and reselecting the job.
+  To prepare a new mesh, see [Panel levelling](#panel-levelling).
 - The panel thread sends one request on a private Unix datagram socket.
   The bridge checks the panel identity, idle state and two-second sample
   limit on receipt and after staging. This can reject large jobs on slow
@@ -726,6 +726,38 @@ Back, Print, bed levelling, recording and Box selection.
 [Transcript tests](../tests/test_panel_files.py) and the packaged cancellation
 replay verify the host frames. The physical panel layout and UART timing
 still need a bench check.
+
+### Panel levelling
+
+**Simulation only.** Add `--panel-levelling` to `--control --panel-start`
+to enable the bed levelling button on page 5. Each newly selected job
+starts with this option off. The button switches the indicator and the
+`Level` label. It does not send a request or extend the selection timeout.
+Pressing Print with `Level` selected requests cold preparation followed
+by a print. Stay present. **Homing, probing, automatic feeding, heating
+and printing can follow the Print gesture without another prompt.**
+
+Use a cleared bed and the commissioned stock probe. The same requirements
+apply as for [external spools](README.md#attended-preparation-and-start)
+or [automatic Box preparation](README.md#attended-box-preparation-and-start),
+including measured travel to the service station. Manual colour, guarded
+single-lane and Beacon profiles cannot use this start path. A refused
+request never falls back to an ordinary start. The option does not apply
+to desktop, queue, broker or cloud jobs.
+
+The bridge rechecks the upload and panel after staging. Klipper checks
+the original gesture time and service identity, then the panel connection
+and identity at preparation checkpoints until handoff. The preview reports
+stages such as `Homing`, `Tramming` and `Probing`. Back leaves the preview
+without cancelling. During preparation use `printctl.py abort-prepare --yes`
+or the bridge's `POST /printer/print/cancel` endpoint. Wait for the
+current operation to stop and check `plus4_handover.preparation`. A panel
+fault after handoff does not automatically stop feeding or printing.
+
+The 2.1.3 `xindi` export maps the two pairs of button images at lines
+39001–39042 and the toggle at 162353–162360. The `panel-level` and
+`panel-level-auto` packaged replays test a cancellation at a synthetic
+probe trigger, a fresh selection and a complete print for each profile.
 
 ### Panel thumbnails
 

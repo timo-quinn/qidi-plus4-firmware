@@ -437,6 +437,7 @@ class Server(ThreadingHTTPServer):
         panel_files=False,
         panel_thumbnails=False,
         panel_start=False,
+        panel_levelling=False,
         usb_directory=None,
         job_origin=None,
         job_ca=None,
@@ -459,6 +460,8 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Remote printing requires control and a persistent private library")
         if job_ca is not None and not job_origin:
             raise ValueError("Supply a job origin for the CA")
+        if panel_levelling and not panel_start:
+            raise ValueError("Panel levelling requires panel start")
         if panel_start and (
             not control
             or os.name != "posix"
@@ -471,6 +474,7 @@ class Server(ThreadingHTTPServer):
         self.key, self.work, self.control = key, work, control
         self.panel_files = panel_files or panel_start or panel_thumbnails
         self.panel_start = panel_start
+        self.panel_levelling = panel_levelling
         self.panel_response = []
         self.panel_stamp = -1
         self.studio_profile = studio_profile
@@ -560,6 +564,7 @@ class Server(ThreadingHTTPServer):
                 self.usb,
                 self.pictures.folder.name if self.pictures else "",
                 self.box_view.panel_labels(),
+                levelling=self.panel_levelling,
             )
             if self.pictures:
                 self.pictures.refresh(self.library, self.usb)
@@ -621,7 +626,11 @@ class Server(ThreadingHTTPServer):
                 and stamp > self.panel_stamp
                 and isinstance(name, str)
                 and catalog.label(name) == name
-                and action in ("start", "record")
+                and (
+                    action in ("start", "record")
+                    or action == "level-start"
+                    and self.panel_levelling
+                )
             )
             with self.exclusive():
                 self.check_panel(panel, stamp)
@@ -637,8 +646,19 @@ class Server(ThreadingHTTPServer):
                         self.recorder.configure({"enabled": not enabled})
                     result = "updated"
                 else:
+
+                    def checked():
+                        self.check_panel(panel, stamp)
+                        if action == "level-start":
+                            self.panel_response = [request, "preparing"]
+
                     self.start(
-                        name, revision, before_dispatch=lambda: self.check_panel(panel, stamp)
+                        name,
+                        revision,
+                        before_dispatch=checked,
+                        level_panel=printctl.PanelStart(self.instance, panel, stamp)
+                        if action == "level-start"
+                        else None,
                     )
                     result = "accepted"
         except (
@@ -785,7 +805,16 @@ class Server(ThreadingHTTPServer):
             raise Failure(409, "Print profile unavailable")
         return ("studio/" if self.studio_profile else "native/") + mode + "/" + identity["profile"]
 
-    def start(self, name, expected=None, ticket=None, *, before_dispatch=None, plate=None):
+    def start(
+        self,
+        name,
+        expected=None,
+        ticket=None,
+        *,
+        before_dispatch=None,
+        plate=None,
+        level_panel=None,
+    ):
         self.queue.check_claims()
         self.history.observe(self.snapshot(), force=True)
         mode = self.mode()
@@ -811,7 +840,12 @@ class Server(ThreadingHTTPServer):
             if mode != self.mode():
                 raise Failure(409, "Print mode changed")
             with self.queue.dispatch(ticket) if ticket else contextlib.nullcontext():
-                printctl.operate(self.work, mode, path, staged=staged)
+                if level_panel is None:
+                    printctl.operate(self.work, mode, path, staged=staged)
+                else:
+                    require(self.panel_levelling and mode in ("start", "start-auto"))
+                    action = "prepare-auto" if mode == "start-auto" else "prepare-start"
+                    printctl.operate(self.work, action, path, staged=staged, panel=level_panel)
 
     def queue_request(self, action, params):
         with self.exclusive():
@@ -1754,6 +1788,11 @@ def main():
         help="Allow paired print starts and recording switches with --control",
     )
     parser.add_argument(
+        "--panel-levelling",
+        action="store_true",
+        help="Allow attended cold preparation from the paired preview with --panel-start",
+    )
+    parser.add_argument(
         "--usb", type=Path, help="Read trusted jobs from a dedicated mounted directory"
     )
     parser.add_argument(
@@ -1795,6 +1834,8 @@ def main():
     args = parser.parse_args()
     if args.manual and not args.control:
         parser.error("--manual requires --control")
+    if args.panel_levelling and not args.panel_start:
+        parser.error("--panel-levelling requires --panel-start")
     if args.panel_start and not args.control:
         parser.error("--panel-start requires --control")
     work = printctl.WORK
@@ -1814,6 +1855,7 @@ def main():
         panel_files=args.panel_files,
         panel_thumbnails=args.panel_thumbnails,
         panel_start=args.panel_start,
+        panel_levelling=args.panel_levelling,
         usb_directory=args.usb,
         job_origin=args.job_origin,
         job_ca=args.job_ca,

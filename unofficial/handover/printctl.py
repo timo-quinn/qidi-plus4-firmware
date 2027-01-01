@@ -3,12 +3,14 @@
 import argparse
 import json
 import os
+import re
 import socket
 import stat
 import struct
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 WORK = Path("/run/plus4-diagnostics")
 START = ("start", "start-colour", "start-auto")
@@ -166,20 +168,48 @@ def colour_request(work, action, filename=None):
     )
 
 
-def operate(work, action, source=None, *, staged=None, remote=None):
+class PanelStart(NamedTuple):
+    instance: str
+    panel: str
+    sample: float
+
+
+def checked_stage(work, source, staged):
+    name = stage(work, source)
+    if staged is not None:
+        try:
+            staged(name)
+        except Exception:
+            # No SD command has been submitted. Discard only this new copy.
+            (work / "printer_data/gcodes" / name).unlink()
+            raise
+    return name
+
+
+def operate(work, action, source=None, *, staged=None, remote=None, panel=None):
     if action in ("prepare", "prepare-start", "prepare-auto", "abort-prepare"):
+        if remote is not None:
+            raise ValueError("Cold preparation is local only")
         options = {}
         if action in ("prepare-start", "prepare-auto"):
             if not source:
                 raise ValueError("A trusted job is required")
-            options["filename"] = stage(work, source)
-        current = request(work, "objects/query", objects={"plus4_handover": None}, timeout=3)
+            if panel is not None:
+                if not re.fullmatch("[0-9a-f]{32}", panel.panel):
+                    raise ValueError("Expected a paired panel")
+                # Never renew an old gesture or retarget a restarted service.
+                options.update(panel._asdict())
+            options["filename"] = checked_stage(work, source, staged)
+        if "sample" not in options:
+            current = request(work, "objects/query", objects={"plus4_handover": None}, timeout=3)
+            options.update(
+                instance=current["status"]["plus4_handover"]["instance"],
+                sample=current["eventtime"],
+            )
         return request(
             work,
             "plus4/prepare",
             action=action,
-            instance=current["status"]["plus4_handover"]["instance"],
-            sample=current["eventtime"],
             timeout={"abort-prepare": 3, "prepare-auto": 4260}.get(action, 2110),
             **options,
         )
@@ -294,14 +324,7 @@ def operate(work, action, source=None, *, staged=None, remote=None):
             raise ValueError("Confirm the loaded Box lane before starting")
         if bool(colour) != (action != "start"):
             raise ValueError("Use start-colour only with a commissioned colour profile")
-        name = stage(work, source)
-        if staged is not None:
-            try:
-                staged(name)
-            except Exception:
-                # No SD command has been submitted. Discard only this new copy.
-                (work / "printer_data/gcodes" / name).unlink()
-                raise
+        name = checked_stage(work, source, staged)
         if remote is not None:
             return request(
                 work,

@@ -402,6 +402,9 @@ Use `abort-prepare --yes` during `running`. Once `dispatching` begins,
 use ordinary print cancellation even if the client disconnects. `started`
 describes the handoff. Follow `print_stats` for the actual job state.
 There is no automatic retry or broker command for this cycle.
+The [optional panel levelling control](SLICER.md#panel-levelling)
+requests the same cycle from the 2.1.3 preview. It also checks that the
+initiating panel remains connected at preparation checkpoints.
 
 The packaged rehearsal rejects an unmapped tool before homing, aborts
 a selected job at a synthetic probe trigger, then runs a complete cold
@@ -412,7 +415,9 @@ Physical trigger accuracy, thermal drift and clearance remain unverified.
 
 **Simulation only.** `printctl.py prepare-auto --job FILE --yes` links the
 qualified stock-probe cycle to [automatic multicolour printing](#automatic-multicolour-printing).
-It has no remote or slicer shortcut. Use a clear bed, cold printer,
+The [panel levelling control](SLICER.md#panel-levelling) supports this
+path for a local operator. Desktop and broker starts cannot request it.
+Use a clear bed, cold printer,
 disarmed guard, settled spools and empty path and inlet. Stay present.
 **Feed, heating, purge and printing can follow probing without further input.**
 

@@ -28,6 +28,7 @@ class Catalog(NamedTuple):
     usb: object
     pictures: str = ""
     materials: object = None
+    levelling: bool = False
 
 
 def publish(
@@ -40,6 +41,7 @@ def publish(
     media=None,
     pictures="",
     materials=None,
+    levelling=False,
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -65,7 +67,17 @@ def publish(
         [
             instance,
             time.monotonic(),
-            Catalog(jobs, folders, route, recording, response or [], online, pictures, materials),
+            Catalog(
+                jobs,
+                folders,
+                route,
+                recording,
+                response or [],
+                online,
+                pictures,
+                materials,
+                levelling,
+            ),
         ],
         ensure_ascii=False,
     ).encode()
@@ -117,6 +129,7 @@ def read(work, status):
             )
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.pictures)
+            or type(catalog.levelling) is not bool
             or not isinstance(catalog.response, list)
             or catalog.recording is not None
             and type(catalog.recording) is not bool
@@ -144,6 +157,8 @@ class Browser:
         self.route = None
         self.transfer = None
         self.pictures = ""
+        self.level = False
+        self.levelling = False
 
     def available(self, catalog):
         name, revision = self.selection
@@ -151,9 +166,10 @@ class Browser:
             catalog.jobs.get(name, [None])[0] == revision
             and self.route == catalog.route
             and self.pictures == catalog.pictures
+            and self.levelling is catalog.levelling
         )
 
-    def preview(self, catalog):
+    def preview(self, catalog, preparation=None):
         name, _ = self.selection
         seconds = catalog.jobs[name][1]
         estimate = f"{seconds // 3600}h{seconds // 60 % 60}m" if seconds else ""
@@ -165,11 +181,25 @@ class Browser:
                 self.notice = "Check setup"
             elif catalog.response[1] == "accepted":
                 self.notice = "Starting"
+            elif catalog.response[1] == "preparing" and self.level:
+                self.notice = "Preparing"
+                if preparation and preparation.get("phase") in ("running", "dispatching"):
+                    self.notice = {
+                        "home": "Homing",
+                        "tram": "Tramming",
+                        "home-z": "Homing Z",
+                        "mesh": "Probing",
+                        "entry": "Approach",
+                        "feed": "Feeding",
+                        "start": "Starting",
+                    }.get(preparation.get("step"), "Preparing")
         note = self.notice
         if not self.route or label(name) != name:
             note = "Read only"
         elif not note and time.monotonic() >= self.until:
             note = "Reselect"
+        elif not note and self.level:
+            note = "Level"
         timing = " / ".join(v for v in (estimate, note) if v) or "-"
         self.display_recording = catalog.recording
         normal, pressed = (25, 22) if catalog.recording else (24, 23)
@@ -178,8 +208,8 @@ class Browser:
             f't2.txt="{timing}"',
             f"b3.picc={normal}",
             f"b3.picc2={pressed}",
-            "b2.picc=24",
-            "b2.picc2=23",
+            "b2.picc=25" if self.level else "b2.picc=24",
+            "b2.picc2=22" if self.level else "b2.picc2=23",
         ]
 
     def submit(self, work, catalog, widget, panel, stamp):
@@ -190,9 +220,13 @@ class Browser:
             or label(name) != name
             or time.monotonic() >= self.until
             or self.display_recording is not catalog.recording
-            or widget not in (1, 3)
+            or widget not in (1, 2, 3)
             or (widget == 3 and catalog.recording is None)
         ):
+            return
+        if widget == 2:
+            if self.levelling:
+                self.level = not self.level
             return
         self.request = uuid.uuid4().hex
         self.notice = "Check status"
@@ -202,7 +236,7 @@ class Browser:
             panel["instance"],
             name,
             revision,
-            "start" if widget == 1 else "record",
+            "record" if widget == 3 else "level-start" if self.level else "start",
             catalog.recording,
         ]
         try:
@@ -254,6 +288,8 @@ class Browser:
                     self.selection = (self.folder + name, revision)
                     self.route = catalog.route
                     self.pictures = catalog.pictures
+                    self.levelling = catalog.levelling
+                    self.level = False
                     self.until = time.monotonic() + 60
                     self.notice = self.request = None
                     return self.preview(catalog)
@@ -417,12 +453,12 @@ def browse(
             else:
                 if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
                     raise ValueError("Interrupted file selection")
-                if widget in (2, 4) and not browser.request:
-                    # The commissioned profile owns levelling and the Box mode.
+                if not browser.request and (widget == 4 or widget == 2 and not browser.levelling):
+                    # A disabled option must never silently select another start path.
                     browser.notice = "Fixed profile"
                     browser.until = 0
                 browser.submit(work, catalog, widget, status["plus4_panel"], session.stamp)
-                lines = browser.preview(catalog)
+                lines = browser.preview(catalog, status["plus4_handover"].get("preparation"))
         else:
             lines = browser.render(catalog, widget)
         page = 5 if browser.selection else 4

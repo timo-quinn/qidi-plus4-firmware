@@ -67,7 +67,8 @@ def replay(tmp_path, monkeypatch, request):
         assert report["action"] is None
         return report["page"], frames
 
-    control = getattr(request, "param", False) is True
+    level = getattr(request, "param", False) == "level"
+    control = level or getattr(request, "param", False) is True
     pictures = getattr(request, "param", False) == "pictures"
     if pictures:
         pytest.importorskip("PIL.Image")
@@ -79,6 +80,7 @@ def replay(tmp_path, monkeypatch, request):
         panel_thumbnails=pictures,
         control=control,
         panel_start=control,
+        panel_levelling=level,
     ) as server:
         job = tmp_path / "fixture"
         job.write_bytes(b"M0\n")
@@ -197,7 +199,9 @@ def test_panel_start_requires_explicit_control(tmp_path, monkeypatch):
 
 def reply(server):
     deadline = time.monotonic() + 3
-    while not server.panel_response and time.monotonic() < deadline:
+    while (
+        not server.panel_response or server.panel_response[1] == "preparing"
+    ) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert server.panel_response
     return server.panel_response[1]
@@ -226,7 +230,9 @@ def test_panel_request_starts_exact_revision_once_and_acknowledges(replay, monke
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
 @pytest.mark.parametrize("replay", [True], indirect=True)
-@pytest.mark.parametrize("changed", ["replacement", "instance", "stale", "duplicate", "unknown"])
+@pytest.mark.parametrize(
+    "changed", ["replacement", "instance", "stale", "duplicate", "disabled", "unknown"]
+)
 def test_bridge_rechecks_identity_and_timestamp_before_dispatch(
     replay, monkeypatch, tmp_path, changed
 ):
@@ -259,7 +265,7 @@ def test_bridge_rechecks_identity_and_timestamp_before_dispatch(
         elif changed == "duplicate":
             server.panel_stamp = 13
         else:
-            data[5] = "gcode"
+            data[5] = "level-start" if changed == "disabled" else "gcode"
         server.panel_request(json.dumps(data).encode())
         assert server.panel_response[1] == "declined"
     assert not calls
@@ -508,3 +514,60 @@ def test_box_panel_hides_stale_catalog_and_ignores_unsafe_labels(slots, tmp_path
     assert tick(35, 13, 114)[0] == 114
     (tmp_path / panel_files.CATALOG).unlink()
     assert tick(114, None, 3)[0] == 3
+
+
+def test_level_requires_explicit_panel_start(tmp_path):
+    with pytest.raises(ValueError, match="panel start"):
+        slicer.Server(tmp_path, "a" * 64, port=0, control=True, panel_levelling=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["level"], indirect=True)
+@pytest.mark.parametrize(
+    "mode,expected",
+    [("start", "prepare-start"), ("start-auto", "prepare-auto"), ("start-colour", None)],
+)
+def test_level_needs_separate_print_and_compatible_profile(replay, monkeypatch, mode, expected):
+    tick, server, status = replay
+    if mode != "start":
+        status["plus4_handover"]["colour"] = {"automatic": mode == "start-auto"}
+        server.library.publish(
+            "sample0.gcode", server.work / "fixture", "native/" + mode + "/" + "0" * 64, ({}, [])
+        )
+        server.refresh_panel()
+    started = []
+
+    def operate(work, action, source, *, staged, panel):
+        assert panel == printctl.PanelStart(server.instance, status["plus4_panel"]["instance"], 20)
+        staged("tmpsd.gcode")
+        started.append(action)
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    tick(3, 35, 4)
+    assert b"b2.picc=24" in tick(4, 1, 5)[1]
+    on = tick(5, 2)[1]
+    assert b"b2.picc=25" in on and b"b2.picc2=22" in on and b't2.txt="Level"' in on
+    assert b"b2.picc=24" in tick(5, 2)[1]
+    tick(5, 2)
+    tick(5, 0, 4)
+    assert b"b2.picc=24" in tick(4, 1, 5)[1]
+    tick(5, 2)
+    assert not started and not server.panel_response
+    tick(5, 1)
+    assert reply(server) == ("accepted" if expected else "declined")
+    server.refresh_panel()
+    tick(5, 1)
+    assert started == ([expected] if expected else [])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["level"], indirect=True)
+def test_level_change_invalidates_preview(replay):
+    tick, server, _ = replay
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    tick(5, 2)
+    server.panel_levelling = False
+    server.refresh_panel()
+    assert tick(5, 1, 4)[0] == 4
+    assert not server.panel_response
