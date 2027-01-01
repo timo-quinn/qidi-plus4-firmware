@@ -16,6 +16,7 @@ from .printctl import request as api
 
 BOX = "/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SIMULATED-if00"
 SHA = "a" * 64
+AUTOMATIC = ("spare", "no-grip", "active-loss", "auto")
 
 
 def load_config(config):
@@ -43,13 +44,29 @@ def load_config(config):
                 if devices.colours.phase in ("priming", "purging"):
                     switch.filament_present = True
                 box.on_sample(
-                    reactor.monotonic(), 0x0C | (0 if path else 0x10) | ((box.sample ^ 0x20) & 0x20)
+                    reactor.monotonic(),
+                    (box.sample & 0x0F) | (0 if path else 0x10) | ((box.sample ^ 0x20) & 0x20),
                 )
 
             motor.do_move = inject
 
-        for lane in (0, 1):
-            install(printer.lookup_object(f"plus4_handover plus4_lane{lane}"))
+        for slot in devices.colours.profile["lanes"]:
+            install(printer.lookup_object(f"plus4_handover plus4_lane{slot[-1]}"))
+
+        def clear(gcmd):
+            monitor = printer.lookup_object(MONITOR)
+            printer.lookup_object(SWITCH).runout_helper.filament_present = False
+            monitor.on_sample(printer.get_reactor().monotonic(), monitor.sample | 0x10)
+
+        def lose(gcmd):
+            monitor = printer.lookup_object(MONITOR)
+            reactor = printer.get_reactor()
+            monitor.on_sample(reactor.monotonic(), monitor.sample | (1 << gcmd.get_int("LANE")))
+            reactor.pause(reactor.monotonic() + 0.6)
+
+        gcode = printer.lookup_object("gcode")
+        gcode.register_command("SIMULATE_CLEAR", clear)
+        gcode.register_command("SIMULATE_LOSS", lose)
     elif devices.loader:
 
         def replace(gcmd):
@@ -110,7 +127,9 @@ def load_config(config):
         if devices.colours:
             auto = devices.colours.automatic
             box = printer.lookup_object(MONITOR)
-            box.on_sample(epoch, 0x3C if auto else 0x2C)
+            # The spare test starts with T0 absent and loses parked T1 after priming.
+            bits = 0x31 if auto and auto.get("spares") else 0x3C
+            box.on_sample(epoch, bits if auto else 0x2C)
             printer.lookup_object(SWITCH).runout_helper.filament_present = not auto
             if auto:
                 move = tool.manual_move
@@ -204,7 +223,7 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
-    if guarded in ("auto", "no-grip"):
+    if guarded in AUTOMATIC:
         time.sleep(2.5)
         result = printctl.operate(work, "start-auto", work / "test.gcode")
         assert result["phase"] == "initial_stable" and result["ticket"] is None
@@ -227,7 +246,10 @@ def exercise(work, process, guarded):
                     print("Verified automatic touchscreen title", flush=True)
             assert state["ticket"] is None and phase not in ("check_cut", "check_load")
             if phase == "fault":
-                assert guarded == "no-grip" and "pull" in state["reason"], state
+                assert guarded in ("no-grip", "active-loss"), state
+                assert ("pull" if guarded == "no-grip" else "Active filament") in state["reason"], (
+                    state
+                )
                 return data["print_stats"]["state"] == "cancelled"
             return data["print_stats"]["state"] == "complete"
 
@@ -235,10 +257,35 @@ def exercise(work, process, guarded):
         result = status()
         assert result["heater_bed"]["target"] == result["extruder"]["target"] == 0
         change = result["plus4_handover"]["colour"]
-        if guarded == "no-grip":
-            assert change["phase"] == "fault" and change["changes"] == 0
-            print("Verified failed pull cancels before resume", flush=True)
+        if guarded in ("no-grip", "active-loss"):
+            assert change["phase"] == "fault" and change["changes"] == 0 and change["fault_id"]
+            assert change["fault_phase"] == ("purging" if guarded == "no-grip" else "printing")
+            wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+            try:
+                printctl.operate(work, "reset-colour")
+            except RuntimeError as exc:
+                assert "Klippy rejected" in str(exc)
+            else:
+                raise AssertionError("Reset with an occupied path")
+            api(work, "gcode/script", script="SIMULATE_CLEAR")
+            wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+            reset = printctl.operate(work, "reset-colour")
+            assert (
+                reset["phase"] == "idle" and reset["fault_id"] is None and not reset["using_spares"]
+            )
+            assert status()["plus4_box_guard"]["state"] == "disarmed"
+            assert status()["virtual_sdcard"]["file_path"] is None
+            print(
+                "Verified",
+                guarded,
+                "cancellation, blocked unsafe reset and cold recovery",
+                flush=True,
+            )
         else:
+            if guarded == "spare":
+                assert change["using_spares"] == {"T0": "slot2", "T1": "slot3"}, change
+                assert result["plus4_tools"]["mapping"] == change["using_spares"]
+                print("Verified preflight and pre-cut spare failover", flush=True)
             assert change["changes"] == 2 and result["plus4_tools"]["active_tool"] == "T0"
             assert result["toolhead"]["position"][:3] == [24.0, 10.0, 1.0]
             assert abs(result["toolhead"]["position"][3] - 4.3) < 0.0001, result["toolhead"][
@@ -451,7 +498,7 @@ def simulate(payload, work, guarded):
         }
     if guarded:
         options["source"] = printing.trace_source("b" * 32, BOX, "slot0")
-    if guarded in ("auto", "no-grip", "colour"):
+    if guarded in (*AUTOMATIC, "colour"):
         service = {
             "entry": [10, 10],
             "approach": [12, 10],
@@ -487,6 +534,12 @@ def simulate(payload, work, guarded):
             options["colours"]["automatic"] = {"release_mm": 0.5, "engage_mm": 0.5}
             for limits in lanes.values():
                 limits["gap_mm"] = 0.5
+            if guarded == "spare":
+                options["colours"]["automatic"].update(
+                    spares={"T0": "slot2", "T1": "slot3"}, motion_distance=10
+                )
+                for slot in ("slot2", "slot3"):
+                    lanes[slot] = dict(lanes["slot0"], slot=slot)
             if guarded == "no-grip":
                 (work / "no-grip").touch()
     config = candidate.print_config(work, profile, BOX, SHA, **options)
@@ -506,10 +559,13 @@ def simulate(payload, work, guarded):
         + ("G4 P600\n" if guarded else "M600\n")
         + "G1 X24 E0.2 F600\nPRINT_END\n"
     )
-    if guarded in ("auto", "no-grip", "colour"):
+    if guarded in (*AUTOMATIC, "colour"):
         job.write_text(
             "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X10 Y10 E0.1 F600\nT1\nT1\nG1 X10 Y10 E0.2 F600\nT0\nG1 X24 Y10 E0.3 F600\nPRINT_END\n"
         )
+        if guarded in ("spare", "active-loss"):
+            lane = 1 if guarded == "spare" else 0
+            job.write_text(job.read_text().replace("T1\nT1", f"SIMULATE_LOSS LANE={lane}\nT1\nT1"))
     host = work / "klippy"
     shutil.copytree(
         payload / "host/klipper/klippy", host, ignore=shutil.ignore_patterns("*.so", "*.pyc")
@@ -552,10 +608,14 @@ def simulate(payload, work, guarded):
             oid = params["oid"]
             key = drives[oid], directions.get(oid, 0)
             steps[key] = steps.get(key, 0) + params["count"]
-    if guarded in ("auto", "no-grip"):
+    if guarded in AUTOMATIC:
         expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PB9", 1): 236}
         if guarded == "auto":
             expected.update({("PC14", 1): 472, ("PB9", 0): 176})
+        if guarded == "spare":
+            expected = {("PC12", 1): 472, ("PC12", 0): 176, ("PC8", 1): 236, ("PC8", 0): 176}
+        if guarded == "active-loss":
+            expected = {("PC14", 1): 236}
         assert steps == expected, steps
     elif guarded == "colour":
         assert steps == {(pin, d): n for pin in ("PC14", "PB9") for d, n in ((0, 176), (1, 118))}, (
@@ -569,6 +629,6 @@ def simulate(payload, work, guarded):
 
 
 if __name__ == "__main__":
-    for guarded in ("auto", "no-grip", "colour", False, "cancel", "recover"):
+    for guarded in (*AUTOMATIC, "colour", False, "cancel", "recover"):
         with tempfile.TemporaryDirectory() as tmp:
             simulate(Path(sys.argv[1]).resolve(), Path(tmp), guarded)

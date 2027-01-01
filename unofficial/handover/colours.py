@@ -148,8 +148,40 @@ def automatic_job(lines, mapping, chamber, hotend):
     return [mapping[tool] for tool in report["tool_counts"]]
 
 
+def inventory(box):
+    """Capture identity evidence for parked spools before the first motor step."""
+    present = box["present"]
+    counters = box["lane_changes"]
+    require(
+        box["online"] is True
+        and len(present) == len(counters) == 4
+        and all(type(p) is bool for p in present)
+        and all(type(c) is int and c >= 0 for c in counters),
+        "Invalid Box inventory",
+    )
+    return {f"slot{i}": (present[i], counters[i]) for i in range(4)}
+
+
+def route(tool, profile, mapping, initial, current):
+    """Use an unchanged spool. A missing primary can be replaced only once."""
+    primary = profile["tools"][tool]
+    spare = profile["automatic"].get("spares", {}).get(tool)
+    selected = mapping[tool]
+    require(selected in (primary, spare) and selected is not None, "Tool mapping changed")
+    present, counter = current[selected]
+    if present:
+        require(initial[selected] == current[selected], "Selected spool changed")
+        return selected
+    require(selected == primary and spare is not None, "Missing lane without an available spare")
+    was_present, before = initial[primary]
+    require(counter == before + int(was_present), "Primary spool identity changed")
+    require(current[spare][0] and current[spare] == initial[spare], "Spare missing or changed")
+    return spare
+
+
 class Colours:
     automatic = None
+    fault_id = fault_phase = None
 
     def __init__(self, config, devices):
         self.devices = devices
@@ -186,6 +218,13 @@ class Colours:
             "ticket": self.ticket,
             "changes": self.completed,
             "reason": self.reason,
+            "fault_id": self.fault_id,
+            "fault_phase": self.fault_phase,
+            "using_spares": {
+                k: v for k, v in self.tools.mapping.items() if self.profile["tools"][k] != v
+            }
+            if self.automatic
+            else {},
         }
 
     def handle(self, req):
@@ -209,7 +248,18 @@ class Colours:
         if mutex.test():
             raise req.error("Command in progress")
         with mutex:
-            if action in ("start-colour", "start-auto"):
+            if action == "reset-colour":
+                if (
+                    self.phase != "fault"
+                    or not self.fault_id
+                    or req.get_str("ticket") != self.fault_id
+                ):
+                    raise req.error("Expected the current colour fault")
+                try:
+                    self.reset_fault(req.get_client_connection())
+                except ValueError as exc:
+                    raise req.error(str(exc)) from exc
+            elif action in ("start-colour", "start-auto"):
                 name = req.get_str("filename")
                 if (
                     not re.fullmatch(r"tmp[a-z0-9_]+\.gcode", name)
@@ -275,20 +325,29 @@ class Colours:
         self.file = self.sd.current_file
         self.original = _stamp(self.file)
         try:
-            self.required = automatic_job(
+            required = automatic_job(
                 self.job._lines(self.file, self.original[-1]),
-                self.tools.mapping,
+                self.profile["tools"],
                 self.job.chamber,
                 self.profile["hotend"],
             )
         finally:
             self.file.seek(0)
-        self.dest = self.origin = self.profile["tools"]["T0"]
         data = box.get_status(self.reactor.monotonic())
         require(
             box.changed is not None and self.reactor.monotonic() - box.changed >= 2,
             "Box inputs changed during preflight",
         )
+        self.initial = inventory(data)
+        mapping = self.profile["tools"].copy()
+        self.required = []
+        for tool, primary in self.profile["tools"].items():
+            if primary in required:
+                mapping[tool] = route(tool, self.profile, mapping, self.initial, self.initial)
+                self.required.append(mapping[tool])
+        # Publish one mapping to the pinned guard, SD preflight and touchscreen.
+        self.tools.mapping = mapping
+        self.dest = self.origin = mapping["T0"]
         self.before, self.counters = data["path_changes"], list(data["lane_changes"])
         self.phase = "initial_feed"
         self.deadline = self.reactor.monotonic() + 1200
@@ -362,16 +421,62 @@ class Colours:
             self.phase = "printing"
         except Exception as exc:
             # The virtual SD error handler runs CANCEL_PRINT after dispatch.
-            self.phase = "fault"
-            self.reason = str(exc) if isinstance(exc, ValueError) else "Initial prime failed"
+            self.latch(exc)
             self.lookup("heaters").turn_off_all_heaters()
             raise gcmd.error("Automatic prime stopped: " + self.reason) from exc
 
-    def fail(self, exc):
+    def reset_fault(self, client):
+        """Clear the latch without motor, heater, file selection or resume commands."""
+        start = previous = self.reactor.monotonic()
+        last = None
+        while True:
+            now = self.reactor.monotonic()
+            require(
+                not client.is_closed()
+                and printing.idle(self.printer)
+                and not self.tools.pending
+                and self.sd.current_file is None
+                and not self.guard.pause.pause_command_sent
+                and 0 <= now - previous < 1,
+                "Expected continuous idle, cold, unselected printer",
+            )
+            motors = self.lookup("stepper_enable").get_status(now)["steppers"]
+            require(
+                all(
+                    motors.get("plus4_handover plus4_lane" + slot[-1]) is False
+                    for slot in self.profile["lanes"]
+                ),
+                "Verify all Box drives are disabled",
+            )
+            sample = self.guard._observe(now, require_filament=False)
+            require(
+                not sample[1]
+                and self.lookup(SWITCH).get_status(now)["filament_detected"] is False
+                and (last is None or sample == last),
+                "Expected stable clear paths",
+            )
+            if now - start >= 2:
+                break
+            previous, last = now, sample
+            self.reactor.pause(now + 0.2)
+        self.gcode.run_script_from_command("PLUS_FOUR_BOX_DISARM")
+        self.file = self.ticket = self.fault_id = self.fault_phase = self.reason = None
+        self.abort = False
+        self.completed = 0
+        self.phase = "idle"
+
+    def latch(self, exc):
+        self.fault_phase = self.phase
+        self.fault_id = uuid.uuid4().hex
         self.reason = str(exc) if isinstance(exc, ValueError) else "Service operation failed"
         self.ticket = None
         self.phase = "fault"
-        logging.getLogger(__name__).error("Colour change stopped: %s", exc)
+        logging.getLogger(__name__).error(
+            "Colour change stopped during %s: %s", self.fault_phase, exc
+        )
+
+    def fail(self, exc):
+        self.latch(exc)
         if (
             self.file is not None
             and self.sd.current_file is self.file
@@ -391,12 +496,21 @@ class Colours:
             self.phase = "ended"
             self.ticket = self.file = None
             return now + 0.2
-        if self.phase == "printing" and not self.tools.pending and not self.abort:
+        if (
+            self.phase == "printing"
+            and not self.tools.pending
+            and not self.abort
+            and not (self.automatic and self.guard.reason)
+        ):
             return now + 0.2
         with self.gcode.get_mutex():
             try:
                 require(not self.abort, "Change interrupted")
                 if self.phase == "printing":
+                    require(
+                        not self.automatic or not self.guard.reason,
+                        "Active filament path lost: " + str(self.guard.reason),
+                    )
                     self.phase = "settling"
                     self.deadline = now + 30
                 require(now < self.deadline, "Change timed out")
@@ -439,7 +553,6 @@ class Colours:
 
     def begin(self):
         self.origin = self.tools.source_slot
-        self.dest = self.tools.mapping[self.tools.pending]
         self.position = self.sd.file_position
         self.pause = self.guard.stats.last_pause_time
         box = self.lookup(BOX).get_status(self.reactor.monotonic())
@@ -449,6 +562,12 @@ class Colours:
             and self.guard.token[1][0] == self.tools.source_changes == box["path_changes"],
             "Original path changed before cutting",
         )
+        tool = self.tools.pending
+        self.dest = self.tools.mapping[tool]
+        if self.automatic:
+            self.dest = route(tool, self.profile, self.tools.mapping, self.initial, inventory(box))
+            require(self.origin != self.dest, "Cannot feed from active lane")
+            self.tools.mapping[tool] = self.dest
         self.counters = list(box["lane_changes"])
         self.before = box["path_changes"]
         self.phase = "cutting"

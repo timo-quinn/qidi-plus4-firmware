@@ -13,7 +13,7 @@ from pathlib import Path
 WORK = Path("/run/plus4-diagnostics")
 START = ("start", "start-colour", "start-auto")
 MOVING = ("initial_feed", "priming", "cutting", "unloading", "loading", "purging")
-COLOUR = ("transfer", "purge", "abort-change")
+COLOUR = ("transfer", "purge", "abort-change", "reset-colour")
 FEED = ("feed", "reset-feed", "abort-feed")
 COMMANDS = {
     "disarm": "PLUS_FOUR_BOX_DISARM",
@@ -142,7 +142,9 @@ def colour_request(work, action, filename=None):
         action=action,
         instance=service["instance"],
         sample=current["eventtime"],
-        ticket=service["colour"]["ticket"],
+        ticket=service["colour"].get("fault_id")
+        if action == "reset-colour"
+        else service["colour"]["ticket"],
         filename=filename,
         timeout=2460 if action in ("transfer", "start-auto") else 300,
     )

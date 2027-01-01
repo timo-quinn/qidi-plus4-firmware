@@ -96,8 +96,7 @@ def colours_from(path, machine, box, slot):
     )
     ServicePath(profile["service"])
     lanes = profile["lanes"] = {}
-    for lane in profile["tools"].values():
-        printing.require(lane in ("slot0", "slot1", "slot2", "slot3"), "expected a local Box lane")
+    for lane in printing.colour_lanes(profile):
         lanes[lane] = qualify(
             path.with_name(lane + ".json"), path.with_name(lane + ".jsonl"), machine, box, lane
         )

@@ -61,6 +61,27 @@ def check_feed(feed, machine, box, slot):
     )
 
 
+def colour_lanes(profile):
+    tools = profile["tools"]
+    spares = {}
+    if "automatic" in profile:
+        auto = profile["automatic"]
+        require(isinstance(auto, dict), "invalid automatic profile")
+        if "spares" in auto:
+            spares = auto["spares"]
+            require(
+                isinstance(spares, dict) and spares and set(spares) <= set(tools),
+                "expected spare lanes for mapped tools",
+            )
+    lanes = [*tools.values(), *spares.values()]
+    require(
+        all(lane in ("slot0", "slot1", "slot2", "slot3") for lane in lanes)
+        and len(set(lanes)) == len(lanes),
+        "expected distinct primary and spare Box lanes",
+    )
+    return lanes
+
+
 def check_colours(profile, machine, box, slot):
     require(
         isinstance(profile, dict)
@@ -78,8 +99,18 @@ def check_colours(profile, machine, box, slot):
         auto = profile["automatic"]
         require(
             isinstance(auto, dict)
-            and set(auto) == {"engage_mm", "release_mm"}
-            and all(type(v) in (int, float) and 0.25 <= v <= 50 for v in auto.values())
+            and set(auto) - {"spares", "motion_distance"} == {"engage_mm", "release_mm"}
+            and all(
+                type(auto[k]) in (int, float) and 0.25 <= auto[k] <= 50
+                for k in ("engage_mm", "release_mm")
+            )
+            and (
+                "motion_distance" not in auto
+                or (
+                    type(auto["motion_distance"]) in (int, float)
+                    and 0 < auto["motion_distance"] <= 30
+                )
+            )
             and type(profile["service"].get("purge_mm")) in (int, float),
             "expected measured engagement and release limits",
         )
@@ -90,8 +121,7 @@ def check_colours(profile, machine, box, slot):
         and tools.get("T0") == slot
         and set(tools) == {"T" + str(n) for n in range(len(tools))}
         and all(isinstance(s, str) for s in tools.values())
-        and len(lanes) == len(tools)
-        and set(lanes) == set(tools.values()),
+        and set(lanes) == set(colour_lanes(profile)),
         "expected distinct consecutive tools starting with the commissioned T0",
     )
     for lane, limits in lanes.items():

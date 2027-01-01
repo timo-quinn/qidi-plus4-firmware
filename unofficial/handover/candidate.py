@@ -105,7 +105,11 @@ def print_config(
     with (config / "printer.cfg").open("a") as f:
         f.write("\n[include box.cfg]\n")
         if slot:
-            f.write("[plus4_box_guard]\nobserve_motion: True\n")
+            distance = (colours or {}).get("automatic", {}).get("motion_distance")
+            f.write("[plus4_box_guard]\n")
+            f.write(
+                "observe_motion: True\n" if distance is None else f"motion_distance: {distance}\n"
+            )
         if feed or colours:
             if __package__:
                 from .feed import section

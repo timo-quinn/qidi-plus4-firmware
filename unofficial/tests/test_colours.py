@@ -588,3 +588,248 @@ def test_automatic_title_preserves_clear_and_page_boundaries():
     display.port.write = lambda _: 0
     with pytest.raises(OSError, match="Short"):
         display.write(original)
+
+
+@pytest.fixture
+def reserve(plan):
+    lane_files(plan.parent, "slot1")
+    lane_files(plan.parent, "slot3")
+    data = json.loads(plan.read_text())
+    data["automatic"] = {**AUTO, "spares": {"T0": "slot1", "T1": "slot3"}, "motion_distance": 8}
+    plan.write_text(json.dumps(data))
+    return plan
+
+
+def test_extra_drives_and_print_motion_guard(reserve, tmp_path):
+    profile = read(reserve)
+    assert set(profile["lanes"]) == {"slot0", "slot1", "slot2", "slot3"}
+    assert len({lane["trace_sha256"] for lane in profile["lanes"].values()}) == 4
+    settings = {
+        "stage": "commission",
+        "part_fan": "stock",
+        "x_offset": 0,
+        "y_offset": 0,
+        "z_offset": 1,
+        "calibration": {
+            "extruder": {"pid_kp": 10, "pid_ki": 1, "pid_kd": 20},
+            "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
+        },
+    }
+    config = candidate.print_config(
+        tmp_path, settings, BOX, HOST, slot="slot2", colours=profile
+    ).read_text()
+    assert "motion_distance: 8" in config and "observe_motion:" not in config
+    assert config.count("[plus4_handover plus4_lane") == 4
+    assert "[plus4_tools]\nt0: slot2\nt1: slot0\n[plus4_handover]" in config
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"spares": True},
+        {"spares": {}},
+        {"spares": {"T1": "slot0"}},
+        {"spares": {"T1": "slot2"}},
+        {"spares": {"T1": "slot1", "T0": "slot1"}},
+        {"spares": {"T3": "slot1"}},
+        {"spares": {"T0": "slot4"}},
+        {"spares": {"T0": "../other"}},
+        {"motion_distance": True},
+        {"motion_distance": 0},
+        {"motion_distance": float("nan")},
+        {"motion_distance": 31},
+        {"retry": True},
+    ],
+)
+def test_refuse_unqualified_recovery_options(reserve, bad):
+    data = json.loads(reserve.read_text())
+    data["automatic"].update(bad)
+    reserve.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        read(reserve)
+
+
+def test_spare_requires_matching_load_evidence(reserve):
+    reserve.with_name("slot3.jsonl").write_bytes(reserve.with_name("slot0.jsonl").read_bytes())
+    with pytest.raises(ValueError, match="digest"):
+        read(reserve)
+
+
+def test_route_is_sticky_until_end_of_job(reserve):
+    profile = read(reserve)
+    mapping = profile["tools"].copy()
+    initial = {s: (True, 4) for s in profile["lanes"]}
+    assert colours.route("T1", profile, mapping, initial, initial) == "slot0"
+    current = dict(initial, slot0=(False, 5))
+    mapping["T1"] = colours.route("T1", profile, mapping, initial, current)
+    assert mapping["T1"] == "slot3"
+    current["slot0"] = (True, 6)
+    assert colours.route("T1", profile, mapping, initial, current) == "slot3"
+    current["slot3"] = (False, 5)
+    with pytest.raises(ValueError, match="without an available spare"):
+        colours.route("T1", profile, mapping, initial, current)
+
+
+@pytest.mark.parametrize(
+    "primary,spare",
+    [
+        ((True, 6), (True, 4)),
+        ((False, 3), (True, 4)),
+        ((False, 7), (True, 4)),
+        ((False, 5), (False, 5)),
+        ((False, 5), (True, 6)),
+        ((False, 5), (True, 3)),
+    ],
+)
+def test_no_substitution_on_ambiguous_identity(reserve, primary, spare):
+    profile = read(reserve)
+    initial = {s: (True, 4) for s in profile["lanes"]}
+    with pytest.raises(ValueError):
+        colours.route(
+            "T1", profile, profile["tools"], initial, dict(initial, slot0=primary, slot3=spare)
+        )
+
+
+def test_missing_spool_without_designated_spare_stops(plan):
+    profile = automatic_profile(plan)
+    initial = {"slot2": (True, 1), "slot0": (False, 3)}
+    with pytest.raises(ValueError, match="without an available spare"):
+        colours.route("T1", profile, profile["tools"], initial, initial)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"online": False},
+        {"present": [True] * 3},
+        {"lane_changes": [True] * 4},
+        {"present": [1] * 4},
+        {"lane_changes": [0, -1, 0, 0]},
+    ],
+)
+def test_bad_inventory_is_never_a_reason_to_swap(bad):
+    with pytest.raises(ValueError):
+        colours.inventory({"online": True, "present": [True] * 4, "lane_changes": [0] * 4, **bad})
+
+
+@pytest.fixture
+def recovery(monkeypatch):
+    clock = Rig()
+    commands = []
+    change = colours.Colours.__new__(colours.Colours)
+    change.reactor = clock
+    change.phase = "purging"
+    change.completed = 2
+    change.abort = True
+    change.latch(ValueError("Missing pull evidence"))
+    change.tools = SimpleNamespace(pending=None)
+    change.profile = {"lanes": {"slot0": {}, "slot1": {}}}
+    change.sd = SimpleNamespace(current_file=None)
+    change.printer = SimpleNamespace(idle=True)
+    change.gcode = SimpleNamespace(run_script_from_command=commands.append)
+    evidence = SimpleNamespace(
+        commands=commands,
+        motors={"plus4_handover plus4_lane0": False, "plus4_handover plus4_lane1": False},
+        occupied=False,
+        paths=[],
+        edges=0,
+        closed=False,
+    )
+
+    def observe(now, *, require_filament):
+        assert not require_filament
+        return {}, evidence.paths, [2], [((), evidence.edges)]
+
+    change.guard = SimpleNamespace(
+        _observe=observe, pause=SimpleNamespace(pause_command_sent=False)
+    )
+    objects = {
+        "stepper_enable": SimpleNamespace(get_status=lambda _: {"steppers": evidence.motors}),
+        colours.SWITCH: SimpleNamespace(
+            get_status=lambda _: {"filament_detected": evidence.occupied}
+        ),
+    }
+    change.lookup = objects.__getitem__
+    monkeypatch.setattr(printing, "idle", lambda p: p.idle)
+    client = SimpleNamespace(is_closed=lambda: evidence.closed)
+    return change, evidence, client
+
+
+def test_reset_fault_only_disarms_after_stable_clearance(recovery):
+    change, evidence, client = recovery
+    assert change.status()["fault_phase"] == "purging" and change.status()["fault_id"]
+    change.reset_fault(client)
+    assert change.reactor.now >= 2
+    assert evidence.commands == ["PLUS_FOUR_BOX_DISARM"]
+    assert change.phase == "idle" and not change.abort and change.completed == 0
+    assert change.reason is change.fault_id is change.fault_phase is change.file is None
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "hot",
+        "missing_drive",
+        "enabled_drive",
+        "pending",
+        "selected",
+        "pause",
+        "stall",
+        "edge",
+        "inlet",
+        "path",
+        "disconnect",
+    ],
+)
+def test_reset_failure_keeps_original_fault(recovery, problem):
+    change, evidence, client = recovery
+    original = change.status()
+
+    def interrupt(now):
+        change.reactor.now = now
+        if problem == "hot":
+            change.printer.idle = False
+        elif problem == "missing_drive":
+            evidence.motors.clear()
+        elif problem == "enabled_drive":
+            evidence.motors["plus4_handover plus4_lane1"] = True
+        elif problem == "pending":
+            change.tools.pending = "T1"
+        elif problem == "selected":
+            change.sd.current_file = object()
+        elif problem == "pause":
+            change.guard.pause.pause_command_sent = True
+        elif problem == "stall":
+            change.reactor.now += 1
+        elif problem == "edge":
+            evidence.edges += 1
+        elif problem == "inlet":
+            evidence.occupied = True
+        elif problem == "path":
+            evidence.paths = [0]
+        elif problem == "disconnect":
+            evidence.closed = True
+
+    change.reactor.pause = interrupt
+    with pytest.raises(ValueError):
+        change.reset_fault(client)
+    assert not evidence.commands and change.status() == original
+
+
+def test_delayed_reset_cannot_acknowledge_a_different_fault(recovery):
+    from contextlib import nullcontext
+
+    change, evidence, _ = recovery
+    previous = change.fault_id
+    change.phase = "loading"
+    change.latch(ValueError("New error"))
+    mutex = nullcontext()
+    mutex.test = lambda: False
+    change.gcode.get_mutex = lambda: mutex
+    change.devices = SimpleNamespace(instance="current")
+    change.last = -1
+    values = {"action": "reset-colour", "instance": "current", "ticket": previous, "sample": 0}
+    request = SimpleNamespace(get_str=values.get, get_float=values.get, error=ValueError)
+    with pytest.raises(ValueError, match="current colour fault"):
+        change.handle(request)
+    assert not evidence.commands and change.fault_id != previous and change.reason == "New error"

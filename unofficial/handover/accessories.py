@@ -66,6 +66,7 @@ class Accessories:
                 def reset_lane(gcmd):
                     disarm(gcmd)
                     self.slot = self.colours.profile["tools"]["T0"]
+                    self.colours.tools.mapping = self.colours.profile["tools"].copy()
 
                 gcode.register_command("PLUS_FOUR_BOX_DISARM", reset_lane)
         if self.panel and self.slot:

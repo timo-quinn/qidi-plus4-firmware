@@ -303,6 +303,7 @@ They accept raw Klipper commands beyond this helper's checks.
 | `transfer` | Confirm a clean cut and authorize withdrawal, parking and replacement feed. |
 | `purge` | Confirm extruder grip and authorize purge, wipe and automatic resume. |
 | `abort-change` | Interrupt a pending change from a second local session. |
+| `reset-colour` | After inspection and clearance, clear the current colour fault while cold and idle. Leaves the job stopped. |
 | `pause`, `resume` | Pause or resume a supervised job. |
 | `permit-resume` | Allow one paired touchscreen resume for an ordinary paused job with an armed lane. |
 | `resume-filament` | Confirm a completed manual M600 change and request resume. |
@@ -447,8 +448,8 @@ panel gesture nor `resume-filament` supplies the two confirmations.
 Use `abort-change --yes` during a change or `cancel --yes` for the job.
 Queued motion can finish. A change fault latches the service and attempts
 cancellation. Verify motion has stopped and heaters are off. Inspect and
-clear the mechanism before a fresh service start. There is no automatic
-retry or resumption across a restart.
+clear the mechanism before [resetting the colour fault](#recover-from-a-colour-fault).
+There is no automatic retry or resumption across a restart.
 
 ### Automatic multicolour printing
 
@@ -511,6 +512,59 @@ and purge separately. Include both in the waste and clearance assessment.
    heater shutdown before recovery. No retry or restart is automatic.
    The final strand stays loaded. Before another automatic job, restore
    the cold, disarmed, clear starting condition.
+
+### Automatic spare lanes
+
+An automatic profile can designate an equivalent spare for each logical
+tool that needs one. For example, with `T0` and `T1` on `slot0` and
+`slot1`, add `"spares": {"T0": "slot2", "T1": "slot3"}` inside the
+`automatic` object. Each primary and spare needs a distinct local lane,
+calibration and matching trace. The four physical lanes are shared
+between primaries and spares. An omitted assignment disables substitution
+for that tool. Check the material, colour and temperature compatibility
+yourself. A presence switch cannot identify the material.
+
+The service chooses the primary when available. If it is empty during
+preflight, the service can use its designated spare, including for `T0`.
+If a parked primary goes empty during printing, the service checks the
+destination again **before cutting**. Substitution requires a spare that
+was present from the start with an unchanged lane counter. A disappearing
+and returning spool cannot be identified as the original spool. Ambiguous
+changes stop the job. A chosen spare stays mapped to the same slicer tool
+for the rest of that job. Check `plus4_handover.colour.using_spares` for
+substitutions and `plus4_tools.mapping` for the complete active mapping.
+Disarming restores the primary mapping.
+
+For print-time stall protection, optionally add `motion_distance` inside
+`automatic`. Supply a positive, independently measured limit of at most
+30 mm, valid for every configured lane. Follow the
+[encoder calibration procedure](../box/README.md#calibrated-encoder-stall-check).
+This checks extrusion history during active SD printing. Omitting it
+preserves observation only during printing. Feed and purge keep their
+separate encoder limits in both cases.
+
+### Recover from a colour fault
+
+Active strand loss, a latched motion stall or an interrupted transfer
+cannot establish a clear path to a spare. Automatic jobs attempt
+cancellation and heater shutdown in these cases. Queued moves can
+finish. Check the actual machine and heater targets independently.
+Read `reason` and `fault_phase` in `plus4_handover.colour`. A failed
+purge, ambiguous cut or obstructed path needs physical inspection.
+There is no automatic retry of the failed move.
+
+After resolving the fault, `reset-colour --yes` clears the latch for
+either colour profile without restarting the service. It binds the
+request to the current service and fault. For two seconds it checks
+that the printer is stationary, cool and idle with no selected job or
+pending change, all configured Box drives disabled, both paths clear,
+and stable lane and encoder counters. Stay connected through the reset.
+An interrupted or refused reset leaves the fault latched.
+
+A successful reset disarms the guard and clears the job reference.
+It issues no motion, heat, file selection or resume command. Recheck
+the machine and prepare a new job independently. A restart discards
+in-memory fault details. Never infer physical clearance from a reboot.
 
 ### Print recovery
 
@@ -622,6 +676,10 @@ The automatic cases start from an empty path without any confirmation
 requests. They check both drives' step packets and the paired touchscreen
 title. Withholding encoder edges during the replacement purge must
 cancel the job before resume and leave both heater targets at zero.
+A four-lane case starts with an absent primary, then loses a second
+parked primary. Only the two designated spare drives may emit steps.
+Active lane loss and failed pull cases verify cancellation, refusal
+of a reset with filament present, then cold reset without resumption.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic
