@@ -1348,13 +1348,24 @@ def exercise(work, process, guarded):
         )
         return
     if (work / "box-air").exists():
+        from . import mqtt_report, reporting
 
         def environment():
             return status()["plus4_handover"]["box_environment"]
 
+        session = reporting.Session(None, serial="example", version="sim", ver="test")
+        probe = "temperature_sensor heater_temp_a_box1"
+        fields = reporting.selection({probe: [], "aht10 box1": ["humidity"]})
+
+        def query():
+            return session.snapshot(mqtt_report.sample(work), fields)
+
         wait(lambda: all(v == "ok" for v in environment()["sensors"].values()))
         time.sleep(2.1)
         assert environment()["air_test"]
+        first = query()
+        assert abs(first[probe]["temperature"] - 22) < 0.1, first
+        assert 0 <= first["aht10 box1"]["humidity"] <= 100, first
         for name in ("a", "b", "board"):
             wait(lambda: not environment()["cooldown"])
             assert printctl.operate(work, "box-fan-" + name) == {"queued": name.upper()}
@@ -1366,13 +1377,17 @@ def exercise(work, process, guarded):
             work, "objects/query", objects={"temperature_sensor heater_temp_a_box1": None}
         )
         assert readings["status"]["temperature_sensor heater_temp_a_box1"]["temperature"] is None
+        assert query() == {probe: {"temperature": None}, "aht10 box1": first["aht10 box1"]}
         try:
             printctl.operate(work, "box-fan-a")
         except RuntimeError as e:
             assert "Klippy rejected" in str(e)
         else:
             raise AssertionError("Accepted stale thermistors")
+        (work / "hold-probes").unlink()
+        wait(lambda: query() == first)
         print("Verified retained fan checks and stale sensor rejection", flush=True)
+        print("Verified MQTT sample loss and recovery with independent air readings", flush=True)
         return
     if (work / "dashboard-level").exists():
         from . import bridge_rpc, slicer

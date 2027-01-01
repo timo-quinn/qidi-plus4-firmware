@@ -367,6 +367,15 @@ reporting and assigned labels stay local. Fault descriptions,
 service tickets and commissioned material definitions always stay local.
 A missing or invalid lane sample cannot establish a load.
 
+If Klipper leaves the ready state or the Box goes offline, direct Box
+temperature and humidity fields become null. A failed air measurement
+clears both air readings, including the temperature alias. The two probe
+readings are independent. If a previously reported sensor disappears,
+focus sends nulls once and includes them in full updates until recovery.
+The next good reading is reported even when it matches the last good
+value. One-off discovery omits absent objects. Clients should discard
+cached readings on null. See the [QIDIStudio limitation](SLICER.md#box-status-and-material-labels).
+
 #### Share assigned material labels
 
 To share [manually assigned labels](SLICER.md#import-and-label-a-spool)

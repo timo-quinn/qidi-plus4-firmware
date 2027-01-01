@@ -325,6 +325,58 @@ def test_box_focus_projects_only_public_hardware_with_reload_deltas(session):
     assert "private" not in json.dumps(broker.sent)
 
 
+@pytest.mark.parametrize("loss", ["absent", "offline", "shutdown", "invalid", "partial"])
+def test_box_focus_clears_lost_readings_and_republishes_identical_recovery(session, loss):
+    client, broker = session
+    air, probe = "aht10 box1", "temperature_sensor heater_temp_a_box1"
+    alias = "temperature_sensor box1"
+    objects = {air: ["humidity"], probe: [], alias: []}
+    token = client.focus("focus.start", {"expireAt": 1235000, "objects": objects})
+    good = {
+        "webhooks": {"state": "ready"},
+        "plus4_box box1": {
+            "online": True,
+            "path_occupied": False,
+            "present": [False] * 4,
+            "motion_edges": 0,
+            "lane_changes": [0] * 4,
+        },
+        air: {"temperature": 25, "humidity": 49.2},
+        alias: {"temperature": 25},
+        probe: {"temperature": 26},
+    }
+    absent = {k: v for k, v in good.items() if k not in objects}
+
+    def send(t, status):
+        if client.report(token, t, {"eventtime": t, "status": status}):
+            return broker.sent.pop()[1]["data"]["status"]
+
+    assert send(0, absent) is None
+    live = {air: {"humidity": 49.2}, alias: {"temperature": 25}, probe: {"temperature": 26}}
+    assert send(1, good) == live
+    bad = good.copy()
+    if loss == "absent":
+        bad = absent
+    elif loss == "offline":
+        bad["plus4_box box1"] = dict(good["plus4_box box1"], online=False)
+    elif loss == "shutdown":
+        bad["webhooks"] = {"state": "shutdown"}
+    elif loss == "invalid":
+        bad[air] = {"temperature": 0, "humidity": 0}
+        bad[probe] = {"temperature": "private"}
+    else:
+        bad[air] = {"humidity": 49.2}
+        bad[probe] = {}
+    cleared = {name: dict.fromkeys(fields) for name, fields in live.items()}
+    assert send(2, bad) == cleared
+    assert send(3, bad) is None
+    one_off = client.snapshot({"status": bad}, reporting.selection(objects))
+    assert one_off == ({} if loss == "absent" else cleared)
+    client.focus("focus.full", {})
+    assert send(4, bad) == cleared
+    assert send(5, good) == live
+
+
 def test_box_focus_never_forwards_an_unverified_client_object(session):
     client, broker = session
     token = client.focus(

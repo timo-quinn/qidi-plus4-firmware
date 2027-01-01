@@ -6,6 +6,7 @@ loop. No client is created and no account or identity is read from disk.
 """
 
 import json
+import math
 import re
 import time
 
@@ -91,6 +92,30 @@ PUBLIC = {
         for k in ("extruder", "heater_bed", "heater_generic chamber")
     },
 }
+
+
+BOX_SENSORS = (
+    "aht10 box1",
+    "temperature_sensor box1",
+    "temperature_sensor heater_temp_a_box1",
+    "temperature_sensor heater_temp_b_box1",
+)
+
+
+def sensor_values(status, name):
+    """Only publish native Box readings while their source is available."""
+    if status.get("webhooks", {}).get("state") != "ready" or not box_view.online(
+        status.get("plus4_box box1", {})
+    ):
+        return {}
+    if name in ("aht10 box1", "temperature_sensor box1"):
+        climate = box_view.climate_values(status.get("aht10 box1", {}))
+        if name == "aht10 box1" or not climate:
+            return climate
+    reading = status[name].get("temperature")
+    if type(reading) in (float, int) and math.isfinite(reading):
+        return {"temperature": reading}
+    return {}
 
 
 def route(prefix, value):
@@ -312,6 +337,9 @@ class Session:
             source = derived if name in BOX_FIELDS else status
             values = source.get(name, {})
             chosen = {k: values[k] for k in fields if k in values}
+            if name in BOX_SENSORS and name in status:
+                readings = sensor_values(status, name)
+                chosen = {k: readings.get(k) for k in fields}
             if name == "print_stats" and "info" in chosen:
                 info = chosen.pop("info")
                 if isinstance(info, dict):
@@ -355,6 +383,11 @@ class Session:
             if exc.status == 409:
                 return False
             raise
+        # Disappearing objects need a clearing delta too. Keep the nulls
+        # for full resync without inventing devices in one-off discovery.
+        for name in BOX_SENSORS:
+            if name in self.previous and name not in current:
+                current[name] = dict.fromkeys(self.previous[name])
         status = {}
         for name, values in current.items():
             old = self.previous.get(name, {})

@@ -663,6 +663,13 @@ The AHT2X reading expires two seconds after its reporting interval
 (normally 30 seconds). A failed or uncalibrated AHT2X reading clears
 both air measurements. Status queries then return null readings.
 
+QIDIStudio's [number reader](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L641-L675)
+ignores nulls when it [updates the Box display values](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1080-L1088).
+An old reading can therefore remain visible after a sensor fault. Check
+the [climate alert](#printer-announcements) before relying on a value.
+There is no substitute reading. Even zero humidity would be interpreted
+as the [driest level](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/DeviceCore/QDSMachineBridge.cpp#L190-L203).
+
 Check `plus4_handover.box_environment.sensors` on the local operator
 socket. The keys `air`, `a` and `b` report `pending`, `ok`, `invalid`,
 `stale` or `offline`. Repeated queries do not renew the sample.
