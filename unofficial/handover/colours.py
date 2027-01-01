@@ -1,4 +1,4 @@
-"""Supervised SD tool changes for a calibrated Plus4 service station."""
+"""Supervised and automatic SD tool changes for a calibrated Plus4 service station."""
 
 import json
 import logging
@@ -6,6 +6,11 @@ import re
 import uuid
 
 from unofficial.printer.service import ServicePath
+
+if __package__:
+    from . import printing
+else:
+    import printing
 
 BOX = "plus4_box box1"
 SWITCH = "filament_switch_sensor filament"
@@ -16,7 +21,15 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def exchange(motor, tool, reactor, observe, limits, park, loading):
+def paired_move(motor, tool, target, amount):
+    """Start both queues at the same planner time and drain both before sampling."""
+    motor.do_move(target, speed=1.0, accel=20.0, sync=False)
+    pos = tool.get_position()
+    tool.manual_move([*pos[:3], pos[3] + amount], 1.0)
+    motor.sync_print_time()
+
+
+def exchange(motor, tool, reactor, observe, limits, park, loading, automatic=None):
     """One drive at a time. Require a separate encoder-backed transition at each switch."""
     direction = 1 if loading else -1
     last_edge = travel = 0
@@ -25,7 +38,11 @@ def exchange(motor, tool, reactor, observe, limits, park, loading):
 
     def advance(target):
         nonlocal previous
-        motor.do_move(direction * target, speed=4.0, accel=20.0, sync=True)
+        if automatic and not loading and not second:
+            require(target <= automatic["release_mm"], "Inlet did not release after cut")
+            paired_move(motor, tool, -target, travel - target)
+        else:
+            motor.do_move(direction * target, speed=4.0, accel=20.0, sync=True)
         tool.wait_moves()
         reactor.pause(reactor.monotonic() + 0.15)
         now = reactor.monotonic()
@@ -40,7 +57,7 @@ def exchange(motor, tool, reactor, observe, limits, park, loading):
         edges = baseline
         while True:
             target = travel + limits["step_mm"]
-            reserve = 0 if loading else park
+            reserve = (automatic["engage_mm"] if automatic else 0) if loading else park
             require(target + reserve <= limits["total_max_mm"], "Exceeded total lane travel")
             if loading and not second:
                 require(target <= limits["path_max_mm"], "Exceeded shared path travel")
@@ -75,11 +92,70 @@ def exchange(motor, tool, reactor, observe, limits, park, loading):
         motor.do_enable(False)
 
 
+def engage(motor, tool, reactor, observe, limits, distance):
+    """Carry a new tip past the inlet in small, measured increments."""
+    travel = last_edge = 0
+    try:
+        motor.do_set_position(0)
+        previous = reactor.monotonic()
+        baseline = edges = observe()[2]
+        while travel < distance:
+            step = min(distance - travel, limits["step_mm"])
+            travel += step
+            require(travel - last_edge <= limits["gap_mm"], "Engagement stalled")
+            paired_move(motor, tool, travel, step)
+            tool.wait_moves()
+            reactor.pause(reactor.monotonic() + 0.15)
+            now = reactor.monotonic()
+            require(0 <= now - previous < 2, "Lost supervision during engagement")
+            previous = now
+            count = observe()[2]
+            require(count >= edges, "Encoder reset")
+            if count > edges:
+                last_edge, edges = travel, count
+        require(edges > baseline, "No motion during engagement")
+    finally:
+        motor.do_enable(False)
+
+
+def automatic_job(lines, mapping, chamber, hotend):
+    from extras.plus4_job_check import _params, inspect_job
+
+    def checked():
+        first = True
+        ended = False
+        for line in lines:
+            code = line.partition(";")[0].strip()
+            if code:
+                name = code.split()[0].upper()
+                require(not ended, "Commands after print end")
+                if first:
+                    require(name == "PRINT_START", "Missing print start")
+                    params = _params(name, code[len(name) :])
+                    require(float(params.get("HOTEND", -1)) == hotend, "Check change temperature")
+                    first = False
+                else:
+                    require(name != "PRINT_START", "Repeated print start")
+                ended = code.upper() in ("PRINT_END", "END_PRINT")
+            yield line
+        require(ended, "Missing print end")
+
+    report = inspect_job(checked(), mapping, chamber=chamber)
+    require(
+        report["ok"] and report["initial_tool"] == "T0" and not report["m600_count"],
+        "Use mapped tools starting with T0 and no manual changes",
+    )
+    return [mapping[tool] for tool in report["tool_counts"]]
+
+
 class Colours:
+    automatic = None
+
     def __init__(self, config, devices):
         self.devices = devices
         self.profile = json.loads(config.get("colours"))
         self.path = ServicePath(self.profile["service"])
+        self.automatic = self.profile.get("automatic")
         self.printer = config.get_printer()
         self.lookup = self.printer.lookup_object
         self.reactor = self.printer.get_reactor()
@@ -98,11 +174,15 @@ class Colours:
 
     def ready(self):
         self.tool = self.lookup("toolhead")
+        if self.automatic:
+            self.native_start = self.gcode.register_command("PRINT_START", None)
+            self.gcode.register_command("PRINT_START", self.print_start)
         self.reactor.register_timer(self.poll, self.reactor.NOW)
 
     def status(self):
         return {
             "phase": self.phase,
+            "automatic": bool(self.automatic),
             "ticket": self.ticket,
             "changes": self.completed,
             "reason": self.reason,
@@ -129,24 +209,40 @@ class Colours:
         if mutex.test():
             raise req.error("Command in progress")
         with mutex:
-            if action == "start-colour":
+            if action in ("start-colour", "start-auto"):
                 name = req.get_str("filename")
                 if (
                     not re.fullmatch(r"tmp[a-z0-9_]+\.gcode", name)
                     or self.sd.current_file is not None
                     or self.phase not in ("idle", "ended")
-                    or self.guard.slot != self.profile["tools"]["T0"]
+                    or (action == "start-auto") != bool(self.automatic)
+                    or self.guard.slot != (None if self.automatic else self.profile["tools"]["T0"])
                 ):
                     raise req.error("Check the staged job and initial tool")
-                self.gcode.run_script_from_command("SDCARD_PRINT_FILE FILENAME=" + name)
-                self.file = self.job.selected
                 self.abort = False
                 self.reason = None
                 self.completed = 0
-                self.phase = "printing"
+                if self.automatic:
+                    self.client = req.get_client_connection()
+                    try:
+                        self.initial_load(name)
+                    except Exception as exc:
+                        self.fail(exc)
+                        raise req.error("Automatic start refused. Inspect the printer.") from exc
+                    finally:
+                        self.client = None
+                else:
+                    self.gcode.run_script_from_command("SDCARD_PRINT_FILE FILENAME=" + name)
+                    self.file = self.job.selected
+                    self.phase = "printing"
             else:
                 expected = {"check_cut": "transfer", "check_load": "purge"}.get(self.phase)
-                if not expected or action != expected or req.get_str("ticket") != self.ticket:
+                if (
+                    self.automatic
+                    or not expected
+                    or action != expected
+                    or req.get_str("ticket") != self.ticket
+                ):
                     raise req.error("Check the current change and confirmation")
                 self.ticket = None
                 self.client = req.get_client_connection()
@@ -161,6 +257,115 @@ class Colours:
                 finally:
                     self.client = None
             req.send(self.status())
+
+    def initial_load(self, name):
+        from extras.plus4_job import _stamp
+
+        now = self.reactor.monotonic()
+        box = self.lookup(BOX)
+        require(
+            printing.idle(self.printer)
+            and self.guard.reason is None
+            and box.changed is not None
+            and now - box.changed >= 2,
+            "Expected a cold, stable, disarmed printer",
+        )
+        self.at(self.path.points["entry"])
+        self.gcode.run_script_from_command("M23 " + name)
+        self.file = self.sd.current_file
+        self.original = _stamp(self.file)
+        try:
+            self.required = automatic_job(
+                self.job._lines(self.file, self.original[-1]),
+                self.tools.mapping,
+                self.job.chamber,
+                self.profile["hotend"],
+            )
+        finally:
+            self.file.seek(0)
+        self.dest = self.origin = self.profile["tools"]["T0"]
+        data = box.get_status(self.reactor.monotonic())
+        require(
+            box.changed is not None and self.reactor.monotonic() - box.changed >= 2,
+            "Box inputs changed during preflight",
+        )
+        self.before, self.counters = data["path_changes"], list(data["lane_changes"])
+        self.phase = "initial_feed"
+        self.deadline = self.reactor.monotonic() + 1200
+        exchange(
+            self.lookup("plus4_handover plus4_lane" + self.dest[-1]),
+            self.tool,
+            self.reactor,
+            self.initial_sample,
+            self.profile["lanes"][self.dest],
+            self.profile["park_mm"],
+            True,
+            self.automatic,
+        )
+        self.phase = "initial_stable"
+        self.deadline = self.reactor.monotonic() + 30
+
+    def initial_sample(self):
+        from extras.plus4_job import _stamp
+
+        now = self.reactor.monotonic()
+        require(
+            not self.abort
+            and now < self.deadline
+            and (self.client is None or not self.client.is_closed())
+            and self.printer.get_state_message()[1] == "ready"
+            and printing.cold(self.printer, now)
+            and self.guard.slot is None
+            and self.guard.reason is None
+            and self.sd.current_file is self.file
+            and not self.sd.is_active()
+            and self.sd.file_position == 0
+            and _stamp(self.file) == self.original
+            and not self.guard.pause.is_paused
+            and not self.guard.pause.pause_command_sent
+            and self.tool.get_status(now)["homed_axes"] == "xyz"
+            and self.lookup("z_tilt").get_status(now)["applied"] is True
+            and self.lookup("bed_mesh").get_status(now)["mesh_matrix"],
+            "Initial feed interrupted",
+        )
+        self.at(self.path.points["entry"])
+        box, path, inlet, changes = self.inputs(now)
+        require(
+            changes == int(path)
+            and all(box["present"][int(s[-1])] for s in self.required)
+            and (self.phase == "initial_feed" or (path and inlet)),
+            "Initial supply changed",
+        )
+        return path, inlet, box["motion_edges"]
+
+    def print_start(self, gcmd):
+        # Keep the packaged heat and mesh checks under the SD worker mutex.
+        if not (
+            self.phase == "heating"
+            and self.sd.is_cmd_from_sd()
+            and self.sd.current_file is self.file is self.job.selected
+        ):
+            raise gcmd.error("Use start-auto with a verified selection")
+        try:
+            from extras.plus4_job import _stamp
+
+            require(
+                not self.abort and _stamp(self.file) == self.original == self.job.stamp,
+                "Initial selection changed",
+            )
+            self.at(self.path.points["entry"])
+            self.native_start(gcmd)
+            self.phase = "priming"
+            self.deadline = self.reactor.monotonic() + 240
+            self.stroke("purge")
+            self.gcode.run_script_from_command("G92 E0")
+            self.phase = "printing"
+        except Exception as exc:
+            # The virtual SD error handler runs CANCEL_PRINT after dispatch.
+            self.phase = "fault"
+            self.reason = str(exc) if isinstance(exc, ValueError) else "Initial prime failed"
+            self.lookup("heaters").turn_off_all_heaters()
+            raise gcmd.error("Automatic prime stopped: " + self.reason) from exc
 
     def fail(self, exc):
         self.reason = str(exc) if isinstance(exc, ValueError) else "Service operation failed"
@@ -195,7 +400,15 @@ class Colours:
                     self.phase = "settling"
                     self.deadline = now + 30
                 require(now < self.deadline, "Change timed out")
-                if self.phase == "settling":
+                if self.phase == "initial_stable":
+                    self.initial_sample()
+                    if self.guard._mode(now) == "idle" and now - self.guard.stable_since >= 2:
+                        self.arm()
+                        self.phase = "heating"
+                        self.gcode.run_script_from_command("M24")
+                elif self.phase == "heating":
+                    require(self.sd.is_active(), "Initial start interrupted")
+                elif self.phase == "settling":
                     if self.tools._same_pause(now):
                         self.begin()
                 else:
@@ -206,7 +419,10 @@ class Colours:
                         and settled
                         and self.tools.get_status(now)["change_stage"] == "confirm"
                     ):
-                        self.prompt("check_load")
+                        if self.automatic:
+                            self.purge()
+                        else:
+                            self.prompt("check_load")
                     elif self.phase == "returning" and settled:
                         self.check_station()
                         self.gcode.run_script_from_command("RESUME CONFIRM=FILAMENT_CHANGED")
@@ -239,7 +455,10 @@ class Colours:
         self.deadline = self.reactor.monotonic() + 180
         self.check_station()
         self.stroke("cut")
-        self.prompt("check_cut")
+        if self.automatic:
+            self.transfer()
+        else:
+            self.prompt("check_cut")
 
     def check(self):
         from extras.plus4_job import _stamp
@@ -252,22 +471,33 @@ class Colours:
             and self.printer.get_state_message()[1] == "ready",
             "Interrupted or expired change",
         )
-        require(
-            self.sd.current_file is self.file is self.job.selected
-            and not self.sd.is_active()
-            and self.sd.file_position == self.position
-            and _stamp(self.file) == self.job.stamp
-            and self.tools.job == self.guard.stats.print_start_time
-            and self.tools.job is not None
-            and self.pause is not None
-            and self.pause == self.guard.stats.last_pause_time
-            and self.guard.pause.is_paused is True
-            and self.guard.pause.pause_command_sent is True
-            and self.guard.pause.sd_paused is True
-            and self.tools.mapping.get(self.tools.pending) == self.dest
-            and self.tools.m600.get_status(now)["pending"] is True,
-            "Paused job changed",
-        )
+        if self.phase == "priming":
+            require(
+                self.sd.current_file is self.file is self.job.selected
+                and self.sd.is_active()
+                and self.sd.is_cmd_from_sd()
+                and not self.sd.must_pause_work
+                and not self.guard.pause.pause_command_sent
+                and _stamp(self.file) == self.original == self.job.stamp,
+                "Initial job interrupted",
+            )
+        else:
+            require(
+                self.sd.current_file is self.file is self.job.selected
+                and not self.sd.is_active()
+                and self.sd.file_position == self.position
+                and _stamp(self.file) == self.job.stamp
+                and self.tools.job == self.guard.stats.print_start_time
+                and self.tools.job is not None
+                and self.pause is not None
+                and self.pause == self.guard.stats.last_pause_time
+                and self.guard.pause.is_paused is True
+                and self.guard.pause.pause_command_sent is True
+                and self.guard.pause.sd_paused is True
+                and self.tools.mapping.get(self.tools.pending) == self.dest
+                and self.tools.m600.get_status(now)["pending"] is True,
+                "Paused job changed",
+            )
         heater = self.lookup("extruder").get_status(now)
         target = self.profile["hotend"]
         require(
@@ -277,29 +507,17 @@ class Colours:
             and abs(heater["temperature"] - target) <= 5,
             "Check homing and hotend temperature",
         )
-        box = self.lookup(BOX).get_status(now)
-        switch = self.lookup(SWITCH).get_status(now)
-        path = box["path_occupied"]
-        inlet = switch["filament_detected"]
-        changes = box["path_changes"] - self.before
-        require(
-            box["online"] is True
-            and switch["enabled"] is True
-            and type(path) is bool
-            and type(inlet) is bool
-            and box["auto_insert"] is False
-            and box["motion_mode"] == "polling"
-            and len(box["present"]) == len(box["lane_changes"]) == 4
-            and all(type(v) is bool for v in box["present"])
-            and all(
-                type(n) is int and n >= 0
-                for n in (*box["lane_changes"], box["path_changes"], box["motion_edges"])
+        box, path, inlet, changes = self.inputs(now)
+        if self.phase == "priming":
+            require(
+                changes == 1
+                and path
+                and inlet
+                and self.guard.slot == self.dest
+                and not self.guard.reason,
+                "Initial path lost",
             )
-            and box["lane_changes"] == self.counters
-            and all(box["present"][int(s[-1])] is True for s in (self.origin, self.dest)),
-            "Box offline or spool changed",
-        )
-        if self.phase in ("cutting", "check_cut"):
+        elif self.phase in ("cutting", "check_cut"):
             require(
                 path
                 and inlet
@@ -325,6 +543,31 @@ class Colours:
                 )
         return path, inlet, box["motion_edges"]
 
+    def inputs(self, now):
+        box = self.lookup(BOX).get_status(now)
+        switch = self.lookup(SWITCH).get_status(now)
+        path = box["path_occupied"]
+        inlet = switch["filament_detected"]
+        changes = box["path_changes"] - self.before
+        require(
+            box["online"] is True
+            and switch["enabled"] is True
+            and type(path) is bool
+            and type(inlet) is bool
+            and box["auto_insert"] is False
+            and box["motion_mode"] == "polling"
+            and len(box["present"]) == len(box["lane_changes"]) == 4
+            and all(type(v) is bool for v in box["present"])
+            and all(
+                type(n) is int and n >= 0
+                for n in (*box["lane_changes"], box["path_changes"], box["motion_edges"])
+            )
+            and box["lane_changes"] == self.counters
+            and all(box["present"][int(s[-1])] is True for s in (self.origin, self.dest)),
+            "Box offline or spool changed",
+        )
+        return box, path, inlet, changes
+
     def check_station(self):
         self.check()
         self.at(self.path.points["entry"])
@@ -341,6 +584,10 @@ class Colours:
         for point, amount in self.path.route(stage):
             self.check()
             self.at(previous)
+            if amount and self.automatic:
+                self.pull(point, amount)
+                previous = point
+                continue
             while True:
                 increment = min(amount, 1.0)
                 self.tool.manual_move(
@@ -356,6 +603,49 @@ class Colours:
             previous = point
         self.check_station()
 
+    def pull(self, point, amount):
+        require(point == self.path.points["chute"], "Expected purge chute")
+        limits = self.profile["lanes"][self.dest]
+
+        def observe():
+            self.at(point)
+            return self.check()
+
+        engage(
+            self.lookup("plus4_handover plus4_lane" + self.dest[-1]),
+            self.tool,
+            self.reactor,
+            observe,
+            limits,
+            self.automatic["engage_mm"],
+        )
+        # Discard late feed edges. Only the extruder runs during this test.
+        baseline = observe()[2]
+        started = self.reactor.monotonic()
+        self.reactor.pause(started + 0.5)
+        require(
+            0.5 <= self.reactor.monotonic() - started < 2, "Lost supervision after drive release"
+        )
+        require(observe()[2] == baseline, "Motion after drive release")
+        edges = baseline
+        windows = 0
+        travel = last = 0
+        while travel < amount:
+            step = min(1.0, limits["gap_mm"], amount - travel)
+            require(travel + step - last <= limits["gap_mm"], "Extruder pull stalled")
+            started = self.reactor.monotonic()
+            self.tool.manual_move([*point, self.path.z, self.tool.get_position()[3] + step], 1.0)
+            self.tool.wait_moves()
+            self.reactor.pause(self.reactor.monotonic() + 0.15)
+            require(0 <= self.reactor.monotonic() - started < 2, "Lost supervision during pull")
+            count = observe()[2]
+            require(count >= edges, "Encoder reset")
+            travel += step
+            if count > edges:
+                windows += 1
+                edges, last = count, travel
+        require(windows >= 2, "Missing independent extruder pull evidence")
+
     def transfer(self):
         self.check_station()
         self.deadline = self.reactor.monotonic() + 2400
@@ -370,6 +660,7 @@ class Colours:
                 self.profile["lanes"][slot],
                 self.profile["park_mm"],
                 loading,
+                self.automatic,
             )
         self.phase = "stabilizing"
         self.deadline = self.reactor.monotonic() + 30
@@ -380,6 +671,14 @@ class Colours:
             self.tools.get_status(self.reactor.monotonic())["change_stage"] == "confirm",
             "Unstable replacement",
         )
+        self.arm()
+        self.phase = "purging"
+        self.deadline = self.reactor.monotonic() + 240
+        self.stroke("purge")
+        self.phase = "returning"
+        self.deadline = self.reactor.monotonic() + 30
+
+    def arm(self):
         self.arming = True
         try:
             self.gcode.run_script_from_command(
@@ -388,8 +687,3 @@ class Colours:
         finally:
             self.arming = False
         self.devices.slot = self.dest
-        self.phase = "purging"
-        self.deadline = self.reactor.monotonic() + 240
-        self.stroke("purge")
-        self.phase = "returning"
-        self.deadline = self.reactor.monotonic() + 30

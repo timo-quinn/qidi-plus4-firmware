@@ -64,7 +64,7 @@ def check_feed(feed, machine, box, slot):
 def check_colours(profile, machine, box, slot):
     require(
         isinstance(profile, dict)
-        and set(profile) == {"tools", "lanes", "service", "hotend", "park_mm"}
+        and set(profile) - {"automatic"} == {"tools", "lanes", "service", "hotend", "park_mm"}
         and isinstance(profile["tools"], dict)
         and isinstance(profile["lanes"], dict)
         and isinstance(profile["service"], dict)
@@ -74,6 +74,15 @@ def check_colours(profile, machine, box, slot):
         and 0.25 <= profile["park_mm"] <= 30,
         "invalid colour profile",
     )
+    if "automatic" in profile:
+        auto = profile["automatic"]
+        require(
+            isinstance(auto, dict)
+            and set(auto) == {"engage_mm", "release_mm"}
+            and all(type(v) in (int, float) and 0.25 <= v <= 50 for v in auto.values())
+            and type(profile["service"].get("purge_mm")) in (int, float),
+            "expected measured engagement and release limits",
+        )
     tools = profile["tools"]
     lanes = profile["lanes"]
     require(
@@ -87,10 +96,25 @@ def check_colours(profile, machine, box, slot):
     )
     for lane, limits in lanes.items():
         check_feed(limits, machine, box, lane)
+        if "automatic" in profile:
+            require(
+                limits["step_mm"] <= min(1, auto["release_mm"])
+                and limits["gap_mm"] <= auto["engage_mm"]
+                and limits["path_max_mm"] + limits["step_mm"] + auto["engage_mm"]
+                <= limits["total_max_mm"]
+                and 2 * limits["gap_mm"] <= profile["service"]["purge_mm"] <= 100,
+                "insufficient automatic travel or purge evidence budget",
+            )
         require(
             2 * limits["step_mm"] + profile["park_mm"] <= limits["total_max_mm"],
             "insufficient travel for two switches and parking",
         )
+
+
+def colour_mode(profile):
+    if profile is None:
+        return "commissioned-single-spool-v1"
+    return "commissioned-automatic-v1" if "automatic" in profile else "commissioned-colour-v1"
 
 
 def accessories(doc):
@@ -130,8 +154,7 @@ def validate(data, profile, host, machine, box):
         and doc["machine"] == machine
         and doc["box"] == box
         and doc["host"] == host
-        and doc["mode"]
-        == ("commissioned-colour-v1" if "colours" in doc else "commissioned-single-spool-v1"),
+        and doc["mode"] == colour_mode(doc.get("colours")),
         "commissioning identity mismatch",
     )
     settings = doc["settings"]
@@ -165,7 +188,7 @@ def provision(root, source, host, machine, box, *, panel=None, slot=None, feed=N
     if slot is not None:
         doc["slot"] = slot
     if colours is not None:
-        doc["mode"] = "commissioned-colour-v1"
+        doc["mode"] = colour_mode(colours)
         doc["colours"] = colours
     if feed is not None:
         doc["feed"] = feed

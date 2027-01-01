@@ -361,3 +361,230 @@ def test_confirmation_requires_current_instance_phase_ticket_and_time():
     with pytest.raises(ValueError, match="confirmation"):
         send(9.3)
     assert events == ["transfer"]
+
+
+AUTO = {"engage_mm": 0.5, "release_mm": 0.5}
+
+
+def automatic_profile(plan):
+    data = json.loads(plan.read_text())
+    data["automatic"] = AUTO
+    plan.write_text(json.dumps(data))
+    return read(plan)
+
+
+def test_automatic_profile_is_explicit_and_distinct(plan):
+    plain = read(plan)
+    profile = automatic_profile(plan)
+    assert printing.colour_mode(plain) == "commissioned-colour-v1"
+    assert printing.colour_mode(profile) == "commissioned-automatic-v1"
+    assert profile["automatic"] == AUTO
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        True,
+        False,
+        None,
+        {},
+        {"engage_mm": 0.5},
+        dict(AUTO, retry=True),
+        dict(AUTO, release_mm=0),
+        dict(AUTO, engage_mm=1),
+        dict(AUTO, release_mm=51),
+        dict(AUTO, release_mm=True),
+    ],
+)
+def test_reject_automatic_without_complete_budget(plan, value):
+    data = json.loads(plan.read_text())
+    data["automatic"] = value
+    plan.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        read(plan)
+
+
+def test_automatic_requires_enough_purge_for_two_observations(plan):
+    profile = automatic_profile(plan)
+    profile["service"]["purge_mm"] = 0.99
+    with pytest.raises(ValueError, match="purge"):
+        printing.check_colours(profile, MACHINE, BOX, "slot2")
+
+
+class Pair(Rig):
+    def __init__(self):
+        super().__init__()
+        self.position = [10, 15, 1, 10]
+        self.synced = 0
+
+    def do_move(self, value, *, speed, accel, sync):
+        if sync:
+            super().do_move(value, speed=speed, accel=accel, sync=sync)
+            return
+        assert speed == 1 and accel == 20
+        self.moves.append(value)
+
+    def sync_print_time(self):
+        self.synced += 1
+
+    def get_position(self):
+        return self.position
+
+    def manual_move(self, target, speed):
+        assert target[:3] == self.position[:3] and speed == 1
+        self.position = target
+
+
+def test_cut_release_limit_stops_both_motors():
+    rig = Pair()
+    samples = iter([FULL, (True, True, 1), (True, True, 2)])
+    with pytest.raises(ValueError, match="release"):
+        colours.exchange(rig, rig, rig, samples.__next__, LIMITS, 0.25, False, AUTO)
+    assert rig.moves == [-0.25, -0.5] and rig.synced == 2 and rig.disabled
+    assert rig.position[3] == 9.5
+
+
+def test_no_extruder_motion_after_inlet_release():
+    rig = Pair()
+    samples = iter([FULL, MID, CLEAR, CLEAR])
+    colours.exchange(rig, rig, rig, samples.__next__, LIMITS, 0.25, False, AUTO)
+    assert rig.moves == [-0.25, -0.5, -0.75] and rig.synced == 1 and rig.disabled
+    assert rig.position[3] == 9.75
+
+
+def test_automatic_reserves_engagement_travel():
+    rig = Pair()
+    samples = iter([EMPTY] + [(True, False, i) for i in range(1, 7)])
+    with pytest.raises(ValueError, match="total"):
+        colours.exchange(rig, rig, rig, samples.__next__, LIMITS, 0.25, True, AUTO)
+    assert rig.moves[-1] == 1.5 and rig.disabled
+
+
+@pytest.mark.parametrize(
+    "pulses,reason",
+    [
+        ([0, 0, 0], "No motion"),
+        ([0, 1, 2, 2, 3], "after drive release"),
+        ([0, 1, 2, 2, 2, 1], "reset"),
+        ([0, 1, 2, 2, 2, 2], "stalled"),
+        ([0, 1, 2, 2, 2, 5, 5], "independent"),
+        ([0, 1, 2, 2, 2, 3, 4], None),
+    ],
+)
+def test_purge_needs_independent_pull_after_drive_disables(pulses, reason):
+    rig = Pair()
+    change = colours.Colours.__new__(colours.Colours)
+    change.tool = change.reactor = rig
+    change.lookup = lambda _: rig
+    change.profile = {"lanes": {"slot0": LIMITS}}
+    change.path = ServicePath(geometry())
+    change.automatic = AUTO
+    change.dest = "slot0"
+    counts = iter(pulses)
+
+    def observe():
+        if rig.position[3] > 10.5:
+            assert rig.disabled
+        return True, True, next(counts)
+
+    change.check = observe
+    if reason:
+        with pytest.raises(ValueError, match=reason):
+            change.pull((10, 15), 1)
+    else:
+        change.pull((10, 15), 1)
+        assert rig.position[3] == 11.5
+    assert rig.synced == 2 and rig.disabled
+
+
+@pytest.fixture
+def scan(monkeypatch):
+    import sys
+
+    from unofficial.printer import job
+
+    monkeypatch.setitem(sys.modules, "extras.plus4_job_check", job)
+
+    def run(commands):
+        return colours.automatic_job(
+            commands.splitlines(True), {"T0": "slot2", "T1": "slot0"}, False, 205
+        )
+
+    return run
+
+
+def test_automatic_scan_includes_all_required_spools(scan):
+    assert scan(
+        "; example\nPRINT_START BED_TEMP=50 EXTRUDER_TEMP=205\nT0\nT1\nT0\nEND_PRINT\n"
+    ) == ["slot2", "slot0"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "",
+        "T1\n",
+        "T0\nT2\n",
+        "T0\nM600\n",
+        "T0\nPRINT_START BED=50 HOTEND=205\n",
+        "T0\nPRINT_END\nT1\n",
+        "T0\nCUT_FILAMENT\n",
+        "T0\nT1 X1\n",
+    ],
+)
+def test_automatic_scan_rejects_wrong_job_before_feed(scan, body):
+    with pytest.raises(ValueError):
+        scan("PRINT_START BED=50 HOTEND=205\n" + body + "PRINT_END\n")
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        "T0\nPRINT_END\n",
+        "PRINT_START BED=50 HOTEND=206\nT0\nPRINT_END\n",
+        "PRINT_START BED=50 HOTEND=205\nT0\n",
+    ],
+)
+def test_automatic_scan_requires_single_matching_lifecycle(scan, job):
+    with pytest.raises(ValueError):
+        scan(job)
+
+
+def test_automatic_title_preserves_clear_and_page_boundaries():
+    from unofficial.handover.accessories import AutomaticTitle
+    from unofficial.screen.protocol import END
+
+    frames = []
+
+    def send(frame):
+        frames.append(frame)
+        return len(frame)
+
+    session = SimpleNamespace(page=17)
+    display = AutomaticTitle(session, SimpleNamespace(write=send))
+    status = {
+        "plus4_handover": {"colour": {"automatic": True, "phase": "loading"}},
+        "plus4_tools": {"pending_tool": "T1"},
+    }
+    display.update(status)
+    original = b't5.txt="Load T1"' + END
+    erase = b't5.txt=""' + END
+    assert display.write(original) == len(original)
+    assert frames[-1] == b't5.txt="Auto Loading - T1"' + END
+    display.write(erase)
+    assert frames[-1] == erase
+    session.page = 3
+    display.write(original)
+    assert frames[-1] == original
+    session.page = 17
+    status["plus4_tools"]["pending_tool"] = 'T1" + unexpected'
+    display.update(status)
+    display.write(original)
+    assert frames[-1] == b't5.txt="Auto Loading"' + END
+    display.update({})
+    display.write(original)
+    assert frames[-1] == original
+    display.update(status)
+    display.port.write = lambda _: 0
+    with pytest.raises(OSError, match="Short"):
+        display.write(original)

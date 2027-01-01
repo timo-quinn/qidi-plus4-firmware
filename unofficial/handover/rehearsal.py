@@ -40,6 +40,8 @@ def load_config(config):
                 # Remove from the inlet before releasing the shared path.
                 path = target > 0 or target == -0.25
                 switch.filament_present = target >= 0.5
+                if devices.colours.phase in ("priming", "purging"):
+                    switch.filament_present = True
                 box.on_sample(
                     reactor.monotonic(), 0x0C | (0 if path else 0x10) | ((box.sample ^ 0x20) & 0x20)
                 )
@@ -106,8 +108,25 @@ def load_config(config):
         status("z_tilt", applied=True)
         status("bed_mesh", mesh_matrix=[[0.0, 0.0], [0.0, 0.0]])
         if devices.colours:
-            printer.lookup_object(MONITOR).on_sample(epoch, 0x2C)
-            printer.lookup_object(SWITCH).runout_helper.filament_present = True
+            auto = devices.colours.automatic
+            box = printer.lookup_object(MONITOR)
+            box.on_sample(epoch, 0x3C if auto else 0x2C)
+            printer.lookup_object(SWITCH).runout_helper.filament_present = not auto
+            if auto:
+                move = tool.manual_move
+
+                def pull(target, speed):
+                    previous = tool.get_position()[3]
+                    move(target, speed)
+                    phase = devices.colours.phase
+                    if (
+                        target[3] > previous
+                        and phase in ("priming", "purging")
+                        and not (phase == "purging" and (Path.cwd() / "no-grip").exists())
+                    ):
+                        box.on_sample(printer.get_reactor().monotonic(), box.sample ^ 0x20)
+
+                tool.manual_move = pull
         elif devices.slot:
             box = printer.lookup_object(MONITOR)
             box.on_sample(epoch, 0x3E)
@@ -165,8 +184,8 @@ def panel_cycle(work, session, page, touch=None, destination=None):
 
 
 def exercise(work, process, guarded):
-    def wait(predicate):
-        deadline = time.monotonic() + 20
+    def wait(predicate, timeout=20):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError("Klippy exited")
@@ -185,6 +204,51 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if guarded in ("auto", "no-grip"):
+        time.sleep(2.5)
+        result = printctl.operate(work, "start-auto", work / "test.gcode")
+        assert result["phase"] == "initial_stable" and result["ticket"] is None
+        phases = set()
+        session = accessories.panel_session()
+
+        def done():
+            data = status()
+            state = data["plus4_handover"]["colour"]
+            phase = state["phase"]
+            if phase not in phases:
+                print("Verified automatic phase", phase, state["reason"], flush=True)
+                phases.add(phase)
+                if phase == "stabilizing":
+                    report = panel_cycle(work, session, 17)
+                    assert any(
+                        frame.startswith(b't5.txt="Auto Checking path - T1"')
+                        for frame in report["frames"]
+                    ), report
+                    print("Verified automatic touchscreen title", flush=True)
+            assert state["ticket"] is None and phase not in ("check_cut", "check_load")
+            if phase == "fault":
+                assert guarded == "no-grip" and "pull" in state["reason"], state
+                return data["print_stats"]["state"] == "cancelled"
+            return data["print_stats"]["state"] == "complete"
+
+        wait(done, 90)
+        result = status()
+        assert result["heater_bed"]["target"] == result["extruder"]["target"] == 0
+        change = result["plus4_handover"]["colour"]
+        if guarded == "no-grip":
+            assert change["phase"] == "fault" and change["changes"] == 0
+            print("Verified failed pull cancels before resume", flush=True)
+        else:
+            assert change["changes"] == 2 and result["plus4_tools"]["active_tool"] == "T0"
+            assert result["toolhead"]["position"][:3] == [24.0, 10.0, 1.0]
+            assert abs(result["toolhead"]["position"][3] - 4.3) < 0.0001, result["toolhead"][
+                "position"
+            ]
+            print(
+                "Verified automatic two changes from empty path without confirmations", flush=True
+            )
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        return
     if guarded == "colour":
 
         def phase():
@@ -387,7 +451,7 @@ def simulate(payload, work, guarded):
         }
     if guarded:
         options["source"] = printing.trace_source("b" * 32, BOX, "slot0")
-    if guarded == "colour":
+    if guarded in ("auto", "no-grip", "colour"):
         service = {
             "entry": [10, 10],
             "approach": [12, 10],
@@ -419,6 +483,12 @@ def simulate(payload, work, guarded):
             "park_mm": 0.25,
             "lanes": lanes,
         }
+        if guarded != "colour":
+            options["colours"]["automatic"] = {"release_mm": 0.5, "engage_mm": 0.5}
+            for limits in lanes.values():
+                limits["gap_mm"] = 0.5
+            if guarded == "no-grip":
+                (work / "no-grip").touch()
     config = candidate.print_config(work, profile, BOX, SHA, **options)
     if guarded == "cancel":
         from unofficial.box.config import render_config
@@ -436,7 +506,7 @@ def simulate(payload, work, guarded):
         + ("G4 P600\n" if guarded else "M600\n")
         + "G1 X24 E0.2 F600\nPRINT_END\n"
     )
-    if guarded == "colour":
+    if guarded in ("auto", "no-grip", "colour"):
         job.write_text(
             "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X10 Y10 E0.1 F600\nT1\nT1\nG1 X10 Y10 E0.2 F600\nT0\nG1 X24 Y10 E0.3 F600\nPRINT_END\n"
         )
@@ -482,7 +552,12 @@ def simulate(payload, work, guarded):
             oid = params["oid"]
             key = drives[oid], directions.get(oid, 0)
             steps[key] = steps.get(key, 0) + params["count"]
-    if guarded == "colour":
+    if guarded in ("auto", "no-grip"):
+        expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PB9", 1): 236}
+        if guarded == "auto":
+            expected.update({("PC14", 1): 472, ("PB9", 0): 176})
+        assert steps == expected, steps
+    elif guarded == "colour":
         assert steps == {(pin, d): n for pin in ("PC14", "PB9") for d, n in ((0, 176), (1, 118))}, (
             steps
         )
@@ -494,6 +569,6 @@ def simulate(payload, work, guarded):
 
 
 if __name__ == "__main__":
-    for guarded in ("colour", False, "cancel", "recover"):
+    for guarded in ("auto", "no-grip", "colour", False, "cancel", "recover"):
         with tempfile.TemporaryDirectory() as tmp:
             simulate(Path(sys.argv[1]).resolve(), Path(tmp), guarded)

@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 
 WORK = Path("/run/plus4-diagnostics")
+START = ("start", "start-colour", "start-auto")
+MOVING = ("initial_feed", "priming", "cutting", "unloading", "loading", "purging")
 COLOUR = ("transfer", "purge", "abort-change")
 FEED = ("feed", "reset-feed", "abort-feed")
 COMMANDS = {
@@ -142,7 +144,7 @@ def colour_request(work, action, filename=None):
         sample=current["eventtime"],
         ticket=service["colour"]["ticket"],
         filename=filename,
-        timeout=2460 if action == "transfer" else 300,
+        timeout=2460 if action in ("transfer", "start-auto") else 300,
     )
 
 
@@ -153,7 +155,7 @@ def operate(work, action, source=None):
         try:
             result = request(work, "objects/query", objects={"plus4_handover": None}, timeout=1)
             colour = result["status"].get("plus4_handover", {}).get("colour")
-            if colour and colour["phase"] in ("cutting", "unloading", "loading", "purging"):
+            if colour and colour["phase"] in MOVING:
                 return colour_request(work, "abort-change")
         except (KeyError, OSError, ValueError, RuntimeError):
             pass  # Still request the ordinary stop below.
@@ -188,7 +190,7 @@ def operate(work, action, source=None):
         )
     if action == "status":
         return request(work, "objects/query", objects=dict.fromkeys(OBJECTS))["status"]
-    if action in ("home", "home-z", "tram", "mesh", "start", "start-colour"):
+    if action in ("home", "home-z", "tram", "mesh", *START):
         state = operate(work, "status")
         if (
             state["webhooks"]["state"] != "ready"
@@ -205,7 +207,7 @@ def operate(work, action, source=None):
         if slot not in ("slot0", "slot1", "slot2", "slot3"):
             raise ValueError("No commissioned Box lane")
         command = "PLUS_FOUR_BOX_ARM SLOT=" + slot + " CONFIRM=LOADED"
-    elif action in ("start", "start-colour"):
+    elif action in START:
         if not source:
             raise ValueError("A trusted job is required")
         matrix = state["bed_mesh"]["mesh_matrix"]
@@ -218,16 +220,24 @@ def operate(work, action, source=None):
             raise ValueError("Check homing, tramming, loaded mesh, job and pause state")
         slot = state.get("plus4_handover", {}).get("slot")
         guard = state.get("plus4_box_guard", {})
-        if slot and (
+        colour = state.get("plus4_handover", {}).get("colour")
+        if action == "start-auto":
+            if not colour or not colour.get("automatic") or guard.get("state") != "disarmed":
+                raise ValueError(
+                    "Automatic start requires an automatic profile and clear disarmed path"
+                )
+        elif colour and colour.get("automatic"):
+            raise ValueError("Use start-auto with the automatic profile")
+        elif slot and (
             guard.get("slot") != slot
             or guard.get("state") != "armed"
             or guard.get("latched") is not False
         ):
             raise ValueError("Confirm the loaded Box lane before starting")
-        if bool(state.get("plus4_handover", {}).get("colour")) != (action == "start-colour"):
+        if bool(colour) != (action != "start"):
             raise ValueError("Use start-colour only with a commissioned colour profile")
         name = stage(work, source)
-        if action == "start-colour":
+        if action != "start":
             return colour_request(work, action, name)
         command = "SDCARD_PRINT_FILE FILENAME=" + name
     else:
@@ -310,11 +320,10 @@ def main():
         choices=[
             "status",
             "trace-load",
-            "start",
+            *START,
             "confirm-loaded",
             "permit-resume",
             *FEED,
-            "start-colour",
             *COLOUR,
             *COMMANDS,
         ],
@@ -324,8 +333,8 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0 or WORK.stat().st_uid != os.geteuid():
         parser.error("Run as the local print service user")
-    if (args.action in ("start", "start-colour")) != bool(args.job):
-        parser.error("Use --job only and always with start or start-colour")
+    if (args.action in START) != bool(args.job):
+        parser.error("Use --job only and always with start, start-colour or start-auto")
     if args.action not in ("status", "trace-load") and not args.yes:
         parser.error("Explicit --yes required for printer controls")
     try:

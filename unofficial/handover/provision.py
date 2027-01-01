@@ -89,7 +89,7 @@ def colours_from(path, machine, box, slot):
     profile = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
     printing.require(
         isinstance(profile, dict)
-        and set(profile) == {"tools", "service", "hotend", "park_mm"}
+        and set(profile) - {"automatic"} == {"tools", "service", "hotend", "park_mm"}
         and isinstance(profile["tools"], dict)
         and 2 <= len(profile["tools"]) <= 4,
         "invalid colour settings",

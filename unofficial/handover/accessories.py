@@ -4,6 +4,7 @@ import logging
 import threading
 import time
 import uuid
+from typing import ClassVar
 
 if __package__:
     from . import printctl
@@ -46,6 +47,8 @@ class Accessories:
             def confirm(gcmd):
                 if self.colours and self.colours.arming:
                     return arm(gcmd)
+                if self.colours and self.colours.automatic:
+                    raise gcmd.error("Automatic mode establishes the lane from an empty path")
                 if self.colours and self.colours.tools.pending:
                     raise gcmd.error("Finish the pending colour change first")
                 if gcmd.get("SLOT") != self.slot:
@@ -212,11 +215,63 @@ def panel_session():
     return PairedSession("2.1.3", "2.1.3", controls=True, initialize=True)
 
 
+class AutomaticTitle:
+    """Replace only a confirmed print page title, preserving the pinned session checks."""
+
+    LABELS: ClassVar = {
+        "priming": "Priming",
+        "settling": "Waiting",
+        "cutting": "Cutting",
+        "unloading": "Unloading",
+        "loading": "Loading",
+        "stabilizing": "Checking path",
+        "purging": "Purging",
+        "returning": "Returning",
+        "fault": "Stopped",
+    }
+
+    def __init__(self, session, port):
+        self.session, self.port = session, port
+        self.label = None
+
+    def update(self, status):
+        self.label = None
+        colour = status.get("plus4_handover", {}).get("colour")
+        if not colour or colour.get("automatic") is not True:
+            return
+        phase = colour.get("phase")
+        tool = status.get("plus4_tools", {}).get("pending_tool")
+        if phase == "printing" and tool:
+            phase = "settling"
+        if phase in self.LABELS:
+            suffix = f" - {tool}" if tool in ("T0", "T1", "T2", "T3") else ""
+            self.label = ("Auto " + self.LABELS[phase] + suffix).encode("ascii")
+
+    def write(self, frame):
+        from unofficial.screen.protocol import END
+
+        if (
+            self.label
+            and self.session.page == 17
+            and frame.startswith(b't5.txt="')
+            and frame != b't5.txt=""' + END
+        ):
+            title = b't5.txt="' + self.label + b'"' + END
+            if self.port.write(title) != len(title):
+                raise OSError("Short automatic status write")
+            return len(frame)
+        return self.port.write(frame)
+
+    def __getattr__(self, name):
+        return getattr(self.port, name)
+
+
 def cycle(session, port, work, stop):
     from unofficial.screen import bench
     from unofficial.screen.status import OBJECTS
 
     data = {}
+    display = AutomaticTitle(session, port)
 
     def sample(previous):
         # The pinned Klippy chelper timestamps samples and validates actions
@@ -238,6 +293,7 @@ def cycle(session, port, work, stop):
         # Omit those placeholders so the passive chamber probe is visible.
         status = {name: obj for name, obj in result["status"].items() if obj != {}}
         data.update(status.get("plus4_handover", {}))
+        display.update(status)
         if status.get("plus4_panel", {}).get("profile") != "2.1.3":
             raise ValueError("Missing commissioned panel endpoint")
         return stamp, status, deadline_origin + bench._MAX_AGE - (now - min(started, stamp))
@@ -248,7 +304,7 @@ def cycle(session, port, work, stop):
         if (
             event["action"] == "cancel"
             and data.get("colour")
-            and data["colour"]["phase"] in ("cutting", "unloading", "loading", "purging")
+            and data["colour"]["phase"] in printctl.MOVING
         ):
             printctl.operate(work, "abort-change")
             return
@@ -258,7 +314,7 @@ def cycle(session, port, work, stop):
     previous = getattr(session, "release", None)
     session.release = None
     before = session.stamp
-    report = session.cycle(port, sample, stop=stop, dispatch=dispatch)
+    report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
     # Only a fresh, isolated press between two confirmed print-page samples.
     # A permission issued after the touch cannot cause motion.
     panel = session.confirmed

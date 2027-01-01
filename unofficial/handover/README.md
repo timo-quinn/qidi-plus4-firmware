@@ -188,8 +188,10 @@ cloud services remain offline. A separate [calibrated cold load](#calibrated-col
 can advance one selected lane up to the inlet switch on an attended bench.
 The opt-in [multicolour profile](#supervised-multicolour-printing) adds
 cutter travel, lane exchange, purge, wiping and resume for mapped tools.
-It requires two operator checks per change. Physical feeding, cutting and
-extruder engagement remain unverified.
+Its supervised mode requires two operator checks per change. The separate
+[automatic mode](#automatic-multicolour-printing) uses bounded travel,
+switch order and encoder feedback from initial loading through resume.
+Physical feeding, cutting and extruder engagement remain unverified.
 
 **Bench verification required.** This code has only been exercised with
 simulated hardware. Independently verify the board, probe, Z reference,
@@ -297,6 +299,7 @@ They accept raw Klipper commands beyond this helper's checks.
 | `disarm` | Clear supervision while idle after cancellation or completion. |
 | `start --job FILE` | Copy a trusted job to temporary storage and request native SD preflight. |
 | `start-colour --job FILE` | Request SD preflight and enable supervised changes for this job only. |
+| `start-auto --job FILE` | Start a commissioned automatic job from a clear path. Keep the client connected through the initial feed. |
 | `transfer` | Confirm a clean cut and authorize withdrawal, parking and replacement feed. |
 | `purge` | Confirm extruder grip and authorize purge, wipe and automatic resume. |
 | `abort-change` | Interrupt a pending change from a second local session. |
@@ -447,6 +450,68 @@ cancellation. Verify motion has stopped and heaters are off. Inspect and
 clear the mechanism before a fresh service start. There is no automatic
 retry or resumption across a restart.
 
+### Automatic multicolour printing
+
+**Experimental, verified in simulation only.** One explicit job start
+authorizes initial loading, priming and all mapped tool changes in that
+file. No operator confirmation is required during a successful run.
+Keep an independent physical stop available and attend bench tests.
+The shared encoder reports transitions, with no direction or lane
+identity. The controller cannot directly sense the blade, identify a
+partially cut strand, verify actual nozzle flow or detect a full chute.
+
+For this mode, extend the [supervised plan](#supervised-multicolour-printing)
+with an `automatic` object containing both measurements below. Obtain them
+independently for the actual path. The same values apply to every lane.
+The provisioner creates a separate `commissioned-automatic-v1` manifest.
+Omitting the object retains the supervised prompts. A boolean cannot
+enable automation.
+
+| Field | Purpose |
+| --- | --- |
+| `release_mm` | Maximum paired reverse travel before the printer inlet must clear after cutting. At least one lane increment. |
+| `engage_mm` | Paired forward travel at the chute after reaching the inlet. At least the calibrated encoder gap. |
+
+Both settings have software limits of 0.25–50 mm. Use increments of at
+most 1 mm. Allow for engagement in each lane's total feed budget and
+parking in its reverse budget. The purge distance must cover at least
+twice every lane's maximum encoder gap. The controller counts engagement
+and purge separately. Include both in the waste and clearance assessment.
+
+1. Begin cold, disarmed, homed, trammed and meshed at the exact measured
+   service entry. Load the source spools to their measured starting
+   positions with the shared path and printer inlet empty. Allow the
+   inputs to settle for two seconds. An occupied path cannot establish
+   which lane supplied it.
+2. Use `start-auto --job FILE --yes` for a reviewed job. The opening
+   `PRINT_START` hotend target must match the profile. Begin tool
+   selections with `T0`, omit manual pauses and `M600`, and follow the
+   same entry and return requirements as for supervised changes.
+   The service scans the open file and checks the required lanes before
+   feeding. It advances only the mapped `T0` to the inlet, waits for
+   stable inputs and rechecks the file through native SD preflight.
+   `initial_stable` acknowledges the cold feed only. Monitor `status`
+   for the rest of the job.
+3. After normal heating, the service moves to the chute, advances the
+   Box and extruder together, then disables the Box drive. It waits for
+   a quiet encoder and requires new edges in at least two separate
+   extruder-only purge increments, enforcing the maximum gap throughout.
+   It wipes and returns to entry before the first slicer move.
+4. Each actual tool change pauses SD dispatch, cuts, retracts both
+   drives until the inlet clears, then withdraws and parks the old
+   strand with its Box drive. The service feeds the replacement, checks
+   stable switch evidence, re-arms the guard, repeats the chute sequence
+   and resumes the same job. The paired panel shows automatic phase
+   titles on the print page. The packaged pause macros may still log
+   manual change messages. Do not intervene during the sequence.
+5. Check `plus4_handover.colour` for the phase, change count and fault
+   reason. A fault stops the sequence and attempts cancellation.
+   Use `abort-change --yes` during the sequence or `cancel --yes` for
+   the job. Queued moves may complete. Inspect the mechanism and verify
+   heater shutdown before recovery. No retry or restart is automatic.
+   The final strand stays loaded. Before another automatic job, restore
+   the cold, disarmed, clear starting condition.
+
 ### Print recovery
 
 The operator's `restore` request checks the service PID and invocation,
@@ -553,6 +618,10 @@ A fourth job changes from `T0` to `T1` and back, including a repeated
 packets on both lanes and verifies absolute extrusion after both purges.
 A wrong entry coordinate must cancel without a cutter move and leave
 heater targets at zero.
+The automatic cases start from an empty path without any confirmation
+requests. They check both drives' step packets and the paired touchscreen
+title. Withholding encoder edges during the replacement purge must
+cancel the job before resume and leave both heater targets at zero.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic
