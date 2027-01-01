@@ -194,7 +194,7 @@ def client_file(metadata):
             {"width": image["width"], "height": image["height"], "data_size": image["size"]}
             for image in metadata["thumbnails"]
         ],
-        "print_objects": [],
+        "print_objects": metadata.get("print_objects", []),
     }
 
 

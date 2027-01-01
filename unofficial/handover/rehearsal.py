@@ -211,6 +211,17 @@ def load_config(config):
                 reactor.pause(reactor.monotonic() + 0.25)
 
             dispatcher.register_command("G4", slow_dwell)
+
+            def check_exclusion(gcmd):
+                view = printer.lookup_object("exclude_object").get_status()
+                assert view["current_object"] == "LID.STL_1"
+                assert view["excluded_objects"] == ["LID.STL_1"]
+                # SD advanced to X40 while the actual toolhead stayed at X26.
+                assert printer.lookup_object("gcode_move").get_status()["gcode_position"][0] == 40
+                assert tool.get_position()[0] == 26
+                (Path.cwd() / "excluded").touch()
+
+            dispatcher.register_command("SIMULATE_EXCLUSION", check_exclusion)
         manual = (Path.cwd() / "dashboard-manual").exists()
         preparing = manual or (Path.cwd() / "prepare").exists()
         if preparing:
@@ -839,7 +850,15 @@ def exercise(work, process, guarded):
                 and status()["extruder"]["target"] == 205
             )
         )
+
+        def parts():
+            return slicer_request(work, "/printer/objects/query?exclude_object")["result"][
+                "status"
+            ]["exclude_object"]
+
+        wait(lambda: len(parts()["objects"]) == 2)
         for script in (
+            "EXCLUDE_OBJECT NAME=LID.STL_1",
             "M220 S95",
             "M221 S98",
             "M106 S179",
@@ -857,7 +876,11 @@ def exercise(work, process, guarded):
         assert abs(report["gcode_move"]["extrude_factor"] - 0.98) < 0.001
         assert abs(report["fan"]["speed"] - 179 / 255) < 0.01
         assert report["extruder"]["target"] == 210
+        assert parts()["excluded_objects"] == ["LID.STL_1"]
         wait(lambda: status()["print_stats"]["state"] == "complete")
+        assert (work / "excluded").is_file()
+        assert status()["toolhead"]["position"][0] == 24
+        print("Verified dashboard object exclusion and return to the remaining part", flush=True)
         assert status()["extruder"]["target"] == 0
         print(
             "Verified dashboard tuning during buffered SD dispatch through job completion",
@@ -1859,8 +1882,14 @@ def simulate(payload, work, guarded):
     if (work / "dashboard-tune").exists():
         job.write_text(
             "PRINT_START BED=50 HOTEND=205\nG90\nM83\nG1 X20 Y20 E0.1 F600\n"
+            "EXCLUDE_OBJECT_DEFINE NAME=CUBE_0\nEXCLUDE_OBJECT_DEFINE NAME=LID.STL_1\n"
             + "G4 P10\n" * 32
-            + "G1 X24 E0.2 F600\nPRINT_END\n"
+            + "EXCLUDE_OBJECT_START NAME=CUBE_0\n"
+            + "".join(f"G1 X{x} E0.1 F600\n" for x in range(21, 27))
+            + "EXCLUDE_OBJECT_END NAME=CUBE_0\nEXCLUDE_OBJECT_START NAME=LID.STL_1\n"
+            "G1 X40 E0.2 F600\nSIMULATE_EXCLUSION\nEXCLUDE_OBJECT_END NAME=LID.STL_1\n"
+            "EXCLUDE_OBJECT_START NAME=CUBE_0\nG1 X24 E0.2 F600\n"
+            "EXCLUDE_OBJECT_END NAME=CUBE_0\nPRINT_END\n"
         )
     if guarded in (*AUTOMATIC, "colour"):
         job.write_text(

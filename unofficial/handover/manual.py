@@ -21,6 +21,7 @@ HELP = {
     "M220": "Set active print speed to 50–100 percent",
     "M221": "Set active print flow to 90–100 percent",
     "G28": "Home cold idle axes",
+    "EXCLUDE_OBJECT": "Skip a named part in an active external-spool print",
 }
 
 
@@ -36,6 +37,9 @@ def decode(script):
     if not isinstance(script, str) or len(script) > 256 or not script.isascii():
         raise ValueError("Expected a short dashboard gesture")
     text = script.strip(" \r\n").replace("\r\n", "\n")
+    match = re.fullmatch(r"EXCLUDE_OBJECT NAME=([A-Z0-9_.+-]{1,128})", text)
+    if match:
+        return Operation("exclude", match[1])
     if text == "TURN_OFF_HEATERS":
         return Operation("off", "all")
     if text in ("G28", "G28 X", "G28 Y", "G28 Z", "G28 X Y", "G28 X Y Z"):
@@ -107,7 +111,7 @@ class Manual:
         # dispatch waiting for buffer space. Let tuning take the next
         # command slot. Never queue motion, or wait behind a heat soak.
         if mutex.test() and (
-            op.kind not in ("factor", "fan", "light", "heat")
+            op.kind not in ("factor", "fan", "light", "heat", "exclude")
             or req.get_str("state") != "printing"
             or not self.lookup("virtual_sdcard").is_cmd_from_sd()
             or self.lookup("plus4_handover").thermal_wait is not None
@@ -184,7 +188,25 @@ class Manual:
                 raise ValueError("Expected a verified active print")
         elif not idle:
             raise ValueError("Printer is not available for manual control")
-        if op.kind == "fan":
+        if op.kind == "exclude" and running:
+            # Klipper installs a move transform on first exclusion. Keep it
+            # separate from service travel and the tuning tower transform.
+            if (
+                device.slot
+                or device.colours
+                or device.loader
+                or guard
+                or device.thermal_wait is not None
+                or self.lookup("tuning_tower").is_active()
+            ):
+                raise ValueError("Object exclusion requires an external-spool print")
+            view = status("exclude_object")
+            names = [item["name"] for item in view["objects"]]
+            available = set(names).difference(view["excluded_objects"])
+            if len(set(names)) != len(names) or op.name not in available or len(available) < 2:
+                raise ValueError("Choose a unique part and leave another printing")
+            run("EXCLUDE_OBJECT NAME=" + op.name)
+        elif op.kind == "fan":
             run(f"M106 P{op.name} S{op.value}")
         elif op.kind == "factor" and running:
             run(f"{op.name} S{op.value}")

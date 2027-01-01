@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections import deque
@@ -218,31 +219,79 @@ def fields(stream, length, boundary, target, *, local=False):
         require(boundary_line == marker)
 
 
-def plate_preview(archive, plate):
-    # Only the requested plate, never a project cover or another model.
-    expected = (f"Metadata/plate_{plate}.png", f"Metadata/plate_{plate}.jpg")
+def optional_member(archive, expected, limit):
     choices = [item for item in archive.infolist() if item.filename in expected]
     if len(choices) != 1:
         return None
-    image = choices[0]
+    entry = choices[0]
     if (
-        not 0 < image.file_size <= 384 * 1024
-        or image.flag_bits & 1
-        or image.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+        not 0 < entry.file_size <= limit
+        or entry.flag_bits & 1
+        or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
     ):
         return None
     try:
-        with archive.open(image) as stream:
-            data = stream.read(image.file_size + 1)
+        with archive.open(entry) as stream:
+            data = stream.read(entry.file_size + 1)
     except (OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error):
         return None
+    return data if len(data) == entry.file_size else None
+
+
+def plate_objects(archive, plate):
+    """Display-only slice metadata. Never dispatch object names as commands."""
+    raw = optional_member(archive, ("Metadata/slice_info.config",), 256 * 1024)
+    if not raw:
+        return []
+    try:
+        text = raw.decode("utf-8-sig")
+        if "<!" in text or "\0" in text:
+            return []
+        root = ET.fromstring(text)
+    except (ET.ParseError, ValueError):
+        return []
+    if root.tag != "config":
+        return []
+    selected = None
+    for node in root.findall("plate"):
+        indices = [m.get("value") for m in node.findall("metadata") if m.get("key") == "index"]
+        if plate in indices:
+            if selected is not None or indices != [plate]:
+                return []
+            selected = node
+    if selected is None:
+        return []
+    result, seen = [], set()
+    for item in selected.iterfind("object"):
+        code, name, skipped = (item.get(key, "") for key in ("identify_id", "name", "skipped"))
+        if (
+            len(result) >= 256
+            or not re.fullmatch("[1-9][0-9]{0,9}", code)
+            or int(code) > 2147483647
+            or code in seen
+            or not 1 <= len(name) <= 256
+            or not name.isprintable()
+            or skipped not in ("true", "false")
+        ):
+            return []
+        seen.add(code)
+        result.append({"identify_id": int(code), "name": name, "skipped": skipped == "true"})
+    return result
+
+
+def plate_preview(archive, plate):
+    # Only the requested plate, never a project cover or another model.
+    expected = (f"Metadata/plate_{plate}.png", f"Metadata/plate_{plate}.jpg")
+    data = optional_member(archive, expected, 384 * 1024)
+    if not data:
+        return None
     size = preview_size(data)
-    if size and len(data) == image.file_size:
+    if size:
         return (*size, data)
     return None
 
 
-def select_plate(source, plate, out, *, preview=False):
+def select_plate(source, plate, out, *, details=False):
     require(re.fullmatch(r"[1-9][0-9]{0,3}", plate))
     expected = "Metadata/plate_" + plate + ".gcode"
     with zipfile.ZipFile(source) as archive:
@@ -259,7 +308,8 @@ def select_plate(source, plate, out, *, preview=False):
         with archive.open(entry) as src, out.open("xb") as dst:
             shutil.copyfileobj(src, dst, CHUNK)
             require(dst.tell() == entry.file_size)
-        return plate_preview(archive, plate) if preview else None
+        if details:
+            return plate_preview(archive, plate), plate_objects(archive, plate)
 
 
 def receive(stream, size, boundary, directory, *, local=False):
@@ -277,12 +327,12 @@ def receive(stream, size, boundary, directory, *, local=False):
             parts = (folder.split("/") if folder else []) + [name]
             validate_parts(parts)
             f.close()
-            preview = None
+            details = None
             if name.lower().endswith(".3mf"):
                 selected = path.with_suffix(".gcode")
                 try:
-                    preview = select_plate(
-                        path, info.get("plateindex", "1"), selected, preview=True
+                    details = select_plate(
+                        path, info.get("plateindex", "1"), selected, details=True
                     )
                 except Exception:
                     if selected.exists():
@@ -297,7 +347,7 @@ def receive(stream, size, boundary, directory, *, local=False):
                 path,
                 info.get("print") == "true",
                 info.get("plateindex", "1"),
-                preview,
+                details,
             )
         except Exception:
             f.close()
@@ -850,11 +900,14 @@ class Server(ThreadingHTTPServer):
             path = translated
         return path, metadata
 
-    def prepare_upload(self, library, name, path, plate="1", preview=None):
+    def prepare_upload(self, library, name, path, plate="1", details=None):
         mode = self.mode()
         path, metadata = self.prepare_file(path, mode)
         if name.lower().endswith(".3mf"):
             metadata[0]["plateindex"] = plate
+            preview, objects = details or (None, [])
+            if objects:
+                metadata[0]["print_objects"] = objects
             if preview and preview not in metadata[1]:
                 metadata[1].insert(0, preview)
                 del metadata[1][4:]
@@ -871,11 +924,11 @@ class Server(ThreadingHTTPServer):
 
     def store(self, stream, length, boundary, *, local=False):
         with self.exclusive(), tempfile.TemporaryDirectory(dir=self.inbox.name) as tmp:
-            name, path, start, plate, preview = receive(
+            name, path, start, plate, details = receive(
                 stream, length, boundary, Path(tmp), local=local
             )
             self.writable(name)
-            old, identity = self.prepare_upload(self.library, name, path, plate, preview)
+            old, identity = self.prepare_upload(self.library, name, path, plate, details)
             path.unlink()
             change = {
                 "item": dict(self.item(name), root="gcodes"),

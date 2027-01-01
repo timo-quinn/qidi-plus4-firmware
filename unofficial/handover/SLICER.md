@@ -331,8 +331,21 @@ running the stock agent.
 | `/api/qidiclient/files/stats` | File and plate counts, counts by extension, total estimated seconds and whole grams |
 | `/api/qidiclient/config/offical_filament_list` | Material, temperature, colour and vendor tables keyed by numeric ID, when configured |
 
-The list counts only the selected plate of each uploaded archive. Object
-skipping is unavailable and `print_objects` is empty. Display weight is
+The list counts only the selected plate of each uploaded archive.
+`print_objects` reports the plate's `identify_id`, `name` and `skipped`
+values from `Metadata/slice_info.config`. The importer follows the
+[QIDIStudio exporter](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/libslic3r/Format/qds_3mf.cpp#L9132-L9308)
+and the 2.1.3 `xindi` file listing (lines 133733–133820). It accepts
+a single UTF-8 document of up to 256 KiB without a DTD, comments
+or CDATA, one matching plate and up to 256 distinct positive
+object IDs. Missing, ambiguous or invalid metadata and plain G-code
+produce an empty list. Use the same limits for USB imports, which select
+plate 1.
+
+Archive skip flags describe the slicer's saved selection. They do not
+send commands or alter the G-code. For an active job, check the live
+`exclude_object` status and use [manual controls](#manual-controls).
+Display weight is
 truncated to whole grams per file. Unknown estimates contribute zero.
 Re-upload older entries to capture newly supported slicer comments.
 
@@ -500,6 +513,15 @@ request may need local inspection. Do not replay it automatically.
 | Temperatures | Set hotend, bed and installed chamber targets on calibrated PID heaters. Hotend and bed must stay below the configured maximum and below 370 °C and 125 °C respectively. Chamber requests use `M141` with a 65 °C limit and the homing and clearance checks. While printing, only verified external-spool jobs accept positive changes and hotend targets must stay in the extrusion range. Use `TURN_OFF_HEATERS` when idle. |
 | Fans and light | Part, auxiliary and circulation fan settings use the printer's existing `M106` routing. Only the binary `caselight` output is addressable. |
 | Speed and flow | During a verified running print, speed accepts 50–100% and flow accepts 90–100%, matching the paired panel. Pause, faults and active Box changes prevent tuning. |
+| Skip a part | During a verified external-spool print, `EXCLUDE_OBJECT NAME=LID.STL_1` excludes one known part by name. Leave at least one other part active. The dashboard must supply the uppercase Klipper name using letters, digits, `_`, `.`, `+` or `-` within 128 characters. |
+
+Use jobs with matching Klipper object definitions and start and end markers.
+Check `exclude_object.objects` and `excluded_objects` before and after the
+request. Duplicate definitions, repeated exclusions, tuning towers, heat
+waits, Box jobs and reset requests are rejected. Klipper's native move
+filter first observes five extrusion changes. Buffered motion can finish
+and the selected part may receive more material before skipping begins.
+Non-motion commands can still run. Cancel the whole job if needed.
 
 Manual moves preserve the G-code modes and overrides, and bound nominal
 travel to 30 seconds per request. Tuning may wait for the current SD line
@@ -511,6 +533,8 @@ Offline Chromium checks used the stock controls for XYZ, home, extrude,
 retract, three heater targets, three fan outputs, case light and speed
 and flow overrides. The packaged replays separately exercise the controller
 against synthetic endstops, temperature readings and SD traffic.
+The two-part SD replay also checks that a move inside the excluded part
+leaves the simulated toolhead in place and that the next part still moves.
 
 ### Dashboard preferences
 

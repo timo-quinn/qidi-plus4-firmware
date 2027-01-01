@@ -2671,3 +2671,70 @@ def test_box_omits_unconfirmed_climate_sample(material_client, temperature, humi
     view = request(BOX_QUERY)[1]["result"]["status"]
     assert view["box_extras"]["boxes"][0]["aht20_temp"] is None
     assert view["multi_color_controller"]["box"]["box0_aht20_humidity"] is None
+
+
+def test_qidistudio_objects_remain_bound_to_plate_and_never_change_job(client):
+    request, calls, _, _ = client
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as contents:
+        for n in (1, 2):
+            contents.writestr(f"Metadata/plate_{n}.gcode", JOB)
+        contents.writestr(
+            "Metadata/slice_info.config",
+            '<config><plate><metadata key="index" value="1"/>'
+            '<object identify_id="11" name="Wrong" skipped="false"/></plate>'
+            '<plate><metadata key="index" value="2"/>'
+            '<object identify_id="32" name="A&amp;B_id_0_copy_0" skipped="true"/>'
+            '<object identify_id="95" name="Lid_id_1_copy_0" skipped="false"/>'
+            "</plate></config>",
+        )
+    assert (
+        request("/server/files/upload", upload(archive.getvalue(), "set.3mf", plateindex=2))[0]
+        == 201
+    )
+    [item] = request("/api/qidiclient/files/list")[1]["result"]
+    assert item["print_objects"] == [
+        {"identify_id": 32, "name": "A&B_id_0_copy_0", "skipped": True},
+        {"identify_id": 95, "name": "Lid_id_1_copy_0", "skipped": False},
+    ]
+    assert request("/server/files/gcodes/set.3mf") == (200, JOB)
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["duplicate", "plate", "second_index", "large", "id", "skip", "truncated", "entity", "count"],
+)
+def test_invalid_slice_info_yields_no_client_objects(case):
+    item = '<object identify_id="7" name="Example" skipped="false"/>'
+    index = '<metadata key="index" value="1"/>'
+    plate = f"<plate>{index}{item}</plate>"
+    text = f"<config>{plate}</config>"
+    if case == "duplicate":
+        text = text.replace(item, item + item)
+    if case == "plate":
+        text = text.replace(plate, plate + plate)
+    if case == "second_index":
+        text = text.replace(index, index + index.replace("1", "3"))
+    if case == "large":
+        text += " " * 262144
+    if case == "id":
+        text = text.replace('"7"', '"2147483648"')
+    if case == "skip":
+        text = text.replace("false", "True")
+    if case == "truncated":
+        text = text[:-2]
+    if case == "entity":
+        text = '<!DOCTYPE config [<!ENTITY x "part">]>' + text.replace("Example", "&x;")
+    if case == "count":
+        text = text.replace(
+            item,
+            "".join(
+                item.replace('"7"', f'"{i}"').replace("Example", f"p{i}") for i in range(1, 258)
+            ),
+        )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as out:
+        out.writestr("Metadata/slice_info.config", text)
+    with zipfile.ZipFile(buffer) as archive:
+        assert slicer.plate_objects(archive, "1") == []

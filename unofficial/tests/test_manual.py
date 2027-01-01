@@ -309,3 +309,74 @@ def test_no_unbounded_manual_move(script):
     with pytest.raises(ValueError):
         bench.invoke(script)
     assert not bench.scripts
+
+
+@pytest.fixture
+def objects():
+    bench = Bench()
+    bench.state["print_stats"].update(state="printing", filename="pair.gcode")
+    bench.sd.current_file = SimpleNamespace(name="/jobs/pair.gcode")
+    bench.active = True
+    bench.device.thermal_wait = None
+    bench.state["exclude_object"] = {
+        "current_object": "CUBE_0",
+        "objects": [{"name": "CUBE_0"}, {"name": "LID.STL_1"}],
+        "excluded_objects": [],
+    }
+    bench.objects["tuning_tower"] = SimpleNamespace(is_active=lambda: False)
+    return bench
+
+
+def test_exclude_named_object_during_verified_print(objects):
+    objects.invoke("EXCLUDE_OBJECT NAME=LID.STL_1")
+    assert objects.scripts == ["EXCLUDE_OBJECT NAME=LID.STL_1"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "duplicate", "last", "already", "pause", "job", "slot", "tower", "heat", "ended"],
+)
+def test_reject_ambiguous_or_unsafe_object_exclusion(objects, case):
+    status = objects.state["exclude_object"]
+    if case == "missing":
+        status["objects"].pop()
+    if case == "duplicate":
+        status["objects"].append({"name": "LID.STL_1"})
+    if case == "last":
+        status["excluded_objects"] = ["CUBE_0"]
+    if case == "already":
+        status["excluded_objects"] = ["LID.STL_1"]
+    if case == "pause":
+        objects.pause.pause_command_sent = True
+    if case == "job":
+        objects.state["plus4_job"]["ok"] = False
+    if case == "slot":
+        objects.device.slot = "slot0"
+    if case == "tower":
+        objects.objects["tuning_tower"].is_active = lambda: True
+    if case == "heat":
+        objects.device.thermal_wait = 1
+    if case == "ended":
+        objects.active = False
+        objects.sd.current_file = None
+        objects.state["print_stats"]["state"] = "complete"
+    with pytest.raises(ValueError):
+        objects.invoke("EXCLUDE_OBJECT NAME=LID.STL_1")
+    assert not objects.scripts
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "CURRENT=1",
+        "RESET=1",
+        "NAME=X RESET=1",
+        "NAME=a;b",
+        "NAME=X\nG28",
+        "NAME=foo#",
+        "NAME=" + "A" * 129,
+    ],
+)
+def test_no_raw_exclusion_commands(tail):
+    with pytest.raises(ValueError):
+        manual.decode("EXCLUDE_OBJECT " + tail)
