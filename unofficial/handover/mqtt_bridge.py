@@ -10,16 +10,19 @@ import time
 from collections import deque
 
 if __package__:
-    from . import mqtt_report, printctl
+    from . import mqtt_report, printctl, reporting
     from .job_library import Failure
 else:
     import mqtt_report
     import printctl
+    import reporting
     from job_library import Failure
 
 
 class Broker:
-    def __init__(self, server, path, jobs, agent_events=(), *, materials=False, models=False):
+    def __init__(
+        self, server, path, jobs, agent_events=(), *, materials=False, models=False, queries=False
+    ):
         self.server = server
         self.profile = mqtt_report.read(path)
         if jobs and (not self.profile.get("focus_topic") or not server.cloud or not server.control):
@@ -33,6 +36,11 @@ class Broker:
             and self.profile["user"]
         ):
             raise ValueError("Model replies require a bound device topic and public models")
+        if queries and not (
+            self.profile.get("focus_topic") and self.profile["bound"] and self.profile["user"]
+        ):
+            raise ValueError("Status queries require a bound device topic")
+        self.queries = queries
         self.models = models
         self.jobs = jobs
         if materials and not (
@@ -106,7 +114,11 @@ class Broker:
                 self.online = False
 
     def handle(self, session, frame):
-        if not (self.jobs or self.models) or not self.online or self.server.closing.is_set():
+        if (
+            not (self.jobs or self.models or self.queries)
+            or not self.online
+            or self.server.closing.is_set()
+        ):
             return
         stamp = frame.get("ts")
         rpc = frame.get("data")
@@ -132,7 +144,10 @@ class Broker:
         try:
             if rpc.get("jsonrpc", "2.0") != "2.0" or not isinstance(args, dict):
                 raise Failure(-32602, "Invalid request")
-            reply["result"] = self.dispatch(method, args, identity)
+            if self.queries and method in ("printer.objects.query", "printer.objects.subscribe"):
+                reply["result"] = self.objects(session, method, args, identity)
+            else:
+                reply["result"] = self.dispatch(method, args, identity)
         except Failure as exc:
             reply["error"] = {
                 "code": -32602 if exc.status == 400 else exc.status,
@@ -145,6 +160,17 @@ class Broker:
         payload = session.envelope("ack", reply)
         payload["action"] = method
         session.publish(session.up, payload, qos=1)
+
+    def objects(self, session, method, args, identity):
+        if set(args) != {"objects"} or not session.user:
+            raise Failure(400, "Expected a bound object selection")
+        if method == "printer.objects.subscribe":
+            return session.register(identity, args["objects"])
+        fields = reporting.selection(args["objects"])
+        sample = self.sample()
+        if session.instance != self.server.instance or self.server.closing.is_set():
+            raise Failure(409, "Changed printer")
+        return {"eventtime": sample["eventtime"], "status": session.snapshot(sample, fields)}
 
     def control(self, action, args, identity):
         uid = args.get("uid")

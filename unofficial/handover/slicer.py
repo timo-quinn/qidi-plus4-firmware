@@ -532,6 +532,7 @@ class Server(ThreadingHTTPServer):
         mqtt_jobs=False,
         model_config=(),
         mqtt_models=False,
+        mqtt_queries=False,
         mqtt_materials=False,
         mqtt_agent_events=(),
         dashboard_zip=None,
@@ -549,6 +550,8 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Agent forwarding requires a private MQTT profile")
         if mqtt_materials and not mqtt_profile:
             raise ValueError("Material reports require a private MQTT profile")
+        if mqtt_queries and not mqtt_profile:
+            raise ValueError("Status queries require a private MQTT profile")
         if mqtt_models and not (mqtt_profile and model_config):
             raise ValueError("Model sharing requires public models and a private MQTT profile")
         self.model_config = dashboard.model_config(
@@ -686,6 +689,7 @@ class Server(ThreadingHTTPServer):
                     mqtt_agent_events,
                     materials=mqtt_materials,
                     models=mqtt_models,
+                    queries=mqtt_queries,
                 )
                 if device_report_profile:
                     if __package__:
@@ -2624,6 +2628,11 @@ def main():
         action="store_true",
         help="Also share model JSON in replies on the broker uplink",
     )
+    parser.add_argument(
+        "--mqtt-queries",
+        action="store_true",
+        help="Allow public object queries and subscription registration via MQTT",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-agent-event",
@@ -2705,6 +2714,7 @@ def main():
         mqtt_jobs=args.mqtt_jobs,
         model_config=args.model_config,
         mqtt_models=args.mqtt_models,
+        mqtt_queries=args.mqtt_queries,
         mqtt_materials=args.mqtt_materials,
         mqtt_agent_events=args.mqtt_agent_events,
         dashboard_zip=args.dashboard,

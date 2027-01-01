@@ -135,6 +135,7 @@ class Session:
         self.last = self.current = self.pending = self.due = self.deadline = None
         self.instance = self.observed = None
         self.box = box_view.BoxView()
+        self.subscriptions = set()
         self.token = None
         self.objects = {}
         self.previous = {}
@@ -243,9 +244,6 @@ class Session:
             )
             self.observed = transition
         self.poll(now)
-        if "display_status" not in status and "virtual_sdcard" in status:
-            progress = status["virtual_sdcard"].get("progress", 0)
-            sample = dict(sample, status=dict(status, display_status={"progress": progress}))
         return self.report(self.token, now, sample)
 
     def focus(self, action, params):
@@ -293,6 +291,33 @@ class Session:
         }
         return self.box.observe(dict(sample, status=dict(status, plus4_handover=inputs)))
 
+    def snapshot(self, sample, objects):
+        """Limit both subscription updates and one-off reads to public fields."""
+        derived = self.project_box(sample) if objects.keys() & BOX_FIELDS.keys() else {}
+        status = sample["status"]
+        if not status.get("display_status") and "virtual_sdcard" in status:
+            progress = status["virtual_sdcard"].get("progress", 0)
+            status = dict(status, display_status={"progress": progress})
+        current = {}
+        for name, fields in objects.items():
+            source = derived if name in BOX_FIELDS else status
+            values = source.get(name, {})
+            chosen = {k: values[k] for k in fields if k in values}
+            if chosen:
+                current[name] = chosen
+        return current
+
+    def register(self, identity, objects):
+        # The stock subscription ID handshake and focus feed are separate.
+        if objects == {}:
+            self.subscriptions.discard(identity)
+        else:
+            selection(objects)
+            if identity not in self.subscriptions and len(self.subscriptions) >= 32:
+                raise ValueError("Too many subscriptions")
+            self.subscriptions.add(identity)
+        return {"status": "ok"}
+
     def report(self, token, now, sample):
         """Publish only the latest authorised selection, including on a quiet printer."""
         if token is None or token is not self.token or not self.user:
@@ -305,21 +330,14 @@ class Session:
         if not self.full and now - self.last_report < self.interval:
             return False
         full = self.full or (self.period and now - self.last_full >= self.period)
-        current = {}
         try:
-            derived = self.project_box(sample) if self.objects.keys() & BOX_FIELDS.keys() else {}
+            current = self.snapshot(sample, self.objects)
         except box_view.Failure as exc:
             # The HTTP monitor can see a newer lane change while this query
             # is in flight. Retry with a fresh sample, preserving full sync.
             if exc.status == 409:
                 return False
             raise
-        for name, fields in self.objects.items():
-            source = derived if name in BOX_FIELDS else sample["status"]
-            values = source.get(name, {})
-            chosen = {k: values[k] for k in fields if k in values}
-            if chosen:
-                current[name] = chosen
         status = {}
         for name, values in current.items():
             old = self.previous.get(name, {})

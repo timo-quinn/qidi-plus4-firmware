@@ -418,6 +418,7 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
         options = {
             "mqtt_profile": path,
             "mqtt_jobs": True,
+            "mqtt_queries": True,
             "reconnect_job": True,
             "model_config": [model],
             "mqtt_models": True,
@@ -435,6 +436,17 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
                 )
                 assert request("server.mqtt.model_config", {}, 12)["result"] == {
                     "Plus4": {"sizes": [0.4]}
+                }
+                selected = {"objects": {"print_stats": None}}
+                assert request("printer.objects.subscribe", selected, 15)["result"] == {
+                    "status": "ok"
+                }
+                assert request("printer.objects.query", selected, 16)["result"] == {
+                    "eventtime": 42,
+                    "status": {"print_stats": {"state": "standby"}},
+                }
+                assert request("printer.objects.subscribe", {"objects": {}}, 15)["result"] == {
+                    "status": "ok"
                 }
                 assert request("printer.print.start", {"filename": "local.gcode"}, 2)["error"]
                 assert not source.requests

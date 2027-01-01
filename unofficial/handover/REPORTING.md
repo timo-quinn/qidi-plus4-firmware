@@ -161,6 +161,33 @@ block may not survive a restart. Disable the old profile before restarting.
 After authorised re-enrolment, provision a fresh private broker profile
 at a new path. Do not reuse credentials for a lost binding.
 
+## Read-only broker queries
+
+Add `--mqtt-queries` to a bridge with a private `--mqtt-profile`, a bound
+user and an assigned device topic. This option shares selected process
+data on `up/<shard>`. Limit read access to that topic. Print controls,
+model files and manual material labels each require separate permissions.
+Use the same serial number, freshness rules, JSON-RPC ID and
+[outer request fields](#broker-job-requests) as a job request.
+
+| Method | Example params | Result |
+| --- | --- | --- |
+| `printer.objects.query` | `{"objects":{"print_stats":["state"],"extruder":["temperature"]}}` | One Klippy sample with `eventtime` and `status` under the same public field limits as focus. |
+| `printer.objects.subscribe` | `{"objects":{"print_stats":null}}` | Register the request ID for this connection. The result is `{"status":"ok"}`. |
+| `printer.objects.subscribe` | `{"objects":{}}` | Remove the same request ID. |
+
+The 2.1.3 MQTT special request handler checks the object map, adds or
+discards the ID and returns the acknowledgement (`coroutines.c` lines
+34412–35127). Use `focus.start` separately for a live feed. Registration
+does not replace the current selection or start a second feed. The
+bridge holds up to 32 IDs per connection and clears them on disconnect.
+An invalid selection cannot change an existing registration.
+
+The query path checks a fresh sample against the commissioned service
+instance. A missing object contributes no fields. A request for private
+fields fails before sampling. Tests use synthetic identities, a loopback
+TLS broker and a Klippy fixture.
+
 ## Model configuration replies
 
 The 2.1.3 `MQTTClient._handle_model_config_request` handler reads UTF-8

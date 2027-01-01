@@ -569,6 +569,7 @@ def test_mqtt_model_permission_is_separate_from_jobs(monkeypatch, enabled, jobs)
         )
         return sent.pop()["data"]
 
+    assert call("printer.objects.query", {"objects": {"fan": None}})["error"]["code"] == -32601
     method = "server.mqtt.model_config"
     if enabled:
         assert call(method, {})["result"] == data
@@ -671,3 +672,127 @@ def test_reject_ambiguous_focus_envelopes_before_rpc(extra):
         broker,
     )
     assert not calls
+
+
+@pytest.fixture
+def object_channel(monkeypatch):
+    from unofficial.handover import mqtt_bridge, reporting
+
+    monkeypatch.setattr(bridge, "read", lambda _: profile())
+    server = SimpleNamespace(
+        work=None, control=False, instance="fixture", closing=threading.Event()
+    )
+    broker = mqtt_bridge.Broker(server, None, False, queries=True)
+    broker.online = True
+    messages = []
+
+    def publish(topic, payload, **kw):
+        messages.append((topic, json.loads(payload), kw))
+
+    session = reporting.Session(
+        SimpleNamespace(publish=publish), serial="test-printer", version="1", ver="1"
+    )
+    session.connect(shard="test", user="bound")
+    session.instance = "fixture"
+    status = {
+        "plus4_handover": {"instance": "fixture", "job_uid": "private"},
+        "webhooks": {"state": "ready"},
+        "print_stats": {"state": "printing", "filename": "private.gcode", "uid": "private"},
+        "fan": {"speed": 0.3},
+        "virtual_sdcard": {"progress": 0.6, "file_path": "/private"},
+    }
+    calls = []
+
+    def read(work, method, **kwargs):
+        assert method == "objects/query"
+        calls.append(kwargs["objects"])
+        return {"eventtime": 42.5, "status": dict(status)}
+
+    monkeypatch.setattr(bridge.printctl, "request", read)
+
+    def query(objects, method="printer.objects.query", rid=5):
+        rpc = {"method": method, "params": {"objects": objects}, "id": rid}
+        frame = {
+            "serialNumber": "test-printer",
+            "event": "request",
+            "ts": int(time.time() * 1000),
+            "data": rpc,
+        }
+        broker.handle(session, frame)
+        topic, payload, kw = messages.pop()
+        assert topic == "up/test" and kw == {"retain": False, "qos": 1}
+        assert (
+            payload["event"] == "ack"
+            and payload["action"] == method
+            and payload["data"]["id"] == rid
+        )
+        assert "private" not in str(payload)
+        return payload["data"]
+
+    return query, session, calls, status
+
+
+def test_broker_query_projection_does_not_replace_focus_or_enable_controls(object_channel):
+    query, session, calls, status = object_channel
+    token = session.focus(
+        "focus.start", {"objects": {"fan": []}, "expireAt": int(time.time() * 1000) + 10000}
+    )
+    objects = {"print_stats": None, "fan_generic cooling_fan": ["speed"], "display_status": []}
+    assert query(objects)["result"] == {
+        "status": {
+            "print_stats": {"state": "printing"},
+            "fan_generic cooling_fan": {"speed": 0.3},
+            "display_status": {"progress": 0.6},
+        },
+        "eventtime": 42.5,
+    }
+    assert session.token is token and not session.previous
+    assert query({}, "printer.print.pause")["error"]["code"] == -32601
+    assert query({}, "printer.gcode.script")["error"]["code"] == -32601
+    assert len(calls) == 1
+    status["plus4_handover"]["instance"] = "different"
+    assert "error" in query(objects)
+
+
+def test_broker_subscription_registration_is_scoped_to_connection_and_id(object_channel):
+    query, session, calls, _ = object_channel
+    method = "printer.objects.subscribe"
+    for rid in (7, 7, "7"):
+        assert query({"print_stats": ["state"]}, method, rid)["result"] == {"status": "ok"}
+    assert session.subscriptions == {7, "7"} and session.token is None
+    assert query({}, method, 7)["result"] == {"status": "ok"}
+    assert session.subscriptions == {"7"}
+    for rid in range(31):
+        assert "result" in query({"extruder": []}, method, rid)
+    assert "error" in query({"extruder": []}, method, 35)
+    session.connect(shard="test", user="other")
+    assert not session.subscriptions and not calls
+
+
+@pytest.mark.parametrize(
+    "objects",
+    [
+        {"print_stats": ["uid"]},
+        {"print_stats": ["filename"]},
+        {"virtual_sdcard": ["file_path"]},
+        {"plus4_handover": None},
+        {"extruder": ["gcode"]},
+        None,
+        [],
+    ],
+)
+def test_broker_rejects_invalid_selection_before_sampling(object_channel, objects):
+    query, session, calls, _ = object_channel
+    for method in ("printer.objects.query", "printer.objects.subscribe"):
+        assert query(objects, method)["error"]["code"] == -32602
+    assert not session.subscriptions and not calls
+
+
+def test_no_queries_without_bound_device(monkeypatch):
+    from unofficial.handover import mqtt_bridge
+
+    record = profile()
+    del record["focus_topic"]
+    monkeypatch.setattr(bridge, "read", lambda _: record)
+    with pytest.raises(ValueError, match="bound device topic"):
+        mqtt_bridge.Broker(SimpleNamespace(), None, False, queries=True)
