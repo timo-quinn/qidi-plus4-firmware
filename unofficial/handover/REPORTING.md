@@ -172,7 +172,8 @@ The `u/<userId>` route receives focused `printer_subscribe_status`
 updates. A client may select printing speed and extrusion factors, fan
 speeds, printer and Box temperatures and display progress. The
 `fan_generic cooling_fan` speed mirrors `fan`. The `print_stats_manager`
-selection exposes `main_status` and `current_step`. Free-form macro
+selection exposes `main_status` and the [macro step counter](SLICER.md#live-print-phases)
+`current_step`. Free-form macro
 messages and saved status stacks stay local. The reporter
 uses virtual SD progress when the display object is absent. Neither the
 job UID nor the display message is available through focus.

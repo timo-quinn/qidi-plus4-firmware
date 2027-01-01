@@ -1133,9 +1133,22 @@ def exercise(work, process, guarded):
         )
         labels = status()["print_stats_manager"]
         assert labels["main_status_stack"] == ["homing"] and labels["sub_status"] == "Probing"
+        api(
+            work,
+            "gcode/script",
+            script="SET_PRINT_SUB_STATUS SUB_STATUS=First\nSET_PRINT_SUB_STATUS SUB_STATUS=First\nSET_PRINT_SUB_STATUS SUB_STATUS=Second",
+        )
+        progress = slicer_request(
+            work, "/printer/objects/query?print_stats_manager=current_step,sub_status"
+        )
+        assert progress["result"]["status"]["print_stats_manager"] == {
+            "current_step": 2,
+            "sub_status": "Second",
+        }
         api(work, "gcode/script", script="POP_PRINT_STATUS")
         labels = status()["print_stats_manager"]
-        assert labels["main_status"] == "homing" and labels["sub_status"] == "Probing"
+        assert labels["main_status"] == "homing" and labels["sub_status"] == "Second"
+        assert labels["current_step"] == 0
         api(work, "gcode/script", script="SET_PRINT_MAIN_STATUS MAIN_STATUS=ready")
         print("Verified QIDIStudio part fan and macro status stack", flush=True)
         assert abs(view()["fan_generic auxiliary_cooling_fan"]["speed"] - 0.5) < 0.01

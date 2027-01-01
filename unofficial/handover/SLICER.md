@@ -458,7 +458,12 @@ Use `print_stats.state`, `webhooks.state` and the operator's guard and
 heater checks for actual machine state. The phase labels cannot establish
 readiness or authorise any action. For example, a stopped job can show
 `ready` with `Stopped` because the stock phase vocabulary has no error
-state. `current_step` stays zero as in the 2.1.3 status module.
+state. `current_step` counts changes to the sub-status made through
+`SET_PRINT_SUB_STATUS`. Repeating a message keeps the count. A change
+to the main phase or its message through `SET_PRINT_MAIN_STATUS` resets
+it. Popping resets the count only when the main phase changes. Service
+phases that temporarily take priority show zero. The counter is for
+display and does not measure physical probe or motor progress.
 
 Trusted local macros can use `SET_PRINT_MAIN_STATUS MAIN_STATUS=homing
 SUB_STATUS=Homing`, `SET_PRINT_SUB_STATUS SUB_STATUS=Probing`,

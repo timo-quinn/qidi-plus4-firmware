@@ -107,6 +107,16 @@ class PrintStatus:
             self.stack.clear()
             self.owner = owner
 
+        priority = self.service_labels(state)
+        if priority:
+            return (*priority, 0)
+        if self.override:
+            return self.override
+        if state == "printing":
+            return "printing", "Printing", 0
+        return "ready", "", 0
+
+    def service_labels(self, state):
         device = self.printer.lookup_object("plus4_handover")
         prep = device.preparation
         colour = device.colours
@@ -147,20 +157,16 @@ class PrintStatus:
             return "ready", "Stopped"
         if state == "paused":
             return "pausing", "Paused"
-        if self.override:
-            return self.override
-        if state == "printing":
-            return "printing", "Printing"
-        return "ready", ""
+        return None
 
     def get_status(self, eventtime):
-        main, sub = self.current(eventtime)
+        main, sub, step = self.current(eventtime)
         return {
             "main_status": main,
             "sub_status": sub,
             "main_status_stack": [main for main, _ in self.stack],
             "sub_status_stack": [sub for _, sub in self.stack],
-            "current_step": 0,
+            "current_step": step,
         }
 
     def labels(self):
@@ -177,21 +183,24 @@ class PrintStatus:
         main = gcmd.get("MAIN_STATUS", "")
         if main not in MAIN:
             raise gcmd.error("Unknown print phase")
-        _, sub = self.labels()
-        self.override = main, sub if gcmd.get_int("KEEP_SUB", 0) else self.message(gcmd)
+        current, sub, step = self.labels()
+        message = sub if gcmd.get_int("KEEP_SUB", 0) else self.message(gcmd)
+        self.override = main, message, step if (main, message) == (current, sub) else 0
 
     def set_sub(self, gcmd):
-        main, _ = self.labels()
-        self.override = main, self.message(gcmd)
+        main, sub, step = self.labels()
+        message = self.message(gcmd)
+        self.override = main, message, step + int(message != sub)
 
     def push(self, gcmd):
-        pair = self.labels()
+        pair = self.labels()[:2]
         if len(self.stack) >= 32:
             raise gcmd.error("Print status stack full")
         self.stack.append(pair)
 
     def pop(self, gcmd):
-        _, sub = self.labels()
+        main, sub, step = self.labels()
         if self.stack:
             # 2.1.3 POP applies KEEP_SUB even though it saves both labels.
-            self.override = self.stack.pop()[0], sub
+            restored, _ = self.stack.pop()
+            self.override = restored, sub, step if main == restored else 0

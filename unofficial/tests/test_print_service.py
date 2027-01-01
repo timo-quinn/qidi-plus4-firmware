@@ -2178,3 +2178,40 @@ def test_tag_events_require_fresh_unambiguous_idle_spool(cause):
     assert poll(4) is None
     assert poll(12 if cause == "late" else 5.2) == (1 if cause == "insert" else None)
     assert poll(15) is None
+
+
+def test_stock_step_counter_is_scoped_to_the_visible_macro_phase(gate):
+    gate.device.loader = gate.device.colours = None
+    manager = gate.handlers["print_stats_manager"]
+
+    def send(name, **args):
+        gate.handlers[name](SimpleNamespace(get=args.get, get_int=args.get, error=ValueError))
+        return manager.get_status(1)["current_step"]
+
+    main = "SET_PRINT_MAIN_STATUS"
+    sub = "SET_PRINT_SUB_STATUS"
+    assert send(main, MAIN_STATUS="leveling_calibration", SUB_STATUS="Start") == 0
+    assert send(sub, SUB_STATUS="Probe") == 1
+    assert send(sub, SUB_STATUS="Probe") == 1
+    assert send(sub, SUB_STATUS="Adjust") == 2
+    assert send(main, MAIN_STATUS="leveling_calibration", KEEP_SUB=1) == 2
+    assert send(main, MAIN_STATUS="leveling_calibration", SUB_STATUS="Adjust") == 2
+    assert send("PUSH_PRINT_STATUS") == 2
+    assert send(sub, SUB_STATUS="Repeat") == 3
+    assert send("POP_PRINT_STATUS") == 3
+    with pytest.raises(ValueError):
+        send(sub, SUB_STATUS="invalid\nline")
+    assert manager.get_status(1)["current_step"] == 3
+    gate.device.preparation.update(phase="running", step="mesh")
+    assert manager.get_status(1)["current_step"] == 0
+    gate.device.preparation.update(phase="complete", step=None)
+    assert manager.get_status(1)["current_step"] == 3
+    assert send(main, MAIN_STATUS="leveling_calibration") == 0
+    assert send("PUSH_PRINT_STATUS") == 0
+    assert send(main, MAIN_STATUS="input_shaping") == 0
+    assert send(sub, SUB_STATUS="Axis X") == 1
+    assert send("POP_PRINT_STATUS") == 0
+    assert manager.get_status(1)["sub_status"] == "Axis X"
+    assert send(sub, SUB_STATUS="Done") == 1
+    gate.obj["print_stats"].update(state="printing", filename="tmp.gcode")
+    assert manager.get_status(1)["current_step"] == 0

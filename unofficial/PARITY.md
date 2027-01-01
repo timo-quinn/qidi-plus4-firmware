@@ -33,6 +33,11 @@ has not been exercised in Chromium.
 Separate packaged checks exercised the QIDIStudio part fan command and
 relative retract, SD bed warmup, material temperature waits and the
 Klipper status stack. Client requests used synthetic fixtures.
+An offline comparison with the external 2.1.3 `print_stats_manager.py`
+matched all five fields after 12,240 macro commands in an idle fixture.
+This covered all 24 main phases, repeat messages, step changes, both
+`KEEP_SUB` values and nested push and pop. The independent host gives
+actual heater waits, pauses and service operations display priority.
 Ten file-output cases exercised standalone load, unload and ejection from
 QIDIStudio command fixtures and the paired page 114 replay, a direct
 two-temperature lane change with directional purge, interruption during
