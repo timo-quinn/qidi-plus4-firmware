@@ -151,6 +151,7 @@ def prepare(
             "candidate.py",
             "accessories.py",
             "panel_files.py",
+            "panel_images.py",
             "feed.py",
             "colours.py",
             "runout.py",

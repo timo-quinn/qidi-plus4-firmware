@@ -49,6 +49,49 @@ def estimate(data):
     return int(duration[1]) if duration else None
 
 
+def jpeg_size(data):
+    """Walk length-delimited header segments up to the first frame."""
+    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        return None
+    position = 2
+    while position + 4 <= len(data):
+        if data[position] != 255:
+            break
+        marker = data[position + 1]
+        if marker in (0xDA, 0xD9):
+            break
+        if marker == 255:
+            position += 1
+            continue
+        length = int.from_bytes(data[position + 2 : position + 4], "big")
+        if length < 2 or position + 2 + length > len(data):
+            break
+        if marker in (0xC0, 0xC1, 0xC2) and length >= 8:
+            height, width = struct.unpack_from(">HH", data, position + 5)
+            return width, height
+        position += 2 + length
+    return None
+
+
+def preview_size(data):
+    if len(data) > 384 * 1024:
+        return None
+    if data.startswith(b"\xff\xd8"):
+        size = jpeg_size(data)
+        if size and min(size) > 0 and max(size) <= 1024:
+            return size
+        return None
+    if (
+        24 <= len(data) <= 384 * 1024
+        and data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+        and data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+    ):
+        w, h = struct.unpack(">II", data[16:24])
+        if 0 < w <= 1024 and 0 < h <= 1024:
+            return w, h
+    return None
+
+
 def inspect_job(path):
     """Read bounded slicer comments before translation strips them."""
     with path.open("rb") as stream:
@@ -78,8 +121,8 @@ def inspect_job(path):
         )
         if field:
             details[key] = float(field[1])
-    # Only pass through small PNG previews with matching dimensions. Never
-    # decompress client images on the print host or use embedded file names.
+    # Index bounded images without decoding pixels or trusting embedded names.
+    # Only the optional panel renderer decodes an image on selection.
     encoded = None
     for line in data.splitlines():
         if len(images) >= 4:
@@ -88,24 +131,25 @@ def inspect_job(path):
             encoded = None
             continue
         line = line[1:].strip()
-        if line.startswith(b"thumbnail begin "):
+        if line.startswith((b"thumbnail begin ", b"thumbnail_JPG begin ", b"thumbnail_PNG begin ")):
             encoded = None
-            match = re.fullmatch(rb"thumbnail begin (\d{1,4})x(\d{1,4}) (\d{1,6})", line)
+            match = re.fullmatch(
+                rb"(thumbnail(?:_JPG|_PNG)?) begin (\d{1,4})x(\d{1,4}) (\d{1,6})", line
+            )
             if match:
-                width, height, length = map(int, match.groups())
+                end = match[1] + b" end"
+                width, height, length = map(int, match.groups()[1:])
                 if 0 < width <= 1024 and 0 < height <= 1024 and 0 < length <= 512 * 1024:
                     encoded = bytearray()
         elif encoded is not None:
-            if line == b"thumbnail end":
+            if line == end:
                 if len(encoded) == length:
                     try:
-                        png = base64.b64decode(encoded, validate=True)
+                        preview = base64.b64decode(encoded, validate=True)
                     except binascii.Error:
-                        png = b""
-                    if png.startswith(
-                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", width, height)
-                    ) and png.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"):
-                        images.append((width, height, png))
+                        preview = b""
+                    if preview_size(preview) == (width, height):
+                        images.append((width, height, preview))
                 encoded = None
             elif len(encoded) + len(line) <= length:
                 encoded.extend(line)
@@ -349,10 +393,12 @@ class Library:
                 (name, identity, mode, info.st_mtime, info.st_size, b"", json.dumps(details)),
             )
             folder, slash, _ = name.rpartition("/")
-            for i, (width, height, png) in enumerate(images):
-                label = f"{folder}{slash}.thumbs/{identity}-{i}.png"
+            for i, (width, height, image) in enumerate(images):
+                extension = "jpg" if image.startswith(b"\xff\xd8") else "png"
+                label = f"{folder}{slash}.thumbs/{identity}-{i}.{extension}"
                 db.execute(
-                    "INSERT INTO previews VALUES (?,?,?,?,?)", (identity, label, width, height, png)
+                    "INSERT INTO previews VALUES (?,?,?,?,?)",
+                    (identity, label, width, height, image),
                 )
             digest = hashlib.sha256()
             with path.open("rb") as source:
@@ -552,7 +598,7 @@ class Library:
             "SELECT path FROM previews WHERE job=? ORDER BY path", (old,)
         ).fetchall()
         for index, (path,) in enumerate(previews):
-            target = f"{folder}{slash}.thumbs/{new}-{index}.png"
+            target = f"{folder}{slash}.thumbs/{new}-{index}{Path(path).suffix}"
             if move:
                 db.execute("UPDATE previews SET path=? WHERE path=?", (target, path))
             else:

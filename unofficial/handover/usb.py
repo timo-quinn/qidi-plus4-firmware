@@ -155,11 +155,12 @@ class Media:
                     left -= len(chunk)
                 if source.read(1) or identity(os.fstat(source.fileno())) != expected:
                     raise ValueError("Media changed during import")
+            preview = None
             if name.lower().endswith(".3mf"):
                 plate = path.with_name("plate.gcode")
-                self.server.extract_plate(path, "1", plate)
+                preview = self.server.extract_plate(path, "1", plate, preview=True)
                 path = plate
-            return self.server.prepare_upload(self.library, name, path)[1]
+            return self.server.prepare_upload(self.library, name, path, preview=preview)[1]
 
     def refresh(self, stop=None):
         self.skipped = 0

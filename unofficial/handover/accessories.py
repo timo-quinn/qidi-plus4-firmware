@@ -133,7 +133,9 @@ class Accessories:
                         report = cycle(session, port, printctl.WORK, self.stop)
                         if report["properties"]:
                             self.state = "connected"
-                        if self.stop.wait(1):
+                        # Allow a full two-fragment batch to drain at 115200.
+                        # Resume normal polling once the preview is complete.
+                        if self.stop.wait(0.5 if report.get("picture_pending") else 1):
                             break
                 finally:
                     fcntl.ioctl(port.fileno(), termios.TIOCNXCL)

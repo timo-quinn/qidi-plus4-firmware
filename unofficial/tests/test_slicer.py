@@ -2221,3 +2221,111 @@ def test_malformed_material_catalog_refused(tmp_path, bad):
     source.write_text(bad)
     with pytest.raises(ValueError):
         slicer.dashboard.Catalog(source)
+
+
+def test_plate_preview_is_bound_to_selected_3mf_job(client):
+    request, calls, _, _ = client
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as contents:
+        for n in range(1, 4):
+            contents.writestr(f"Metadata/plate_{n}.gcode", JOB)
+        contents.writestr("Metadata/plate_1.png", b"bad")
+        contents.writestr("Metadata/plate_2.png", png)
+        contents.writestr("Metadata/plate_3.png", png + b"x" * 393216)
+        contents.writestr("../plate_1.png", png)
+    for plate in (1, 2, 3):
+        assert (
+            request(
+                "/server/files/upload", upload(archive.getvalue(), "plate.3mf", plateindex=plate)
+            )[0]
+            == 201
+        )
+        previews = request("/server/files/thumbnails?filename=plate.3mf")[1]["result"]
+        if plate == 2:
+            [item] = previews
+            assert item["width"] == item["height"] == 1
+            assert request("/server/files/gcodes/" + item["thumbnail_path"]) == (200, png)
+        else:
+            assert not previews
+        assert request("/server/files/gcodes/plate.3mf") == (200, JOB)
+    assert not calls
+
+
+@pytest.mark.parametrize("kind", ["thumbnail_JPG", "thumbnail"])
+def test_jpeg_preview_survives_copy_with_correct_extension(client, kind):
+    image = pytest.importorskip("PIL.Image")
+    request, calls, _, _ = client
+    target = io.BytesIO()
+    image.new("RGB", (48, 24), "green").save(target, "JPEG")
+    jpg = target.getvalue()
+    encoded = base64.b64encode(jpg)
+
+    def payload(width):
+        return (
+            f"; {kind} begin {width}x24 {len(encoded)}\n; ".encode()
+            + encoded
+            + f"\n; {kind} end\n".encode()
+            + JOB
+        )
+
+    for width in (49, 48):
+        assert request("/server/files/upload", upload(payload(width), "source.gcode"))[0] == 201
+        previews = request("/server/files/thumbnails?filename=source.gcode")[1]["result"]
+        assert len(previews) == int(width == 48)
+    assert request(
+        "/server/files/copy", {"source": "gcodes/source.gcode", "dest": "gcodes/copy.gcode"}
+    )[0] in (200, 201)
+    [item] = request("/server/files/thumbnails?filename=copy.gcode")[1]["result"]
+    assert item["thumbnail_path"].endswith(".jpg")
+    assert request("/server/files/gcodes/" + item["thumbnail_path"]) == (200, jpg)
+    from unofficial.handover import panel_images
+
+    assert panel_images.convert(jpg)
+    assert not calls
+
+
+def test_rejected_post_discards_late_body_before_socket_close(client, monkeypatch):
+    import socket
+
+    _, calls, _, server = client
+    path = "/printer/multi_color_controller/flow_stop"
+    finished = threading.Event()
+    unread = []
+    finish = slicer.Handler.finish
+
+    def inspect(handler):
+        try:
+            handler.connection.settimeout(0.3)
+            unread.append(handler.rfile.read1(2))
+        except OSError:
+            unread.append(None)
+        finally:
+            finish(handler)
+            finished.set()
+
+    monkeypatch.setattr(slicer.Handler, "finish", inspect)
+    with socket.create_connection(server.server_address, timeout=2) as sock:
+        sock.sendall(
+            (
+                f"POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: bad\r\n"
+                "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"
+            ).encode()
+        )
+        # The response must not wait for a body. A second TCP packet can
+        # still arrive while the peer is getting the rejection.
+        data = sock.recv(1024)
+        assert data.startswith(b"HTTP/1.1 401")
+        sock.sendall(b"{}")
+        sock.shutdown(socket.SHUT_WR)
+        while True:
+            block = sock.recv(1024)
+            if not block:
+                break
+            data += block
+        assert json.loads(data.split(b"\r\n\r\n", 1)[1])["error"]["code"] == 401
+    assert finished.wait(1)
+    assert unread == [b""]
+    assert not calls

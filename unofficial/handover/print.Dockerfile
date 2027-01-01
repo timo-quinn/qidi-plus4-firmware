@@ -6,8 +6,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     python3-can python3-numpy python3-yaml
 ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pil
 COPY --from=archive / /zip/
-COPY handover/runout.py handover/colours.py handover/feed.py handover/feed_rehearsal.py handover/accessories.py handover/panel_files.py handover/provision.py handover/control.py handover/resident.py handover/candidate.py handover/printing.py handover/printctl.py handover/slicer.py handover/job_library.py handover/cloud.py handover/usb.py handover/job_history.py handover/preferences.py handover/dashboard.py handover/manual.py handover/bridge_rpc.py handover/camera.py handover/timelapse.py handover/reporting.py handover/mqtt_bridge.py handover/mqtt_report.py handover/studio.py handover/*.service handover/*.sh handover/rehearsal.py ./unofficial/handover/
+COPY handover/runout.py handover/colours.py handover/feed.py handover/feed_rehearsal.py handover/accessories.py handover/panel_files.py handover/panel_images.py handover/provision.py handover/control.py handover/resident.py handover/candidate.py handover/printing.py handover/printctl.py handover/slicer.py handover/job_library.py handover/cloud.py handover/usb.py handover/job_history.py handover/preferences.py handover/dashboard.py handover/manual.py handover/bridge_rpc.py handover/camera.py handover/timelapse.py handover/reporting.py handover/mqtt_bridge.py handover/mqtt_report.py handover/studio.py handover/*.service handover/*.sh handover/rehearsal.py ./unofficial/handover/
 COPY remote_agent.py ./unofficial/
 RUN --network=none <<'SH'
 set -eu

@@ -22,7 +22,7 @@ device web views, cloud connections and real printing remain unverified.
 | `GET /server/files/roots`, `GET /server/files/list?root=gcodes`, `GET /server/files/directory?path=gcodes` | Inspect the virtual root, list the whole library or browse one logical folder. Add `extended=true` to directory queries for metadata. Both `gcodes/` and the display client's `gcodes//.cache` lookup are accepted. |
 | `POST /server/files/directory`, `DELETE /server/files/directory` | Create a logical folder or remove an empty one. Supply `path` including the `gcodes/` prefix. |
 | `POST /server/files/move`, `POST /server/files/copy` | Move, rename or copy a job or folder. Supply `source` and `dest` including the `gcodes/` prefix. |
-| `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG previews. |
+| `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG and JPEG previews. |
 | `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview, optionally with a numeric `date` query. For 3MF entries this returns only the selected plate's G-code. |
 | `DELETE /server/files/delete_batch_file` | Send `path` as one `gcodes/` path or a JSON array of up to 256 distinct job paths. Also available as `server.files.delete_batch_file`. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
@@ -520,11 +520,13 @@ explicit folders and 256 local jobs. Mounted media uses a separate cache.
 
 The scanner reads up to 2 MiB of the selected G-code before Studio conversion. It
 recognises selected slicer, diameter and layer comments, printing time estimates
-and up to four
-`thumbnail begin` PNG blocks, each up to 1024 by 1024 pixels and 512 KiB
-of base64. It checks the header and size without decoding image pixels.
-Archive artwork, proprietary panel formats, range requests and a full
-Moonraker metadata scan are outside this implementation.
+and up to four PNG or JPEG previews. Supported block names are
+`thumbnail`, `thumbnail_PNG` and `thumbnail_JPG`. Each image is limited to
+1024 by 1024 pixels and 512 KiB of base64. The scanner checks the header
+and dimensions without decoding pixels. For local and USB 3MFs it gives
+priority to a single matching `Metadata/plate_N.png` or `Metadata/plate_N.jpg`
+of at most 384 KiB. Ambiguous or missing artwork leaves embedded previews
+available. Reimport an old entry to index additional previews.
 
 ### Browse on the 2.1.3 panel
 
@@ -547,7 +549,7 @@ row press is accepted. Select a file to open page 5. It displays the
 logical path and, for recognised slicer comments, the estimated print time.
 Back returns to the listing. The recording indicator follows the bridge's
 recorder. Use the USB tab for [mounted jobs](#mounted-usb-jobs) and Local
-to return. Proprietary panel thumbnails are not supported.
+to return. Add [image previews](#panel-thumbnails) to see the selected model.
 
 For an attended, commissioned printer only, `--control --panel-start`
 enables the Print button and includes `--panel-files`. Using `--control`
@@ -584,6 +586,44 @@ Back, Print, bed levelling, recording and Box selection.
 [Transcript tests](../tests/test_panel_files.py) and the packaged cancellation
 replay verify the host frames. The physical panel layout and UART timing
 still need a bench check.
+
+### Panel thumbnails
+
+Use `--panel-thumbnails` on the slicer bridge to include `--panel-files`
+and request an image on page 5. Install Pillow in the **bridge** Python
+environment, for example with `python -m pip install Pillow` in the
+dedicated environment above. Leave this option off for text-only viewing.
+It gives the display no permission to start jobs. Only use trusted job
+files and current image decoders.
+
+After a confirmed selection, the panel requests the upload revision.
+The bridge prefers a 272 by 272 preview and otherwise tries the largest
+available images first. It scales the picture to fit a black square,
+encodes it as RGB565 ColPic 3 and atomically replaces one temporary
+response in the private runtime directory. Missing or rejected images
+leave the name and estimate visible. The printer process checks the
+revision, symbols, palette, run lengths and pixel count before writing.
+Neither filenames nor uploaded bytes become serial commands.
+
+The host clears and hides `cp0` on entry. It sends up to two 2048-byte
+fragments per confirmed, quiet refresh at 115200 baud. Touches take
+priority and the picture becomes visible only after the last fragment.
+A changed selection or service, leaving the preview, or an active print
+ends transfer. Detailed pictures can take several seconds. The 60-second
+selection deadline still applies. Check the full filename before printing.
+
+The 2.1.3 `refresh_page_preview` and `send_cmd_cp_image` routines establish
+the component and command framing. The stock client temporarily raises
+the baud rate. This bridge keeps the existing speed to avoid losing the
+control channel during a partial transfer. The independent
+[encoder](panel_images.py) matched the cached ARM64 `ColPic_EncodeStr`
+output byte for byte on eleven synthetic pixel patterns with up to
+1024 colours. The reference matches the [recorded library digest](../../analysis/firmware/lineage/key-files.json).
+The independent renderer reduces larger palettes to 3/4/3 bits per
+channel. No stock encoder or conversion script is distributed.
+[Wire tests](../tests/test_panel_thumbnails.py) and a packaged Klippy
+replay check host output. Physical rendering, transfer timing and panel
+buffer capacity remain unverified.
 
 ### Mounted USB jobs
 
@@ -630,7 +670,8 @@ as for the corresponding [local start](README.md#local-operator-controls).
 The bridge selects `start`, `start-colour` or `start-auto` from the
 commissioned service. Normal uploads must already use the independent
 job lifecycle. For `.3mf` and `.gcode.3mf` only the exact
-`Metadata/plate_N.gcode` member is read. Plate numbering begins at 1
+`Metadata/plate_N.gcode` member supplies print commands. Local imports
+can also retain the selected plate's preview as described above. Plate numbering begins at 1
 and defaults to 1. Duplicate or missing selections fail. Archive paths
 never become host paths. A multipart name never goes into a command.
 

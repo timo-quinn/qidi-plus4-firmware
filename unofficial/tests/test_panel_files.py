@@ -67,9 +67,18 @@ def replay(tmp_path, monkeypatch, request):
         assert report["action"] is None
         return report["page"], frames
 
-    control = getattr(request, "param", False)
+    control = getattr(request, "param", False) is True
+    pictures = getattr(request, "param", False) == "pictures"
+    if pictures:
+        pytest.importorskip("PIL.Image")
     with slicer.Server(
-        tmp_path, "a" * 64, port=0, panel_files=True, control=control, panel_start=control
+        tmp_path,
+        "a" * 64,
+        port=0,
+        panel_files=True,
+        panel_thumbnails=pictures,
+        control=control,
+        panel_start=control,
     ) as server:
         job = tmp_path / "fixture"
         job.write_bytes(b"M0\n")
@@ -362,3 +371,64 @@ def test_usb_tabs_preview_start_and_removal(replay, tmp_path, monkeypatch):
     server.refresh_panel()
     assert b't6.txt="NO USB"' in tick(5, 1, 4)[1]
     assert b't0.txt="jobs"' in tick(4, 6)[1]
+
+
+@pytest.mark.parametrize("replay", ["pictures"], indirect=True)
+def test_selected_preview_is_chunked_once_and_cancelled_on_replacement(replay, tmp_path):
+    import io
+
+    from unofficial.handover import panel_images
+
+    image = pytest.importorskip("PIL.Image")
+    tick, server, _ = replay
+    buffer = io.BytesIO()
+    picture = image.new("RGB", (272, 272))
+    picture.putdata([(255, 0, 0), (0, 255, 0)] * (272 * 136))
+    picture.save(buffer, "PNG")
+    png = buffer.getvalue()
+    server.library.publish("sample0.gcode", tmp_path / "fixture", "test", ({}, [(272, 272, png)]))
+    server.refresh_panel()
+    tick(3, 35, 4)
+    assert b"cp0.close()" in tick(4, 1, 5)[1]
+    server.refresh_panel()
+    sent = []
+    for _ in range(40):
+        page, frames = tick(5)
+        assert page == 5 and not any(f.startswith(b"baud") for f in frames)
+        parts = [f for f in frames if f.startswith(b'cp0.write("')]
+        assert 0 < len(parts) <= 2 and all(len(f) <= 2061 and f.endswith(b'")') for f in parts)
+        sent.extend(f[11:-2] for f in parts)
+        if b"vis cp0,1" in frames:
+            break
+    else:
+        pytest.fail("Preview never completed")
+    assert b"".join(sent) == panel_images.convert(png)
+    assert not any(b"cp0" in f for f in tick(5)[1])
+    tick(5, 0, 4)
+    tick(4, 1, 5)
+    assert any(f.startswith(b"cp0.write") for f in tick(5)[1])
+    server.library.publish("sample0.gcode", tmp_path / "fixture", "test", ({}, []))
+    server.refresh_panel()
+    page, frames = tick(5, 1, 4)
+    assert page == 4 and not any(f.startswith(b"cp0.write") for f in frames)
+    assert not server.panel_response
+
+
+@pytest.mark.parametrize("replay", ["pictures"], indirect=True)
+def test_thumbnail_never_forwards_corrupt_or_stale_serial_text(replay):
+    from pathlib import Path
+
+    tick, server, _ = replay
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    root = Path(server.inbox.name)
+    revision = server.library.metadata("sample0.gcode")["uuid"].encode()
+    for data in (
+        b"b" * 32 + b"0" * 100,
+        revision + b'");page 7\xff\xff\xff',
+        revision + b"0" * 300000,
+    ):
+        (root / "preview.colpic").write_bytes(data)
+        _, frames = tick(5)
+        assert not any(b"cp0.write" in f or b"page 7" in f or b"vis cp0,1" in f for f in frames)
+    assert tick(5, 0, 4)[0] == 4

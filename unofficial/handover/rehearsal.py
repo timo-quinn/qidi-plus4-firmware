@@ -1279,16 +1279,33 @@ def exercise(work, process, guarded):
         from .slicer import Server
 
         if guarded == "cancel":
-            with Server(work, "a" * 64, port=0, panel_files=True) as browser:
+            import base64
+
+            from unofficial.screen.protocol import END
+
+            from .panel_images import encode
+
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            with Server(work, "a" * 64, port=0, panel_thumbnails=True) as browser:
                 browser.library.publish(
-                    "parts/test.gcode", work / "test.gcode", "simulation", ({}, [])
+                    "parts/test.gcode", work / "test.gcode", "simulation", ({}, [(1, 1, png)])
                 )
                 browser.refresh_panel()
                 assert panel_cycle(work, session, 3, 35, 4)["page"] == 4
                 page = panel_cycle(work, session, 4, 0)
                 assert any(frame.startswith(b't0.txt="test.gcode"') for frame in page["frames"])
+                assert panel_cycle(work, session, 4, 0, 5)["page"] == 5
+                browser.refresh_panel()
+                preview = panel_cycle(work, session, 5)["frames"]
+                assert b'cp0.write("' + encode([0] * 272**2, 272) + b'")' + END in preview
+                assert preview[-1] == b"vis cp0,1" + END
+                assert panel_cycle(work, session, 5, 0, 4)["page"] == 4
                 assert panel_cycle(work, session, 4, 33, 3)["page"] == 3
-                print("Verified paired library browsing and home return", flush=True)
+                print(
+                    "Verified paired library browsing, ColPic preview and home return", flush=True
+                )
         assert panel_cycle(work, session, 3, 0)["action"] == "light"
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         try:

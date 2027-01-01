@@ -24,7 +24,18 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import bridge_rpc, camera, cloud, dashboard, manual, printctl, studio, timelapse, usb
+    from . import (
+        bridge_rpc,
+        camera,
+        cloud,
+        dashboard,
+        manual,
+        panel_images,
+        printctl,
+        studio,
+        timelapse,
+        usb,
+    )
     from . import panel_files as catalog
     from .job_history import History
     from .job_library import (
@@ -34,6 +45,7 @@ if __package__:
         Library,
         Queue,
         inspect_job,
+        preview_size,
         relative,
         validate_parts,
     )
@@ -46,6 +58,7 @@ else:
     import dashboard
     import manual
     import panel_files as catalog
+    import panel_images
     import printctl
     import studio
     import timelapse
@@ -58,6 +71,7 @@ else:
         Library,
         Queue,
         inspect_job,
+        preview_size,
         relative,
         validate_parts,
     )
@@ -193,7 +207,31 @@ def fields(stream, length, boundary, target):
         require(boundary_line == marker)
 
 
-def select_plate(source, plate, out):
+def plate_preview(archive, plate):
+    # Only the requested plate, never a project cover or another model.
+    expected = (f"Metadata/plate_{plate}.png", f"Metadata/plate_{plate}.jpg")
+    choices = [item for item in archive.infolist() if item.filename in expected]
+    if len(choices) != 1:
+        return None
+    image = choices[0]
+    if (
+        not 0 < image.file_size <= 384 * 1024
+        or image.flag_bits & 1
+        or image.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+    ):
+        return None
+    try:
+        with archive.open(image) as stream:
+            data = stream.read(image.file_size + 1)
+    except (OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error):
+        return None
+    size = preview_size(data)
+    if size and len(data) == image.file_size:
+        return (*size, data)
+    return None
+
+
+def select_plate(source, plate, out, *, preview=False):
     require(re.fullmatch(r"[1-9][0-9]{0,3}", plate))
     expected = "Metadata/plate_" + plate + ".gcode"
     with zipfile.ZipFile(source) as archive:
@@ -210,6 +248,7 @@ def select_plate(source, plate, out):
         with archive.open(entry) as src, out.open("xb") as dst:
             shutil.copyfileobj(src, dst, CHUNK)
             require(dst.tell() == entry.file_size)
+        return plate_preview(archive, plate) if preview else None
 
 
 def receive(stream, size, boundary, directory):
@@ -226,10 +265,13 @@ def receive(stream, size, boundary, directory):
             parts = (folder.split("/") if folder else []) + [name]
             validate_parts(parts)
             f.close()
+            preview = None
             if name.lower().endswith(".3mf"):
                 selected = path.with_suffix(".gcode")
                 try:
-                    select_plate(path, info.get("plateindex", "1"), selected)
+                    preview = select_plate(
+                        path, info.get("plateindex", "1"), selected, preview=True
+                    )
                 except Exception:
                     if selected.exists():
                         selected.unlink()
@@ -238,7 +280,13 @@ def receive(stream, size, boundary, directory):
                 path = selected
             else:
                 require(name.lower().endswith(".gcode") and "plateindex" not in info)
-            return "/".join(parts), path, info.get("print") == "true", info.get("plateindex", "1")
+            return (
+                "/".join(parts),
+                path,
+                info.get("print") == "true",
+                info.get("plateindex", "1"),
+                preview,
+            )
         except Exception:
             f.close()
             path.unlink()
@@ -325,6 +373,7 @@ class Server(ThreadingHTTPServer):
         camera_source=None,
         recording=None,
         panel_files=False,
+        panel_thumbnails=False,
         panel_start=False,
         usb_directory=None,
         job_origin=None,
@@ -357,7 +406,7 @@ class Server(ThreadingHTTPServer):
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
         self.key, self.work, self.control = key, work, control
-        self.panel_files = panel_files or panel_start
+        self.panel_files = panel_files or panel_start or panel_thumbnails
         self.panel_start = panel_start
         self.panel_response = []
         self.panel_stamp = -1
@@ -389,6 +438,9 @@ class Server(ThreadingHTTPServer):
                 self.resources.callback(self.dashboard.archive.close)
             self.inbox = tempfile.TemporaryDirectory(dir=work)
             self.resources.callback(self.inbox.cleanup)
+            self.pictures = (
+                panel_images.Publisher(Path(self.inbox.name)) if panel_thumbnails else None
+            )
             self.library = Library(Path(self.inbox.name), library)
             self.usb = usb.Media(usb_directory, self) if usb_directory else None
             if library is not None:
@@ -442,7 +494,10 @@ class Server(ThreadingHTTPServer):
                 self.recorder.settings["enabled"] if self.recorder else None,
                 self.panel_response,
                 self.usb,
+                self.pictures.folder.name if self.pictures else "",
             )
+            if self.pictures:
+                self.pictures.refresh(self.library, self.usb)
 
     def _panel_loop(self, channel):
         # The private datagram socket has no durable queue or retry path.
@@ -774,11 +829,14 @@ class Server(ThreadingHTTPServer):
             path = translated
         return path, metadata
 
-    def prepare_upload(self, library, name, path, plate="1"):
+    def prepare_upload(self, library, name, path, plate="1", preview=None):
         mode = self.mode()
         path, metadata = self.prepare_file(path, mode)
         if name.lower().endswith(".3mf"):
             metadata[0]["plateindex"] = plate
+            if preview and preview not in metadata[1]:
+                metadata[1].insert(0, preview)
+                del metadata[1][4:]
         if (
             self.usb
             and library is self.usb.library
@@ -792,9 +850,9 @@ class Server(ThreadingHTTPServer):
 
     def store(self, stream, length, boundary):
         with self.exclusive(), tempfile.TemporaryDirectory(dir=self.inbox.name) as tmp:
-            name, path, start, plate = receive(stream, length, boundary, Path(tmp))
+            name, path, start, plate, preview = receive(stream, length, boundary, Path(tmp))
             self.writable(name)
-            old, identity = self.prepare_upload(self.library, name, path, plate)
+            old, identity = self.prepare_upload(self.library, name, path, plate, preview)
             path.unlink()
             change = {
                 "item": dict(self.item(name), root="gcodes"),
@@ -1303,7 +1361,7 @@ class Handler(BaseHTTPRequestHandler):
             if ".thumbs" in name.split("/"):
                 data = library.preview(name)
                 source = io.BytesIO(data)
-                mime, size = "image/png", len(data)
+                mime, size = ("image/jpeg" if name.endswith(".jpg") else "image/png"), len(data)
             else:
                 # Bound runtime staging to one file. Cancellation uses a
                 # separate command path and never waits for a download.
@@ -1517,6 +1575,35 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, KeyError, RuntimeError, sqlite3.Error):
             code, body = 503, {"error": {"code": 503, "message": "Check printer before retrying"}}
         self.reply(code, body)
+        if code == 401 and self.command in ("POST", "DELETE"):
+            self.discard_rejected_body()
+
+    def discard_rejected_body(self):
+        # Headers and JSON often arrive on separate TCP packets. Closing
+        # with unread data can reset the connection and lose the 401.
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            len(lengths) != 1
+            or "Transfer-Encoding" in self.headers
+            or not re.fullmatch(r"[0-9]{1,5}", lengths[0])
+        ):
+            return
+        remaining = int(lengths[0])
+        if not 0 < remaining <= bridge_rpc.LIMIT:
+            return
+        deadline = time.monotonic() + 0.15
+        with contextlib.suppress(OSError):
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                block = self.rfile.read1(remaining)
+                if not block:
+                    break
+                remaining -= len(block)
 
     do_POST = do_DELETE = do_GET
 
@@ -1540,6 +1627,11 @@ def main():
     )
     parser.add_argument(
         "--panel-files", action="store_true", help="Share local job names with a paired display"
+    )
+    parser.add_argument(
+        "--panel-thumbnails",
+        action="store_true",
+        help="Enable panel browsing with 272-pixel image previews (requires Pillow)",
     )
     parser.add_argument(
         "--panel-start",
@@ -1600,6 +1692,7 @@ def main():
         camera_source=args.camera,
         recording=args.timelapse,
         panel_files=args.panel_files,
+        panel_thumbnails=args.panel_thumbnails,
         panel_start=args.panel_start,
         usb_directory=args.usb,
         job_origin=args.job_origin,

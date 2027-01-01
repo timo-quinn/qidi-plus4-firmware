@@ -10,6 +10,11 @@ import uuid
 from pathlib import Path
 from typing import NamedTuple
 
+if __package__:
+    from . import panel_images
+else:
+    import panel_images
+
 CATALOG = "panel-library.json"
 LIMIT = 4 * 1024**2
 
@@ -21,9 +26,12 @@ class Catalog(NamedTuple):
     recording: object
     response: list
     usb: object
+    pictures: str = ""
 
 
-def publish(work, instance, library, route="", recording=None, response=None, media=None):
+def publish(
+    work, instance, library, route="", recording=None, response=None, media=None, pictures=""
+):
     with library.connect() as db:
         db.execute("BEGIN")
         jobs = {
@@ -48,7 +56,7 @@ def publish(work, instance, library, route="", recording=None, response=None, me
         [
             instance,
             time.monotonic(),
-            Catalog(jobs, folders, route, recording, response or [], online),
+            Catalog(jobs, folders, route, recording, response or [], online, pictures),
         ],
         ensure_ascii=False,
     ).encode()
@@ -99,6 +107,7 @@ def read(work, status):
                 for value in jobs.values()
             )
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.route)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.pictures)
             or not isinstance(catalog.response, list)
             or catalog.recording is not None
             and type(catalog.recording) is not bool
@@ -124,10 +133,16 @@ class Browser:
         self.notice = None
         self.until = 0
         self.route = None
+        self.transfer = None
+        self.pictures = ""
 
     def available(self, catalog):
         name, revision = self.selection
-        return catalog.jobs.get(name, [None])[0] == revision and self.route == catalog.route
+        return (
+            catalog.jobs.get(name, [None])[0] == revision
+            and self.route == catalog.route
+            and self.pictures == catalog.pictures
+        )
 
     def preview(self, catalog):
         name, _ = self.selection
@@ -229,6 +244,7 @@ class Browser:
                 if revision:
                     self.selection = (self.folder + name, revision)
                     self.route = catalog.route
+                    self.pictures = catalog.pictures
                     self.until = time.monotonic() + 60
                     self.notice = self.request = None
                     return self.preview(catalog)
@@ -336,6 +352,28 @@ def browse(session, port, status, deadline, stop, report, catalog, opening, work
         for line in lines:
             write(line.encode("ascii") + END)
         count = len(lines)
+        if page == 5 and source != page:
+            browser.transfer = None
+            if catalog.pictures:
+                write(b"vis cp0,0" + END)
+                write(b"cp0.close()" + END)
+                count += 2
+                browser.transfer = panel_images.Transfer(
+                    work / catalog.pictures, browser.selection[1]
+                )
+        elif page == 5 and browser.transfer and not browser.request and not report["events"]:
+
+            def emit(command):
+                # Let pending touches take precedence over the next image fragment.
+                if port.in_waiting or stop.is_set() or bench.monotonic() + 0.25 >= deadline:
+                    return False
+                frame = command + END
+                if port.write(frame) != len(frame):
+                    raise OSError("Short panel preview write")
+                return True
+
+            count += browser.transfer.send(emit)
+            report["picture_pending"] = bool(browser.transfer.image)
         session.page = page
     session.confirmed = status["plus4_panel"]
     report.update(page=page, properties=count)
