@@ -362,6 +362,19 @@ def valid_readers(mapping):
     )
 
 
+def recovery_capable(slot, feed, colours):
+    if slot is None:
+        return feed is None and colours is None
+    if colours is None:
+        return True
+    return (
+        feed is None
+        and isinstance(colours, dict)
+        and isinstance(colours.get("automatic"), dict)
+        and "transit" in colours["automatic"]
+    )
+
+
 def accessories(doc):
     require(
         isinstance(doc, dict)
@@ -393,8 +406,9 @@ def accessories(doc):
     if "power_loss" in doc:
         require(
             doc["power_loss"] is True
-            and not {"slot", "feed", "colours", "reader_map"}.intersection(doc),
-            "Power-loss recovery requires an external spool",
+            and ("slot" not in doc or ("machine" in doc and "box" in doc))
+            and recovery_capable(doc.get("slot"), doc.get("feed"), doc.get("colours")),
+            "Recovery requires external filament, a guarded lane or automatic colours with measured travel",
         )
     if "automatic_tags" in doc:
         require(

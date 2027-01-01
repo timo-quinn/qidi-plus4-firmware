@@ -1491,3 +1491,15 @@ def test_insert_needs_measured_lane_and_room_for_three_passes(reserve):
         auto["insert_mm"] = value
         with pytest.raises(ValueError, match="insert"):
             printing.check_colours(p, MACHINE, BOX, "slot2")
+
+
+def test_power_loss_requires_automatic_transit(plan):
+    profile = automatic_profile(plan)
+    doc = {"power_loss": True, "box": BOX, "machine": MACHINE, "colours": profile, "slot": "slot2"}
+    with pytest.raises(ValueError, match="measured travel"):
+        printing.accessories(doc)
+    profile["automatic"]["transit"] = {"area": [8, 8, 25, 25], "travel_z": 9}
+    assert printing.accessories(doc)["power_loss"] is True
+    profile["automatic"]["transit"]["travel_z"] = 1
+    with pytest.raises(ValueError, match="travel bounds"):
+        printing.accessories(doc)

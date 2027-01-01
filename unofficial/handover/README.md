@@ -123,8 +123,8 @@ unsupported.
   systemd state directory for the print service user. This directory
   holds the [automatic reload preference](#automatic-spare-lanes) and
   [recent SD print records](SLICER.md#print-history) for each commission.
-  With `--power-loss` it also holds a private copy of the active external
-  spool job and its latest eligible [checkpoint](#interrupted-external-spool-jobs).
+  With `--power-loss` it also holds a private copy of the active
+  SD job and its latest eligible [checkpoint](#interrupted-external-spool-jobs).
   Keep the root recovery directory and the commission read-only to this user.
 - A reviewed initramfs-tools image needs `initramfs-hook.sh` as an
   executable build hook and `premount.sh` as an executable
@@ -410,7 +410,8 @@ of print completion. Check status after every transition.
 ### Interrupted external spool jobs
 
 **Simulation only.** The resident print profile accepts `--power-loss`
-during provisioning for an external spool, including `--no-box`. This
+during provisioning for an external spool, a confirmed single lane or
+[automatic colours with measured travel](#interrupted-automatic-box-jobs). This
 changes the commissioning digest. It never starts heating or moving on
 boot. Service rollback remains independent of job recovery.
 
@@ -438,8 +439,15 @@ leave private working files on disk. Treat them as sensitive.
    or bed probing over a part. Proceed only on a qualified fixture
    where the original coordinate system, tramming and identical mesh
    can be established safely. The stationary, cold, homed machine
-   must have at least 5 mm above the saved Z and a clear XY route.
+   with an external spool or confirmed lane must have filament at the inlet, at least
+   5 mm above the saved Z and a clear XY route. For automatic colours
+   use the station and empty-path checks below instead.
    This check cannot detect taller obstacles or a moved part.
+   For a single commissioned lane check `record.lane`, the actual spool,
+   the loaded path and inlet. Use `printctl.py confirm-loaded --yes`
+   after the inputs have been stable for at least two seconds. The
+   controller checks the armed lane and live switch counters twice.
+   No single-lane feed is requested during recovery.
 3. Only after verification, use `printctl.py power-loss-resume
    --checkpoint TOKEN --yes` with the full `record.checkpoint` value.
    This consumes the record before submitting the continuation to native
@@ -453,10 +461,8 @@ the remaining bytes. It retains the latest supported `M73` report and
 rebuilds QIDIStudio object definitions and the active part. Excluding
 a part retires the earlier checkpoint for that job. Duplicate names
 or ambiguous part boundaries prevent recovery. Unsupported prefixes
-such as custom macros and
-coordinate transforms fail closed. Active object exclusions, automatic
-Box feeds, multicolour changes and nested recoveries are outside this
-path. Completion and cancellation retire the checkpoint asynchronously.
+such as custom macros and coordinate transforms fail closed.
+Active object exclusions and nested recoveries are unsupported. Completion and cancellation retire the checkpoint asynchronously.
 A sudden power cut can lose pending records, including a terminal event.
 
 The packaged replay kills Klippy, removes both runtime copies, starts a
@@ -465,6 +471,36 @@ checks restored fan commands, position, part selection, incremental
 extrusion and final heater targets. A second replay checks that a part
 exclusion leaves no resumable selection after the restart. This exercises process loss. Power failure on real media,
 motor position, heat, adhesion and safe physical access remain unverified.
+
+### Interrupted automatic Box jobs
+
+Use the same [inspection and single-use release](#interrupted-external-spool-jobs)
+only with an automatic `--colours` plan that includes measured `transit`
+bounds. A single-lane profile uses the confirmed path described above.
+Recovery never runs at boot. Do not enable it on unqualified equipment.
+
+* Compare `record.box.tool`, `mapping`, `present` and `auto_reload` with
+  the actual spools and the interrupted job. A logical tool may have
+  moved to a spare. Presence switches cannot identify a spool replaced
+  while power was off. Abandon recovery if any identity is uncertain.
+* Verify the cold machine is at the measured station entry with the
+  same tramming, mesh and origin. The guard must be disarmed and both
+  the shared path and printer inlet clear. Verify the entire station,
+  purge and travel route is clear of the part. The saved XY must be
+  inside `transit.area` and `travel_z` at least 5 mm above the saved Z.
+* On release the controller checks the live inventory and counters again
+  after scanning the selection. It loads the saved lane, heats and purges
+  for its material, then lifts and traverses under supervision. The SD
+  preamble descends at the saved XY. Earlier tool changes are skipped.
+  The remaining tool commands use the saved mapping. A lost future spool
+  or changed reload policy prevents admission. Acceptance indicates
+  submission only. Monitor the feed, `colour.phase` and print status.
+
+Before a tool transfer or final automatic unload the controller retires
+the last record and drops outstanding motion callbacks for that lane.
+Failure to confirm retirement within five seconds stops the change.
+Recovery becomes possible again only after a new eligible marker is
+durable. There is no continuation from the middle of a transfer.
 
 ### Attended cold preparation
 
@@ -1397,6 +1433,14 @@ and a spare. `material-first` starts on the nonzero tool's spare.
 `material-abort` cancels during the wait. `material-slip` injects an
 encoder edge there. Both must stop before engagement, with no replacement
 purge or resume. Temperature observations are synthetic.
+
+The `power-loss-lane` case refuses recovery without a newly armed
+lane and checks that continuation emits no feeder steps.
+The `power-loss-box` and `power-loss-spare` cases kill Klippy after
+a T0 to T1 change, remove the runtime jobs and restart from a private
+copy. They check the T1 feed, 215 °C target, incremental extrusion,
+return to T0, heater shutdown and motor packets. `power-loss-box-missing`
+removes T1 on restart and checks for a retained record and zero steps.
 
 The `start-spare` replay requests `T1` with both primary lanes empty.
 Only the assigned `T1` spare may produce forward or reverse packets.

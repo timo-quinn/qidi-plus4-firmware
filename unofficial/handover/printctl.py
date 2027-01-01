@@ -466,7 +466,9 @@ def recovery(work, action, checkpoint=None, directory=None):
     except Exception:
         (work / "printer_data/gcodes" / name).unlink()
         raise
-    return request(work, method, action="resume", **params)
+    return request(
+        work, method, action="resume", timeout=2460 if "box" in record else 120, **params
+    )
 
 
 def main():

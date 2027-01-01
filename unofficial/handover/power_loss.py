@@ -1,4 +1,4 @@
-"""External-spool checkpoints. Only the local operator can release a continuation."""
+"""External spool and Box checkpoints. Only the local operator can release a continuation."""
 
 import hashlib
 import json
@@ -50,7 +50,37 @@ def number(n, low, high):
 
 
 def validate(point):
-    check(set(point) == FIELDS)
+    check(set(point) in (FIELDS, FIELDS | {"box"}, FIELDS | {"lane"}))
+    if "lane" in point:
+        check(point["lane"] in ("slot0", "slot1", "slot2", "slot3"))
+    if "box" in point:
+        box = point["box"]
+        check(isinstance(box, dict) and set(box) == {"tool", "mapping", "present", "auto_reload"})
+        lanes = box["mapping"]
+        present = box["present"]
+        check(
+            isinstance(lanes, dict)
+            and 2 <= len(lanes) <= 4
+            and set(lanes) == {"T" + str(i) for i in range(len(lanes))}
+        )
+        check(
+            all(
+                isinstance(s, str) and s in ("slot0", "slot1", "slot2", "slot3")
+                for s in lanes.values()
+            )
+            and len(set(lanes.values())) == len(lanes)
+        )
+        check(
+            isinstance(present, list)
+            and len(present) == 4
+            and all(type(v) is bool for v in present)
+        )
+        check(
+            isinstance(box["tool"], str)
+            and box["tool"] in lanes
+            and present[int(lanes[box["tool"]][-1])]
+        )
+        check(box["auto_reload"] is None or type(box["auto_reload"]) is bool)
     xyz = point["xyz"]
     check(
         isinstance(xyz, list)
@@ -119,6 +149,8 @@ def restore(point):
     yield "PRINT_START " + " ".join(
         f"{k.upper()}={decimal(point[k])}" for k in ("bed", "hotend", "chamber")
     )
+    if "box" in point:
+        yield point["box"]["tool"]
     yield "G90"
     yield "M220 S100"
     yield f"G1 X{x} Y{y} F3000"
@@ -213,10 +245,9 @@ class Store:
 
     def inspect(self, last):
         key, data = self.read()
-        check(
-            isinstance(data, dict)
-            and set(data) == FIELDS | {"profile", "instance", "source", "sha256", "size"}
-        )
+        meta = {"profile", "instance", "source", "sha256", "size"}
+        check(meta <= set(data))
+        validate({k: v for k, v in data.items() if k not in meta})
         check(
             last
             and last.outcome == "interrupted"
@@ -225,7 +256,6 @@ class Store:
             == (self.profile, last.instance, last.source, last.size),
             "Expected the latest interrupted job on this commission",
         )
-        validate({k: data[k] for k in FIELDS})
         check(type(data["size"]) is int and 0 < data["offset"] < data["size"] <= LIMIT)
         check(isinstance(data["sha256"], str) and DIGEST.fullmatch(data["sha256"]))
         check(private(self.source).st_size == data["size"])
@@ -253,6 +283,15 @@ class Store:
                             and src.tell() <= data["size"]
                         )
                         digest.update(line)
+                        if "box" in data:
+                            code = line.partition(b";")[0].strip().upper()
+                            if re.fullmatch(rb"T[0-9]+", code):
+                                box = data["box"]
+                                lane = box["mapping"].get(code.decode("ascii"))
+                                check(
+                                    lane and box["present"][int(lane[-1])],
+                                    "Missing future recovery spool",
+                                )
                         if re.match(rb"\s*G[0123]\s", line, re.IGNORECASE):
                             motion = True
                         dst.write(line)
@@ -272,7 +311,7 @@ class Store:
         sync(self.root)
 
 
-# A prefix with arbitrary macros, coordinate transforms or tool changes cannot
+# A prefix with arbitrary macros, coordinate transforms or unknown tools cannot
 # be reconstructed from the modal snapshot. Do not copy historical motion.
 SIMPLE = {
     "G0",
@@ -314,6 +353,8 @@ def verify_prefix(src, data, digest):
         from studio import definition
     objects = {}
     latest_progress = None
+    box = data.get("box", {})
+    last_tool = None
     total = 0
     current = None
     started = False
@@ -329,6 +370,8 @@ def verify_prefix(src, data, digest):
         if not started:
             check(name == "PRINT_START")
             started = True
+        elif command in box.get("mapping", {}):
+            last_tool = command
         elif name == "M73":
             report = re.fullmatch(r"M73\s+P([0-9]{1,3})(?:\s+R([0-9]{1,6}))?", command)
             if report and 0 < int(report[1]) < 100:
@@ -357,6 +400,7 @@ def verify_prefix(src, data, digest):
                 "Unsupported recovery prefix",
             )
     check(started and marker(command, data), "Expected an exact SD progress boundary")
+    check(last_tool == box.get("tool"), "Checkpoint tool differs from SD selection")
     result = ([latest_progress] if latest_progress else []) + list(objects.values())
     if current:
         result.append("EXCLUDE_OBJECT_START NAME=" + current)
@@ -384,18 +428,45 @@ def geometry(state):
     return hashlib.sha256(encode(data)).hexdigest()
 
 
-def setup(state, device):
+def armed_lane(guard, slot, now, mode):
+    tokens, sample = guard._read(now)
+    check(
+        guard._mode(now) == mode
+        and guard.reason is None
+        and not guard.pause_requested
+        and guard.slot == slot
+        and tokens.get(slot) == guard.token
+        and guard.token is not None
+        and guard.last is not None
+        and 0 <= now - guard.last <= 1
+        and not (guard.motion and guard.motion.stalled),
+        "Unstable recovery lane",
+    )
+    return guard.epoch, sample
+
+
+def matches(point, device):
+    if device.slot is None:
+        return "lane" not in point and "box" not in point
+    if getattr(device, "colours", None):
+        return "box" in point
+    return point.get("lane") == device.slot
+
+
+def setup(state, device, *, restarting=False):
+    automatic = getattr(device, "colours", None) is not None
+    occupied = device.slot is not None and not (automatic and restarting)
     move = state["gcode_move"]
     check(
-        device.slot is None
+        (device.slot is None or not device.uart_only)
         and state["toolhead"]["homed_axes"] == "xyz"
         and state["z_tilt"]["applied"] is True
         and not state["exclude_object"]["excluded_objects"]
         and state[INLET]["enabled"] is True
-        and state[INLET]["filament_detected"] is True
+        and state[INLET]["filament_detected"] is (not automatic or occupied)
         and (
             device.uart_only
-            or (state[BOX]["online"] is True and state[BOX]["path_occupied"] is False)
+            or (state[BOX]["online"] is True and state[BOX]["path_occupied"] is occupied)
         )
         and all(abs(move["position"][i] - move["gcode_position"][i]) < 1e-5 for i in range(3)),
         "Check filament, homing, tilt and coordinate system",
@@ -403,8 +474,11 @@ def setup(state, device):
 
 
 def ready(state, point, device):
-    setup(state, device)
+    setup(state, device, restarting=True)
     check(geometry(state) == point["mesh"], "Different mesh or origin")
+    check(matches(point, device))
+    if "box" in point:
+        return
     for z in (state["toolhead"]["position"][2], state["gcode_move"]["gcode_position"][2]):
         check(number(z, point["xyz"][2] + 5, 270), "Insufficient Z clearance")
 
@@ -419,6 +493,10 @@ class Job:
         self.archived = False
         self.markers = {}
         self.saved = threading.Event()
+        self.revision = 0
+        self.retired = threading.Event()
+        self.retired.set()
+        self.started_retirement = None
         self.stamp = self.identity(src.fileno())
         check(self.stamp[-1] == size and 0 < size <= LIMIT)
         if hasattr(os, "pread"):
@@ -433,6 +511,27 @@ class Job:
     def identity(fd):
         info = os.fstat(fd)
         return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+    def callback(self, point):
+        revision = self.revision
+
+        def clocked(deadline):
+            if revision == self.revision:
+                self.due(deadline, point)
+
+        return clocked
+
+    def retire(self):
+        # A lane transition invalidates even motion still in lookahead.
+        with self.worker.cv:
+            self.revision += 1
+            self.points.clear()
+            if self.latest or self.durable or not self.retired.is_set():
+                self.retired.clear()
+                self.worker.signal()
+            self.latest = self.durable = None
+            self.saved.clear()
+            self.markers.clear()
 
     def due(self, deadline, point):
         if self is self.worker.job and math.isfinite(deadline):
@@ -497,6 +596,8 @@ class Writer:
                 if job:
                     fd, job.fd = job.fd, None
                     point = job.latest
+                    revision = job.revision
+                    retire = not job.retired.is_set()
             try:
                 if not job:
                     self.store.path.unlink(missing_ok=True)
@@ -513,11 +614,19 @@ class Writer:
                         self.fault = False
                     finally:
                         os.close(fd)
-                if point and job.archived and self.job is job:
+                if retire:
+                    self.store.path.unlink(missing_ok=True)
+                    sync(self.store.root)
+                    with self.cv:
+                        if job.revision == revision:
+                            job.retired.set()
+                if point and job.archived and self.job is job and job.revision == revision:
                     self.store.commit(job.instance, job.name, point)
-                    job.durable = point["offset"]
-                    job.saved.set()
-                    self.fault = False
+                    with self.cv:
+                        if job.revision == revision:
+                            job.durable = point["offset"]
+                            job.saved.set()
+                            self.fault = False
             except (OSError, ValueError):
                 self.fault = True
 
@@ -527,7 +636,9 @@ def install(printer, device, profile, log, directory=ROOT):
         from .printing import idle
     else:
         from printing import idle
-    check(device.slot is None)
+    colours = device.colours if device.slot is not None else None
+    if colours:
+        check(colours.automatic and "transit" in colours.automatic)
     reactor = printer.get_reactor()
     lookup = printer.lookup_object
     gcode = lookup("gcode")
@@ -535,13 +646,32 @@ def install(printer, device, profile, log, directory=ROOT):
     stats = lookup("print_stats")
     store = Store(directory, profile)
     worker = Writer(store)
+
+    def barrier(now):
+        job = worker.job
+        if not job:
+            return True
+        if job.started_retirement is None:
+            job.retire()
+            job.started_retirement = now
+        check(0 <= now - job.started_retirement < 5, "Recovery checkpoint retirement timed out")
+        if not job.retired.is_set():
+            return False
+        job.started_retirement = None
+        return True
+
+    if colours:
+        colours.checkpoint_barrier = barrier
+
     last = log.recent[-1] if log.recent else None
     pending = None
     continuation = None
     admission = None
     if log.storage == "ready" and last and last.outcome == "interrupted":
         try:
-            pending = store.inspect(last)
+            record = store.inspect(last)
+            if matches(record, device):
+                pending = record
         except (ValueError, OSError, RecursionError):
             pass
     start, finish = stats.note_start, stats._note_finish
@@ -620,8 +750,14 @@ def install(printer, device, profile, log, directory=ROOT):
             chamber=chamber.get_status(now)["target"] if chamber else 0,
             fans=list(fans),
         )
+        if device.slot is not None:
+            armed_lane(lookup("plus4_box_guard"), device.slot, now, "printing")
+            if colours:
+                point["box"] = colours.checkpoint(now)
+            else:
+                point["lane"] = device.slot
         validate(point)
-        lookup("toolhead").register_lookahead_callback(lambda deadline: job.due(deadline, point))
+        lookup("toolhead").register_lookahead_callback(job.callback(point))
         job.markers[kind] = point[kind]
 
     def observe(native):
@@ -718,9 +854,14 @@ def install(printer, device, profile, log, directory=ROOT):
             raise req.error("Stale or unavailable recovery")
         try:
             ready(sample(now), pending, device)
+            evidence = None
+            if colours:
+                evidence = colours.recovery_ready(pending, now)
+            elif device.slot is not None:
+                evidence = armed_lane(lookup("plus4_box_guard"), pending["lane"], now, "idle")
         except (ValueError, KeyError, TypeError, AttributeError):
             raise req.error("Recovery requires matching preparation and clearance")
-        request = (name, req.get_float("sample"), req.get_float("print_time"))
+        request = (name, req.get_float("sample"), req.get_float("print_time"), evidence)
         if action == "check":
             admission = request
             req.send({"accepted": "check"})
@@ -730,9 +871,19 @@ def install(printer, device, profile, log, directory=ROOT):
         admission = None
         mutex.lock()
         try:
-            pending = None
+            point, pending = pending, None
             continuation = name
-            gcode.run_script_from_command("SDCARD_PRINT_FILE FILENAME=" + name)
+            if colours:
+                colours.reset_start()
+                try:
+                    colours.initial_load(
+                        name, req.get_client_connection(), continuation=(point, evidence)
+                    )
+                except Exception as exc:
+                    colours.fail(exc)
+                    raise req.error("Automatic recovery stopped") from exc
+            else:
+                gcode.run_script_from_command("SDCARD_PRINT_FILE FILENAME=" + name)
             req.send({"accepted": "resume"})
         finally:
             mutex.unlock(None, None, None)

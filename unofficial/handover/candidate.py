@@ -178,8 +178,14 @@ def print_config(
         if device == "none":
             f.write("uart_only: True\n")
         if power_loss:
-            if slot or feed or colours:
-                raise ValueError("Recovery requires external filament")
+            if __package__:
+                from .printing import recovery_capable
+            else:
+                from printing import recovery_capable
+            if not recovery_capable(slot, feed, colours):
+                raise ValueError(
+                    "Recovery requires external filament, a guarded lane or automatic colours with measured travel"
+                )
             f.write("power_loss: True\n")
         if slot:
             f.write("slot: " + slot + "\n")

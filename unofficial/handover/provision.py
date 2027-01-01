@@ -276,7 +276,9 @@ if __name__ == "__main__":
         help="Allow opt-in stationary scans at startup and insertion",
     )
     parser.add_argument(
-        "--power-loss", action="store_true", help="Enable attended external-spool recovery"
+        "--power-loss",
+        action="store_true",
+        help="Enable attended recovery for external filament, a guarded lane or automatic colours with measured travel",
     )
     parser.add_argument("--panel", choices=["2.1.3"])
     parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])

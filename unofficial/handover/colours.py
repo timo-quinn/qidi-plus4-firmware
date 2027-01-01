@@ -269,6 +269,7 @@ class FeedPlan(NamedTuple):
 
 class Colours:
     automatic = recovery = transit = None
+    checkpoint_barrier = continuation_route = None
     origin = dest = None
     finishing = False
     unloaded_slot = None
@@ -554,13 +555,66 @@ class Colours:
                     self.client = None
             req.send(self.status())
 
+    def checkpoint(self, now):
+        slot = self.devices.slot
+        require(
+            self.phase == "printing"
+            and not self.abort
+            and not self.trip
+            and not self.tools.pending
+            and self.sd.current_file is self.file is self.job.selected
+            and self.tools.mapping.get(self.owner(slot)) == slot
+            and self.lookup("extruder").get_status(now)["target"] == self.temperature(slot),
+            "Unstable tool selection",
+        )
+        return {
+            "tool": self.owner(slot),
+            "mapping": self.tools.mapping.copy(),
+            "present": list(self.lookup(BOX).get_status(now)["present"]),
+            "auto_reload": self.auto_reload,
+        }
+
+    def recovery_route(self, point):
+        plan = self.automatic["transit"]
+        entry = (*self.path.points["entry"], self.path.z)
+        require(point["xyz"][2] + 5 <= plan["travel_z"], "Insufficient recovery clearance")
+        # The SD preamble takes over at clearance and descends under bed mesh.
+        return tuple(reversed(runout.itinerary(plan, tuple(point["xyz"]), entry)[1:]))
+
+    def recovery_ready(self, point, now):
+        box = point["box"]
+        lanes = box["mapping"]
+        require(
+            self.phase in ("idle", "ended")
+            and not self.station
+            and not self.abort
+            and self.auto_reload is box["auto_reload"]
+            and set(lanes) == set(self.profile["tools"])
+            and all(
+                slot in printing.lane_order(self.profile, tool)
+                and (self.auto_reload is True or slot == self.profile["tools"][tool])
+                for tool, slot in lanes.items()
+            )
+            and self.temperature(lanes[box["tool"]]) == point["hotend"],
+            "Recovery material or lane unavailable",
+        )
+        self.at(self.path.points["entry"])
+        self.recovery_route(point)
+        sample = self.clear_supply(now)
+        require(
+            self.lookup(BOX).get_status(now)["present"] == box["present"],
+            "Changed recovery inventory",
+        )
+        return sample
+
     def reset_start(self):
+        self.continuation_route = None
         self.abort = False
         self.reason = self.unloaded_slot = None
         self.completed = self.recoveries = 0
         self.recovery = self.transit = None
 
-    def initial_load(self, name, client):
+    def initial_load(self, name, client, continuation=None):
         from extras.plus4_job import _stamp
 
         now = self.reactor.monotonic()
@@ -576,10 +630,19 @@ class Colours:
         self.gcode.run_script_from_command("M23 " + name)
         self.file = self.sd.current_file
         original = _stamp(self.file)
-        plan = self.scan_selection(self.file, original)
+        if continuation:
+            point, evidence = continuation
+            plan = self.scan_selection(self.file, original, point["box"])
+            require(
+                self.recovery_ready(point, self.reactor.monotonic()) == evidence,
+                "Supply changed during recovery scan",
+            )
+            self.continuation_route = self.recovery_route(point)
+        else:
+            plan = self.scan_selection(self.file, original)
         self.begin_feed(self.file, original, plan, client)
 
-    def scan_selection(self, selected, original):
+    def scan_selection(self, selected, original, saved=None):
         try:
             required, terminal = automatic_job(
                 self.job._lines(selected, original[-1]),
@@ -598,6 +661,12 @@ class Colours:
         )
         initial = inventory(data)
         mapping = self.profile["tools"].copy()
+        if saved:
+            mapping = saved["mapping"].copy()
+            require(
+                required[0] == saved["tool"] and all(initial[mapping[t]][0] for t in required),
+                "Missing recovery spool",
+            )
         lanes = []
         # Preserve first-use order even when the initial tool needs a spare.
         for tool in required:
@@ -716,6 +785,9 @@ class Colours:
             self.phase = "priming"
             self.deadline = self.reactor.monotonic() + 240
             self.stroke("purge")
+            if self.continuation_route:
+                runout.travel(self.tool, self.continuation_route, self.check)
+                self.continuation_route = None
             self.gcode.run_script_from_command("G92 E0")
             self.phase = "printing"
         except Exception as exc:
@@ -736,6 +808,8 @@ class Colours:
                 and self.terminal[2] == gcmd.get_command(),
                 "Unexpected final command",
             )
+            while self.checkpoint_barrier and not self.checkpoint_barrier(self.reactor.monotonic()):
+                self.reactor.pause(self.reactor.monotonic() + 0.05)
             self.finishing = True
             self.final_unload()
             self.native_end(gcmd)
@@ -930,6 +1004,8 @@ class Colours:
             try:
                 require(not self.abort, "Change interrupted")
                 if self.phase == "printing":
+                    if self.checkpoint_barrier and not self.checkpoint_barrier(now):
+                        return now + 0.1
                     if self.automatic and self.guard.reason and not self.tools.pending:
                         self.detect_runout(now)
                     else:

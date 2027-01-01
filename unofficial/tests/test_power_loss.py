@@ -135,7 +135,7 @@ def test_no_continuation_from_unverified_selection(recovery, tmp_path, fault):
     assert not out.exists()
 
 
-def test_power_loss_commission_is_explicit_and_external_only():
+def test_power_loss_commission_rejects_unqualified_box():
     assert printing.accessories({"box": "none"}) == {}
     assert printing.accessories({"box": "none", "power_loss": True}) == {"power_loss": True}
     for options in ({"power_loss": 1}, {"power_loss": True, "slot": "slot0"}):
@@ -376,3 +376,231 @@ def test_preserve_studio_objects_without_replaying_exclusion(recovery, tmp_path,
         generated = out.read_bytes().upper()
         assert generated.endswith(shape.upper() + begin.upper() + TAIL)
         assert generated.count(b"EXCLUDE_OBJECT_") == 2
+
+
+def box_point():
+    return {
+        "tool": "T1",
+        "mapping": {"T0": "slot0", "T1": "slot2"},
+        "present": [True, False, True, False],
+        "auto_reload": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "active",
+        "aliased",
+        "unknown",
+        "missing",
+        "type",
+        "unmapped",
+        "without-tool",
+        "missing-future",
+        "external",
+    ],
+)
+def test_multicolour_prefix_restores_only_selected_tool(recovery, tmp_path, fault):
+    store, last = recovery
+    prefix = FIRST.replace(b"G90\n", b"T0\nG90\nT1\nT1\n")
+    if fault == "without-tool":
+        prefix = FIRST
+    data = prefix + b"T0\n" + TAIL
+    src = tmp_path / "colours"
+    src.write_bytes(data)
+    with src.open("rb") as handle:
+        store.archive(handle.fileno(), len(data))
+    last = last._replace(size=len(data))
+    state = box_point()
+    if fault == "active":
+        state["tool"] = "T0"
+    if fault == "missing-future":
+        state["present"][0] = False
+    if fault == "aliased":
+        state["mapping"]["T1"] = "slot0"
+    if fault == "unknown":
+        state["mapping"]["T1"] = "slot4"
+    if fault == "missing":
+        state["present"][2] = False
+    if fault == "type":
+        state["present"][1] = 0
+    if fault == "unmapped":
+        state["tool"] = "T3"
+    point = dict(snapshot(), offset=len(prefix))
+    if fault != "external":
+        point["box"] = state
+    out = tmp_path / "resumed"
+
+    def generate():
+        store.commit(INSTANCE, NAME, point)
+        store.build(last, store.inspect(last)["checkpoint"], out)
+
+    if fault != "ok":
+        with pytest.raises(ValueError):
+            generate()
+        assert not out.exists()
+        return
+    generate()
+    result = out.read_bytes()
+    assert result.startswith(b"PRINT_START BED=53 HOTEND=215 CHAMBER=0\nT1\nG90\n")
+    assert result.endswith(b"T0\n" + TAIL)
+    assert result.count(b"T1\n") == result.count(b"T0\n") == 1
+
+
+def test_lane_change_retires_old_motion_and_ignores_late_callback(recovery, tmp_path):
+    store, last = recovery
+    worker = plr.Writer(store)
+    try:
+        with (tmp_path / NAME).open("rb") as src:
+            job = worker.start(INSTANCE, NAME, src, len(JOB))
+        job.due(1, snapshot())
+        job.tick(1)
+        assert job.saved.wait(3)
+        pending = job.callback(dict(snapshot(), offset=len(FIRST) + 1))
+        job.due(3, dict(snapshot(), offset=len(FIRST) + 2))
+        job.retire()
+        assert job.retired.wait(3)
+        assert not store.path.exists() and store.source.exists()
+        pending(4)
+        job.tick(5)
+        assert job.latest is None and job.durable is None
+        job.callback(dict(snapshot(), speed=92))(6)
+        job.tick(6)
+        assert job.saved.wait(3)
+        assert store.inspect(last)["speed"] == 92
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "inventory",
+        "spare",
+        "material",
+        "policy",
+        "entry",
+        "lift",
+        "area",
+        "busy",
+        "inlet",
+        "path",
+        "unstable",
+    ],
+)
+def test_box_release_only_from_qualified_station(fault):
+    from unofficial.handover import colours
+
+    c = object.__new__(colours.Colours)
+    c.automatic = {"spares": {"T1": "slot2"}, "transit": {"area": [8, 8, 35, 35], "travel_z": 10}}
+    c.profile = {"tools": {"T0": "slot0", "T1": "slot1"}, "hotend": 215, "automatic": c.automatic}
+    point = dict(snapshot(), box=box_point(), xyz=[25, 32, 3])
+    c.path = SimpleNamespace(points={"entry": [10, 10]}, z=1)
+    c.phase = "heating" if fault == "busy" else "idle"
+    c.abort = False
+    c.tool = SimpleNamespace(get_position=lambda: [10, 10, 2 if fault == "entry" else 1, 0])
+    values = [True, False, True, fault == "inventory"]
+    c.guard = SimpleNamespace(
+        reason=None,
+        slot=None,
+        _observe=lambda *a, **kw: ({}, [0] if fault == "path" else [], [0], [()]),
+    )
+    c.lookup = {
+        colours.BOX: SimpleNamespace(
+            changed=9 if fault == "unstable" else 0, get_status=lambda t: {"present": values}
+        ),
+        colours.SWITCH: SimpleNamespace(
+            get_status=lambda t: {"filament_detected": fault == "inlet"}
+        ),
+    }.__getitem__
+    if fault == "material":
+        point["hotend"] = 205
+    if fault == "spare":
+        c.automatic["spares"]["T1"] = "slot3"
+    if fault == "policy":
+        c.reload_override = False
+    if fault == "lift":
+        point["xyz"][2] = 5.1
+    if fault == "area":
+        point["xyz"][0] = 36
+    if fault == "ok":
+        assert c.recovery_ready(point, 10) == ({}, [], [0], [()])
+        assert c.recovery_route(point) == ((10, 10, 1), (10, 10, 10), (25, 32, 10))
+    else:
+        with pytest.raises(ValueError):
+            c.recovery_ready(point, 10)
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "stale", "stalled", "runout", "token", "other", "mode", "paused", "unarmed"]
+)
+def test_guarded_lane_evidence(fault):
+    token = (5, (7,))
+    g = SimpleNamespace(
+        slot=None if fault == "unarmed" else "slot1",
+        reason="changed" if fault == "runout" else None,
+        pause_requested=fault == "paused",
+        epoch=object(),
+        last=7 if fault == "stale" else 9.8,
+        token=(3, (7,)) if fault == "token" else token,
+        motion=SimpleNamespace(stalled=fault == "stalled"),
+        _mode=lambda now: "printing" if fault == "mode" else "idle",
+        _read=lambda now: ({"slot1": token}, (1, 2, 3, 4)),
+    )
+    lane = "slot2" if fault == "other" else "slot1"
+    if fault == "ok":
+        assert plr.armed_lane(g, lane, 10, "idle") == (g.epoch, (1, 2, 3, 4))
+    else:
+        with pytest.raises(ValueError):
+            plr.armed_lane(g, lane, 10, "idle")
+
+
+def test_retirement_waits_for_commit_already_in_flight(recovery, tmp_path, monkeypatch):
+    import threading
+
+    store, _ = recovery
+    started, release = threading.Event(), threading.Event()
+    commit = store.commit
+
+    def blocked(*args):
+        started.set()
+        if not release.wait(5):
+            raise OSError("Test write expired")
+        commit(*args)
+
+    monkeypatch.setattr(store, "commit", blocked)
+    worker = plr.Writer(store)
+    try:
+        with (tmp_path / NAME).open("rb") as src:
+            job = worker.start(INSTANCE, NAME, src, len(JOB))
+        job.callback(snapshot())(1)
+        job.tick(1)
+        assert started.wait(3)
+        job.retire()
+        assert not job.retired.is_set()
+        release.set()
+        assert job.retired.wait(3)
+        assert not job.saved.is_set() and job.durable is None
+        assert not store.path.exists() and store.source.exists()
+    finally:
+        release.set()
+        worker.close()
+
+
+def test_single_lane_binds_the_same_recovery_profile(recovery, tmp_path):
+    store, last = recovery
+    store.commit(INSTANCE, NAME, dict(snapshot(), lane="slot1"))
+    record = store.inspect(last)
+    for slot in (None, "slot0", "slot1"):
+        assert plr.matches(record, SimpleNamespace(slot=slot, colours=None)) is (slot == "slot1")
+    assert not plr.matches(record, SimpleNamespace(slot="slot1", colours=object()))
+    with pytest.raises(ValueError):
+        plr.validate(dict(snapshot(), lane="slot4"))
+    with pytest.raises(ValueError):
+        plr.validate(dict(snapshot(), lane="slot1", box=box_point()))
+    out = tmp_path / "single"
+    store.build(last, record["checkpoint"], out)
+    assert out.read_bytes().endswith(TAIL) and b"\nT0\n" not in out.read_bytes()

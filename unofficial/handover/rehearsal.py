@@ -321,11 +321,18 @@ def load_config(config):
             printer.lookup_object("homing").probing_move = trigger
         else:
             tool.set_position(
-                [10, 10, 15 if Path("rebooted").exists() else 1, 0], homing_axes="xyz"
+                [
+                    10,
+                    10,
+                    15 if Path("rebooted").exists() and not Path("box-recovery").exists() else 1,
+                    0,
+                ],
+                homing_axes="xyz",
             )
 
         if (
             preparing
+            or Path("box-recovery").exists()
             or (Path.cwd() / "studio-auto").exists()
             or (Path.cwd() / "standalone").exists()
         ):
@@ -363,6 +370,10 @@ def load_config(config):
                 bits = 0x30 if "slot3" in devices.colours.profile["lanes"] else 0x38
             if auto and "insert_mm" in auto:
                 bits |= 2
+            if Path("power-loss-spare").exists():
+                bits = 0x3A
+            if Path("power-loss-box-missing").exists() and Path("rebooted").exists():
+                bits = 0x3E
             box.on_sample(epoch, bits if auto else 0x2C)
             printer.lookup_object(SWITCH).runout_helper.filament_present = not auto
             if (Path.cwd() / "standalone").exists() and Path(
@@ -516,7 +527,11 @@ def load_config(config):
                 tool.manual_move = pull
         elif devices.slot:
             box = printer.lookup_object(MONITOR)
-            box.on_sample(epoch, 0x3E)
+            if Path("power-loss-lane").exists():
+                box.on_sample(epoch, 0x2E)
+                printer.lookup_object(SWITCH).runout_helper.filament_present = True
+            else:
+                box.on_sample(epoch, 0x3E)
             # File output skips the wall time of a dwell. Supply the sensor
             # transition and clock time only. The real guard must pause SD.
             gcode = printer.lookup_object("gcode")
@@ -1058,12 +1073,78 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "box-recovery").exists():
+
+        def inspect_box():
+            return printctl.recovery(work, "power-loss-status")
+
+        def paused_at_boundary():
+            data = status()
+            colour = data["plus4_handover"]["colour"]
+            assert colour["phase"] != "fault", colour
+            return (
+                data["print_stats"]["state"] == "paused"
+                and colour["phase"] == "printing"
+                and data["toolhead"]["position"][0] == 22
+            )
+
+        directory = work / "box-preferences"
+        time.sleep(2.2)
+        if not (work / "rebooted").exists():
+            printctl.operate(work, "start-auto", work / "test.gcode")
+            wait(paused_at_boundary, 90)
+            wait(lambda: inspect_box()["offset"] and (directory / (SHA + ".runs")).exists())
+            return
+        info = inspect_box()
+        record = info["record"]
+        spare = (work / "power-loss-spare").exists()
+        lane = "slot2" if spare else "slot1"
+        assert (
+            record and record["box"]["tool"] == "T1" and record["box"]["mapping"]["T1"] == lane
+        ), info
+        assert record["hotend"] == 215 and record["xyz"] == [21, 20, 1.5], record
+        try:
+            result = printctl.recovery(work, "power-loss-resume", record["checkpoint"], directory)
+        except RuntimeError:
+            if not (work / "power-loss-box-missing").exists():
+                raise
+            assert inspect_box()["record"] == record and status()["extruder"]["target"] == 0
+            print("Verified Box recovery refused changed inventory", flush=True)
+            return
+        assert result == {"accepted": "resume"} and not inspect_box()["record"]
+        wait(paused_at_boundary, 90)
+        data = status()
+        pos = data["toolhead"]["position"]
+        assert data["extruder"]["target"] == 215 and data["plus4_box_guard"]["slot"] == lane, data[
+            "plus4_box_guard"
+        ]
+        # Engagement, T1 purge, then just the unprinted extrusion increment.
+        assert pos[:3] == [22, 20, 1.5] and abs(pos[3] - (0.5 + 1.5 + 0.05)) < 1e-5, pos
+        printctl.operate(work, "resume")
+        wait(lambda: status()["print_stats"]["state"] == "complete", 90)
+        data = status()
+        assert data["toolhead"]["position"][0] == 24 and data["extruder"]["target"] == 0
+        assert data["plus4_handover"]["colour"]["changes"] == 1 and not inspect_box()["record"]
+        print("Verified Box recovery on", lane, flush=True)
+        return
     if (work / "power-loss").exists():
 
         def inspect():
             return printctl.recovery(work, "power-loss-status")
 
         directory = work / "box-preferences"
+        if (work / "power-loss-lane").exists():
+            time.sleep(2.3)
+            if (work / "rebooted").exists():
+                record = inspect()["record"]
+                assert record["lane"] == "slot0"
+                try:
+                    printctl.recovery(work, "power-loss-resume", record["checkpoint"], directory)
+                except RuntimeError:
+                    assert inspect()["record"] == record and status()["extruder"]["target"] == 0
+                else:
+                    raise AssertionError("Unarmed recovery admitted")
+            printctl.operate(work, "confirm-loaded")
         if not (work / "rebooted").exists():
             printctl.operate(work, "start", work / "test.gcode")
             wait(lambda: status()["print_stats"]["state"] == "paused")
@@ -2738,9 +2819,20 @@ def simulate(payload, work, guarded):
     if exclusion:
         (work / "exclude-before-loss").touch()
         guarded = "power-loss"
-    recovery = guarded == "power-loss"
-    uart_only = guarded == "panel-external" or recovery
-    if recovery:
+    box_recovery = guarded in ("power-loss-box", "power-loss-box-missing", "power-loss-spare")
+    lane_recovery = guarded == "power-loss-lane"
+    recovery = guarded == "power-loss" or box_recovery or lane_recovery
+    uart_only = guarded == "panel-external" or guarded == "power-loss"
+    if box_recovery:
+        (work / guarded).touch()
+        (work / "materials").touch()
+        (work / "box-recovery").touch()
+        guarded = "auto"
+    elif lane_recovery:
+        (work / guarded).touch()
+        (work / "power-loss").touch()
+        guarded = "recover"
+    elif recovery:
         (work / guarded).touch()
         guarded = False
     elif uart_only:
@@ -2933,6 +3025,12 @@ def simulate(payload, work, guarded):
                 (work / "spare-loss").touch()
             if guarded in ("no-grip", "blocked-tail", "spare-bounce"):
                 (work / guarded).touch()
+    if box_recovery:
+        auto = options["colours"]["automatic"]
+        auto["transit"] = {"area": [8, 8, 25, 25], "travel_z": 9}
+        if (work / "power-loss-spare").exists():
+            auto["spares"] = {"T1": "slot2"}
+            lanes["slot2"] = dict(lanes["slot1"], slot="slot2")
     if recovery:
         options["power_loss"] = True
     config = candidate.print_config(work, profile, "none" if uart_only else BOX, SHA, **options)
@@ -3023,7 +3121,13 @@ def simulate(payload, work, guarded):
             job.write_text(job.read_text().replace("T1\nT1", f"SIMULATE_LOSS LANE={lane}\nT1\nT1"))
     if (work / "material-first").exists():
         job.write_text(job.read_text().replace("HOTEND=205", "HOTEND=215"))
-    if recovery:
+    if box_recovery:
+        job.write_text(
+            "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nSET_PRINT_STATS_INFO TOTAL_LAYER=4\n"
+            "G1 X20 Y20 Z1.5 E0.1 F600\nT1\nG1 X21 Y20 Z1.5 E0.2 F600\nM400\nSET_PRINT_STATS_INFO CURRENT_LAYER=2\n"
+            "G1 X22 E0.25 F600\nPAUSE\nG1 X23 E0.3 F600\nT0\nG1 X24 E0.4 F600\nPRINT_END\n"
+        )
+    elif recovery:
         job.write_text(
             "PRINT_START BED=50 HOTEND=205\nG90\nM82\nSET_PRINT_STATS_INFO TOTAL_LAYER=4\n"
             "EXCLUDE_OBJECT_DEFINE NAME=Part CENTER=20,20 POLYGON=[[18,18],[20,23],[22,18]]\n"
@@ -3145,7 +3249,17 @@ def simulate(payload, work, guarded):
             }[(work / "standalone").read_text()]
         if (work / "reload-off").exists():
             expected = {}
+        if box_recovery:
+            pin = "PC12" if (work / "power-loss-spare").exists() else "PB9"
+            expected = (
+                {}
+                if (work / "power-loss-box-missing").exists()
+                else {(pin, 1): 236, (pin, 0): 176, ("PC14", 1): 236}
+            )
         assert steps == expected, steps
+    elif lane_recovery:
+        assert not steps, steps
+        print("Verified recovery after fresh single-lane confirmation", flush=True)
     elif guarded == "colour":
         assert steps == {(pin, d): n for pin in ("PC14", "PB9") for d, n in ((0, 176), (1, 118))}, (
             steps
@@ -3185,6 +3299,10 @@ if __name__ == "__main__":
         "panel-external",
         "power-loss",
         "power-loss-exclusion",
+        "power-loss-lane",
+        "power-loss-box",
+        "power-loss-box-missing",
+        "power-loss-spare",
         "remote-auto",
     ):
         with tempfile.TemporaryDirectory() as tmp:
