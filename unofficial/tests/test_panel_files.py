@@ -69,6 +69,10 @@ def replay(tmp_path, monkeypatch, request):
         assert report["action"] == action
         return report["page"], frames
 
+    wifi = getattr(request, "param", False) == "wifi"
+    if wifi:
+        monkeypatch.setattr(slicer.dashboard, "ip_snapshot", lambda: "[]")
+        status["plus4_handover"]["panel"] = "connected"
     adjust = getattr(request, "param", False) == "adjust"
     manual = getattr(request, "param", False) == "manual"
     logs = getattr(request, "param", False) == "logs"
@@ -85,7 +89,11 @@ def replay(tmp_path, monkeypatch, request):
         port=0,
         panel_files=True,
         panel_thumbnails=pictures,
-        control=control or box or reload_control or logs or manual or adjust,
+        control=control or box or reload_control or logs or manual or adjust or wifi,
+        wifi=wifi,
+        wifi_forget=wifi,
+        panel_network=wifi,
+        network_interfaces=["wlan0"] if wifi else (),
         panel_adjust=adjust,
         panel_manual=manual,
         panel_diagnostics=tmp_path / "media" if logs else None,
@@ -1069,6 +1077,126 @@ def test_read_only_network_page_uses_fresh_approved_ips(replay, monkeypatch):
 def test_panel_network_requires_a_named_printer_interface(tmp_path):
     with pytest.raises(ValueError, match="eth0"):
         slicer.Server(tmp_path, "a" * 64, port=0, panel_network=True, network_interfaces=["lo"])
+
+
+def test_panel_wifi_is_explicit(tmp_path):
+    with pytest.raises(ValueError, match="--panel-wifi"):
+        slicer.Server(tmp_path, "a" * 64, port=0, wifi_save=True)
+    with pytest.raises(ValueError, match="wlan0"):
+        slicer.Server(
+            tmp_path,
+            "a" * 64,
+            port=0,
+            wifi=True,
+            panel_network=True,
+            control=True,
+            network_interfaces=["eth0"],
+        )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["wifi"], indirect=True)
+@pytest.mark.parametrize(
+    "outcome", ["success", "failure", "changed", "wrong", "expired", "connected", "cancel"]
+)
+def test_panel_wifi_session(replay, monkeypatch, outcome):
+    import hashlib
+
+    tick, server, status = replay
+    calls = []
+
+    def scan(request, panel):
+        server.wifi.until = time.monotonic() + 120
+        server.wifi.snapshot = {
+            "id": request,
+            "names": [f"Shop {n}" for n in range(6)],
+            "available": outcome != "connected",
+            "connected": "Shop 0" if outcome == "connected" else None,
+        }
+
+    def join(panel, request, index, key, guard):
+        guard()
+        calls.append((panel, request, index, key))
+        if outcome == "failure":
+            raise ValueError
+
+    monkeypatch.setattr(server.wifi, "scan", scan)
+    monkeypatch.setattr(server.wifi, "join", join)
+    assert b"vis b8,1" in tick(3, 1, 62)[1]
+    assert tick(62, 8, 22)[0] == 22
+    assert reply(server) == "accepted"
+    server.refresh_panel()
+    revision = server.wifi.snapshot["id"]
+    server.panel_response = []
+    assert b'wifit1.txt="Shop 0"' in tick(22)[1]
+    if outcome == "connected":
+        server.wifi.snapshot["forget"] = True
+        monkeypatch.setattr(
+            server.wifi, "remove", lambda panel, revision, guard: calls.append((panel, revision))
+        )
+        server.host.network = {
+            "wlan0": {
+                "ip_addresses": [
+                    {"family": "ipv4", "is_link_local": False, "address": "192.0.2.44"}
+                ]
+            }
+        }
+        server.refresh_panel()
+        # Changing a cached row cannot enable a newly visible destructive control.
+        assert tick(22, 17, 27)[0] == 27
+        assert not calls
+        assert tick(27, 0, 22)[0] == 22
+        assert reply(server) == "accepted"
+        server.wifi.snapshot["forget"] = True
+        server.refresh_panel()
+        assert b"vis b17,1" in tick(22)[1]
+        assert tick(22, 12)[0] == 22
+        assert b't10.txt="Shop 0"' in tick(22, 10, 62)[1]
+        server.panel_response = []
+        assert tick(62, 8, 22)[0] == 22
+        assert reply(server) == "accepted"
+        server.wifi.snapshot["forget"] = True
+        revision = server.wifi.snapshot["id"]
+        server.refresh_panel()
+        tick(22)
+        assert tick(22, 17, 111)[0] == 111 and not calls
+        assert tick(111, 1, 22)[0] == 22 and not calls
+        assert tick(22, 17, 111)[0] == 111
+        server.panel_response = []
+        assert tick(111, 0)[0] == 111
+        assert reply(server) == "accepted"
+        assert calls == [("c" * 32, revision)]
+        server.refresh_panel()
+        assert tick(111, None, 22)[0] == 22
+        return
+    assert b'wifit1.txt="Shop 5"' in tick(22, 8)[1]
+    assert tick(22, 12)[0] == 22
+    assert b't0.txt="Shop 5"' in tick(22, 11, 23)[1]
+    if outcome == "cancel":
+        assert tick(23, 0, 22)[0] == 22
+        assert tick(22, 10, 62)[0] == 62
+        assert not calls
+        return
+    if outcome == "changed":
+        server.wifi.snapshot["id"] = "e" * 32
+        server.refresh_panel()
+    if outcome == "expired":
+        status["plus4_handover"]["panel"] = "offline"
+    keyboard = bytes([112, 22, 12 if outcome == "wrong" else 11]) + b"example input" + END
+    if outcome in ("changed", "wrong", "expired"):
+        assert tick(23, keyboard, 27)[0] == 27
+        assert not calls and not server.panel_response
+        return
+    page, frames = tick(23, keyboard, 24)
+    assert page == 24 and not any(b"example input" in frame for frame in frames)
+    assert reply(server) == ("accepted" if outcome == "success" else "declined")
+    key = hashlib.pbkdf2_hmac("sha1", b"example input", b"Shop 5", 4096, 32).hex()
+    assert calls == [("c" * 32, revision, 5, key)]
+    server.refresh_panel()
+    data = (server.work / slicer.catalog.CATALOG).read_bytes()
+    assert b"example input" not in data and key.encode() not in data
+    destination = 62 if outcome == "success" else 27
+    assert tick(24, None, destination)[0] == destination
 
 
 @pytest.mark.parametrize("bad", ['192.0.2.1"', "192.0.2.1\npage 8", "fe80::1", 1234])

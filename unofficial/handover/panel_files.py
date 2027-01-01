@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from . import panel_images, printing
+    from . import panel_images, panel_wifi, printing
 else:
     import panel_images
+    import panel_wifi
     import printing
 
 CATALOG = "panel-library.json"
@@ -38,6 +39,8 @@ class Catalog(NamedTuple):
     manual_route: str = ""
     adjust_route: str = ""
     adjust_bed: int = 0
+    wifi_route: str = ""
+    wifi: object = None
 
 
 def publish(
@@ -58,6 +61,8 @@ def publish(
     manual_route="",
     adjust_route="",
     adjust_bed=0,
+    wifi_route="",
+    wifi=None,
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -100,6 +105,8 @@ def publish(
                 manual_route,
                 adjust_route,
                 adjust_bed,
+                wifi_route,
+                wifi,
             ),
         ],
         ensure_ascii=False,
@@ -157,6 +164,10 @@ def read(work, status):
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.diagnostics_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.manual_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.adjust_route)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.wifi_route)
+            or catalog.wifi_route
+            and not (catalog.network and "wlan0" in catalog.network)
+            or not panel_wifi.valid(catalog.wifi)
             or type(catalog.adjust_bed) is not int
             or catalog.adjust_bed
             and not (catalog.adjust_route and printing.levelling_temperature(catalog.adjust_bed))
@@ -203,6 +214,7 @@ class Browser:
         self.levelling = False
         self.box = BoxSelection()
         self.settings = BoxSettings()
+        self.wifi = panel_wifi.View()
 
     def available(self, catalog):
         name, revision = self.selection
@@ -682,7 +694,7 @@ def box_lines(status, materials, notice=None):
 
 
 SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32}
-SETTINGS_PAGES = (*SETTINGS_TABS.values(), 51, 52)
+SETTINGS_PAGES = (*SETTINGS_TABS.values(), 51, 52, *panel_wifi.PAGES)
 ADJUST_PAGES = (95, 14, 15, 16, 61)
 
 
@@ -705,6 +717,13 @@ NAV_RELEASES = {
     (58, 37, 29),
     (58, 37, 32),
     (3, 1, 62),
+    (62, 8, 22),
+    (22, 10, 62),
+    (23, 0, 22),
+    (27, 0, 22),
+    (22, 17, 111),
+    (111, 1, 22),
+    *((22, key, 23) for key in range(11, 16)),
     (3, 37, 29),
     (3, 37, 32),
     (29, 6, 51),
@@ -728,10 +747,11 @@ def settings_lines(page, browser, catalog, widget):
         yield "vis b7,0"
         yield f't6.txt="Base {printing.BASE_VERSION}"'
     elif page == 62:
-        yield from network_lines(browser, catalog.network, widget)
+        yield from network_lines(browser, catalog, widget)
 
 
-def network_lines(browser, addresses, widget):
+def network_lines(browser, catalog, widget):
+    addresses = catalog.network
     # Buttons select a view only. Never change the active Linux interface.
     selected = {6: "wlan0", 7: "eth0"}.get(widget, getattr(browser, "interface", None))
     if selected not in addresses:
@@ -743,7 +763,14 @@ def network_lines(browser, addresses, widget):
     yield f't7.txt="{ip or "NULL"}"'
     yield f"vis t11,{int(not ip)}"
     yield f"vis t12,{int(bool(ip) and selected == 'eth0')}"
-    for item in ("t3", "t6", "t9", "t10", "b8", "b10", "b20", "b21"):
+    wireless = bool(catalog.wifi_route and selected == "wlan0")
+    name = catalog.wifi["connected"] if wireless and ip and catalog.wifi else None
+    yield f"vis b8,{int(wireless)}"
+    if name:
+        yield f't10.txt="{name}"'
+    yield f"vis t9,{int(bool(name))}"
+    yield f"vis t10,{int(bool(name))}"
+    for item in ("t3", "t6", "b10", "b20", "b21"):
         yield f"vis {item},0"
     for index, name in ((6, "wlan0"), (7, "eth0")):
         yield f"vis b{index},{int(name in addresses)}"
@@ -865,6 +892,7 @@ def browse(
     *,
     box_page=False,
     settings_page=None,
+    keyboard=None,
 ):
     from unofficial.screen import actions, bench
     from unofficial.screen.protocol import END, PAGE_QUERY
@@ -908,6 +936,10 @@ def browse(
                 (catalog.diagnostics_route or catalog.network)
                 and catalog.diagnostics_route == session.browser.route
                 and (source != 62 or catalog.network)
+                and (
+                    source not in panel_wifi.PAGES
+                    or (catalog.wifi_route and session.browser.wifi.route == catalog.wifi_route)
+                )
             )
         )
         and session.browser.panel == status["plus4_panel"]["instance"]
@@ -992,7 +1024,23 @@ def browse(
     elif settings_page:
         page = source
         browser = session.browser
-        if tab and widget in SETTINGS_TABS:
+        message = None
+        if source in panel_wifi.PAGES or (
+            source == 62
+            and widget == 8
+            and catalog.wifi_route
+            and getattr(browser, "interface", None) == "wlan0"
+        ):
+            page, message = browser.wifi.update(
+                source,
+                widget,
+                keyboard,
+                catalog,
+                session.stamp,
+                browser.panel,
+                status["plus4_handover"].get("panel") == "connected",
+            )
+        elif tab and widget in SETTINGS_TABS:
             target = SETTINGS_TABS[widget]
             if (target != 29 or catalog.diagnostics_route) and (target != 62 or catalog.network):
                 page = target
@@ -1021,9 +1069,15 @@ def browse(
             confirm(page)
         session.page = page
         lines = list(settings_lines(page, browser, catalog, widget))
+        if page in panel_wifi.PAGES:
+            lines.extend(browser.wifi.lines(page, page != source))
         for line in lines:
             write(line.encode("ascii") + END)
         count = len(lines)
+        if message:
+            if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
+                raise ValueError("Interrupted wireless request")
+            send_box(work, catalog.wifi_route, message)
     elif box_page:
         page = source
         widget = report.get("widget")
@@ -1114,11 +1168,15 @@ def refresh(session, port, work, stop, sample, keypad_input):
     from unofficial.screen.protocol import END
 
     touches = []
+    keyboard = None
     result = keypad_input(port, 14, 0) if session.page == 16 else None
     while session.page != 16 and port.in_waiting:
         if len(touches) >= 2:
             raise ValueError("Ambiguous file selection")
         packet = port.read(7)
+        if session.page == 23 and packet[:1] == b"\x70" and not touches:
+            keyboard = panel_wifi.keyboard(port, packet)
+            break
         # A release can arrive on the next poll after the confirmed page change.
         if (
             len(packet) == 7
@@ -1159,6 +1217,10 @@ def refresh(session, port, work, stop, sample, keypad_input):
     if result is not None:
         report["entry"] = result["value"] if result.get("kind") == "setting" else -1
         report["events"] = [result.get("kind", "discard")]
+    if keyboard is not None:
+        report["events"] = ["keyboard"]
+        if not 0 < session.stamp - previous <= 2 or session.confirmed != status.get("plus4_panel"):
+            keyboard = b""
     if (
         touches
         and touches[0][1] == 1
@@ -1189,5 +1251,6 @@ def refresh(session, port, work, stop, sample, keypad_input):
         False,
         work,
         box_page=session.page in (113, 114, 133),
+        keyboard=keyboard,
         settings_page=session.page if session.page in (*SETTINGS_PAGES, *ADJUST_PAGES) else None,
     )

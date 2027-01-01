@@ -38,6 +38,7 @@ if __package__:
         manual,
         octoprint,
         panel_images,
+        panel_wifi,
         peripherals,
         printctl,
         printing,
@@ -73,6 +74,7 @@ else:
     import octoprint
     import panel_files as catalog
     import panel_images
+    import panel_wifi
     import peripherals
     import printctl
     import printing
@@ -581,6 +583,9 @@ class Server(ThreadingHTTPServer):
         panel_reload=False,
         panel_diagnostics=None,
         panel_network=False,
+        wifi=False,
+        wifi_save=False,
+        wifi_forget=False,
         panel_manual=False,
         panel_adjust=False,
         usb_directory=None,
@@ -735,8 +740,16 @@ class Server(ThreadingHTTPServer):
         self.panel_diagnostics = panel_diagnostics
         self.panel_manual = panel_manual
         self.panel_adjust = panel_adjust
+        if (wifi_forget or wifi_save) and not wifi:
+            raise ValueError("--panel-wifi-save and --panel-wifi-forget require --panel-wifi")
+        if wifi and not (control and panel_network and "wlan0" in network_interfaces):
+            raise ValueError(
+                "--panel-wifi requires --control --panel-network --network-interface wlan0"
+            )
+        self.wifi = panel_wifi.Controller(work, wifi_save, forget=wifi_forget) if wifi else None
         self.panel_socket = (
-            panel_adjust
+            wifi
+            or panel_adjust
             or panel_manual
             or panel_start
             or panel_box_service
@@ -929,6 +942,10 @@ class Server(ThreadingHTTPServer):
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
                 network=addresses,
+                wifi_route=Path(self.inbox.name).name if self.wifi else "",
+                wifi=self.wifi.snapshot
+                if self.wifi and time.monotonic() < self.wifi.until
+                else None,
                 manual_route=Path(self.inbox.name).name if self.panel_manual else "",
                 adjust_bed=self.levelling_bed if self.panel_adjust else 0,
                 adjust_route=Path(self.inbox.name).name if self.panel_adjust else "",
@@ -947,14 +964,15 @@ class Server(ThreadingHTTPServer):
                 return
             if len(data) <= 1024 and not self.closing.is_set():
                 self.panel_request(data)
+                del data
 
-    def check_panel(self, instance, stamp, *, permission=None):
+    def check_panel(self, instance, stamp, *, permission=None, max_age=2):
         sample = printctl.request(
             self.work,
             "objects/query",
             timeout=1,
             objects={
-                "plus4_handover": ["instance"],
+                "plus4_handover": ["instance", "panel"],
                 "plus4_panel": None,
                 "webhooks": ["state"],
                 "print_stats": ["state", "filename"],
@@ -974,7 +992,7 @@ class Server(ThreadingHTTPServer):
             and status["pause_resume"]["is_paused"] is False
             and status["virtual_sdcard"]["is_active"] is False
             and status["virtual_sdcard"].get("file_path") is None
-            and 0 <= sample["eventtime"] - stamp < 2
+            and 0 <= sample["eventtime"] - stamp < max_age
         )
 
         return status
@@ -985,6 +1003,30 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action in ("wifi-scan", "wifi-join", "wifi-forget"):
+            require(self.wifi is not None)
+
+            def guard(max_age=25):
+                status = self.check_panel(panel, stamp, permission=True, max_age=max_age)
+                require(status["plus4_handover"].get("panel") == "connected")
+
+            with self.exclusive():
+                require(stamp > self.panel_stamp)
+                guard(2)
+                self.panel_stamp = stamp
+                if action == "wifi-scan":
+                    require(args == [None])
+                    self.wifi.scan(request, panel)
+                elif action == "wifi-forget":
+                    (revision,) = args
+                    self.wifi.remove(panel, revision, guard)
+                    self.host.network_due = 0
+                else:
+                    revision, selection = args
+                    require(isinstance(selection, list) and len(selection) == 2)
+                    self.wifi.join(panel, revision, *selection, guard)
+                    self.host.network_due = 0
+            return
         if action == "panel-prepare":
             extra = {}
             if self.levelling_bed:
@@ -3347,6 +3389,21 @@ def main():
         action="store_true",
         help="Show selected wlan0 and eth0 IPv4 addresses on the 2.1.3 panel",
     )
+    parser.add_argument(
+        "--panel-wifi",
+        action="store_true",
+        help="Allow initial WPA2 setup on an empty dedicated wlan0 supplicant",
+    )
+    parser.add_argument(
+        "--panel-wifi-save",
+        action="store_true",
+        help="Ask the dedicated supplicant to save a successful panel join",
+    )
+    parser.add_argument(
+        "--panel-wifi-forget",
+        action="store_true",
+        help="Allow confirmed removal of the sole connected panel Wi-Fi profile",
+    )
     args = parser.parse_args()
     if args.panel_diagnostics and not args.control:
         parser.error("--panel-diagnostics requires --control")
@@ -3428,6 +3485,9 @@ def serve(args, work, key, expected):
         panel_reload=args.panel_reload,
         panel_diagnostics=args.panel_diagnostics,
         panel_network=args.panel_network,
+        wifi=args.panel_wifi,
+        wifi_save=args.panel_wifi_save,
+        wifi_forget=args.panel_wifi_forget,
         panel_manual=args.panel_manual,
         panel_levelling=args.panel_levelling,
         panel_adjust=args.panel_adjust,

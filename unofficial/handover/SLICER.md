@@ -2233,9 +2233,60 @@ the System and Network tabs switch between pages 29 and 62.
 
 The 2.1.3 `go_to_network` routine at `0x6286cc` opens page 62.
 `refresh_page_network` at `0x643e94` sets the interface buttons and the
-`t7` address field. The independent view hides the network name and
-account controls. It cannot scan, join or select networks or change
-the printer's LAN mode.
+`t7` address field. The default view hides the network name and account
+controls. Scanning and joining require [separate permission](#panel-wi-fi-setup).
+Changing LAN mode and pairing a cloud account remain unavailable.
+
+### Panel Wi-Fi setup
+
+For first-time setup on a dedicated Linux host, add
+`--control --network-interface wlan0 --panel-network --panel-wifi`
+to the bridge. Leave these options off on a shared Wi-Fi interface.
+The bridge needs a private runtime, a paired idle 2.1.3 display, access
+to the dedicated `/run/wpa_supplicant/wlan0` control socket and an
+existing DHCP client. Keep the host accessible by another route during
+setup. The bridge does not start a supplicant or a DHCP service.
+
+1. Open Network from Home and select Wi-Fi. Tap the scan button.
+   The panel shows five rows at a time. Use the arrows or refresh.
+   It lists up to 50 distinct, panel-safe ASCII names advertising
+   WPA2-Personal with CCMP. Hidden networks, open networks, enterprise
+   authentication and WPA3-only access points are unsupported.
+2. If the interface is disconnected and has no profiles, select a row.
+   Check the name on the keyboard, then enter an 8–63 character printable
+   ASCII passphrase. Return to the list to cancel before submitting.
+   A scan expires after two minutes. Refresh to try again.
+3. Wait for the network page to return. A successful join requires the
+   selected profile, a completed association and a usable IPv4 address
+   within 15 seconds. The current name appears with the address for up
+   to two minutes after a scan or join. The error page offers another scan.
+   The bridge requests removal of the newly allocated profile if setup fails.
+   Inspect the supplicant after a lost reply or interrupted setup.
+
+By default the profile lasts for the supplicant session. Add
+`--panel-wifi-save` only on a dedicated instance with `update_config=1`
+and a private writable configuration. Successful setup then requests
+`SAVE_CONFIG`, which rewrites the supplicant configuration. Keep a backup.
+The passphrase arrives in clear text on the panel UART. The panel process
+derives the WPA2 key locally. Treat the key, UART, control socket and saved
+configuration as sensitive. The private panel catalogue can contain nearby
+network names. Neither the key nor the passphrase is included in it or in
+the session report.
+
+To allow disconnection, also enable `--panel-wifi-forget`. Scan again.
+The forget button appears on the first page only for a single connected
+profile marked by this workflow. Saved profiles require the save option
+as well. Confirm on page 111 or go back to cancel. Confirmation checks the
+scan, current profile ID, name and marker again. Removal drops the link
+immediately. A failed save can leave a profile on disk after disconnection.
+
+The stock 2.1.3 click handler uses page 62 button 8, page 22 buttons
+6–8, 10–15 and 17, and page 111 buttons 0 and 1. Its keyboard handler
+at `0x797c30` receives the page 22 row from page 23. The
+[panel replays](../tests/test_panel_files.py) exercise the gestures and
+the [supplicant tests](../tests/test_panel_wifi.py) use local datagrams.
+Physical keyboard framing, radio association, DHCP and reboot persistence
+still need bench verification.
 
 ### USB diagnostics from the 2.1.3 panel
 

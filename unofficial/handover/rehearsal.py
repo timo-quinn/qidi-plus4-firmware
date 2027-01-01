@@ -615,7 +615,7 @@ def load_config(config):
     return devices
 
 
-def panel_cycle(work, session, page, touch=None, destination=None, *, setting=None):
+def panel_cycle(work, session, page, touch=None, destination=None, *, setting=None, keyboard=None):
     from unofficial.screen.session import _Transcript
 
     reply = {"reply_hex": f"66{page:02x}ffffff"}
@@ -626,6 +626,8 @@ def panel_cycle(work, session, page, touch=None, destination=None, *, setting=No
             + value.to_bytes(2, "little")
             + b"\xff" * 3
         ).hex()
+    elif keyboard is not None:
+        reply["events_hex"] = (keyboard + b"\xff" * 3).hex()
     elif touch is not None:
         reply["events_hex"] = f"65{page:02x}{touch:02x}01ffffff"
     if destination is not None:
@@ -2834,6 +2836,52 @@ def exercise(work, process, guarded):
             from unofficial.screen.protocol import END
 
             from .panel_images import encode
+
+            with Server(
+                work,
+                "a" * 64,
+                port=0,
+                control=True,
+                wifi=True,
+                panel_network=True,
+                network_interfaces=["wlan0"],
+            ) as setup:
+                # Exercise the real idle guards and datagrams without a radio.
+                setup.host.system_info = lambda: {"system_info": {"network": {}}}
+
+                def scan(request, panel):
+                    setup.wifi.until = time.monotonic() + 120
+                    setup.wifi.snapshot = {
+                        "id": request,
+                        "available": True,
+                        "connected": None,
+                        "names": ["Bench"],
+                    }
+
+                def join(panel, revision, index, key, guard):
+                    guard()
+                    assert revision == setup.wifi.snapshot["id"] and index == 0 and len(key) == 64
+
+                setup.wifi.scan, setup.wifi.join = scan, join
+                setup.refresh_panel()
+                assert panel_cycle(work, session, 3, 1, 62)["page"] == 62
+                assert panel_cycle(work, session, 62, 8, 22)["page"] == 22
+                wait(lambda: setup.panel_response)
+                assert setup.panel_response[1] == "accepted", setup.panel_response
+                setup.refresh_panel()
+                assert b'wifit1.txt="Bench"' + END in panel_cycle(work, session, 22)["frames"]
+                assert panel_cycle(work, session, 22, 11, 23)["page"] == 23
+                setup.panel_response = []
+                result = panel_cycle(
+                    work, session, 23, destination=24, keyboard=b"\x70\x16\x0btest setup"
+                )
+                assert result["page"] == 24 and "test setup" not in str(result)
+                wait(lambda: setup.panel_response)
+                assert setup.panel_response[1] == "accepted", setup.panel_response
+                setup.refresh_panel()
+                assert panel_cycle(work, session, 24, destination=62)["page"] == 62
+                assert panel_cycle(work, session, 62, 33, 3)["page"] == 3
+                print("Verified panel Wi-Fi onboarding with simulated radio", flush=True)
 
             png = base64.b64decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
