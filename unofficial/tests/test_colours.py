@@ -873,3 +873,99 @@ def test_runout_budget_must_fit_primary_calibration(reserve, field, value):
     profile["lanes"]["slot2"]["step_mm"] = 0.5
     with pytest.raises(ValueError, match="incompatible"):
         printing.check_colours(profile, MACHINE, BOX, "slot2")
+
+
+@pytest.fixture
+def queue(reserve):
+    data = json.loads(reserve.read_text())
+    data["automatic"]["spares"] = {"T0": ["slot3", "slot1"]}
+    data["automatic"]["transit"] = {"area": [8, 8, 25, 25], "travel_z": 4}
+    reserve.write_text(json.dumps(data))
+    return reserve
+
+
+def test_two_backups_preserve_operator_order_over_repeated_losses(queue):
+    profile = read(queue)
+    assert printing.lane_order(profile, "T0") == ["slot2", "slot3", "slot1"]
+    assert printing.lane_order(profile, "T1") == ["slot0"]
+    mapping = profile["tools"].copy()
+    initial = {lane: (True, 2) for lane in profile["lanes"]}
+    current = initial.copy()
+    for lost, expected in (("slot2", "slot3"), ("slot3", "slot1")):
+        current[lost] = (False, 3)
+        mapping["T0"] = colours.route("T0", profile, mapping, initial, current)
+        assert mapping["T0"] == expected
+        current[lost] = (True, 4)
+        assert colours.route("T0", profile, mapping, initial, current) == expected
+    current["slot1"] = (False, 3)
+    with pytest.raises(ValueError, match="without an available spare"):
+        colours.route("T0", profile, mapping, initial, current)
+
+
+def test_skip_empty_spare_but_never_a_swapped_spool(queue):
+    profile = read(queue)
+    initial = {"slot2": (False, 0), "slot3": (False, 0), "slot1": (True, 2)}
+    assert colours.route("T0", profile, profile["tools"], initial, initial) == "slot1"
+    for changed in ((True, 1), (False, 2)):
+        with pytest.raises(ValueError, match="changed"):
+            colours.route("T0", profile, profile["tools"], initial, dict(initial, slot3=changed))
+
+
+@pytest.mark.parametrize(
+    "spares",
+    [
+        {"T0": []},
+        {"T0": ["slot3", "slot3"]},
+        {"T0": ["slot3", "slot0"]},
+        {"T0": ["slot3", "slot1"], "T1": "slot1"},
+        {"T0": [None]},
+        {"T0": [["slot1"]]},
+        {"T0": ["slot3", "slot1", "slot2"]},
+    ],
+)
+def test_invalid_spare_list_refused_before_reading_lanes(queue, spares):
+    data = json.loads(queue.read_text())
+    data["automatic"]["spares"] = spares
+    queue.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        read(queue)
+
+
+def test_second_spare_requires_independent_evidence(queue):
+    queue.with_name("slot1.jsonl").write_bytes(queue.with_name("slot3.jsonl").read_bytes())
+    with pytest.raises(ValueError, match="digest"):
+        read(queue)
+
+
+def test_runout_budgets_apply_to_first_spare_when_it_can_run_out(queue):
+    profile = read(queue)
+    profile["automatic"]["runout"] = {
+        "area": [8, 8, 25, 25],
+        "travel_z": 4,
+        "path_max_mm": 0.25,
+        "tail_min_mm": 0.5,
+        "tail_max_mm": 1.5,
+    }
+    profile["lanes"]["slot3"]["step_mm"] = 0.5
+    with pytest.raises(ValueError, match="incompatible"):
+        printing.check_colours(profile, MACHINE, BOX, "slot2")
+
+
+@pytest.mark.parametrize(
+    "transit",
+    [
+        False,
+        {},
+        {"area": [8, 8, 25, 25]},
+        {"area": [8, 8, 25, 25], "travel_z": 1.5},
+        {"area": [8, 8, 25, 25], "travel_z": float("nan")},
+        {"area": [11, 8, 25, 25], "travel_z": 4},
+        {"area": [8, 8, 25, 25], "travel_z": 4, "unchecked": True},
+    ],
+)
+def test_invalid_transit_prevents_provisioning(queue, transit):
+    data = json.loads(queue.read_text())
+    data["automatic"]["transit"] = transit
+    queue.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        read(queue)

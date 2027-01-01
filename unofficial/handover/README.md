@@ -487,7 +487,8 @@ and purge separately. Include both in the waste and clearance assessment.
 2. Use `start-auto --job FILE --yes` for a reviewed job. The opening
    `PRINT_START` hotend target must match the profile. Begin tool
    selections with `T0`, omit manual pauses and `M600`, and follow the
-   same entry and return requirements as for supervised changes.
+   same entry and return requirements as for supervised changes unless
+   you have configured automatic parking below.
    The service scans the open file and checks the required lanes before
    feeding. It advances only the mapped `T0` to the inlet, waits for
    stable inputs and rechecks the file through native SD preflight.
@@ -513,25 +514,49 @@ and purge separately. Include both in the waste and clearance assessment.
    The final strand stays loaded. Before another automatic job, restore
    the cold, disarmed, clear starting condition.
 
+### Automatic parking for slicer changes
+
+**Experimental and simulation-tested only.** To let a bare `T1` or `T0`
+change tools away from the station, add a `transit` object inside
+`automatic`. Supply exactly `area` and `travel_z` as defined in the
+[runout table](#automatic-recovery-from-active-runout). These settings
+apply independently of `runout`. The cold start still requires the exact
+service entry. Omit slicer moves to and from the station for these changes.
+
+Qualify the whole travel area for this job, including offsets, mesh,
+fixtures and the growing print. The controller cannot sense an obstruction.
+It checks the native SD pause and the raw toolhead position before it
+lifts to `travel_z`, crosses to the station and descends to entry.
+It samples the guard between segments of at most 5 mm at 5 mm/s.
+A pause outside the area or too high for the lift cancels the change
+before station travel. After the wipe, the controller reverses the route
+and checks the saved pause and coordinates before resuming the job.
+Repeating the active tool skips the entire trip.
+
 ### Automatic spare lanes
 
-An automatic profile can designate an equivalent spare for each logical
-tool that needs one. For example, with `T0` and `T1` on `slot0` and
-`slot1`, add `"spares": {"T0": "slot2", "T1": "slot3"}` inside the
-`automatic` object. Each primary and spare needs a distinct local lane,
+With `T0` and `T1` on `slot0` and `slot1`, choose one of these assignments
+inside `automatic`.
+
+- `"spares": {"T0": "slot2", "T1": "slot3"}` reserves one spare per tool.
+- `"spares": {"T0": ["slot2", "slot3"]}` gives `T0` two ordered spares
+  and leaves `T1` without a spare.
+
+Each primary and spare needs a distinct local lane,
 calibration and matching trace. The four physical lanes are shared
 between primaries and spares. An omitted assignment disables substitution
 for that tool. Check the material, colour and temperature compatibility
 yourself. A presence switch cannot identify the material.
 
 The service chooses the primary when available. If it is empty during
-preflight, the service can use its designated spare, including for `T0`.
-If a parked primary goes empty during printing, the service checks the
+preflight, the service can use the first available spare, including for
+`T0`. If a parked lane goes empty during printing, the service checks the
 destination again **before cutting**. Substitution requires a spare that
 was present from the start with an unchanged lane counter. A disappearing
 and returning spool cannot be identified as the original spool. Ambiguous
-changes stop the job. A chosen spare stays mapped to the same slicer tool
-for the rest of that job. Check `plus4_handover.colour.using_spares` for
+changes stop the job. A tool can advance only to a later spare in its
+list. Refilling an earlier lane does not reset the order during the job.
+Check `plus4_handover.colour.using_spares` for
 substitutions and `plus4_tools.mapping` for the complete active mapping.
 Disarming restores the primary mapping.
 
@@ -546,11 +571,11 @@ separate encoder limits in both cases.
 ### Automatic recovery from active runout
 
 **Experimental and simulation-tested only.** This recovers one specific
-event. An active primary lane goes empty while the shared Box path and
+event. The active lane goes empty while the shared Box path and
 printer inlet still contain the remaining strand. The service can switch
-to that tool's designated spare without another operator action. A spare
-that subsequently runs out has no further fallback. Existing profiles
-still stop on active runout.
+to the next eligible spare without operator confirmation. If that spare
+runs out later, the same checks apply again. Exhausting the list stops
+the job. Profiles without `runout` still stop on active loss.
 
 To opt in, supply `spares`, a measured `motion_distance` and a `runout`
 object inside `automatic`. All five fields below are required. Keep the
@@ -562,7 +587,7 @@ measurements private. Never use fixture settings for a live machine.
 | `travel_z` | Absolute height for unobstructed horizontal travel across the entire area. Must be at least 1 mm above the paused Z and service Z, at most 285 mm. |
 | `path_max_mm` | Maximum extruder advance before the remaining strand must clear the shared switch, 0.25–250 mm. |
 | `tail_min_mm` | Earliest permitted inlet release after the shared switch clears, at least 0.25 mm. |
-| `tail_max_mm` | Latest permitted inlet release, at most 1600 mm and within each primary lane's travel limit. The release window must span at least one calibrated step. |
+| `tail_max_mm` | Latest permitted inlet release, at most 1600 mm and within the travel limit of every lane with a later spare. The release window must span at least one calibrated step. |
 
 Qualify this route for the specific job, including the whole growing
 part, any other objects or fixtures, the vertical lift, descent at entry
@@ -574,7 +599,7 @@ After the strand leaves the Box encoder the only remaining indication
 of its passage is the inlet switch. Neither switch measures nozzle flow.
 
 1. The guard pauses SD playback. Recovery requires exactly one loss on
-   the active primary, no other lane change since arming, an unchanged
+   the active lane, no other lane change since arming, an unchanged
    spare, the original occupied path and two stable seconds. The
    controller records the native pause state and rejects changes to
    the file position, job, paused coordinates or saved state. A manual
@@ -603,9 +628,13 @@ A missing downstream strand, a latched stall, a changed spare or an
 interrupted transfer also stops recovery. Automatic jobs attempt
 cancellation and heater shutdown in these cases. Queued moves can
 finish. Check the actual machine and heater targets independently.
-Read `reason` and `fault_phase` in `plus4_handover.colour`. A failed
-purge, ambiguous cut or obstructed path needs physical inspection.
-There is no automatic retry of the failed move.
+Read `reason` and `fault_phase` in `plus4_handover.colour`. During
+service travel, a missing Box guard sample, a sample older than one
+second or a backwards timestamp stops the sequence. An unexpected
+guard reset, changed job, invalid encoder evidence and a latched stall
+each have a separate diagnostic. A failed purge, ambiguous cut or
+obstructed path needs physical inspection. There is no automatic retry
+of the failed move.
 
 After resolving the fault, `reset-colour --yes` clears the latch for
 either colour profile without restarting the service. It binds the
@@ -739,6 +768,12 @@ tail, loads a designated spare and checks the final XYZ and absolute E.
 Decoded Box packets must contain only the initial and spare forward
 steps. With a blocked inlet, the spare must emit no steps and heater
 targets must return to zero.
+A combined replay changes to `T1` and back away from the station, then
+exhausts the primary and first spare for `T0`. It checks XYZ, slicer E
+and the selected lane after each return, plus the step packets on all
+four drives. A second job uses relative travel and extrusion after
+a change without runout support. A separate out-of-area request must
+cancel before travel.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic

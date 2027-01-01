@@ -41,11 +41,11 @@ printer.render(profile,stage="commission",part_fan="stock",x_offset=0,y_offset=0
                calibration={"extruder":{"pid_kp":10,"pid_ki":1,"pid_kd":20},"heater_bed":{"pid_kp":30,"pid_ki":2,"pid_kd":40}})
 machine=Path("/etc/machine-id").read_text().strip()
 lanes={s:dict(machine=machine,box=req["box"],slot=s,invert_dir=False,rotation_distance=13.6,step_mm=0.25,
-       path_max_mm=1,total_max_mm=2,gap_mm=0.5,trace_sha256="a"*64) for s in ("slot0","slot1","slot2")}
+       path_max_mm=1,total_max_mm=2,gap_mm=0.5,trace_sha256="a"*64) for s in ("slot0","slot1","slot2","slot3")}
 service=dict(entry=[10,10],approach=[12,10],cut=[13,10],chute=[10,15],brush_start=[11,15],
              brush_end=[14,15],z=1,purge_mm=1,wipes=2,clearance=[9,9,16,16])
 printing.provision(root,profile,sys.argv[1],machine,req["box"],panel="2.1.3",slot="slot0",
-    colours=dict(tools={"T0":"slot0","T1":"slot1"},lanes=lanes,service=service,hotend=205,park_mm=0.25,automatic=dict(release_mm=0.5,engage_mm=0.5,spares={"T1":"slot2"},motion_distance=10,
+    colours=dict(tools={"T0":"slot0","T1":"slot1"},lanes=lanes,service=service,hotend=205,park_mm=0.25,automatic=dict(release_mm=0.5,engage_mm=0.5,spares={"T1":["slot2","slot3"]},motion_distance=10,transit=dict(area=[8,8,25,25],travel_z=4),
         runout=dict(area=[8,8,25,25],travel_z=4,path_max_mm=1,tail_min_mm=0.5,tail_max_mm=1.5))))
 req.update(sha256=sys.argv[1],profile=printing.digest((root/printing.MANIFEST).read_bytes()))
 device.write_text(json.dumps(req))

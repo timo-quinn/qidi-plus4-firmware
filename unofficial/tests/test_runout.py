@@ -263,3 +263,141 @@ def test_early_resume_refused_during_runout(active):
     active.detect_runout(20)
     with pytest.raises(ValueError, match="owns"):
         active.resume(SimpleNamespace(error=ValueError))
+
+
+@pytest.fixture
+def changing(active):
+    c = active
+    c.guard.reason = None
+    c.guard.pause_requested = False
+    c.tools.pending = "T1"
+    c.tools.job = 11
+    c.tools.m600.get_status = lambda now: {"pending": True}
+    c.tools._same_pause = lambda now: now >= 21
+    c.sd.is_active = lambda: False
+    c.transit = runout.PauseRoute(c, "T1", {"area": PLAN["area"], "travel_z": 4})
+    return c
+
+
+def test_change_waits_for_sd_to_stop_and_original_pause_to_settle(changing):
+    c = changing
+    c.sd.is_active = lambda: True
+    assert not c.transit.ready(20)
+    assert c.transit.state is None
+    c.sd.file_position += 1
+    c.sd.is_active = lambda: False
+    assert not c.transit.ready(20)
+    with pytest.raises(ValueError, match="owns"):
+        c.resume(SimpleNamespace(error=ValueError))
+    assert c.transit.ready(21)
+    assert c.transit.position == 46
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "job",
+        "pause",
+        "sd",
+        "state",
+        "position",
+        "epoch",
+        "tool",
+        "m600",
+        "guard",
+        "resume",
+        "transform",
+    ],
+)
+def test_automatic_parking_requires_an_unchanged_tool_pause(changing, field):
+    c = changing
+    assert not c.transit.ready(20)
+    if field == "job":
+        c.guard.stats.print_start_time = 12
+    elif field == "pause":
+        c.guard.stats.last_pause_time = 18
+    elif field == "sd":
+        c.sd.file_position += 1
+    elif field == "state":
+        c.lookup("gcode_move").saved_states["PAUSE_STATE"]["last_position"][0] += 1
+    elif field == "position":
+        c.tool.get_position = lambda: [*ENTRY, 1]
+    elif field == "epoch":
+        c.guard.epoch = object()
+    elif field == "tool":
+        c.tools.pending = "T0"
+    elif field == "m600":
+        c.tools.m600.get_status = lambda now: {"pending": False}
+    elif field == "guard":
+        c.guard.reason = "changed"
+    elif field == "resume":
+        c.guard.pause.is_paused = False
+    elif field == "transform":
+        c.lookup("gcode_move").last_position[2] += 1
+    with pytest.raises(ValueError):
+        c.transit.ready(21)
+    assert c.tools.mapping == c.profile["tools"]
+
+
+@pytest.mark.parametrize("source", ["slot2", "slot3"])
+def test_active_spare_can_only_advance_to_a_later_spare(active, source):
+    c = active
+    c.automatic = c.profile["automatic"] = {**AUTO, "spares": {"T0": ["slot2", "slot3"]}}
+    c.initial["slot3"] = (True, 0)
+    c.tools.mapping["T0"] = c.guard.lost_slot = c.devices.slot = source
+    c.counters = [1, 0, int(source == "slot3"), 0]
+    c.box.update(
+        present=[False, True, False, source == "slot2"],
+        lane_changes=[1, 0, 1, int(source == "slot3")],
+    )
+    if source == "slot3":
+        with pytest.raises(ValueError, match="exhausted"):
+            c.detect_runout(20)
+        assert c.recovery is None
+    else:
+        c.detect_runout(20)
+        assert c.phase == "runout_wait" and c.dest == "slot3"
+        assert c.recovery.ready(20) is False
+    assert c.tools.mapping["T0"] == source
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("stale", "Stale Box guard"),
+        ("missing", "Stale Box guard"),
+        ("future", "Stale Box guard"),
+        ("rearmed", "Box guard changed"),
+        ("invalid", "Invalid Box motion"),
+        ("stall", "Box motion stalled"),
+        ("job", "Service job changed"),
+        ("mapping", "Service job changed"),
+        ("stamp", "Service job changed"),
+    ],
+)
+def test_travel_identifies_lost_supervision(changing, fault, message):
+    c = changing
+    c.job = SimpleNamespace(stamp="file")
+    c.original = "file"
+    assert c.transit.ready(21)
+    c.transit.verify_service(21)
+    if fault == "stale":
+        c.guard.last = 19.99
+    elif fault == "missing":
+        c.guard.last = None
+    elif fault == "future":
+        c.guard.last = 21.01
+    elif fault == "rearmed":
+        c.guard.epoch = object()
+    elif fault == "invalid":
+        c.guard.motion.invalid = True
+    elif fault == "stall":
+        c.guard.motion.stalled = True
+    elif fault == "job":
+        c.tools.job += 1
+    elif fault == "mapping":
+        c.tools.pending = "T0"
+    elif fault == "stamp":
+        c.job.stamp = "changed"
+    with pytest.raises(ValueError, match=message):
+        c.transit.verify_service(21)

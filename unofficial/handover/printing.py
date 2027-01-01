@@ -61,6 +61,12 @@ def check_feed(feed, machine, box, slot):
     )
 
 
+def lane_order(profile, tool):
+    """The primary and its exclusive spares, in the operator's order."""
+    spare = profile.get("automatic", {}).get("spares", {}).get(tool, [])
+    return [profile["tools"][tool], *(spare if isinstance(spare, list) else [spare])]
+
+
 def colour_lanes(profile):
     tools = profile["tools"]
     spares = {}
@@ -70,10 +76,15 @@ def colour_lanes(profile):
         if "spares" in auto:
             spares = auto["spares"]
             require(
-                isinstance(spares, dict) and spares and set(spares) <= set(tools),
+                isinstance(spares, dict)
+                and spares
+                and set(spares) <= set(tools)
+                and all(
+                    not isinstance(value, list) or 1 <= len(value) <= 2 for value in spares.values()
+                ),
                 "expected spare lanes for mapped tools",
             )
-    lanes = [*tools.values(), *spares.values()]
+    lanes = [slot for tool in tools for slot in lane_order(profile, tool)]
     require(
         all(lane in ("slot0", "slot1", "slot2", "slot3") for lane in lanes)
         and len(set(lanes)) == len(lanes),
@@ -82,13 +93,10 @@ def colour_lanes(profile):
     return lanes
 
 
-def check_runout(auto, service):
-    plan = auto["runout"]
+def check_transit(plan, service):
     require(
-        auto.get("spares")
-        and "motion_distance" in auto
-        and isinstance(plan, dict)
-        and set(plan) == {"area", "travel_z", "path_max_mm", "tail_min_mm", "tail_max_mm"}
+        isinstance(plan, dict)
+        and set(plan) == {"area", "travel_z"}
         and isinstance(plan["area"], list)
         and len(plan["area"]) == 4
         and isinstance(service.get("entry"), list)
@@ -100,12 +108,9 @@ def check_runout(auto, service):
                 *service["entry"],
                 service.get("z"),
                 plan["travel_z"],
-                plan["path_max_mm"],
-                plan["tail_min_mm"],
-                plan["tail_max_mm"],
             )
         ),
-        "expected measured runout route, spare and print motion limit",
+        "expected measured travel area and height",
     )
     left, front, right, back = plan["area"]
     x, y = service["entry"]
@@ -115,8 +120,26 @@ def check_runout(auto, service):
         and left <= x <= right
         and front <= y <= back
         and 0 <= service["z"] <= plan["travel_z"] - 1
-        and plan["travel_z"] <= 285
-        and 0.25 <= plan["path_max_mm"] <= 250
+        and plan["travel_z"] <= 285,
+        "invalid service travel bounds",
+    )
+
+
+def check_runout(auto, service):
+    plan = auto["runout"]
+    require(
+        auto.get("spares")
+        and "motion_distance" in auto
+        and isinstance(plan, dict)
+        and set(plan) == {"area", "travel_z", "path_max_mm", "tail_min_mm", "tail_max_mm"}
+        and all(
+            type(plan[k]) in (int, float) for k in ("path_max_mm", "tail_min_mm", "tail_max_mm")
+        ),
+        "expected measured runout route, spare and print motion limit",
+    )
+    check_transit({"area": plan["area"], "travel_z": plan["travel_z"]}, service)
+    require(
+        0.25 <= plan["path_max_mm"] <= 250
         and 0.25 <= plan["tail_min_mm"] < plan["tail_max_mm"] <= 1600,
         "invalid runout travel bounds",
     )
@@ -139,7 +162,8 @@ def check_colours(profile, machine, box, slot):
         auto = profile["automatic"]
         require(
             isinstance(auto, dict)
-            and set(auto) - {"spares", "motion_distance", "runout"} == {"engage_mm", "release_mm"}
+            and set(auto) - {"spares", "motion_distance", "runout", "transit"}
+            == {"engage_mm", "release_mm"}
             and all(
                 type(auto[k]) in (int, float) and 0.25 <= auto[k] <= 50
                 for k in ("engage_mm", "release_mm")
@@ -156,6 +180,8 @@ def check_colours(profile, machine, box, slot):
         )
         if "runout" in auto:
             check_runout(auto, profile["service"])
+        if "transit" in auto:
+            check_transit(auto["transit"], profile["service"])
     tools = profile["tools"]
     lanes = profile["lanes"]
     require(
@@ -169,7 +195,7 @@ def check_colours(profile, machine, box, slot):
     for lane, limits in lanes.items():
         check_feed(limits, machine, box, lane)
         if "automatic" in profile:
-            if "runout" in auto and lane in tools.values():
+            if "runout" in auto and any(lane in lane_order(profile, t)[:-1] for t in tools):
                 plan = auto["runout"]
                 require(
                     limits["step_mm"] <= plan["path_max_mm"]

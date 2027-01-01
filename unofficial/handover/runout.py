@@ -1,4 +1,4 @@
-"""Automatic recovery of a single early lane runout on a commissioned path."""
+"""Guarded service travel for slicer changes and early lane runout."""
 
 import copy
 import math
@@ -24,7 +24,7 @@ def itinerary(plan, start, entry):
     top = plan["travel_z"]
     require(
         left <= x <= right and front <= y <= back and 0 <= z <= top - 1,
-        "Pause outside measured runout area or lift clearance",
+        "Pause outside measured travel area or lift clearance",
     )
     return (start, (x, y, top), (*entry[:2], top), entry)
 
@@ -73,16 +73,118 @@ def clear_tail(plan, limits, observe, advance):
     return travel_mm + tail
 
 
-class Recovery:
-    def __init__(self, change, tool, source, destination):
+class PauseRoute:
+    """Hold one native SD pause from the initial lift until the reverse trip."""
+
+    def __init__(self, change, tool, plan):
         self.change = change
-        self.plan = change.automatic["runout"]
         self.tool = tool
-        self.source = source
-        self.destination = destination
+        self.plan = plan
         self.job = change.guard.stats.print_start_time
         self.epoch = change.guard.epoch
         self.state = None
+
+    def pin(self):
+        c = self.change
+        g = c.guard
+        # Pin the native pause as soon as it exists, before waiting for the
+        # queued moves and sensor transitions to settle.
+        if self.state is None:
+            self.state = copy.deepcopy(self.saved())
+            self.position = c.sd.file_position
+            self.pause = g.stats.last_pause_time
+            self.start_position = tuple(c.tool.get_position())
+        self.verify_pause()
+        require(
+            self.position == c.sd.file_position
+            and self.pause is not None
+            and self.pause == g.stats.last_pause_time
+            and self.start_position == tuple(c.tool.get_position())
+            and self.state["last_position"] == list(c.lookup("gcode_move").last_position),
+            "SD pause moved while settling",
+        )
+
+    def ready(self, now):
+        c = self.change
+        g = c.guard
+        require(
+            g.epoch is self.epoch
+            and not g.reason
+            and g.stats.print_start_time == self.job
+            and self.job is not None
+            and c.tools.pending == self.tool
+            and c.tools.job == self.job
+            and g.pause.is_paused
+            and c.tools.m600.get_status(now)["pending"] is True,
+            "Tool change pause interrupted",
+        )
+        if c.sd.is_active():
+            return False
+        self.pin()
+        return c.tools._same_pause(now)
+
+    def saved(self):
+        return self.change.lookup("gcode_move").saved_states.get("PAUSE_STATE")
+
+    def verify_pause(self):
+        require(self.state is not None and self.state == self.saved(), "Saved pause changed")
+
+    def verify_service(self, now):
+        self.verify_pause()
+        c = self.change
+        guard = c.guard
+        require(guard.epoch is self.epoch, "Box guard changed during service")
+        age = None if guard.last is None else now - guard.last
+        require(age is not None and 0 <= age <= 1, f"Stale Box guard during service (age={age})")
+        require(
+            c.tools.pending == self.tool and c.tools.job == self.job and c.job.stamp == c.original,
+            "Service job changed",
+        )
+        require(not guard.motion.invalid, "Invalid Box motion evidence during service")
+        require(not guard.motion.stalled, "Box motion stalled during service")
+
+    def verify_position(self):
+        self.verify_pause()
+        at(self.change.tool, self.points[0])
+        move = self.change.lookup("gcode_move")
+        require(
+            all(
+                abs(a - b) < 0.001
+                for a, b in zip(move.last_position[:3], self.state["last_position"][:3])
+            ),
+            "Pause transform changed",
+        )
+
+    def prepare(self):
+        c = self.change
+        entry = (*c.path.points["entry"], c.path.z)
+        self.points = itinerary(self.plan, self.start_position[:3], entry)
+        self.verify_position()
+        c.position = self.position
+        c.pause = self.pause
+
+    def park(self):
+        self.prepare()
+        c = self.change
+        c.phase = "parking"
+        c.deadline = c.reactor.monotonic() + 300
+        travel(c.tool, self.points, c.check)
+
+    def restore(self):
+        c = self.change
+        c.phase = "restoring"
+        c.deadline = c.reactor.monotonic() + 300
+        travel(c.tool, self.points[::-1], c.check)
+        self.verify_position()
+        c.phase = "restored"
+        c.deadline = c.reactor.monotonic() + 30
+
+
+class Recovery(PauseRoute):
+    def __init__(self, change, tool, source, destination):
+        super().__init__(change, tool, change.automatic["runout"])
+        self.source = source
+        self.destination = destination
 
     def ready(self, now):
         c = self.change
@@ -103,22 +205,7 @@ class Recovery:
         if not g.pause_requested or not g.pause.is_paused:
             return False
         require(g.last is not None and 0 <= now - g.last <= 1, "Stale runout guard")
-        # Pin the native pause as soon as it exists, before waiting for the
-        # queued moves and sensor transitions to settle.
-        if self.state is None:
-            self.state = copy.deepcopy(self.saved())
-            self.position = c.sd.file_position
-            self.pause = g.stats.last_pause_time
-            self.start_position = tuple(c.tool.get_position())
-        self.verify_pause()
-        require(
-            self.position == c.sd.file_position
-            and self.pause is not None
-            and self.pause == g.stats.last_pause_time
-            and self.start_position == tuple(c.tool.get_position())
-            and self.state["last_position"] == list(c.lookup("gcode_move").last_position),
-            "Runout pause moved while settling",
-        )
+        self.pin()
         return (
             g._mode(now) == "paused"
             and now - g.stable_since >= 2
@@ -129,31 +216,10 @@ class Recovery:
             )
         )
 
-    def saved(self):
-        return self.change.lookup("gcode_move").saved_states.get("PAUSE_STATE")
-
-    def verify_pause(self):
-        require(self.state is not None and self.state == self.saved(), "Saved pause changed")
-
-    def verify_position(self):
-        self.verify_pause()
-        at(self.change.tool, self.points[0])
-        move = self.change.lookup("gcode_move")
-        require(
-            all(
-                abs(a - b) < 0.001
-                for a, b in zip(move.last_position[:3], self.state["last_position"][:3])
-            ),
-            "Pause transform changed",
-        )
-
     def start(self):
         c = self.change
-        entry = (*c.path.points["entry"], c.path.z)
-        self.points = itinerary(self.plan, self.start_position[:3], entry)
-        self.verify_position()
-        c.position = self.position
-        c.pause = self.pause
+        self.prepare()
+        entry = self.points[-1]
         # Record a same-tool transfer on the existing guard pause. The packaged
         # arm and resume checks still require a real path release and reload.
         c.tools.source_slot = self.source
@@ -183,12 +249,3 @@ class Recovery:
         c.deadline = c.reactor.monotonic() + 120
         travel(c.tool, (chute, entry), c.check)
         c.transfer()
-
-    def restore(self):
-        c = self.change
-        c.phase = "restoring"
-        c.deadline = c.reactor.monotonic() + 300
-        travel(c.tool, self.points[::-1], c.check)
-        self.verify_position()
-        c.phase = "restored"
-        c.deadline = c.reactor.monotonic() + 30
