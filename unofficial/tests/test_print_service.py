@@ -1097,3 +1097,81 @@ def test_interruption_stops_preparation_and_never_leaves_a_new_mesh(preparation,
     }.get(fault, "BED_MESH_CLEAR")
     assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
     gate.handlers["probe:update_results"]([])
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "ok",
+        "busy",
+        "different",
+        "replay",
+        "stale",
+        "moved",
+        "wrong_file",
+        "heating",
+        "disconnected",
+        "changed_mode",
+        "cancel_overtakes_start",
+    ],
+)
+def test_private_remote_start_rechecks_idle_and_binds_identity(gate, condition):
+    params = {
+        "instance": MACHINE,
+        "sample": 0.9,
+        "action": "start",
+        "filename": "tmpjob.gcode",
+        "uid": "job-71",
+        "print_time": 42.0,
+    }
+    gate.tool.get_status = lambda t: {"print_time": 42.0}
+    gate.device.colours = None
+    replies = []
+    commands = []
+
+    def issue(command):
+        assert gate.locked
+        commands.append(command)
+
+    gate.gcode.run_script_from_command = issue
+    if condition == "busy":
+        gate.locked.append(True)
+    if condition == "different":
+        params["instance"] = "another"
+    if condition == "stale":
+        params["sample"] = 2
+    if condition == "moved":
+        params["print_time"] = 40
+    if condition == "wrong_file":
+        params["filename"] = "part.gcode"
+    if condition == "heating":
+        gate.obj["heater_bed"]["target"] = 65
+    if condition == "changed_mode":
+        params["action"] = "start-auto"
+    req = SimpleNamespace(
+        get_str=params.__getitem__,
+        get_float=params.__getitem__,
+        error=ValueError,
+        send=replies.append,
+        get_client_connection=lambda: SimpleNamespace(
+            is_closed=lambda: condition == "disconnected"
+        ),
+    )
+    if condition == "cancel_overtakes_start":
+        gate.handlers["plus4/remote_barrier"](req)
+        assert replies.pop() == {"accepted": True}
+    start = gate.handlers["plus4/remote_start"]
+    if condition in ("ok", "replay"):
+        start(req)
+        assert replies == [{"accepted": "start"}]
+        assert commands == ["SDCARD_PRINT_FILE FILENAME=tmpjob.gcode"]
+        assert gate.device.remote_job == ("tmpjob.gcode", "job-71")
+        if condition == "replay":
+            with pytest.raises(ValueError):
+                start(req)
+            assert len(commands) == 1
+    else:
+        with pytest.raises(ValueError):
+            start(req)
+        assert not commands
+    assert bool(gate.locked) == (condition == "busy")

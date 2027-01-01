@@ -535,7 +535,98 @@ def slicer_start(work, *, studio=False):
         assert slicer_request(work, "/server/files/upload", body)["print_started"]
 
 
-def reporting_check(work):
+def remote_start(work, lanes):
+    """Feed a selected 3MF plate through real loopback HTTP and TLS."""
+    import http.client
+    import io
+    import json
+    import ssl
+    import zipfile
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from .slicer import Server
+
+    cert = work / "cert.pem"
+    key = work / "source.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        timeout=10,
+        stderr=subprocess.PIPE,
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Metadata/plate_1.gcode", b"NOT_A_JOB")
+        z.writestr("Metadata/plate_2.gcode", (work / "test.gcode").read_bytes())
+    body = buf.getvalue()
+
+    class Source(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == "/model.3mf" and not self.headers.get("X-Api-Key")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    with HTTPServer(("127.0.0.1", 0), Source) as source:
+        source.socket = tls.wrap_socket(source.socket, server_side=True)
+        origin = "https://127.0.0.1:" + str(source.server_port)
+        library = work / "remote-library"
+        library.mkdir(mode=0o700)
+        with Server(
+            work, "c" * 64, port=0, library=library, control=True, job_origin=origin, job_ca=cert
+        ) as bridge:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                source.timeout = 5
+                bridge.timeout = 5
+                pool.submit(source.handle_request)
+                pool.submit(bridge.handle_request)
+                conn = http.client.HTTPConnection(*bridge.server_address, timeout=10)
+                try:
+                    params = {
+                        "uid": "example-712",
+                        "fileurl": origin + "/model.3mf",
+                        "filename": "test.3mf",
+                        "consumable": lanes,
+                        "plateindex": "2",
+                    }
+                    conn.request(
+                        "POST",
+                        "/printer/print/start",
+                        json.dumps(params),
+                        {"X-Api-Key": "c" * 64, "Content-Type": "application/json"},
+                    )
+                    reply = conn.getresponse()
+                    response = json.loads(reply.read())
+                    assert reply.status == 200 and response == {"result": "ok"}, response
+                finally:
+                    conn.close()
+            bridge.cloud.worker.join(20)
+            result = bridge.cloud.status()
+            assert result["jobState"] == "started", result
+            print("Verified remote plate start over loopback TLS", lanes, flush=True)
+
+
+def reporting_check(work, uid="native"):
     import json
 
     from .mqtt_report import sample
@@ -573,11 +664,9 @@ def reporting_check(work):
         "print_stats": {"state": "paused"},
         "temperature_sensor chamber_probe": {"temperature": 22.0},
     }
-    assert (
-        sent[2][0] == "up/test" and sent[2][1]["data"]["job"]["uid"] == "native" and sent[2][2] == 1
-    )
+    assert sent[2][0] == "up/test" and sent[2][1]["data"]["job"]["uid"] == uid and sent[2][2] == 1
     assert sent[3] == ("up/test", {"server": "offline"}, 0, True)
-    print("Verified focused temperatures and native job summary without a cloud UID", flush=True)
+    print("Verified focused temperatures and job identity", uid, flush=True)
 
 
 def exercise(work, process, guarded):
@@ -633,7 +722,9 @@ def exercise(work, process, guarded):
         return
     if guarded in AUTOMATIC:
         time.sleep(2.5)
-        if guarded == "cascade":
+        if (work / "remote").exists():
+            remote_start(work, [0, 1])
+        elif guarded == "cascade":
             slicer_start(work)
         else:
             result = printctl.operate(work, "start-auto", work / "test.gcode")
@@ -1039,9 +1130,15 @@ def exercise(work, process, guarded):
                     "Verified paired preview, explicit start and transition to paused job",
                     flush=True,
                 )
+        elif (work / "remote").exists():
+            remote_start(work, [])
         else:
             printctl.operate(work, "start", work / "test.gcode")
         wait(lambda: status()["print_stats"]["state"] == "paused")
+        if (work / "remote").exists() and end == "resume":
+            reporting_check(work, "example-712")
+            info = slicer_request(work, "/printer/objects/query?print_stats=uid")
+            assert info["result"]["status"]["print_stats"]["uid"] == "example-712"
         paused = status()
         assert paused["plus4_job"]["ok"] and paused["pause_resume"]["is_paused"]
         assert paused["extruder"]["target"] == 205 and paused["heater_bed"]["target"] == 50
@@ -1137,6 +1234,9 @@ def exercise(work, process, guarded):
 
 
 def simulate(payload, work, guarded):
+    if guarded in ("remote", "remote-auto"):
+        (work / "remote").touch()
+        guarded = "auto" if guarded == "remote-auto" else False
     if guarded == "prepare":
         (work / "prepare").touch()
         guarded = False
@@ -1412,6 +1512,15 @@ def simulate(payload, work, guarded):
 
 
 if __name__ == "__main__":
-    for guarded in (*AUTOMATIC, "colour", False, "cancel", "recover", "prepare"):
+    for guarded in (
+        *AUTOMATIC,
+        "colour",
+        False,
+        "cancel",
+        "recover",
+        "prepare",
+        "remote",
+        "remote-auto",
+    ):
         with tempfile.TemporaryDirectory() as tmp:
             simulate(Path(sys.argv[1]).resolve(), Path(tmp), guarded)

@@ -38,7 +38,7 @@ prepared plate. Either extraction setting uses that same copy. Omit
 `plateindex` to print the stored selection. If supplied, the one-based
 index must match. Plain G-code uses index 1. Older 3MF entries without
 a recorded selection need a fresh upload to verify an explicit index.
-The bridge refuses remote URLs, cloud identifiers and lane remapping.
+Remote URLs and cloud identifiers require the separate [remote start](#remote-start) configuration below. A client cannot remap lanes.
 
 In control mode, `printer.multi_color_controller.flow_stop` and its HTTP
 equivalent use the current Klippy sample and service instance to interrupt
@@ -47,6 +47,84 @@ response acknowledges the request. Check the actual stop, print status and
 heater targets before further action. The controller can latch a fault and
 cancel the job. An idle Box or ordinary printing returns a conflict. Use
 print cancellation for an ordinary job. Fault clearance stays local.
+
+### Remote start
+
+The [stock download contract](../../docs/firmware/FIRMWARE-2.1.1.md#cloud-print-requests)
+accepts a URL, filename, plate, job identifier and consumable list at the
+normal start endpoint. The independent bridge implements this branch for a
+single trusted HTTPS service. It is off by default. No QIDI binary, vendor
+token, account or automatic network discovery is involved.
+
+Only enable this on a supervised, commissioned bench. Anyone with control
+access can cause movement and heating. Trust the entire download origin
+to serve reviewed printer programs, including files uploaded by its other
+users. Use a dedicated origin. The bridge checks transport and job format
+but cannot establish whether a program is safe for a physical printer.
+Prepare the printer and verify the starting position just as for a local
+job. Start with the [private library](#retaining-jobs-across-sessions)
+and [authenticated loopback connection](#connection) described below.
+
+```sh
+python3 -I -B /usr/local/lib/plus4-handover/slicer.py --control \
+  --library "$HOME/plus4-jobs" --job-origin https://jobs.example
+```
+
+Replace the example origin with the trusted service, including its port
+if needed. Supply an origin only, with no trailing slash. Use `--job-ca`
+for a private CA certificate file. The default is system trust. The bridge
+requires a matching hostname, HTTP 200 and a fixed length up to 256 MiB.
+It never follows redirects or forwards the bridge API key. Give the
+bridge a direct HTTPS URL. Treat signed URLs as credentials and send
+them only in the authenticated request body.
+
+For example, submit this JSON to `POST /printer/print/start` or as the
+`params` of `printer.print.start` for an already commissioned two-tool Box.
+
+```json
+{
+  "filename": "sample.3mf",
+  "fileurl": "https://jobs.example/slices/sample.3mf",
+  "uid": "example-72",
+  "plateindex": "2",
+  "need_extract": true,
+  "consumable": [0, 1]
+}
+```
+
+- The UID is a new 1–128 character identifier containing letters,
+  digits, dots, hyphens or underscores. Reserve `native` for local jobs.
+  An accepted ID is consumed in the selected library, even on failure or
+  process exit. Restarting never repeats a request. Inspect the printer
+  before submitting a new ID. Changing libraries also changes the ledger.
+- The filename is a label with no directory. Plain G-code uses index 1.
+  A 3MF job uses the selected one-based plate and requires extraction.
+  Only the prepared G-code reaches the private runtime. Downloaded files
+  do not replace or enter the local library.
+- Supply the commissioned primary slot numbers in tool order, beginning
+  with T0. Omit `consumable` for an external spool. A trailing `-1`
+  denotes an unused position. Conflicting mappings are refused. Automatic
+  spare selection and all existing feed and change checks remain active.
+- `ok` acknowledges admission. Read `GET /server/cloud/job` or
+  `server.cloud.job` for the last transfer of this session. A live client
+  receives `notify_slice_download_print` with `jobState`, `uid`,
+  `filename`, `plateIndex`, `timestamp` and `progress`. Intermediate
+  `downloading_N%` events can coalesce. `started` indicates a Klipper
+  acknowledgement, including an initial automatic feed, and `failed`
+  includes `failCause`. Verify actual progress through `print_stats`.
+- The bridge handles one transfer at a time. It checks for interruption
+  at read and staging boundaries, sets a ten-minute deadline and rechecks
+  the service, profile, motion and print state before submission.
+  `printer.print.cancel` or `CANCEL_PRINT` stops a pending download.
+  A cancellation crossing the final submission invalidates older start
+  samples in Klipper. Once dispatched, ordinary cancellation applies.
+  Always verify the result before approaching or restarting the machine.
+
+The [reporter](REPORTING.md) uses the remote job UID when Klipper
+selects the exact staged file. The bridge does not publish download URLs
+to WebSocket clients or the broker. The local TLS fixture and packaged
+printer replays exercise this contract without connecting to QIDI.
+Vendor account provisioning and end-to-end client acceptance remain open.
 
 ### Connection
 

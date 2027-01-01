@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 import zlib
 from collections import deque
@@ -23,7 +24,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import bridge_rpc, camera, printctl, studio, timelapse, usb
+    from . import bridge_rpc, camera, cloud, printctl, studio, timelapse, usb
     from . import panel_files as catalog
     from .job_history import History
     from .job_library import (
@@ -40,6 +41,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bridge_rpc
     import camera
+    import cloud
     import panel_files as catalog
     import printctl
     import studio
@@ -285,7 +287,13 @@ class Server(ThreadingHTTPServer):
         panel_files=False,
         panel_start=False,
         usb_directory=None,
+        job_origin=None,
+        job_ca=None,
     ):
+        if job_origin is not None and (not control or library is None):
+            raise ValueError("Remote printing requires control and a persistent private library")
+        if job_ca is not None and not job_origin:
+            raise ValueError("Supply a job origin for the CA")
         if panel_start and (
             not control
             or os.name != "posix"
@@ -332,6 +340,9 @@ class Server(ThreadingHTTPServer):
                 if recording
                 else None
             )
+            self.cloud = cloud.Jobs(self, job_origin, job_ca) if job_origin is not None else None
+            if self.cloud:
+                self.resources.callback(self.cloud.close)
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance)
             self.history.observe(initial, force=True)
@@ -536,6 +547,9 @@ class Server(ThreadingHTTPServer):
         if not instance or self.instance not in (None, instance):
             raise Failure(409, "Restart the bridge for this print service")
         self.instance = instance
+        uid = status["plus4_handover"].get("job_uid")
+        if uid and "print_stats" in status:
+            status["print_stats"] = dict(status["print_stats"], uid=uid)
         return report
 
     def mode(self):
@@ -544,8 +558,10 @@ class Server(ThreadingHTTPServer):
             return "start-auto" if colour["automatic"] else "start-colour"
         return "start"
 
-    def profile(self, mode):
+    def profile(self, mode, *, idle=False):
         identity = printctl.request(self.work, "plus4/ownership", action="inspect", timeout=3)
+        if idle and identity.get("idle") is not True:
+            raise Failure(409, "Expected a cold stationary printer")
         if not re.fullmatch("[0-9a-f]{64}", identity.get("profile", "")) or identity.get("sealed"):
             raise Failure(409, "Print profile unavailable")
         return ("studio/" if self.studio_profile else "native/") + mode + "/" + identity["profile"]
@@ -640,6 +656,8 @@ class Server(ThreadingHTTPServer):
         if not self.lock.acquire(timeout=0.25):
             raise Failure(409, "File operation already in progress")
         try:
+            if self.cloud and self.cloud.busy():
+                raise Failure(409, "Remote request in progress")
             yield
         finally:
             self.lock.release()
@@ -653,17 +671,21 @@ class Server(ThreadingHTTPServer):
         if self.usb and usb.reserved(name):
             raise Failure(403, "USB is read only")
 
-    def prepare_upload(self, library, name, path, plate="1"):
-        mode = self.mode()
+    def prepare_file(self, path, mode):
         metadata = inspect_job(path)
-        if name.lower().endswith(".3mf"):
-            metadata[0]["plateindex"] = plate
         if self.studio_profile:
             translated = path.with_suffix(".translated")
             if shutil.disk_usage(path.parent).free < path.stat().st_size + RESERVE:
                 raise Failure(507, "Insufficient runtime storage")
             studio.translate(path, translated, mode)
             path = translated
+        return path, metadata
+
+    def prepare_upload(self, library, name, path, plate="1"):
+        mode = self.mode()
+        path, metadata = self.prepare_file(path, mode)
+        if name.lower().endswith(".3mf"):
+            metadata[0]["plateindex"] = plate
         if (
             self.usb
             and library is self.usb.library
@@ -715,6 +737,23 @@ class Server(ThreadingHTTPServer):
 
     def invoke(self, method, path, params):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
+        received = time.monotonic()
+        if (
+            method == "POST"
+            and self.control
+            and self.cloud
+            and (
+                (path == "/printer/print/cancel" and not params)
+                or (
+                    path == "/printer/gcode/script"
+                    and set(params) == {"script"}
+                    and isinstance(params["script"], str)
+                    and params["script"].strip().upper() == "CANCEL_PRINT"
+                )
+            )
+            and self.cloud.cancel()
+        ):
+            return "ok"
         report = self.snapshot()
         if path.startswith(LAPSE) and self.recorder:
             if method == "GET" and path in (LAPSE + "settings", LAPSE + "lastframeinfo"):
@@ -749,6 +788,9 @@ class Server(ThreadingHTTPServer):
                     "hostname": "plus4-independent",
                     "software_version": VERSION,
                 }
+            if path == "/server/cloud/job" and self.cloud:
+                require(not params)
+                return self.cloud.status()
             if path == "/server/temperature_store":
                 return self.temperatures.read(params)
             if path == "/server/config":
@@ -932,6 +974,10 @@ class Server(ThreadingHTTPServer):
             require(not params)
             self.stop_flow(report)
         elif path == "/printer/print/start":
+            if self.cloud and params.get("fileurl"):
+                with self.exclusive():
+                    self.cloud.submit(report, params, received)
+                return "ok"
             # Accept the stock handler's default options for a local job.
             # Job extraction happens once, before publication to the library.
             extract = params.get("need_extract", True)
@@ -1214,6 +1260,10 @@ def main():
     parser.add_argument(
         "--usb", type=Path, help="Read trusted jobs from a dedicated mounted directory"
     )
+    parser.add_argument(
+        "--job-origin", help="Allow reviewed remote starts from one trusted HTTPS origin"
+    )
+    parser.add_argument("--job-ca", type=Path, help="Private CA for the job origin")
     args = parser.parse_args()
     if args.panel_start and not args.control:
         parser.error("--panel-start requires --control")
@@ -1234,6 +1284,8 @@ def main():
         panel_files=args.panel_files,
         panel_start=args.panel_start,
         usb_directory=args.usb,
+        job_origin=args.job_origin,
+        job_ca=args.job_ca,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")

@@ -16,6 +16,7 @@ else:
 LIMIT = 64 * 1024
 READ = {
     "server.info",
+    "server.cloud.job",
     "server.temperature_store",
     "server.webcams.list",
     "machine.timelapse.lastframeinfo",
@@ -121,6 +122,20 @@ class Notifications:
         with self.lock:
             for session, outbox in self.listeners.items():
                 if session.authorized and outbox is not None:
+                    # Coalesce unsent intermediate percentages on a fast link.
+                    # Keep the initial receipt and terminal result distinct.
+                    if (
+                        method == "notify_slice_download_print"
+                        and outbox
+                        and outbox[-1]["method"] == method
+                    ):
+                        previous = outbox[-1]["params"][0]
+                        if (
+                            previous["uid"] == detail["uid"]
+                            and previous["jobState"] == detail["jobState"] == "downloading"
+                            and previous["progress"] != "downloading_0%"
+                        ):
+                            outbox.pop()
                     if len(outbox) == outbox.maxlen:
                         self.listeners[session] = None
                     else:
@@ -230,7 +245,7 @@ class Session:
             verb, path = SPECIAL[method]
         else:
             raise Failure(-32601, "Method not found")
-        if method != "server.job_queue.post_job":
+        if method not in ("server.job_queue.post_job", "printer.print.start"):
             require(all(type(value) in (str, int, float, bool) for value in args.values()))
             args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}
         return self.server.invoke(verb, path, args)

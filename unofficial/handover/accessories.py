@@ -16,6 +16,8 @@ else:
 class Accessories:
     def __init__(self, config):
         self.instance = uuid.uuid4().hex
+        self.remote_job = None
+        self.printer = config.get_printer()
         self.preparation = {"phase": "idle", "step": None}
         self.timelapse = {"filename": None, "frame": 0}
         self.slot = config.get("slot", None)
@@ -81,7 +83,20 @@ class Accessories:
                 printer.register_event_handler(event, self.stop.set)
 
     def get_status(self, eventtime):
+        uid = None
+        if self.remote_job:
+            active = self.printer.lookup_object("print_stats").get_status(eventtime)["filename"]
+            if self.remote_job[0] == active:
+                uid = self.remote_job[1]
+        tools = self.colours.profile["tools"] if self.colours else {}
+        lanes = (
+            [int(tools[name][-1]) for name in sorted(tools)]
+            if tools
+            else ([int(self.slot[-1])] if self.slot else [])
+        )
         return {
+            "job_uid": uid,
+            "lanes": lanes,
             "slot": self.slot,
             "trace_source": self.source,
             "panel": self.state,

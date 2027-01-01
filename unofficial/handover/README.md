@@ -291,7 +291,8 @@ The optional [slicer bridge](SLICER.md) provides a loopback API for
 trusted job uploads, an optional persistent library with previews, queue,
 history, live WebSocket status, optional [camera access](SLICER.md#live-camera),
 [layer and timed recordings](SLICER.md#timelapse-recording),
-[panel file browsing and opt-in starts](SLICER.md#browse-on-the-213-panel)
+[panel file browsing and opt-in starts](SLICER.md#browse-on-the-213-panel),
+[remote starts from a trusted HTTPS origin](SLICER.md#remote-start)
 and limited controls in commissioned mode.
 The operator starts it separately. It never changes the resident unit's
 Unix-only socket restriction. Keep the stock network services stopped.
@@ -951,6 +952,12 @@ A fourth job changes from `T0` to `T1` and back, including a repeated
 packets on both lanes and verifies absolute extrusion after both purges.
 A wrong entry coordinate must cancel without a cutter move and leave
 heater targets at zero.
+Two additional cases use a temporary loopback HTTPS service and a
+synthetic certificate. Both request plate 2 over the authenticated bridge.
+One checks the remote UID during a pause and the local fallback on the
+next job. The other checks automatic changes and decoded Box packets
+using the requested primary lanes. The replay requires OpenSSL.
+
 The automatic cases start from an empty path without any confirmation
 requests. They check both drives' step packets and the paired touchscreen
 title. Withholding encoder edges during the replacement purge must

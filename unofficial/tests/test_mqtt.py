@@ -102,7 +102,7 @@ def test_focus_has_no_control_channel_or_retained_replay():
 def test_sample_never_queries_arbitrary_fields(monkeypatch):
     def query(work, method, *, objects, timeout):
         assert method == "objects/query" and timeout <= 3
-        assert objects["plus4_handover"] == ["instance"]
+        assert objects["plus4_handover"] == ["instance", "job_uid"]
         assert "filename" not in objects["print_stats"]
         assert "temperature" in objects["extruder"]
         assert objects["display_status"] == ["progress"]

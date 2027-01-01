@@ -166,7 +166,7 @@ def colour_request(work, action, filename=None):
     )
 
 
-def operate(work, action, source=None, *, staged=None):
+def operate(work, action, source=None, *, staged=None, remote=None):
     if action in ("prepare", "abort-prepare"):
         current = request(work, "objects/query", objects={"plus4_handover": None}, timeout=3)
         return request(
@@ -283,6 +283,15 @@ def operate(work, action, source=None, *, staged=None):
                 # No SD command has been submitted. Discard only this new copy.
                 (work / "printer_data/gcodes" / name).unlink()
                 raise
+        if remote is not None:
+            return request(
+                work,
+                "plus4/remote_start",
+                action=action,
+                filename=name,
+                timeout=2460 if action == "start-auto" else 300,
+                **remote,
+            )
         if action != "start":
             return colour_request(work, action, name)
         command = "SDCARD_PRINT_FILE FILENAME=" + name

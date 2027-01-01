@@ -1,0 +1,302 @@
+"""One foreground printer, one trusted HTTPS job origin, no automatic retries."""
+
+import contextlib
+import http.client
+import json
+import re
+import shutil
+import sqlite3
+import ssl
+import tempfile
+import threading
+import time
+import uuid
+import zipfile
+import zlib
+from pathlib import Path
+from urllib.parse import urlsplit
+
+if __package__:
+    from . import printctl
+    from .job_library import MAX_JOB, RESERVE, Failure, validate_parts
+else:
+    import printctl
+    from job_library import MAX_JOB, RESERVE, Failure, validate_parts
+
+
+def origin(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", value
+    ):
+        raise ValueError("Expected one HTTPS origin without a path or credentials")
+    parsed = urlsplit(value)
+    if (
+        parsed.port == 0
+        or not parsed.hostname
+        or any(
+            not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", part)
+            for part in parsed.hostname.split(".")
+        )
+    ):
+        raise ValueError("Invalid job origin")
+    return parsed
+
+
+def selection(base, params, lanes):
+    name = params.get("filename")
+    uid = params.get("uid")
+    url = params.get("fileurl")
+    plate = params.get("plateindex", "1")
+    extract = params.get("need_extract", True)
+    mapping = params.get("consumable", [])
+    if isinstance(mapping, str):
+        mapping = json.loads(mapping)
+    if not (
+        set(params) <= {"filename", "uid", "plateindex", "need_extract", "fileurl", "consumable"}
+        and isinstance(uid, str)
+        and uid != "native"
+        and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", uid)
+        and isinstance(name, str)
+        and name.lower().endswith((".gcode", ".3mf"))
+        and isinstance(url, str)
+        and 0 < len(url) <= 4096
+        and url.startswith(base.geturl() + "/")
+        and all(32 < ord(c) < 127 for c in url)
+        and "\\" not in url
+        and "#" not in url
+        and type(plate) in (str, int)
+        and re.fullmatch("[1-9][0-9]{0,3}", str(plate))
+        and (type(extract) is bool or extract in ("true", "false"))
+        and (name.lower().endswith(".3mf") or str(plate) == "1")
+        and (not name.lower().endswith(".3mf") or extract in (True, "true"))
+        and isinstance(mapping, list)
+        and len(mapping) <= 4
+        and all(type(lane) is int and -1 <= lane <= 3 for lane in mapping)
+    ):
+        raise Failure(400, "Invalid remote print request")
+    validate_parts([name])
+    target = url[len(base.geturl()) :]
+    if target.startswith("//") or any(p in (".", "..") for p in urlsplit(target).path.split("/")):
+        raise Failure(400, "Invalid job path")
+    # Never rewrite a commissioned mapping. Unassigned suffixes are harmless
+    # only outside the active profile.
+    while mapping and mapping[-1] == -1:
+        mapping = mapping[:-1]
+    if mapping != lanes:
+        raise Failure(409, "Consumables must match the commissioned tool order")
+    return {"filename": name, "plateIndex": str(plate), "uid": uid}, target
+
+
+def baseline(report):
+    state = report["status"]
+    stats = state["print_stats"]
+    sd = state["virtual_sdcard"]
+    tool = state["toolhead"]
+    if (
+        state["webhooks"]["state"] != "ready"
+        or stats["state"] not in ("standby", "complete", "cancelled")
+        or sd["is_active"] is not False
+        or sd["file_path"] is not None
+        or tool["homed_axes"] != "xyz"
+    ):
+        raise Failure(409, "Printer must be idle and prepared")
+    return (
+        state["plus4_handover"]["instance"],
+        stats["state"],
+        stats["filename"],
+        tool["print_time"],
+        tuple(tool["position"]),
+    )
+
+
+class Jobs:
+    def __init__(self, server, host, ca):
+        self.server = server
+        self.base = origin(host)
+        self.tls = ssl.create_default_context(cafile=str(ca) if ca else None)
+        self.lock = threading.Lock()
+        self.worker = None
+        self.current = {}
+        self.pending = False
+        self.stopped = -1
+        self.cancelled = threading.Event()
+        with server.library.connect() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS cloud_requests (uid TEXT PRIMARY KEY)")
+
+    def status(self):
+        with self.lock:
+            return self.current.copy()
+
+    def publish(self, state, progress, **fields):
+        record = dict(
+            self.job,
+            jobState=state,
+            progress=f"downloading_{progress}%",
+            timestamp=int(time.time()),
+            **fields,
+        )
+        with self.lock:
+            self.current = record
+        self.server.events.publish("notify_slice_download_print", record)
+
+    def busy(self):
+        return self.worker is not None and self.worker.is_alive()
+
+    def submit(self, report, params, received):
+        # Called under the server's file/queue lock.
+        if self.busy() or self.server.closing.is_set():
+            raise Failure(409, "Remote request in progress")
+        job, target = selection(self.base, params, report["status"]["plus4_handover"]["lanes"])
+        self.initial = baseline(report)
+        self.server.queue.check_claims()
+        self.mode = self.server.mode()
+        self.profile = self.server.profile(self.mode, idle=True)
+        with self.server.library.connect() as db:
+            if not db.execute(
+                "INSERT OR IGNORE INTO cloud_requests(uid) VALUES(?)", (job["uid"],)
+            ).rowcount:
+                raise Failure(409, "Job ID already received")
+        self.job = job
+        self.deadline = time.monotonic() + 600
+        self.progress = 0
+        with self.lock:
+            if received <= self.stopped or self.server.closing.is_set():
+                raise Failure(409, "Start interrupted")
+            self.cancelled.clear()
+            self.pending = True
+        self.publish("downloading", 0)
+        self.worker = threading.Thread(target=self.run, args=(target,), name="plus4-download")
+        try:
+            self.worker.start()
+        except RuntimeError:
+            self.worker = None
+            with self.lock:
+                self.pending = False
+            self.publish("failed", 0, failCause="Download unavailable")
+            raise
+
+    def cancel(self):
+        with self.lock:
+            self.stopped = time.monotonic()
+            if self.pending:
+                self.cancelled.set()
+                return True
+            dispatching = self.busy()
+        if dispatching:
+            printctl.request(
+                self.server.work, "plus4/remote_barrier", instance=self.server.instance, timeout=3
+            )
+        return False
+
+    def close(self):
+        self.cancelled.set()
+        if self.worker:
+            self.worker.join()
+
+    def check(self):
+        if (
+            self.cancelled.is_set()
+            or self.server.closing.is_set()
+            or time.monotonic() >= self.deadline
+        ):
+            raise Failure(409, "Download interrupted")
+
+    def download(self, target, path):
+        self.check()
+        with contextlib.closing(
+            http.client.HTTPSConnection(
+                self.base.hostname, self.base.port, timeout=10, context=self.tls
+            )
+        ) as conn:
+            conn.request(
+                "GET", target, headers={"Accept-Encoding": "identity", "Connection": "close"}
+            )
+            with conn.getresponse() as reply:
+                length = reply.getheader("Content-Length", "")
+                if (
+                    reply.status != 200
+                    or reply.getheader("Transfer-Encoding") is not None
+                    or reply.getheader("Content-Encoding", "identity") != "identity"
+                    or not re.fullmatch("[0-9]{1,10}", length)
+                    or not 0 < int(length) <= MAX_JOB
+                ):
+                    raise Failure(400, "Unexpected job response")
+                size = int(length)
+                if shutil.disk_usage(path.parent).free < size + RESERVE:
+                    raise Failure(507, "Insufficient runtime storage")
+                with path.open("xb") as out:
+                    while out.tell() < size:
+                        self.check()
+                        chunk = reply.read1(min(65536, size - out.tell()))
+                        if not chunk:
+                            raise Failure(400, "Incomplete job")
+                        out.write(chunk)
+                        progress = out.tell() * 20 // size * 5
+                        if progress > self.progress:
+                            self.progress = progress
+                            self.publish("downloading", progress)
+
+    def run(self, target):
+        server = self.server
+        cause = "Download failed"
+        try:
+            with tempfile.TemporaryDirectory(dir=server.inbox.name) as directory:
+                path = Path(directory) / "download"
+                self.download(target, path)
+                self.check()
+                cause = "Job preparation failed"
+                if self.job["filename"].lower().endswith(".3mf"):
+                    plate = path.with_suffix(".gcode")
+                    server.extract_plate(path, self.job["plateIndex"], plate)
+                    path = plate
+                path, (metadata, _) = server.prepare_file(path, self.mode)
+                metadata.update(
+                    filename=self.job["filename"],
+                    uuid=uuid.uuid4().hex,
+                    uid=self.job["uid"],
+                    plateindex=self.job["plateIndex"],
+                    size=path.stat().st_size,
+                )
+                cause = "Printer state changed"
+                remote = {"uid": self.job["uid"], "instance": server.instance}
+
+                def staged(name):
+                    self.check()
+                    server.history.stage(name, metadata)
+                    if (
+                        server.profile(self.mode, idle=True) != self.profile
+                        or server.mode() != self.mode
+                    ):
+                        raise Failure(409, "Print profile changed")
+                    latest = server.snapshot()
+                    if baseline(latest) != self.initial:
+                        raise Failure(409, "Printer changed")
+                    remote.update(sample=latest["eventtime"], print_time=self.initial[3])
+                    with self.lock:
+                        self.check()
+                        self.pending = False
+
+                self.check()
+                printctl.operate(server.work, self.mode, path, staged=staged, remote=remote)
+                self.publish("started", 100)
+        except (
+            Failure,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            OSError,
+            sqlite3.Error,
+            http.client.HTTPException,
+            zipfile.BadZipFile,
+            zlib.error,
+            EOFError,
+        ):
+            if self.cancelled.is_set():
+                cause = "Cancelled"
+            elif not self.pending:
+                cause = "Check printer before retrying"
+            self.publish("failed", self.progress, failCause=cause)
+        finally:
+            with self.lock:
+                self.pending = False

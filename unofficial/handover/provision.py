@@ -160,6 +160,7 @@ def prepare(
             "printctl.py",
             "slicer.py",
             "job_library.py",
+            "cloud.py",
             "usb.py",
             "job_history.py",
             "bridge_rpc.py",

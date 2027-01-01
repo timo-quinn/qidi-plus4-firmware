@@ -567,6 +567,61 @@ def register(printer, profile):
                     mutex.unlock(None, None, None)
         req.send({"profile": profile, "sealed": sealed, "idle": ok})
 
+    last_remote = -1
+
+    def remote_barrier(req):
+        # A cancellation may arrive over another socket before the start it
+        # supersedes. Reject every outstanding sample through this instant.
+        nonlocal last_remote
+        if req.get_str("instance") != printer.lookup_object("plus4_handover").instance:
+            raise req.error("Print service changed")
+        last_remote = printer.get_reactor().monotonic()
+        req.send({"accepted": True})
+
+    def remote_start(req):
+        # Do not queue a downloaded job behind motion, preparation or a
+        # handover. No yield between the final checks and mutex acquisition.
+        nonlocal last_remote
+        lookup = printer.lookup_object
+        device = lookup("plus4_handover")
+        now = printer.get_reactor().monotonic()
+        stamp = req.get_float("sample")
+        action = req.get_str("action")
+        name = req.get_str("filename")
+        uid = req.get_str("uid")
+        expected = (
+            ("start-auto" if device.colours.automatic else "start-colour")
+            if device.colours
+            else "start"
+        )
+        if (
+            mutex.test()
+            or action != expected
+            or req.get_str("instance") != device.instance
+            or not last_remote < stamp <= now
+            or now - stamp >= 2
+            or uid == "native"
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", uid)
+            or not re.fullmatch(r"tmp[a-z0-9_]+\.gcode", name)
+            or req.get_client_connection().is_closed()
+            or lookup("toolhead").get_status(now)["print_time"] != req.get_float("print_time")
+            or lookup("pause_resume").pause_command_sent is not False
+            or not idle(printer)
+        ):
+            raise req.error("Stale or unavailable remote job")
+        last_remote = stamp
+        device.remote_job = (name, uid)
+        if device.colours:
+            # Colour handling owns the mutex, inventory and initial loading.
+            device.colours.handle(req)
+            return
+        mutex.lock()
+        try:
+            lookup("gcode").run_script_from_command("SDCARD_PRINT_FILE FILENAME=" + name)
+            req.send({"accepted": action})
+        finally:
+            mutex.unlock(None, None, None)
+
     def frame(gcmd):
         # Record an SD marker only. No I/O, motion, or wait in Klippy.
         sd = printer.lookup_object("virtual_sdcard")
@@ -579,6 +634,8 @@ def register(printer, profile):
 
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
+    printer.lookup_object("webhooks").register_endpoint("plus4/remote_start", remote_start)
+    printer.lookup_object("webhooks").register_endpoint("plus4/remote_barrier", remote_barrier)
     printer.lookup_object("webhooks").register_endpoint(
         "plus4/prepare", Preparation(printer).handle
     )
