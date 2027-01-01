@@ -175,11 +175,13 @@ def active():
         "path_changes": 1,
         "path_occupied": True,
     }
-    c.lookup = {
+    objects = {
         colours.BOX: SimpleNamespace(get_status=lambda _: c.box),
         colours.SWITCH: SimpleNamespace(get_status=lambda _: {"filament_detected": True}),
         "gcode_move": move,
-    }.__getitem__
+    }
+    c.objects = objects
+    c.lookup = objects.__getitem__
     return c
 
 
@@ -401,3 +403,274 @@ def test_travel_identifies_lost_supervision(changing, fault, message):
         c.job.stamp = "changed"
     with pytest.raises(ValueError, match=message):
         c.transit.verify_service(21)
+
+
+@pytest.fixture
+def paused_service(changing, tmp_path, monkeypatch):
+    import sys
+
+    from unofficial.printer import plus4_job
+
+    monkeypatch.setitem(sys.modules, "extras.plus4_job", plus4_job)
+    c = changing
+    c.phase = "stabilizing"
+    c.position, c.pause = 45, 17
+    c.guard.pause.sd_paused = c.guard.pause.pause_command_sent = True
+    c.abort, c.client, c.deadline = False, None, 42
+    c.printer = SimpleNamespace(get_state_message=lambda: ("", "ready"))
+    c.tool.get_status = lambda now: {"homed_axes": "xyz"}
+    c.tool.get_position = lambda: [*ENTRY, 0]
+    c.path = SimpleNamespace(points={"entry": ENTRY[:2]}, z=1)
+    c.profile["hotend"] = 205
+    c.origin, c.dest, c.before = "slot0", "slot1", 1
+    c.box.update(
+        present=[True, True, True, False],
+        lane_changes=[0] * 4,
+        path_changes=3,
+        motion_edges=8,
+        motion_mode="polling",
+        auto_insert=False,
+    )
+    c.objects[colours.SWITCH].get_status = lambda now: {"enabled": True, "filament_detected": True}
+    c.objects["extruder"] = SimpleNamespace(
+        get_status=lambda now: {"can_extrude": True, "target": 205, "temperature": 205}
+    )
+    c.transit.state = c.transit.saved().copy()
+    c.reactor = SimpleNamespace(now=21, monotonic=lambda: c.reactor.now)
+    c.guard.last = 20.9
+    with (tmp_path / "job.gcode").open("w+") as job:
+        c.file = c.sd.current_file = SimpleNamespace(fileno=job.fileno)
+        c.original = plus4_job._stamp(c.file)
+        c.job = SimpleNamespace(selected=c.file, stamp=c.original)
+        yield c
+
+
+def test_guard_polled_during_sd_descriptor_lookup_is_fresh(paused_service):
+    c = paused_service
+    descriptor = c.file.fileno
+
+    def fileno():
+        c.guard.last = 21.0002
+        c.reactor.now = 21.0004
+        return descriptor()
+
+    c.file.fileno = fileno
+    assert c.check() == (True, True, 8)
+
+
+@pytest.mark.parametrize(
+    "event", ["missed", "gap", "backwards", "late", "cancel", "position", "replaced", "expired"]
+)
+def test_sd_wait_must_not_mask_lost_supervision(paused_service, event):
+    c = paused_service
+    descriptor = c.file.fileno
+    if event == "missed":
+        c.guard.last = 19
+
+    def fileno():
+        c.reactor.now = 21.2
+        if event == "gap":
+            c.reactor.now = 22.2
+            c.guard.last = 22.1
+        elif event == "backwards":
+            c.reactor.now = 20.95
+        elif event == "late":
+            c.guard.last = 20.15
+        elif event == "missed":
+            c.guard.last = 21.1
+        elif event == "cancel":
+            c.abort = True
+        elif event == "position":
+            c.sd.file_position += 1
+        elif event == "replaced":
+            c.sd.current_file = None
+        elif event == "expired":
+            c.deadline = 21.1
+        return descriptor()
+
+    c.file.fileno = fileno
+    with pytest.raises(ValueError):
+        c.check()
+
+
+@pytest.fixture
+def parking(paused_service):
+    c = paused_service
+    c.phase = "parking"
+    c.guard.slot = "slot0"
+    c.guard.token = (0, (1,))
+    c.automatic = c.profile["automatic"] = {"spares": {"T1": "slot2"}}
+    c.box.update(path_changes=1, lane_changes=[0, 1, 0, 0], present=[True, False, True, False])
+    return c
+
+
+def test_parked_destination_loss_selects_spare_before_cut(parking):
+    c = parking
+    assert c.check() == (True, True, 8)
+    assert c.tools.mapping == {"T0": "slot0", "T1": "slot2"}
+    assert c.dest == "slot2" and c.counters == [0, 1, 0, 0]
+    assert c.check() == (True, True, 8)
+
+
+def test_wait_at_entry_after_late_loss_before_cutting(parking):
+    c = parking
+    c.tools.source_slot = c.origin
+    c.tools.source_changes = 1
+    c.box.update(present=[True, True, True, False], lane_changes=[0] * 4)
+    c.transit.position, c.transit.pause, c.transit.start_position = 45, 17, (*START, 1)
+    c.tool.get_position = lambda: list(c.transit.start_position)
+    c.tool.wait_moves = lambda: None
+    moves = []
+
+    def move(target, speed):
+        c.tool.get_position = lambda: list(target)
+        moves.append(target)
+        if len(moves) == 1:
+            c.box.update(present=[True, False, True, False], lane_changes=[0, 1, 0, 0])
+
+    c.tool.manual_move = move
+    c.begin()
+    assert c.phase == "spare_wait" and c.dest == "slot2"
+    assert moves[-1] == [*ENTRY, 1]
+    assert all(m[3] == 1 for m in moves)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "new_spool",
+        "counter",
+        "other",
+        "active",
+        "path",
+        "inlet",
+        "offline",
+        "rearmed",
+        "guard",
+        "no_spare",
+        "already_cut",
+        "second_loss",
+    ],
+)
+def test_ambiguous_loss_never_reassigns_a_parked_lane(parking, reason):
+    c = parking
+    if reason == "new_spool":
+        c.initial["slot2"] = (False, 0)
+    elif reason == "counter":
+        c.box["lane_changes"][1] = 3
+    elif reason == "other":
+        c.box["lane_changes"][2] = 2
+    elif reason == "active":
+        c.box["present"][0] = False
+    elif reason == "path":
+        c.box["path_changes"] += 2
+    elif reason == "inlet":
+        c.lookup(colours.SWITCH).get_status = lambda now: {
+            "enabled": True,
+            "filament_detected": False,
+        }
+    elif reason == "offline":
+        c.box["online"] = False
+    elif reason == "rearmed":
+        c.guard.epoch = object()
+    elif reason == "guard":
+        c.guard.reason = "gap"
+    elif reason == "no_spare":
+        c.automatic["spares"] = {}
+    elif reason == "already_cut":
+        c.phase = "unloading"
+    elif reason == "second_loss":
+        c.automatic["spares"] = {"T1": ["slot2", "slot3"]}
+        c.initial["slot3"] = (True, 0)
+        c.box["present"][3] = True
+        c.check()
+        c.box["present"][2] = False
+        c.box["lane_changes"][2] += 1
+    before = c.tools.mapping.copy()
+    with pytest.raises(ValueError):
+        c.check()
+    assert c.tools.mapping == before
+
+
+@pytest.mark.parametrize("phase", ["initial_feed", "heating"])
+def test_abort_during_sd_lookup_stops_cold_feed_or_heating(paused_service, phase):
+    c = paused_service
+    c.phase = phase
+    c.transit = c.guard.slot = None
+    c.guard.pause.is_paused = c.guard.pause.pause_command_sent = False
+    c.sd.file_position = 0
+    c.sd.is_cmd_from_sd = lambda: True
+    c.sd.must_pause_work = False
+    c.required = [c.dest]
+    c.box["path_changes"] = 2
+    c.printer.lookup_object = c.lookup
+    actions = []
+    c.objects.update(
+        heaters=SimpleNamespace(
+            get_status=lambda now: {"available_heaters": ["extruder", "heater_bed"]},
+            turn_off_all_heaters=lambda: actions.append("off"),
+        ),
+        heater_bed=SimpleNamespace(get_status=lambda now: {"target": 0, "temperature": 20}),
+        extruder=SimpleNamespace(get_status=lambda now: {"target": 0, "temperature": 20}),
+        z_tilt=SimpleNamespace(get_status=lambda now: {"applied": True}),
+        bed_mesh=SimpleNamespace(get_status=lambda now: {"mesh_matrix": [[0]]}),
+    )
+    descriptor = c.file.fileno
+
+    def cancel():
+        c.abort = True
+        return descriptor()
+
+    c.file.fileno = cancel
+    if phase == "initial_feed":
+        with pytest.raises(ValueError, match="Initial feed interrupted"):
+            c.initial_sample()
+    else:
+        c.native_start = lambda cmd: actions.append("heat")
+        with pytest.raises(ValueError, match="Automatic prime stopped"):
+            c.print_start(SimpleNamespace(error=ValueError))
+        assert actions == ["off"]
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["just_arrived", "unstable", "not_idle", "sample", "moved", "bounce", "spare_lost", "timeout"],
+)
+def test_spare_wait_keeps_cutter_idle_until_stable_at_entry(parking, condition):
+    from contextlib import nullcontext
+
+    c = parking
+    c.check()
+    c.phase = "spare_wait"
+    c.transit.arrived = 18
+    c.guard.stable_since = 18
+    c.printer.is_shutdown = lambda: False
+    commands = []
+    lock = nullcontext()
+    lock.test = lambda: False
+    c.gcode = SimpleNamespace(get_mutex=lambda: lock, run_script_from_command=commands.append)
+    c.tool.manual_move = lambda target, speed: pytest.fail("Premature cutter motion")
+    if condition == "just_arrived":
+        c.transit.arrived = 19.1
+    elif condition == "unstable":
+        c.guard.stable_since = 19.1
+    elif condition == "not_idle":
+        c.tools._same_pause = lambda now: False
+    elif condition == "sample":
+        c.guard.signature = ("paused", 43)
+    elif condition == "moved":
+        c.tool.get_position = lambda: [*START, 0]
+    elif condition == "bounce":
+        c.box["present"][1] = True
+        c.box["lane_changes"][1] += 1
+    elif condition == "spare_lost":
+        c.box["present"][2] = False
+        c.box["lane_changes"][2] += 1
+    elif condition == "timeout":
+        c.deadline = 21
+    c.poll(21)
+    if condition in ("moved", "bounce", "spare_lost", "timeout"):
+        assert c.phase == "fault" and c.fault_phase == "spare_wait"
+        assert commands == ["CANCEL_PRINT"]
+    else:
+        assert c.phase == "spare_wait" and not commands

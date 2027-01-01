@@ -19,6 +19,8 @@ SHA = "a" * 64
 AUTOMATIC = (
     "outside",
     "relative",
+    "slow-sd",
+    "park-loss",
     "cascade",
     "runout",
     "blocked-tail",
@@ -152,10 +154,37 @@ def load_config(config):
             box = printer.lookup_object(MONITOR)
             # The spare test starts with T0 absent and loses parked T1 after priming.
             bits = 0x31 if auto and auto.get("spares") else 0x3C
+            if (Path.cwd() / "park-loss").exists():
+                bits = 0x38
             if auto and auto.get("runout"):
                 bits = 0x30 if "slot3" in devices.colours.profile["lanes"] else 0x38
             box.on_sample(epoch, bits if auto else 0x2C)
             printer.lookup_object(SWITCH).runout_helper.filament_present = not auto
+            if (Path.cwd() / "slow-sd").exists():
+                # The packaged SD reader dispatches fileno() to its worker. Make
+                # a real guard timer run while the descriptor request is pending.
+                c = devices.colours
+                executor = c.sd.executor
+                submit = executor.submit
+                pending = {"stabilizing", "restored"}
+
+                def delayed(fn, *args, **kwargs):
+                    if fn.__name__ != "fileno" or c.phase not in pending:
+                        return submit(fn, *args, **kwargs)
+                    pending.remove(c.phase)
+                    before = c.reactor.monotonic()
+
+                    def slow_read():
+                        time.sleep(0.35)
+                        return fn(*args, **kwargs)
+
+                    result = submit(slow_read)
+                    assert before < c.guard.last <= c.reactor.monotonic()
+                    Path("sample-" + c.phase).touch()
+                    print("Verified guard poll during SD file check", c.phase, flush=True)
+                    return result
+
+                executor.submit = delayed
             if auto:
                 move = tool.manual_move
                 drained = 0
@@ -165,6 +194,13 @@ def load_config(config):
                     previous = tool.get_position()[3]
                     move(target, speed)
                     phase = devices.colours.phase
+                    if (
+                        phase == "parking"
+                        and (Path.cwd() / "park-loss").exists()
+                        and not box.sample & 2
+                    ):
+                        assert target[2] > 1.5
+                        box.on_sample(printer.get_reactor().monotonic(), box.sample | 2)
                     if phase in ("priming", "purging"):
                         drained = 0
                     if phase == "draining" and target[3] > previous:
@@ -277,6 +313,14 @@ def exercise(work, process, guarded):
             if phase not in phases:
                 print("Verified automatic phase", phase, state["reason"], flush=True)
                 phases.add(phase)
+                if phase == "spare_wait":
+                    assert state["using_spares"] == {"T1": "slot2"}
+                    report = panel_cycle(work, session, 17)
+                    assert any(
+                        frame.startswith(b't5.txt="Auto Checking spare - T1"')
+                        for frame in report["frames"]
+                    ), report
+                    print("Verified automatic spare check on touchscreen", flush=True)
                 if phase == "runout_wait":
                     report = panel_cycle(work, session, 17)
                     assert any(
@@ -321,7 +365,13 @@ def exercise(work, process, guarded):
                 "Verified two automatic parking trips and two consecutive runout recoveries",
                 flush=True,
             )
-        elif guarded == "relative":
+        elif guarded in ("relative", "slow-sd", "park-loss"):
+            if guarded == "park-loss":
+                assert "spare_wait" in phases and change["using_spares"] == {"T1": "slot2"}
+            if guarded == "slow-sd":
+                assert (work / "sample-stabilizing").exists() and (
+                    work / "sample-restored"
+                ).exists()
             assert change["changes"] == 1 and change["runouts_recovered"] == 0, change
             assert result["plus4_tools"]["active_tool"] == "T1"
             position = result["toolhead"]["position"]
@@ -645,7 +695,10 @@ def simulate(payload, work, guarded):
                     },
                 )
                 lanes["slot2"] = dict(lanes["slot0"], slot="slot2")
-            if guarded in ("cascade", "outside", "relative"):
+            if guarded == "park-loss":
+                options["colours"]["automatic"]["spares"] = {"T1": "slot2"}
+                lanes["slot2"] = dict(lanes["slot0"], slot="slot2")
+            if guarded in ("cascade", "outside", "relative", "slow-sd", "park-loss"):
                 options["colours"]["automatic"]["transit"] = {"area": [8, 8, 25, 25], "travel_z": 4}
             if guarded == "cascade":
                 options["colours"]["automatic"]["spares"] = {"T0": ["slot2", "slot3"]}
@@ -681,10 +734,13 @@ def simulate(payload, work, guarded):
             job.write_text(
                 "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X26 Y20 Z1.5 E0.1 F600\nT1\nPRINT_END\n"
             )
-        if guarded == "relative":
+        if guarded in ("relative", "slow-sd", "park-loss"):
+            if guarded != "relative":
+                (work / guarded).touch()
+            lane = 2 if guarded == "park-loss" else 1
             job.write_text(
                 "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM83\nG1 X20 Y20 Z1.5 E0.1 F600\n"
-                "G91\nT1\nSIMULATE_CHECK X=20 E=0.1 LANE=1\nG1 X4 E0.2 F600\nPRINT_END\n"
+                f"G91\nT1\nSIMULATE_CHECK X=20 E=0.1 LANE={lane}\nG1 X4 E0.2 F600\nPRINT_END\n"
             )
         if guarded == "cascade":
             job.write_text(
@@ -741,6 +797,8 @@ def simulate(payload, work, guarded):
             steps[key] = steps.get(key, 0) + params["count"]
     if guarded in AUTOMATIC:
         expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PB9", 1): 236}
+        if guarded == "park-loss":
+            expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PC12", 1): 236}
         if guarded == "auto":
             expected.update({("PC14", 1): 472, ("PB9", 0): 176})
         if guarded == "spare":

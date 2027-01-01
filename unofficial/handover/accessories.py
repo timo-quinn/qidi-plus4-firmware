@@ -223,6 +223,7 @@ class AutomaticTitle:
         "priming": "Priming",
         "runout_wait": "Runout pause",
         "parking": "Parking",
+        "spare_wait": "Checking spare",
         "draining": "Clearing tail",
         "cleared": "Tail cleared",
         "restoring": "Returning to print",

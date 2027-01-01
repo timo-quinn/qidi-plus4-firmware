@@ -382,6 +382,7 @@ class Colours:
     def initial_sample(self):
         from extras.plus4_job import _stamp
 
+        stamp = _stamp(self.file)
         now = self.reactor.monotonic()
         require(
             not self.abort
@@ -394,7 +395,7 @@ class Colours:
             and self.sd.current_file is self.file
             and not self.sd.is_active()
             and self.sd.file_position == 0
-            and _stamp(self.file) == self.original
+            and stamp == self.original
             and not self.guard.pause.is_paused
             and not self.guard.pause.pause_command_sent
             and self.tool.get_status(now)["homed_axes"] == "xyz"
@@ -423,8 +424,13 @@ class Colours:
         try:
             from extras.plus4_job import _stamp
 
+            stamp = _stamp(self.file)
             require(
-                not self.abort and _stamp(self.file) == self.original == self.job.stamp,
+                not self.abort
+                and self.sd.current_file is self.file is self.job.selected
+                and self.sd.is_cmd_from_sd()
+                and not self.sd.must_pause_work
+                and stamp == self.original == self.job.stamp,
                 "Initial selection changed",
             )
             self.at(self.path.points["entry"])
@@ -535,6 +541,7 @@ class Colours:
                 require(now < self.deadline, "Change timed out")
                 if self.phase == "initial_stable":
                     self.initial_sample()
+                    now = self.reactor.monotonic()
                     if self.guard._mode(now) == "idle" and now - self.guard.stable_since >= 2:
                         self.arm()
                         self.phase = "heating"
@@ -552,8 +559,18 @@ class Colours:
                         self.begin()
                 else:
                     self.check()
+                    now = self.reactor.monotonic()
                     settled = self.tools._same_pause(now)
-                    if (
+                    if self.phase == "spare_wait":
+                        g = self.guard
+                        if (
+                            settled
+                            and g.stable_since is not None
+                            and now - max(self.transit.arrived, g.stable_since) >= 2
+                            and g.signature == ("paused", g._observe(now, require_filament=True))
+                        ):
+                            self.cut()
+                    elif (
                         self.phase == "stabilizing"
                         and settled
                         and self.tools.get_status(now)["change_stage"] == "confirm"
@@ -650,6 +667,14 @@ class Colours:
         self.before = box["path_changes"]
         if self.transit:
             self.transit.park()
+            if self.transit.rerouted:
+                self.phase = "spare_wait"
+                self.transit.arrived = self.reactor.monotonic()
+                self.deadline = self.transit.arrived + 30
+                return
+        self.cut()
+
+    def cut(self):
         self.phase = "cutting"
         self.deadline = self.reactor.monotonic() + 180
         self.check_station()
@@ -662,7 +687,15 @@ class Colours:
     def check(self):
         from extras.plus4_job import _stamp
 
+        # Klipper's wrapped fileno() yields to the reactor. Guard polls,
+        # cancellations and file selection can all change during that call.
+        started = self.reactor.monotonic()
+        if self.trip:
+            self.trip.verify_service(started)
+        stamp = _stamp(self.file)
         now = self.reactor.monotonic()
+        if self.trip:
+            require(0 <= now - started <= 1, "Lost supervision during SD check")
         require(
             not self.abort
             and (self.client is None or not self.client.is_closed())
@@ -677,7 +710,7 @@ class Colours:
                 and self.sd.is_cmd_from_sd()
                 and not self.sd.must_pause_work
                 and not self.guard.pause.pause_command_sent
-                and _stamp(self.file) == self.original == self.job.stamp,
+                and stamp == self.original == self.job.stamp,
                 "Initial job interrupted",
             )
         else:
@@ -685,7 +718,7 @@ class Colours:
                 self.sd.current_file is self.file is self.job.selected
                 and not self.sd.is_active()
                 and self.sd.file_position == self.position
-                and _stamp(self.file) == self.job.stamp
+                and stamp == self.job.stamp
                 and self.tools.job == self.guard.stats.print_start_time
                 and self.tools.job is not None
                 and self.pause is not None
@@ -735,7 +768,9 @@ class Colours:
             require(changes == int(not path), "Unexpected shared path during tail removal")
         elif self.phase == "cleared":
             require(changes == 1 and not path and not inlet, "Tail path reoccupied")
-        elif self.phase in ("parking", "cutting", "check_cut"):
+        elif self.phase in ("parking", "spare_wait", "cutting", "check_cut"):
+            if self.phase == "spare_wait":
+                self.at(self.path.points["entry"])
             require(
                 path
                 and inlet
@@ -780,12 +815,38 @@ class Colours:
                 type(n) is int and n >= 0
                 for n in (*box["lane_changes"], box["path_changes"], box["motion_edges"])
             )
-            and box["lane_changes"] == self.counters
-            and box["present"][int(self.origin[-1])] is (self.recovery is None)
-            and box["present"][int(self.dest[-1])] is True,
+            and box["present"][int(self.origin[-1])] is (self.recovery is None),
+            "Box offline or spool changed",
+        )
+        if (
+            self.phase == "parking"
+            and self.transit
+            and not self.transit.rerouted
+            and not box["present"][int(self.dest[-1])]
+            and path
+            and inlet
+            and changes == 0
+            and self.guard.slot == self.origin
+            and not self.guard.reason
+        ):
+            self.replace_parked(box)
+        require(
+            box["lane_changes"] == self.counters and box["present"][int(self.dest[-1])] is True,
             "Box offline or spool changed",
         )
         return box, path, inlet, changes
+
+    def replace_parked(self, box):
+        """Only the unused destination may disappear on the way to the cutter."""
+        counters = self.counters.copy()
+        counters[int(self.dest[-1])] += 1
+        require(box["lane_changes"] == counters, "Ambiguous parked lane loss")
+        tool = self.transit.tool
+        spare = route(tool, self.profile, self.tools.mapping, self.initial, inventory(box))
+        require(spare not in (self.origin, self.dest), "Invalid parked spare")
+        self.tools.mapping[tool] = self.dest = spare
+        self.counters = counters
+        self.transit.rerouted = True
 
     def check_station(self):
         self.check()

@@ -560,6 +560,18 @@ Check `plus4_handover.colour.using_spares` for
 substitutions and `plus4_tools.mapping` for the complete active mapping.
 Disarming restores the primary mapping.
 
+With `transit` enabled, the service also handles one loss of the parked
+destination while travelling to the cutter. It requires a single change
+on that lane, unchanged counters everywhere else, the original active
+feed and both downstream switches. Only a later, independently calibrated
+spare with unchanged identity is eligible. The controller finishes parking
+and waits at entry for at least two seconds of stable guard readings.
+The socket reports `spare_wait` and the print page shows **Checking spare**.
+If the pause fails to settle in 30 seconds, a lane changes again or the
+head leaves entry, the service cancels before cutting. This substitution
+counts as part of the requested colour change. It does not increment
+`runouts_recovered`. Once cutting starts the destination is fixed.
+
 For print-time stall protection, optionally add `motion_distance` inside
 `automatic`. Supply a positive, independently measured limit of at most
 30 mm, valid for every configured lane. Follow the
@@ -635,6 +647,17 @@ guard reset, changed job, invalid encoder evidence and a latched stall
 each have a separate diagnostic. A failed purge, ambiguous cut or
 obstructed path needs physical inspection. There is no automatic retry
 of the failed move.
+
+Klipper sends the virtual SD file descriptor request to a worker. While
+it waits, the Box guard can take a new sample. Comparing that sample
+with a timestamp from before the request used to produce an intermittent
+negative sample age during stabilisation or return. The controller now
+checks supervision on both sides of the file check, using a fresh clock
+reading after the worker returns. A check that takes more than one second,
+a backwards clock or a stale sample at either end still stops the trip.
+Cancellation, file selection and pause state are checked again before
+movement. Cold feeding and initial heating also check for an abort after
+the descriptor request.
 
 After resolving the fault, `reset-colour --yes` clears the latch for
 either colour profile without restarting the service. It binds the
@@ -772,8 +795,12 @@ A combined replay changes to `T1` and back away from the station, then
 exhausts the primary and first spare for `T0`. It checks XYZ, slicer E
 and the selected lane after each return, plus the step packets on all
 four drives. A second job uses relative travel and extrusion after
-a change without runout support. A separate out-of-area request must
-cancel before travel.
+a change without runout support. The `slow-sd` replay delays the actual
+descriptor worker and verifies that guard polls occur during both
+stabilisation and return. The `park-loss` replay removes the requested
+lane during the lift and checks the touchscreen, return position and
+motor packets. The missing lane must emit no steps. A separate
+out-of-area request must cancel before travel.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic

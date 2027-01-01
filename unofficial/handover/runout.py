@@ -83,6 +83,7 @@ class PauseRoute:
         self.job = change.guard.stats.print_start_time
         self.epoch = change.guard.epoch
         self.state = None
+        self.rerouted = False
 
     def pin(self):
         c = self.change
