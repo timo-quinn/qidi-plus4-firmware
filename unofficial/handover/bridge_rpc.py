@@ -51,6 +51,7 @@ CONTROL = {
     "printer.emergency_stop",
     "printer.print.start",
     "server.files.metascan",
+    "server.files.zip",
     "server.files.move",
     "server.files.copy",
     "machine.timelapse.render",
@@ -371,7 +372,7 @@ class Session:
             require(
                 set(args) == {"path"}
                 and isinstance(args["path"], str)
-                and args["path"].startswith(("gcodes/", "timelapse/"))
+                and args["path"].startswith(("gcodes/", "timelapse/", "config/"))
             )
             return self.server.invoke("DELETE", "/server/files/" + quote(args["path"]), {})
         elif method == "server.job_queue.delete_job" and isinstance(args.get("job_ids"), list):
@@ -389,6 +390,7 @@ class Session:
             "server.job_queue.post_job",
             "printer.print.start",
             "printer.multi_color_controller.set_filament_info",
+            "server.files.zip",
             "server.files.delete_batch_file",
             "server.database.get_item",
             "server.database.post_item",

@@ -3826,3 +3826,113 @@ def test_metascan_cannot_apply_old_results_to_new_upload(client, monkeypatch, tm
     monkeypatch.setattr(job_library, "inspect_job", replace)
     assert request(SCAN, {"filename": name})[0] == 409
     assert server.library.metadata(name)["estimated_time"] == 321 and not calls
+
+
+ZIP = "/server/files/zip"
+
+
+@pytest.mark.parametrize("rpc_mode", [True, False])
+def test_stock_zip_collection_round_trip_and_removal(material_client, rpc_mode):
+    request, calls, _, server = material_client
+    for folder in ("pair", "pair/other"):
+        assert request("/server/files/upload", upload(path=folder))[0] == 201
+    params = {
+        "items": ["gcodes/pair", "gcodes/pair/Cube 1.gcode", "config/filament-0.4.json"],
+        "store_only": rpc_mode,
+    }
+    if rpc_mode:
+        params["dest"] = "config/client.zip"
+        result = request("/server/jsonrpc", rpc("server.files.zip", params))[1]["result"]
+    else:
+        result = request(ZIP, params)[1]["result"]
+    item = result["destination"]
+    assert result["action"] == "zip_files" and item["root"] == "config"
+    name = item["path"]
+    if rpc_mode:
+        assert name == "client.zip"
+    else:
+        assert name.startswith("collection-") and name.endswith(".zip")
+    assert name in [i["path"] for i in request("/server/files/list?root=config")[1]["result"]]
+    path = "/server/files/config/" + name
+    assert request(path, key="bad")[0] == 401
+    code, data = request(path)
+    assert code == 200 and len(data) == item["size"]
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert sorted(archive.namelist()) == [
+            "config/filament-0.4.json",
+            "gcodes/pair/Cube 1.gcode",
+        ]
+        assert archive.read("gcodes/pair/Cube 1.gcode") == JOB
+        assert json.loads(archive.read("config/filament-0.4.json")) == PRESETS
+        assert all(
+            m.compress_type == (zipfile.ZIP_STORED if rpc_mode else zipfile.ZIP_DEFLATED)
+            for m in archive.infolist()
+        )
+    assert request(ZIP, dict(params, dest="config/" + name))[0] == 409
+    assert request(path) == (200, data)
+    if rpc_mode:
+        result = request(
+            "/server/jsonrpc", rpc("server.files.delete_file", {"path": "config/" + name})
+        )[1]["result"]
+    else:
+        result = request(path, method="DELETE")[1]["result"]
+    assert result["action"] == "delete_file"
+    assert request(path)[0] == 404 and len(server.library.items(True)) == 2 and not calls
+
+
+def test_zip_atomic_refusals_and_public_views_only(material_client):
+    request, calls, _, server = material_client
+    assert request("/server/files/upload", upload(name="part.gcode"))[0] == 201
+    originals = request("/server/files/list?root=config")
+    params = {"dest": "config/jobs.zip", "items": ["gcodes/part.gcode"]}
+    for changes in (
+        {"items": []},
+        {"items": [1]},
+        {"store_only": 1},
+        {"items": ["gcodes/part.gcode", "config/jobs.sqlite3"]},
+        {"dest": "config/../part.zip"},
+        {"dest": "gcodes/job.gcode"},
+        {"items": ["/etc"]},
+        {"items": ["gcodes/../part.gcode"]},
+        {"dest": "config/sub/job.zip"},
+        {"items": ["config/jobs.zip"]},
+    ):
+        assert request(ZIP, dict(params, **changes))[0] in (400, 403, 404)
+        assert request("/server/files/config/jobs.zip")[0] == 404
+    assert request("/server/files/config/filament-0.4.json", method="DELETE")[0] == 404
+    assert request("/server/files/list?root=config") == originals
+    server.control = False
+    assert request(ZIP, params)[0] == 403 and not calls
+
+
+def test_zip_selects_printable_plate_and_rejects_colliding_members(client):
+    request, calls, _, server = client
+    source = io.BytesIO()
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("Metadata/plate_2.gcode", JOB)
+    assert (
+        request("/server/files/upload", upload(source.getvalue(), "demo.3mf", plateindex=2))[0]
+        == 201
+    )
+    args = {"items": ["gcodes"], "dest": "config/sample.zip"}
+    assert request(ZIP, args)[0] == 200
+    with zipfile.ZipFile(io.BytesIO(request("/server/files/config/sample.zip")[1])) as archive:
+        assert archive.namelist() == ["gcodes/demo.3mf.gcode"]
+        assert archive.read(archive.namelist()[0]) == JOB
+    assert request("/server/files/upload", upload(name="demo.3mf.gcode"))[0] == 201
+    before = set(os.listdir(server.inbox.name))
+    assert request(ZIP, dict(args, dest="config/collision.zip"))[0] == 400
+    assert set(os.listdir(server.inbox.name)) == before and not calls
+
+
+def test_zip_integrity_failure_discards_partial_export(client):
+    request, calls, _, server = client
+    assert request("/server/files/upload", upload(name="a.gcode"))[0] == 201
+    assert request("/server/files/upload", upload(name="b.gcode"))[0] == 201
+    with server.library.connect() as db:
+        db.execute("UPDATE jobs SET digest=? WHERE name='b.gcode'", (bytes(32),))
+    before = set(os.listdir(server.inbox.name))
+    args = {"items": "gcodes/a.gcode,gcodes/b.gcode", "dest": "config/check.zip"}
+    assert request(ZIP, args)[0] == 409
+    assert set(os.listdir(server.inbox.name)) == before and not calls
+    assert request("/server/files/config/check.zip")[0] == 404

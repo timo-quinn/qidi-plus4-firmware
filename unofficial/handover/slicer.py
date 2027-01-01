@@ -95,6 +95,7 @@ BOX_SERVICE = {
 }
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
+CONFIG_FILES = "/server/files/config/"
 ACTIVE_PLATE = re.compile(r"/server/files/\.temp/plate_([1-9][0-9]{0,3}|)\.png")
 LIBRARY_PLATE = re.compile(r"\.thumbs/([^/]+)/plate_([1-9][0-9]{0,3})\.png")
 BATCH_DELETE = "/server/files/delete_batch_file"
@@ -535,6 +536,7 @@ class Server(ThreadingHTTPServer):
                 panel_images.Publisher(Path(self.inbox.name)) if panel_thumbnails else None
             )
             self.library = Library(Path(self.inbox.name), library)
+            self.exports = {}
             self.usb = usb.Media(usb_directory, self) if usb_directory else None
             if library is not None:
                 # Only one process may reconcile a library with Klippy.
@@ -890,7 +892,56 @@ class Server(ThreadingHTTPServer):
     def config_items(self):
         return [
             view.item for view in (self.config_view, self.catalog, self.box_view.presets) if view
-        ]
+        ] + [info for info, _ in self.exports.copy().values()]
+
+    def export_zip(self, params):
+        require("items" in params and params.keys() <= {"items", "dest", "store_only"})
+        items = params["items"]
+        if isinstance(items, str):
+            items = items.split(",")
+        require(isinstance(items, list) and 1 <= len(items) <= 256)
+        stored = params.get("store_only", False)
+        require(type(stored) is bool or stored in ("true", "false"))
+        dest = params.get("dest", time.strftime("config/collection-%Y%m%d-%H%M%S.zip"))
+        require(
+            isinstance(dest, str)
+            and re.fullmatch(r"config/[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}[.]zip", dest)
+        )
+        name = dest[7:]
+        with self.exclusive():
+            if name in self.exports:
+                raise Failure(409, "Archive exists")
+            if len(self.exports) >= 8:
+                raise Failure(507, "Remove a previous export")
+            views = {
+                view.item["path"]: view.data
+                for view in (self.config_view, self.catalog, self.box_view.presets)
+                if view
+            }
+            with tempfile.NamedTemporaryFile(
+                dir=self.inbox.name, suffix=".zip", delete=False
+            ) as tmp:
+                path = Path(tmp.name)
+            try:
+                self.library.collection(items, views, stored in (True, "true"), path)
+                info = path.stat()
+                if info.st_size + sum(i["size"] for i, _ in self.exports.values()) > MAX_JOB:
+                    raise Failure(507, "Archive storage full")
+                item = {
+                    "path": name,
+                    "size": info.st_size,
+                    "modified": info.st_mtime,
+                    "permissions": "rw",
+                }
+                self.exports[name] = (item, path)
+            except Exception:
+                path.unlink()
+                raise
+            destination = dict(item, root="config")
+            self.events.publish(
+                "notify_filelist_changed", {"action": "create_file", "item": destination}
+            )
+            return {"action": "zip_files", "destination": destination}
 
     def read_status(self, objects):
         started = next(self.status_queries)
@@ -1546,6 +1597,28 @@ class Server(ThreadingHTTPServer):
             raise Failure(404, "Unknown endpoint")
         if not self.control:
             raise Failure(403, "Read-only bridge")
+        if method == "POST" and path == "/server/files/zip":
+            return self.export_zip(params)
+        if method == "DELETE" and path.startswith(CONFIG_FILES):
+            require(not params)
+            name = path[len(CONFIG_FILES) :]
+            with self.exclusive():
+                if name not in self.exports:
+                    raise Failure(404, "Unknown archive")
+                self.exports[name][1].unlink()
+                del self.exports[name]
+                deleted = {
+                    "action": "delete_file",
+                    "item": {
+                        "root": "config",
+                        "path": name,
+                        "size": 0,
+                        "modified": 0,
+                        "permissions": "",
+                    },
+                }
+                self.events.publish("notify_filelist_changed", deleted)
+                return deleted
         if method == "POST" and path == "/server/files/metascan":
             require(set(params) == {"filename"} and isinstance(params["filename"], str))
             name = params["filename"]
@@ -1923,7 +1996,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Headers are committed. The peer can detect a short body.
                 self.close_connection = True
 
-    def recording(self, path):
+    def ranged_file(self, path):
         with path.open("rb") as stream:
             size = os.fstat(stream.fileno()).st_size
             start, end = 0, size - 1
@@ -1984,10 +2057,9 @@ class Handler(BaseHTTPRequestHandler):
                 (self.command != "GET" or upgrade) and not self.headers.get("Origin")
             ):
                 raise Failure(403, "Use the local dashboard origin")
-        config_name = (
-            path[len("/server/files/config/") :] if path.startswith("/server/files/config/") else ""
-        )
-        public_config = config_name in (dashboard.FILE, dashboard.CATALOG, box_view.FILE)
+        config_name = path[len(CONFIG_FILES) :] if path.startswith(CONFIG_FILES) else ""
+        archive = config_name in server.exports
+        public_config = archive or config_name in (dashboard.FILE, dashboard.CATALOG, box_view.FILE)
         active_plate = ACTIVE_PLATE.fullmatch(path)
         if (
             self.command == "GET"
@@ -2036,6 +2108,11 @@ class Handler(BaseHTTPRequestHandler):
             if public_config:
                 require(not params)
                 server.snapshot()
+                if archive:
+                    with server.exclusive():
+                        if config_name not in server.exports:
+                            raise Failure(404, "Unknown archive")
+                        return self.ranged_file(server.exports[config_name][1])
                 view = {
                     dashboard.FILE: server.config_view,
                     dashboard.CATALOG: server.catalog,
@@ -2057,7 +2134,7 @@ class Handler(BaseHTTPRequestHandler):
                 require(not params)
                 server.snapshot()
                 root, name = path[len("/server/files/") :].split("/", 1)
-                return self.recording(server.recorder.path(root, name))
+                return self.ranged_file(server.recorder.path(root, name))
             if path in ("/webcam", "/webcam/"):
                 if not server.camera:
                     raise Failure(404, "Camera disabled")

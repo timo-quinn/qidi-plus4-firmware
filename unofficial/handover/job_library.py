@@ -14,6 +14,7 @@ import struct
 import tempfile
 import time
 import uuid
+import zipfile
 from decimal import Decimal
 from pathlib import Path
 
@@ -415,6 +416,71 @@ class Library:
                 "INSERT INTO previews VALUES (?,?,?,?,?)",
                 (identity, label, width, height, image),
             )
+
+    def collection(self, items, views, stored, target):
+        """Package logical library names only. No supplied name is opened as a path."""
+        with self.connect() as db:
+            db.execute("BEGIN")
+            jobs = {
+                name: (identity, size)
+                for name, identity, size in db.execute("SELECT name,id,size FROM jobs")
+            }
+            folders = self._folders(db, jobs)
+        selected = {}
+        for item in items:
+            if not isinstance(item, str):
+                raise Failure(400, "Invalid collection entry")
+            root, _, name = item.partition("/")
+            name = name.rstrip("/")
+            if root == "config":
+                if name in views:
+                    selected["config/" + name] = views[name]
+                elif not name:
+                    selected.update({"config/" + k: v for k, v in views.items()})
+                else:
+                    raise Failure(404, "Unknown configuration view")
+            elif root == "gcodes":
+                if name:
+                    validate_parts(name.split("/"))
+                if name in jobs:
+                    selected["gcodes/" + name] = jobs[name]
+                elif name in folders or not name:
+                    for key, entry in jobs.items():
+                        if key.rpartition("/")[0] == name:
+                            selected["gcodes/" + key] = entry
+                else:
+                    raise Failure(404, "Unknown file or directory")
+            else:
+                raise Failure(400, "Expected gcodes or config")
+        if not selected:
+            raise Failure(400, "Expected at least one saved file")
+        sizes = [len(v) if isinstance(v, bytes) else v[1] for v in selected.values()]
+        total = sum(sizes)
+        if (
+            total > MAX_JOB
+            or shutil.disk_usage(self.runtime).free < total + max(sizes) + 2 * RESERVE
+        ):
+            raise Failure(507, "Insufficient space or oversized collection")
+        compression = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+        seen = set()
+        with zipfile.ZipFile(target, "w", compression=compression) as archive:
+            for label, entry in selected.items():
+                # A stored 3MF is the printable plate only.
+                member = label + ".gcode" if label.lower().endswith(".3mf") else label
+                parts = member.split("/")[1:]
+                validate_parts(parts)
+                if (
+                    any(re.search(r'[<>:"|?*]', part) or part.endswith(".") for part in parts)
+                    or member.casefold() in seen
+                ):
+                    raise Failure(400, "Ambiguous archive entry")
+                seen.add(member.casefold())
+                if isinstance(entry, bytes):
+                    archive.writestr(member, entry)
+                else:
+                    revision, _ = entry
+                    with self.select(label[7:], None, revision) as source:
+                        archive.write(source, member)
 
     def rescan(self, name):
         """Rebuild metadata from the same verified bytes used by the print queue."""

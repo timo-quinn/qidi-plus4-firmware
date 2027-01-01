@@ -23,6 +23,7 @@ device web views, cloud connections and real printing remain unverified.
 | `POST /server/files/directory`, `DELETE /server/files/directory` | Create a logical folder or remove an empty one. Supply `path` including the `gcodes/` prefix. |
 | `POST /server/files/move`, `POST /server/files/copy` | Move, rename or copy a job or folder. Supply `source` and `dest` including the `gcodes/` prefix. |
 | `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG and JPEG previews. |
+| `POST /server/files/zip` | [Collect saved files](#export-a-collection) in a temporary archive. Also available as `server.files.zip`. |
 | `POST /server/files/metascan` | Rebuild [metadata for a saved job](#rescan-saved-jobs) using `filename` in control mode. Also available as `server.files.metascan`. |
 | `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview, optionally with a numeric `date` query. For 3MF entries this returns only the selected plate's G-code. |
 | `DELETE /server/files/delete_batch_file` | Send `path` as one `gcodes/` path or a JSON array of up to 256 distinct job paths. Also available as `server.files.delete_batch_file`. |
@@ -110,6 +111,43 @@ response acknowledges the request. Check the actual stop, print status and
 heater targets before further action. The controller can latch a fault and
 cancel the job. An idle Box or ordinary printing returns a conflict. Use
 print cancellation for an ordinary job. Fault clearance stays local.
+
+### Export a collection
+
+In control mode send a request like this to `POST /server/files/zip`
+or pass the same parameters to `server.files.zip`.
+
+```json
+{
+  "items": ["gcodes/parts", "gcodes/other.gcode", "config/plus4-view.cfg"],
+  "dest": "config/example.zip",
+  "store_only": false
+}
+```
+
+Choose files from the saved job library and the public configuration
+views currently listed by the bridge. The stock 2.1.3 file manager
+includes only direct files when given a directory. List subdirectories
+separately. Repeated items appear once. Use an array for names containing
+commas. The host checks the digest of each saved printable file. An
+imported `.3mf` contributes its selected G-code with `.gcode` appended
+to its name. Neither the original project, USB media, prior archives
+nor private host files are available through this route.
+
+The default destination is `config/collection-YYYYMMDD-HHMMSS.zip`.
+For a custom name start with an ASCII letter or digit and use only
+letters, digits, dots, underscores and hyphens followed by `.zip`.
+The host refuses an existing destination. Set `store_only` to true to
+disable compression. A successful response has `action` set to
+`zip_files` and a `destination` item with the root and relative path.
+Use `GET /server/files/config/example.zip` to download and `DELETE`
+on the same path to discard the archive. File list subscribers receive
+creation and deletion events. Configuration views remain read-only.
+
+Exports last for the bridge session, including with a persistent job
+library. Requests accept up to 256 entries and 256 MiB of source data.
+At most eight archives totalling 256 MiB can remain in the runtime
+directory. Leave space for a temporary job copy during export.
 
 ### Rescan saved jobs
 
