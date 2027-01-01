@@ -16,6 +16,10 @@ else:
 LIMIT = 64 * 1024
 READ = {
     "server.info",
+    "machine.proc_stats",
+    "machine.system_info",
+    "server.gcode_store",
+    "printer.gcode.help",
     "server.database.list",
     "server.cloud.job",
     "server.mqtt.mqtt_status",
@@ -36,6 +40,9 @@ READ = {
     "server.job_queue.status",
 }
 CONTROL = {
+    "printer.breakheater",
+    "printer.breakmacro",
+    "printer.emergency_stop",
     "printer.print.start",
     "server.files.move",
     "server.files.copy",
@@ -164,9 +171,12 @@ class Session:
         self.authorized = authorized
         self.identity = secrets.randbits(52)
         self.subscription = {}
+        self.stats_sample = None
+        self.fluidd = False
+        self.flush_at = None
         self.previous = {}
 
-    def message(self, data):
+    def message(self, data, *, submit=None):
         try:
             payload = json.loads(
                 data, object_pairs_hook=unique, parse_constant=lambda _: require(False)
@@ -178,6 +188,17 @@ class Session:
                 return error(-32600, "Invalid batch")
             replies = [self.respond(item) for item in payload]
             return [r for r in replies if r is not None] or None
+        if (
+            submit
+            and self.authorized
+            and isinstance(payload, dict)
+            and payload.get("method")
+            in (
+                "printer.print.start",
+                "server.job_queue.start",
+            )
+        ):
+            return submit(payload)
         return self.respond(payload)
 
     def respond(self, item):
@@ -217,6 +238,10 @@ class Session:
                 ):
                     raise Failure(401, "API key required")
                 self.authorized = True
+            self.fluidd = args["type"] == "web" and args["client_name"].lower() in (
+                "qidi tech",
+                "fluidd",
+            )
             return {"connection_id": self.identity}
         if not self.authorized:
             raise Failure(401, "API key required")
@@ -228,6 +253,7 @@ class Session:
                 initial = self.server.invoke("GET", "/printer/objects/query", fields)
             else:
                 initial = {"eventtime": self.server.snapshot()["eventtime"], "status": {}}
+            self.flush_at = None
             self.subscription = fields
             self.previous = initial["status"]
             return initial
@@ -261,7 +287,26 @@ class Session:
         ):
             require(all(type(value) in (str, int, float, bool) for value in args.values()))
             args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}
-        return self.server.invoke(verb, path, args)
+        result = self.server.invoke(verb, path, args)
+        if self.live and method == "machine.proc_stats":
+            self.stats_sample = result["moonraker_stats"][-1]
+        return result
+
+    def stats_update(self):
+        if self.stats_sample is None or not self.authorized:
+            return None
+        stats = self.server.host.stats(self.server.events.count(), live=True)
+        sample = stats["moonraker_stats"]
+        if sample is self.stats_sample:
+            return None
+        self.stats_sample = sample
+        stats["mqtt_state"] = {
+            "mqtt_status": "online"
+            if self.server.broker and self.server.broker.online
+            else "offline"
+        }
+        stats["timelapse"] = self.server.recorder.settings if self.server.recorder else None
+        return {"jsonrpc": "2.0", "method": "notify_proc_stat_update", "params": [stats]}
 
     def update(self):
         if not self.authorized or not self.subscription:
@@ -274,7 +319,14 @@ class Session:
             if changed:
                 changes[name] = changed
         self.previous = result["status"]
-        if changes:
+        # Fluidd 1.30.4 publishes its accumulated changes only on a later
+        # event at least one second after the first. Flush quiet transitions.
+        if changes and self.fluidd:
+            self.flush_at = result["eventtime"] + 1
+        flush = self.flush_at is not None and result["eventtime"] >= self.flush_at
+        if flush:
+            self.flush_at = None
+        if changes or flush:
             return {
                 "jsonrpc": "2.0",
                 "method": "notify_status_update",
@@ -287,6 +339,7 @@ def websocket(handler, authorized):
     """Upgrade a loopback connection. Websockets is optional for HTTP hosts."""
     import select
     import time
+    from concurrent.futures import ThreadPoolExecutor
 
     try:
         from websockets.frames import Opcode
@@ -299,6 +352,20 @@ def websocket(handler, authorized):
     upgraded = False
     if not server.sockets.acquire(False):
         raise Failure(503, "Too many live sessions")
+    worker = ThreadPoolExecutor(max_workers=1)
+    pending = None
+
+    def start(payload):
+        # Keep the WebSocket available for stop and cancellation during
+        # an initial Box feed. Never enqueue a second start.
+        nonlocal pending
+        if pending is not None:
+            if "id" in payload:
+                return error(409, "Start in progress", payload.get("id"))
+            return None
+        pending = worker.submit(client.respond, payload)
+        return None
+
     try:
         # Give the protocol parser the original upgrade headers. Exclude
         # credentials and unrelated HTTP headers from the handshake.
@@ -335,19 +402,25 @@ def websocket(handler, authorized):
             if not client.authorized and now >= deadline:
                 protocol.send_close(1008, "Authentication required")
                 break
+            if pending is not None and pending.done():
+                reply = pending.result()
+                pending = None
+                if reply is not None:
+                    protocol.send_text(json.dumps(reply, allow_nan=False).encode())
             if now >= refresh:
                 refresh = now + 0.5
                 for notice in server.events.pending(client):
                     protocol.send_text(json.dumps(notice, allow_nan=False).encode())
-                event = client.update()
-                if event:
-                    protocol.send_text(json.dumps(event, allow_nan=False).encode())
+                for event in (client.update(), client.stats_update()):
+                    if event:
+                        protocol.send_text(json.dumps(event, allow_nan=False).encode())
             for data in protocol.data_to_send():
                 if not data:
                     return
                 handler.wfile.write(data)
+            delay = max(0, refresh - time.monotonic())
             ready, _, _ = select.select(
-                [handler.connection], [], [], max(0, refresh - time.monotonic())
+                [handler.connection], [], [], min(0.05, delay) if pending else delay
             )
             if not ready:
                 continue
@@ -363,7 +436,7 @@ def websocket(handler, authorized):
                     continue
                 message.extend(frame.data)
                 if frame.fin:
-                    reply = client.message(message.decode("utf-8"))
+                    reply = client.message(message.decode("utf-8"), submit=start)
                     message.clear()
                     if reply is not None:
                         protocol.send_text(json.dumps(reply, allow_nan=False).encode())
@@ -379,4 +452,5 @@ def websocket(handler, authorized):
     finally:
         if client is not None:
             server.events.disconnect(client)
+        worker.shutdown()
         server.sockets.release()

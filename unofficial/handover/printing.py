@@ -603,6 +603,95 @@ class Preparation:
             require(lookup("z_tilt").get_status(now)["applied"] is True, "Tram incomplete")
 
 
+class Interrupts:
+    """Stop a live SD temperature wait without bypassing Klipper's heater controls."""
+
+    def __init__(self, printer, preparation):
+        self.printer = printer
+        self.preparation = preparation
+        self.cancelled = False
+        printer.register_event_handler("klippy:ready", self.ready)
+
+    def ready(self):
+        lookup = self.printer.lookup_object
+        gcode = lookup("gcode")
+        self.device = lookup("plus4_handover")
+        self.heaters = lookup("heaters")
+        self.sd = lookup("virtual_sdcard")
+        report = self.heaters._get_temp
+
+        # Both wait loops in the pinned Klipper call _get_temp once per
+        # second. Interrupt before the next sleep, or at command return if
+        # the target just settled. PID check_busy can stay true at target 0.
+        def checked_report(eventtime):
+            self.check()
+            return report(eventtime)
+
+        self.heaters._get_temp = checked_report
+        for command in ("M109", "M190", "TEMPERATURE_WAIT"):
+            original = gcode.register_command(command, None)
+            if original is None:
+                raise self.printer.config_error("Missing temperature command " + command)
+            gcode.register_command(command, self.wrap(original))
+
+    def check(self):
+        if self.cancelled:
+            raise self.printer.command_error("SD temperature wait interrupted")
+
+    def wrap(self, original):
+        def run(gcmd):
+            if not self.sd.is_cmd_from_sd() or self.sd.current_file is None:
+                return original(gcmd)
+            self.device.thermal_wait = self.printer.get_reactor().monotonic()
+            try:
+                original(gcmd)
+                self.check()
+            finally:
+                self.device.thermal_wait = None
+                self.cancelled = False
+
+        return run
+
+    def stop_wait(self, req, stamp):
+        started = self.device.thermal_wait
+        if started is None:
+            return False
+        if stamp < started:
+            raise req.error("Stale temperature interrupt")
+        if not self.cancelled:
+            self.cancelled = True
+            self.heaters.turn_off_all_heaters()
+        return True
+
+    def handle(self, req):
+        device = self.device
+        action = req.get_str("action")
+        stamp = req.get_float("sample")
+        if (
+            req.get_str("instance") != device.instance
+            or action not in ("breakmacro", "breakheater")
+            or not 0 <= self.printer.get_reactor().monotonic() - stamp < 2
+        ):
+            raise req.error("Stale or unrelated interrupt")
+        interrupted = self.stop_wait(req, stamp)
+        if action == "breakmacro":
+            if self.preparation.started is not None and stamp >= self.preparation.started:
+                self.preparation.cancel = True
+            if (
+                device.loader
+                and device.loader.phase in ("to_path", "to_inlet")
+                and stamp >= device.loader.last
+            ):
+                device.loader.cancel = True
+            if (
+                device.colours
+                and device.colours.phase not in ("idle", "fault", "ended", "printing")
+                and stamp >= device.colours.last
+            ):
+                device.colours.abort = True
+        req.send({"accepted": True, "wait_interrupted": interrupted})
+
+
 def register(printer, profile):
     # Hold the same mutex as virtual SD and gcode/script from the final idle
     # observation until process exit. Never wait behind an in-flight command.
@@ -628,6 +717,16 @@ def register(printer, profile):
         req.send({"profile": profile, "sealed": sealed, "idle": ok})
 
     last_remote = -1
+    preparation = Preparation(printer)
+    interrupts = Interrupts(printer, preparation)
+
+    def emergency_stop(req):
+        # Mirror Klipper's emergency_stop webhook, with an additional
+        # instance check. Neither SD nor G-code locks may delay shutdown.
+        if req.get_str("instance") != printer.lookup_object("plus4_handover").instance:
+            raise req.error("Print service changed")
+        printer.invoke_shutdown("Shutdown requested by Plus4 dashboard")
+        req.send({"shutdown": True})
 
     def remote_barrier(req):
         # A cancellation may arrive over another socket before the start it
@@ -703,6 +802,9 @@ def register(printer, profile):
         ):
             raise req.error("Remote job is not selected")
         last_remote = stamp
+        if action == "cancel" and interrupts.stop_wait(req, stamp):
+            req.send({"accepted": action})
+            return
         colours = device.colours
         if colours and colours.phase != "printing":
             if (
@@ -760,9 +862,9 @@ def register(printer, profile):
 
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
+    printer.lookup_object("webhooks").register_endpoint("plus4/emergency_stop", emergency_stop)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_start", remote_start)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_control", remote_control)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_barrier", remote_barrier)
-    printer.lookup_object("webhooks").register_endpoint(
-        "plus4/prepare", Preparation(printer).handle
-    )
+    printer.lookup_object("webhooks").register_endpoint("plus4/prepare", preparation.handle)
+    printer.lookup_object("webhooks").register_endpoint("plus4/interrupt", interrupts.handle)

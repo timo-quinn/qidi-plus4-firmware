@@ -19,6 +19,7 @@
 !unofficial/handover/usb.py
 !unofficial/handover/job_history.py
 !unofficial/handover/preferences.py
+!unofficial/handover/dashboard.py
 !unofficial/handover/bridge_rpc.py
 !unofficial/handover/camera.py
 !unofficial/handover/timelapse.py

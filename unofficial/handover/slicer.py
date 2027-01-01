@@ -18,13 +18,13 @@ import time
 import zipfile
 import zlib
 from collections import deque
-from email.parser import BytesHeaderParser
+from email.parser import HeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import bridge_rpc, camera, cloud, printctl, studio, timelapse, usb
+    from . import bridge_rpc, camera, cloud, dashboard, printctl, studio, timelapse, usb
     from . import panel_files as catalog
     from .job_history import History
     from .job_library import (
@@ -43,6 +43,7 @@ else:
     import bridge_rpc
     import camera
     import cloud
+    import dashboard
     import panel_files as catalog
     import printctl
     import studio
@@ -115,13 +116,44 @@ def fields(stream, length, boundary, target):
     require(boundary and re.fullmatch(r"[A-Za-z0-9_.-]{1,70}", boundary))
     marker = b"--" + boundary.encode()
     remaining = length
+    buffer = bytearray()
+    separator = re.compile(re.escape(b"\r\n" + marker) + rb"(?=\r\n|--)")
+
+    def fill():
+        nonlocal remaining
+        require(remaining > 0)
+        data = stream.read(min(remaining, CHUNK))
+        require(data)
+        remaining -= len(data)
+        buffer.extend(data)
 
     def line():
-        nonlocal remaining
-        data = stream.readline(min(remaining, MAX_FIELDS + 1))
-        remaining -= len(data)
-        require(len(data) <= MAX_FIELDS and data.endswith(b"\r\n"))
-        return data[:-2]
+        while True:
+            end = buffer.find(b"\r\n")
+            if end >= 0:
+                require(end <= MAX_FIELDS)
+                value = bytes(buffer[:end])
+                del buffer[: end + 2]
+                return value
+            require(len(buffer) <= MAX_FIELDS + 1)
+            fill()
+
+    def copy_file():
+        # The browser puts the file first. Keep a partial delimiter between
+        # reads, including enough bytes to distinguish a boundary-like line.
+        keep = len(marker) + 3
+        while True:
+            match = separator.search(buffer)
+            count = match.start() if match else max(0, len(buffer) - keep)
+            if count:
+                require(target.tell() + count <= MAX_JOB)
+                target.write(buffer[:count])
+                del buffer[:count]
+            if match:
+                require(target.tell() > 0)
+                del buffer[:2]
+                return
+            fill()
 
     require(line() == marker)
     result = {}
@@ -133,7 +165,12 @@ def fields(stream, length, boundary, target):
                 break
             header.extend(part + b"\r\n")
             require(len(header) <= MAX_FIELDS)
-        headers = BytesHeaderParser().parsebytes(bytes(header))
+        # Browsers write raw UTF-8 into Content-Disposition. Parsing as
+        # legacy email bytes replaces each non-ASCII byte, merging labels.
+        headers = HeaderParser().parsestr(header.decode("utf-8"))
+        require(not headers.defects and len(headers.get_all("Content-Disposition", [])) == 1)
+        keys = [key for key, _ in headers.get_params(header="content-disposition")]
+        require(len(keys) == len(set(keys)))
         require(headers.get_content_disposition() == "form-data")
         name = headers.get_param("name", header="content-disposition")
         require(name in ("root", "path", "print", "plateindex", "file") and name not in result)
@@ -141,19 +178,15 @@ def fields(stream, length, boundary, target):
             filename = headers.get_filename()
             require(filename and isinstance(filename, str))
             result[name] = filename
-            # Both slicers put the file last. Consume exactly the declared
-            # payload so embedded newlines or boundary-like bytes survive.
-            end = b"\r\n" + marker + b"--\r\n"
-            require(0 < remaining - len(end) <= MAX_JOB)
-            while remaining > len(end):
-                data = stream.read(min(remaining - len(end), CHUNK))
-                require(data)
-                target.write(data)
-                remaining -= len(data)
-            require(stream.read(len(end)) == end)
+            copy_file()
+        else:
+            require(headers.get_filename() is None)
+            result[name] = line().decode("utf-8")
+        boundary_line = line()
+        if boundary_line == marker + b"--":
+            require("file" in result and not remaining and not buffer)
             return result
-        result[name] = line().decode("utf-8")
-        require(line() == marker)
+        require(boundary_line == marker)
 
 
 def select_plate(source, plate, out):
@@ -294,6 +327,7 @@ class Server(ThreadingHTTPServer):
         job_ca=None,
         mqtt_profile=None,
         mqtt_jobs=False,
+        dashboard_zip=None,
     ):
         if mqtt_jobs and not mqtt_profile:
             raise ValueError("Broker job requests require a private MQTT profile")
@@ -317,13 +351,17 @@ class Server(ThreadingHTTPServer):
         self.panel_stamp = -1
         self.studio_profile = studio_profile
         self.instance = None
+        self.config_view = None
         initial = self.snapshot()
+        self.host = dashboard.Host()
+        self.host.observe()
         self.temperatures = Temperatures()
         self.temperatures.observe(initial)
         self.lock = threading.Lock()
         self.connections = threading.BoundedSemaphore(12)
         self.sockets = threading.BoundedSemaphore(4)
         self.events = bridge_rpc.Notifications()
+        self.console = dashboard.Console(self.events)
         self.camera = camera.configured(camera_source)
         self.tickets = camera.Tickets()
         self.closing = threading.Event()
@@ -331,6 +369,11 @@ class Server(ThreadingHTTPServer):
         if self.camera:
             self.resources.callback(self.camera.close)
         try:
+            self.dashboard = (
+                dashboard.Dashboard(dashboard_zip) if dashboard_zip is not None else None
+            )
+            if self.dashboard:
+                self.resources.callback(self.dashboard.archive.close)
             self.inbox = tempfile.TemporaryDirectory(dir=work)
             self.resources.callback(self.inbox.cleanup)
             self.library = Library(Path(self.inbox.name), library)
@@ -498,6 +541,7 @@ class Server(ThreadingHTTPServer):
                 )
                 self.history.observe(sample)
                 self.temperatures.observe(sample)
+                self.host.observe()
                 try:
                     self.refresh_panel()
                 except (OSError, ValueError, sqlite3.Error):
@@ -565,13 +609,21 @@ class Server(ThreadingHTTPServer):
             self.work,
             "objects/query",
             timeout=3,
-            objects=dict.fromkeys(OBJECTS),
+            objects=dict.fromkeys(OBJECTS)
+            if self.config_view
+            else dict(dict.fromkeys(OBJECTS), configfile=["config", "settings"]),
         )
         status = report["status"]
         instance = status.get("plus4_handover", {}).get("instance")
         if not instance or self.instance not in (None, instance):
             raise Failure(409, "Restart the bridge for this print service")
         self.instance = instance
+        source = status.get("configfile")
+        if source and not self.config_view:
+            self.config_view = dashboard.ConfigView(source)
+        if self.config_view:
+            status = dict(status, configfile=self.config_view.public)
+            report = dict(report, status=status)
         uid = status["plus4_handover"].get("job_uid")
         if uid and "print_stats" in status:
             status["print_stats"] = dict(status["print_stats"], uid=uid)
@@ -763,6 +815,34 @@ class Server(ThreadingHTTPServer):
     def invoke(self, method, path, params):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
+        if method == "POST" and path in ("/printer/breakheater", "/printer/breakmacro"):
+            if not self.control:
+                raise Failure(403, "Read-only bridge")
+            require(not params)
+            report = self.snapshot()
+            reply = printctl.request(
+                self.work,
+                "plus4/interrupt",
+                instance=self.instance,
+                action=path.rsplit("/", 1)[1],
+                sample=report["eventtime"],
+                timeout=3,
+            )
+            if reply.get("accepted") is not True:
+                raise Failure(503, "Verify interrupted operation")
+            return "ok"
+        if method == "POST" and path == "/printer/emergency_stop":
+            if not self.control:
+                raise Failure(403, "Read-only bridge")
+            require(not params)
+            if self.cloud:
+                self.cloud.cancelled.set()
+            reply = printctl.request(
+                self.work, "plus4/emergency_stop", instance=self.instance, timeout=3
+            )
+            if reply.get("shutdown") is not True:
+                raise Failure(503, "Verify printer shutdown")
+            return "ok"
         if method == "GET" and path == "/server/mqtt/mqtt_status":
             require(not params)
             return {"mqtt_status": "online" if self.broker and self.broker.online else "offline"}
@@ -783,6 +863,16 @@ class Server(ThreadingHTTPServer):
         ):
             return "ok"
         report = self.snapshot()
+        if (
+            method == "POST"
+            and path == "/printer/gcode/script"
+            and set(params) == {"script"}
+            and isinstance(params["script"], str)
+        ):
+            command = params["script"].strip().upper()
+            if command in self.console.queries:
+                self.console.query(command, report["status"], self.control)
+                return "ok"
         if path == "/server/database/list" and method == "GET":
             require(not params)
             return self.preferences.listing()
@@ -807,6 +897,17 @@ class Server(ThreadingHTTPServer):
                 raise Failure(404, "Camera disabled")
             return self.camera.describe(params, test=True)
         if method == "GET":
+            if path == "/machine/system_info":
+                require(not params)
+                return dashboard.system_info()
+            if path == "/machine/proc_stats":
+                require(not params)
+                return self.host.stats(self.events.count())
+            if path == "/server/gcode_store":
+                return self.console.history(params)
+            if path == "/printer/gcode/help":
+                require(not params)
+                return self.console.help(self.control)
             if path == "/access/oneshot_token":
                 require(not params)
                 return self.tickets.issue()
@@ -833,7 +934,10 @@ class Server(ThreadingHTTPServer):
                     "config": {
                         "server": {"host": self.server_address[0], "port": self.server_port},
                         "job_queue": {"automatic_transition": False},
-                        "data_store": {"temperature_store_size": Temperatures.limit},
+                        "data_store": {
+                            "temperature_store_size": Temperatures.limit,
+                            "gcode_store_size": self.console.limit,
+                        },
                     }
                 }
             if path == "/server/info":
@@ -846,11 +950,15 @@ class Server(ThreadingHTTPServer):
                         "history",
                         "job_queue",
                         "database",
+                        "machine",
+                        "proc_stats",
+                        "data_store",
                     ]
                     + (["webcam"] if self.camera else [])
                     + (["timelapse"] if self.recorder else []),
                     "failed_components": [],
                     "registered_directories": ["gcodes"]
+                    + (["config"] if self.config_view else [])
                     + (["timelapse", "timelapse_frames"] if self.recorder else []),
                     "warnings": ["Independent Plus4 bridge with a limited command set"]
                     + (
@@ -887,6 +995,8 @@ class Server(ThreadingHTTPServer):
             if path == "/server/files/roots":
                 require(not params)
                 roots = [self.library.root_info(self.control)]
+                if self.config_view:
+                    roots.append(dashboard.ROOT)
                 if self.recorder:
                     roots.extend(
                         self.recorder.root_info(name, self.control)
@@ -894,6 +1004,8 @@ class Server(ThreadingHTTPServer):
                     )
                 return roots
             if path == "/server/files/list":
+                if params == {"root": "config"}:
+                    return [self.config_view.item] if self.config_view else []
                 if self.recorder and params in (
                     {"root": "timelapse"},
                     {"root": "timelapse_frames"},
@@ -906,10 +1018,16 @@ class Server(ThreadingHTTPServer):
                 return list(items.values())
             if path == "/server/files/directory":
                 require(
-                    params.keys() <= {"path", "extended"}
+                    params.keys() <= {"path", "extended", "root"}
                     and params.get("extended", "false") in ("true", "false")
                 )
-                directory = params.get("path", "gcodes")
+                directory = params.get("path", params.get("root", "gcodes"))
+                require(
+                    isinstance(directory, str)
+                    and ("root" not in params or directory.partition("/")[0] == params["root"])
+                )
+                if directory.rstrip("/") == "config" and self.config_view:
+                    return self.config_view.directory(self.library.root)
                 if self.recorder and directory.partition("/")[0] in (
                     "timelapse",
                     "timelapse_frames",
@@ -1064,12 +1182,16 @@ class Server(ThreadingHTTPServer):
                 raise Failure(404, "Unknown endpoint")
             self.snapshot()
             printctl.operate(self.work, action)
+            if path == "/printer/gcode/script":
+                self.console.record(params["script"].strip().upper())
         return "ok"
 
 
 def query(report, params):
     status = report["status"]
-    allowed = {k: status[k] for k in OBJECTS if k in status and k != "plus4_handover"}
+    allowed = {
+        k: status[k] for k in (*OBJECTS, "configfile") if k in status and k != "plus4_handover"
+    }
     sd = allowed.get("virtual_sdcard", {})
     allowed["virtual_sdcard"] = {k: v for k, v in sd.items() if k != "file_path"}
     allowed["display_status"] = status.get("display_status") or {"progress": sd.get("progress", 0)}
@@ -1095,6 +1217,12 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(result, allow_nan=False).encode()
         self.close_connection = True
         self.send_response(code)
+        if (
+            code == 401
+            and self.server.dashboard
+            and urlsplit(self.path).path in ("/", "/index.html")
+        ):
+            self.send_header("WWW-Authenticate", 'Basic realm="Plus4"')
         if code == 201:
             self.send_header("Location", FILES + quote(result["item"]["path"]))
         self.send_header("Connection", "close")
@@ -1182,17 +1310,28 @@ class Handler(BaseHTTPRequestHandler):
         params = unique(parse_qsl(url.query, keep_blank_values=True, max_num_fields=64))
         path = url.path
         upgrade = self.command == "GET" and path == "/websocket"
+        login = self.headers.get_all("Authorization", []) if server.dashboard else []
+        if login:
+            if keys or not server.dashboard.authenticate(login):
+                raise Failure(401, "Invalid dashboard login")
+            authorized = True
+            if self.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin") or (
+                (self.command != "GET" or upgrade) and not self.headers.get("Origin")
+            ):
+                raise Failure(403, "Use the local dashboard origin")
         if (
             self.command == "GET"
-            and not keys
             and "token" in params
             and (
                 upgrade
                 or path in ("/webcam", "/webcam/")
                 or path.startswith(FILES)
                 or path.startswith(MEDIA)
+                or path == "/server/files/config/" + dashboard.FILE
             )
         ):
+            if keys and not authorized:
+                raise Failure(401, "Invalid key")
             authorized = server.tickets.consume(params.pop("token"))
             if not authorized:
                 raise Failure(401, "Invalid ticket")
@@ -1202,7 +1341,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Failure(401, "API key required")
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
-        if (upgrade or origins) and (
+        if (upgrade or origins or login or server.dashboard) and (
             len(hosts) != 1
             or not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", hosts[0])
             or (origins and origins not in (["http://" + hosts[0]], ["https://" + hosts[0]]))
@@ -1212,7 +1351,30 @@ class Handler(BaseHTTPRequestHandler):
             raise Failure(403, "Unsupported transport")
         if upgrade:
             return bridge_rpc.websocket(self, authorized)
+        if server.dashboard and self.command == "GET":
+            asset = "index.html" if path == "/" else path[1:]
+            if asset in server.dashboard.assets and "Service-Worker" not in self.headers:
+                return server.dashboard.serve(self, asset, hosts[0])
         if self.command == "GET":
+            if "date" in params and (
+                path.startswith(FILES) or path == "/server/files/config/" + dashboard.FILE
+            ):
+                require(re.fullmatch("[0-9]{1,16}", params.pop("date")))
+            if path == "/server/files/config/" + dashboard.FILE:
+                require(not params)
+                server.snapshot()
+                if not server.config_view:
+                    raise Failure(404, "No active profile")
+                data = server.config_view.data
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=ascii")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+                return None
             if server.recorder and path.startswith(MEDIA):
                 require(not params)
                 server.snapshot()
@@ -1323,6 +1485,9 @@ def main():
         "--job-origin", help="Allow reviewed remote starts from one trusted HTTPS origin"
     )
     parser.add_argument("--job-ca", type=Path, help="Private CA for the job origin")
+    parser.add_argument(
+        "--dashboard", type=Path, help="Serve a trusted Fluidd web build from a local ZIP"
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-jobs",
@@ -1353,9 +1518,14 @@ def main():
         job_ca=args.job_ca,
         mqtt_profile=args.mqtt_profile,
         mqtt_jobs=args.mqtt_jobs,
+        dashboard_zip=args.dashboard,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")
+        if server.dashboard:
+            password = keyfile.with_name("dashboard-password")
+            password.write_text(server.dashboard.password, encoding="ascii")
+            print("Dashboard user plus4, temporary password file", password, flush=True)
         print("Loopback API on 17125, temporary key file", keyfile, flush=True)
         try:
             server.serve_forever()

@@ -1,0 +1,412 @@
+"""Public dashboard views for the commissioned loopback bridge."""
+
+import base64
+import hmac
+import math
+import os
+import platform
+import re
+import secrets
+import shutil
+import stat
+import struct
+import sys
+import threading
+import time
+import zipfile
+from collections import deque
+from pathlib import Path
+from typing import ClassVar
+
+if __package__:
+    from .job_library import Failure
+else:
+    from job_library import Failure
+
+
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".wasm": "application/wasm",
+    ".webmanifest": "application/manifest+json",
+}
+
+
+class Dashboard:
+    """Serve a trusted operator-provided web build, without extracting it."""
+
+    def __init__(self, path):
+        self.password = secrets.token_hex(32)
+        self.auth = b"Basic " + base64.b64encode(("plus4:" + self.password).encode())
+        self.assets = {}
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024**2:
+            raise ValueError("Expected a trusted Fluidd ZIP up to 64 MiB")
+        self.archive = zipfile.ZipFile(path)
+        try:
+            total = 0
+            for item in self.archive.infolist():
+                name = item.filename
+                if item.is_dir() or name == "sw.js":
+                    continue
+                if (
+                    name.startswith(("server/", "printer/", "machine/", "access/", "webcam/"))
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", name)
+                    or any(part.startswith(".") for part in name.split("/"))
+                ):
+                    continue
+                mime = MIME.get(Path(name).suffix)
+                if not mime:
+                    continue
+                total += item.file_size
+                if (
+                    name in self.assets
+                    or len(self.assets) >= 4096
+                    or item.file_size > 16 * 1024**2
+                    or total > 128 * 1024**2
+                    or item.flag_bits & 1
+                    or stat.S_ISLNK(item.external_attr >> 16)
+                    or item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                ):
+                    raise ValueError("Unsupported or oversized dashboard member")
+                self.assets[name] = (item, mime)
+            if not {"index.html", "config.json"} <= self.assets.keys():
+                raise ValueError(
+                    "Expected index.html and config.json at the root of the dashboard ZIP"
+                )
+        except Exception:
+            self.archive.close()
+            raise
+
+    def authenticate(self, headers):
+        return len(headers) == 1 and hmac.compare_digest(headers[0].encode(), self.auth)
+
+    def serve(self, handler, name, host):
+        item, mime = self.assets[name]
+        data = self.archive.read(item)
+        handler.send_response(200)
+        handler.send_header("Content-Type", mime)
+        handler.send_header("Content-Length", str(len(data)))
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Content-Type-Options", "nosniff")
+        handler.send_header("Referrer-Policy", "no-referrer")
+        handler.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; connect-src 'self' ws://"
+            + host
+            + " wss://"
+            + host
+            + "; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; "
+            "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+            "worker-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:",
+        )
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(data)
+
+
+# No arbitrary config sections, serial paths, pins or executable macro text.
+AXIS = ("position_min", "position_max", "position_endstop", "homing_speed")
+HEAT = ("min_temp", "max_temp", "max_power")
+VISIBLE = {
+    "printer": (
+        "kinematics",
+        "max_velocity",
+        "max_accel",
+        "max_z_velocity",
+        "max_z_accel",
+        "minimum_cruise_ratio",
+        "square_corner_velocity",
+    ),
+    "stepper_x": AXIS,
+    "stepper_y": AXIS,
+    "stepper_z": AXIS,
+    "extruder": HEAT
+    + (
+        "nozzle_diameter",
+        "filament_diameter",
+        "min_extrude_temp",
+        "max_extrude_only_distance",
+        "pressure_advance",
+        "pressure_advance_smooth_time",
+    ),
+    "heater_bed": HEAT,
+    "heater_generic chamber": HEAT,
+    "fan": ("max_power", "off_below"),
+    "probe": ("x_offset", "y_offset", "z_offset"),
+    "idle_timeout": ("timeout",),
+}
+
+
+def profile(source):
+    settings, config = {}, {}
+    for section, fields in VISIBLE.items():
+        for name in fields:
+            value = source.get("settings", {}).get(section, {}).get(name)
+            if name == "kinematics":
+                if value != "corexy":
+                    continue
+            elif type(value) not in (int, float) or not math.isfinite(value):
+                continue
+            settings.setdefault(section, {})[name] = value
+            raw = source.get("config", {}).get(section, {}).get(name)
+            # Keep the written representation only if it is the same number.
+            text = str(value)
+            if (
+                type(value) in (int, float)
+                and isinstance(raw, str)
+                and re.fullmatch(r"[-+0-9.eE]{1,32}", raw)
+            ):
+                try:
+                    if float(raw) == value:
+                        text = raw
+                except ValueError:
+                    pass
+            config.setdefault(section, {})[name] = text
+    # Fluidd checks section presence on startup. A marker reveals no
+    # virtual SD directory, macro contents or private service options.
+    present = {k.lower() for group in ("settings", "config") for k in source.get(group, {})}
+    for name in ("virtual_sdcard", "pause_resume", "display_status", "gcode_macro CANCEL_PRINT"):
+        if name.lower() in present:
+            config[name] = {}
+            settings[name.lower()] = {}
+    return {"settings": settings, "config": config}
+
+
+ROOT = {"name": "config", "path": "/config", "permissions": "r"}
+FILE = "plus4-view.cfg"
+
+
+class ConfigView:
+    def __init__(self, source):
+        self.public = profile(source)
+        lines = ["# Selected running Plus4 settings. Incomplete, for display only."]
+        for section, fields in self.public["config"].items():
+            lines.extend(("", "[" + section + "]"))
+            lines.extend(f"{name}: {value}" for name, value in fields.items())
+        self.data = ("\n".join(lines) + "\n").encode("ascii")
+        self.item = {
+            "path": FILE,
+            "size": len(self.data),
+            "modified": time.time(),
+            "permissions": "r",
+        }
+
+    def directory(self, storage):
+        return {
+            "dirs": [],
+            "files": [dict(self.item, filename=FILE)],
+            "disk_usage": shutil.disk_usage(storage)._asdict(),
+            "root_info": ROOT,
+        }
+
+
+def read(path):
+    try:
+        return Path(path).read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return ""
+
+
+def memory(text):
+    return {
+        field: int(amount)
+        for field, amount in re.findall(
+            r"^(MemTotal|MemAvailable|VmRSS):\s+(\d+) kB", text, re.MULTILINE
+        )
+    }
+
+
+def cpu_times(text):
+    result = {}
+    for line in text.splitlines():
+        if not line.startswith("cpu"):
+            continue
+        name, *ticks = line.split()
+        if len(ticks) >= 4 and all(v.isdigit() for v in ticks[:8]):
+            fields = [int(v) for v in ticks[:8]]
+            result[name] = (sum(fields), sum(fields[3:5]))
+    return result
+
+
+def system_info():
+    values = memory(read("/proc/meminfo"))
+    distro = {
+        k: v.strip('"')
+        for k, v in re.findall(
+            r"^(ID|VERSION_ID|PRETTY_NAME)=(.*)$", read("/etc/os-release"), re.MULTILINE
+        )
+    }
+    return {
+        "system_info": {
+            "machine_name": "plus4-independent",
+            "provider": "none",
+            "python": {
+                "version": list(sys.version_info),
+                "version_string": sys.version.replace("\n", " "),
+            },
+            "cpu_info": {
+                "cpu_count": os.cpu_count() or 1,
+                "bits": str(struct.calcsize("P") * 8) + "bit",
+                "processor": platform.machine(),
+                "total_memory": values.get("MemTotal"),
+                "memory_units": "kB",
+                "serial_number": "",
+                "cpu_desc": "",
+                "model": "",
+                "hardware_desc": "",
+            },
+            "distribution": {
+                "name": distro.get("PRETTY_NAME", platform.system()),
+                "id": distro.get("ID", platform.system().lower()),
+                "version": distro.get("VERSION_ID", platform.release()),
+                "kernel_version": platform.release(),
+            },
+            "virtualization": {"virt_type": "unknown", "virt_identifier": "unknown"},
+            "available_services": [],
+            "service_state": {},
+            "sd_info": {},
+            "network": {},
+            "canbus": {},
+        }
+    }
+
+
+class Host:
+    """Measure this process and the Linux host once per second."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.samples = deque(maxlen=30)
+        self.last = time.monotonic()
+        self.process = time.process_time()
+        self.cpus = cpu_times(read("/proc/stat"))
+        self.current = {}
+
+    def observe(self):
+        now = time.monotonic()
+        elapsed = now - self.last
+        if self.samples and elapsed < 0.95:
+            return
+        proc = time.process_time()
+        usage = (
+            round(100 * (proc - self.process) / elapsed, 2) if elapsed > 0 and self.samples else 0.0
+        )
+        self.process, self.last = proc, now
+        cpus = cpu_times(read("/proc/stat"))
+        rates = {}
+        for name, (total, idle) in cpus.items():
+            previous, rest = self.cpus.get(name, (total, idle))
+            if total > previous and 0 <= idle - rest <= total - previous:
+                rates[name] = round(100 * (1 - (idle - rest) / (total - previous)), 2)
+        self.cpus = cpus
+        mem = memory(read("/proc/meminfo"))
+        system = {}
+        if "MemTotal" in mem and "MemAvailable" in mem:
+            system = {
+                "total": mem["MemTotal"],
+                "available": mem["MemAvailable"],
+                "used": mem["MemTotal"] - mem["MemAvailable"],
+            }
+        temp = read("/sys/class/thermal/thermal_zone0/temp").strip()
+        sample = {
+            "cpu_usage": usage,
+            "time": time.time(),
+            "mem_units": "kB",
+            "memory": memory(read("/proc/self/status")).get("VmRSS"),
+        }
+        with self.lock:
+            self.samples.append(sample)
+            self.current = {
+                "system_memory": system,
+                "system_cpu_usage": rates,
+                "network": {},
+                "cpu_temp": int(temp) / 1000 if re.fullmatch("-?[0-9]{1,6}", temp) else None,
+            }
+
+    def stats(self, connections, live=False):
+        with self.lock:
+            result = dict(
+                self.current,
+                websocket_connections=connections,
+                moonraker_stats=self.samples[-1] if live else list(self.samples),
+            )
+        if not live:
+            uptime = read("/proc/uptime").split()
+            result.update(throttled_state=None, system_uptime=float(uptime[0]) if uptime else None)
+        return result
+
+
+class Console:
+    limit = 1000
+    commands: ClassVar = {
+        "PAUSE": "Pause the current print",
+        "RESUME": "Resume an ordinary pause",
+        "CANCEL_PRINT": "Cancel the current print or pending download",
+    }
+    queries: ClassVar = {
+        "M105": "Report heater temperatures",
+        "M114": "Report G-code position",
+        "STATUS": "Report Klipper state",
+        "HELP": "List available commands",
+    }
+
+    def __init__(self, events):
+        self.lock = threading.Lock()
+        self.events = events
+        self.entries = deque(maxlen=self.limit)
+
+    def help(self, control):
+        return dict(self.queries, **self.commands) if control else self.queries.copy()
+
+    def history(self, params):
+        count = str(params.get("count", 0))
+        if set(params) - {"count"} or not re.fullmatch("[0-9]{1,9}", count):
+            raise Failure(400, "Invalid console history count")
+        with self.lock:
+            return {"gcode_store": list(self.entries)[-int(count) :]}
+
+    def record(self, command, response=None):
+        with self.lock:
+            self.entries.append({"type": "command", "message": command, "time": time.time()})
+            if response is not None:
+                self.entries.append({"type": "response", "message": response, "time": time.time()})
+                self.events.publish("notify_gcode_response", response)
+
+    def query(self, command, status, control):
+        if command == "M105":
+            readings = []
+            for name, label in (
+                ("extruder", "T"),
+                ("heater_bed", "B"),
+                ("heater_generic chamber", "C"),
+            ):
+                sensor = status.get(name) or {}
+                if all(
+                    type(sensor.get(k)) in (float, int) and math.isfinite(sensor[k])
+                    for k in ("temperature", "target")
+                ):
+                    readings.append(f"{label}:{sensor['temperature']:.1f} /{sensor['target']:.1f}")
+            if not readings:
+                raise Failure(409, "No heater samples")
+            response = " ".join(readings)
+        elif command == "M114":
+            position = status.get("gcode_move", {}).get("gcode_position")
+            if not position or len(position) < 4:
+                raise Failure(409, "No position sample")
+            response = " ".join(f"{axis}:{v:.3f}" for axis, v in zip("XYZE", position))
+        elif command == "STATUS":
+            response = "Klipper state: " + status["webhooks"]["state"]
+        elif command == "HELP":
+            response = "\n".join(f"{name}: {desc}" for name, desc in self.help(control).items())
+        else:
+            raise Failure(400, "Unknown status query")
+        self.record(command, response)

@@ -164,6 +164,7 @@ def prepare(
             "usb.py",
             "job_history.py",
             "preferences.py",
+            "dashboard.py",
             "bridge_rpc.py",
             "camera.py",
             "timelapse.py",

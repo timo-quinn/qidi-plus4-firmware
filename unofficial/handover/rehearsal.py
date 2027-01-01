@@ -166,6 +166,30 @@ def load_config(config):
         for _, board in printer.lookup_objects("mcu"):
             board.estimated_print_time = lambda eventtime: eventtime - epoch
         tool = printer.lookup_object("toolhead")
+        if (Path.cwd() / "dashboard-break").exists():
+            # File output normally skips all waits. Exercise the pinned
+            # heater loop with cold synthetic inputs, still writing packets.
+            heaters = printer.lookup_object("heaters")
+            native_wait = heaters._wait_for_temperature
+
+            def cold_wait(heater):
+                args = printer.get_start_args()
+                output = args.pop("debugoutput")
+                try:
+                    native_wait(heater)
+                finally:
+                    args["debugoutput"] = output
+
+            heaters._wait_for_temperature = cold_wait
+            hotend = printer.lookup_object("extruder").get_heater()
+            set_temp = hotend.set_temp
+
+            def record(temp):
+                if temp:
+                    (Path.cwd() / "unexpected-hotend").touch()
+                set_temp(temp)
+
+            hotend.set_temp = record
         preparing = (Path.cwd() / "prepare").exists()
         if preparing:
             # Replace only the missing endstop inputs. Exercise the real safe
@@ -476,6 +500,51 @@ def slicer_cancel(work):
                         prefs, value=["printer"]
                     )
                 print("Verified live Fluidd preferences", flush=True)
+                ws.send(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 14,
+                            "method": "printer.objects.query",
+                            "params": {"objects": {"configfile": ["settings"]}},
+                        }
+                    )
+                )
+                settings = json.loads(ws.recv(timeout=5))["result"]["status"]["configfile"][
+                    "settings"
+                ]
+                assert (
+                    settings["printer"]["kinematics"] == "corexy"
+                    and settings["extruder"]["max_temp"] > 205
+                )
+                assert "mcu" not in settings
+                assert all(
+                    settings[name] == {}
+                    for name in (
+                        "virtual_sdcard",
+                        "display_status",
+                        "pause_resume",
+                        "gcode_macro cancel_print",
+                    )
+                )
+                ws.send(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 15,
+                            "method": "printer.gcode.script",
+                            "params": {"script": "M105"},
+                        }
+                    )
+                )
+                response = json.loads(ws.recv(timeout=5))
+                assert response.get("result") == "ok", response
+                message = json.loads(ws.recv(timeout=5))
+                assert (
+                    message["method"] == "notify_gcode_response"
+                    and "T:22.0 /205.0 B:22.0 /50.0" in message["params"][0]
+                ), message
+                print("Verified live dashboard profile and temperature response", flush=True)
                 ws.send(
                     json.dumps(
                         {
@@ -1206,6 +1275,35 @@ def exercise(work, process, guarded):
                     "Verified paired preview, explicit start and transition to paused job",
                     flush=True,
                 )
+        elif (work / "dashboard").exists():
+            job = (work / "test.gcode").read_bytes()
+            upload = (
+                b'--example\r\nContent-Disposition: form-data; name="file"; filename="test.gcode"\r\n\r\n'
+                + job
+                + b'\r\n--example\r\nContent-Disposition: form-data; name="path"\r\n\r\n\r\n'
+                b'--example\r\nContent-Disposition: form-data; name="root"\r\n\r\ngcodes\r\n'
+                b'--example\r\nContent-Disposition: form-data; name="print"\r\n\r\ntrue\r\n--example--\r\n'
+            )
+            receipt = slicer_request(work, "/server/files/upload", upload)
+            assert receipt["print_started"] and receipt["item"]["size"] == len(job)
+            print("Verified dashboard file-first upload and native start", flush=True)
+            if (work / "dashboard-break").exists():
+                wait(lambda: status()["heater_bed"]["target"] == 50)
+                assert status()["plus4_handover"]["thermal_wait"] is not None
+                stop = (
+                    "/printer/print/cancel"
+                    if (work / "dashboard-cancel").exists()
+                    else "/printer/breakheater"
+                )
+                assert slicer_request(work, stop, {})["result"] == "ok"
+                wait(lambda: status()["print_stats"]["state"] in ("error", "cancelled"), 5)
+                state = status()
+                assert state["plus4_handover"]["thermal_wait"] is None
+                assert state["heater_bed"]["target"] == state["extruder"]["target"] == 0
+                assert not (work / "unexpected-hotend").exists()
+                assert api(work, "info")["state"] == "ready"
+                print("Verified dashboard interruption before hotend heating", flush=True)
+                return
         elif (work / "remote").exists():
             remote_start(work, [])
         else:
@@ -1215,6 +1313,17 @@ def exercise(work, process, guarded):
             reporting_check(work, "example-712")
             info = slicer_request(work, "/printer/objects/query?print_stats=uid")
             assert info["result"]["status"]["print_stats"]["uid"] == "example-712"
+        if (work / "dashboard-stop").exists():
+            stopped = slicer_request(
+                work,
+                "/server/jsonrpc",
+                {"jsonrpc": "2.0", "method": "printer.emergency_stop", "id": 42},
+            )
+            assert stopped.get("result") == "ok", stopped
+            wait(lambda: api(work, "info")["state"] == "shutdown")
+            assert not api(work, "plus4/ownership", action="inspect")["idle"]
+            print("Verified dashboard request triggered Klipper shutdown", flush=True)
+            return
         paused = status()
         assert paused["plus4_job"]["ok"] and paused["pause_resume"]["is_paused"]
         assert paused["extruder"]["target"] == 205 and paused["heater_bed"]["target"] == 50
@@ -1318,6 +1427,15 @@ def exercise(work, process, guarded):
 
 
 def simulate(payload, work, guarded):
+    if guarded == "dashboard-cancel":
+        (work / guarded).touch()
+        guarded = "dashboard-break"
+    if guarded in ("dashboard-stop", "dashboard-break"):
+        (work / guarded).touch()
+        guarded = "dashboard"
+    if guarded == "dashboard":
+        (work / "dashboard").touch()
+        guarded = False
     if guarded == "remote-controls":
         (work / "remote-controls").touch()
         guarded = "remote"
@@ -1608,6 +1726,10 @@ if __name__ == "__main__":
         "prepare",
         "remote",
         "remote-controls",
+        "dashboard",
+        "dashboard-stop",
+        "dashboard-break",
+        "dashboard-cancel",
         "remote-auto",
     ):
         with tempfile.TemporaryDirectory() as tmp:

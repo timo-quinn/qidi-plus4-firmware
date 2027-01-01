@@ -189,6 +189,19 @@ def operate(work, action, source=None, *, staged=None, remote=None):
         try:
             result = request(work, "objects/query", objects={"plus4_handover": None}, timeout=1)
             service = result["status"].get("plus4_handover", {})
+            if service.get("thermal_wait") is not None:
+                result_wait = request(
+                    work,
+                    "plus4/interrupt",
+                    action="breakheater",
+                    instance=service["instance"],
+                    sample=result["eventtime"],
+                    timeout=3,
+                )
+                # If the sampled wait has already finished, the print may
+                # still be running. Fall through to the ordinary stop.
+                if result_wait.get("wait_interrupted") is True:
+                    return {"accepted": action}
             if service.get("preparation", {}).get("phase") == "running":
                 return request(
                     work,

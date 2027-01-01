@@ -290,7 +290,8 @@ Provisioning the companion leaves both reporting and controls disabled.
 
 The optional [slicer bridge](SLICER.md) provides a loopback API for
 trusted job uploads, an optional persistent library with previews, queue,
-history, live WebSocket status, optional [camera access](SLICER.md#live-camera),
+history, live WebSocket status, an optional [local dashboard](SLICER.md#local-dashboard),
+[camera access](SLICER.md#live-camera),
 [layer and timed recordings](SLICER.md#timelapse-recording),
 [panel file browsing and opt-in starts](SLICER.md#browse-on-the-213-panel),
 [remote starts from a trusted HTTPS origin](SLICER.md#remote-start)
@@ -989,6 +990,13 @@ the remote UID, ordinary resume, refusal at a filament prompt and
 rejection of an old cancellation on the next local job. The third checks
 automatic changes and decoded Box packets using the requested primary
 lanes. The replay requires OpenSSL.
+
+Four dashboard cases use file-first HTTP uploads. They check native start,
+status, selected settings, temperature queries and job controls. The stop
+case verifies Klipper shutdown. The two warmup cases exercise the native heater
+loop with a cold simulated bed and verify that cancel and breakheater clear the
+targets before the hotend receives a nonzero target. These cases run
+without a browser or a vendor web build.
 
 The automatic cases start from an empty path without any confirmation
 requests. They check both drives' step packets and the paired touchscreen

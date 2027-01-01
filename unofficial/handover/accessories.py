@@ -16,6 +16,7 @@ else:
 class Accessories:
     def __init__(self, config):
         self.instance = uuid.uuid4().hex
+        self.thermal_wait = None
         self.remote_job = None
         self.printer = config.get_printer()
         self.preparation = {"phase": "idle", "step": None}
@@ -103,6 +104,7 @@ class Accessories:
             "instance": self.instance,
             "timelapse": self.timelapse.copy(),
             "preparation": self.preparation.copy(),
+            "thermal_wait": self.thermal_wait,
             "feed": self.loader.status() if self.loader else None,
             "colour": self.colours.status() if self.colours else None,
             "resume": self.resume.status(eventtime) if self.resume else None,

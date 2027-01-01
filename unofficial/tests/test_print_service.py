@@ -91,12 +91,22 @@ def gate():
     )
     tool = SimpleNamespace(check_busy=lambda t: (0.0, 1.0, True))
 
-    gcode = SimpleNamespace(get_mutex=lambda: mutex, register_command=handlers.__setitem__)
-    device = SimpleNamespace(instance=MACHINE, slot=None, preparation={"phase": "idle"})
+    def register(name, handler):
+        if handler is None:
+            return handlers.pop(name, lambda gcmd: None)
+        handlers[name] = handler
+
+    gcode = SimpleNamespace(get_mutex=lambda: mutex, register_command=register)
+    device = SimpleNamespace(
+        instance=MACHINE, slot=None, preparation={"phase": "idle"}, thermal_wait=None
+    )
+    heaters = SimpleNamespace(get_status=lambda t: obj["heaters"], _get_temp=lambda now: "T:22")
 
     def lookup(name, default=None):
         if name == "plus4_handover":
             return device
+        if name == "heaters":
+            return heaters
         if name == "beacon":
             return default
         if name == "pause_resume":
@@ -525,7 +535,8 @@ def test_panel_startup_and_fault_after_readiness(monkeypatch, gate):
     def launch():
         handlers.clear()
         link = candidate.load_config(config)
-        handlers["klippy:ready"][0]()
+        for ready in handlers["klippy:ready"]:
+            ready()
         assert timers[-1](1) == 2 and calls.pop() == "started"
         assert not calls
         return link
@@ -1196,6 +1207,7 @@ def test_private_remote_start_rechecks_idle_and_binds_identity(gate, condition):
 )
 def test_remote_control_checks_exact_selected_job(gate, action, condition, command):
     device = gate.device
+    gate.handlers["klippy:ready"]()
     device.remote_job = None if condition == "local" else ("tmpjob.gcode", "request-74")
     device.colours = None
     gate.obj["print_stats"]["state"] = "paused" if action == "resume" else "printing"
@@ -1327,3 +1339,128 @@ def test_prepare_start_requires_same_untouched_selection(
             assert gate.commands[-1] == "BED_MESH_CLEAR"
             assert (sd.current_file is not None) == (change == "replaced")
         assert not gate.locked
+
+
+def test_dashboard_shutdown_ignores_gcode_lock_but_requires_matching_instance(gate):
+    events = []
+    gate.printer.invoke_shutdown = events.append
+    gate.locked.append(True)
+    handler = gate.handlers["plus4/emergency_stop"]
+    replies = []
+
+    def dispatch(instance):
+        handler(SimpleNamespace(get_str=lambda _: instance, error=ValueError, send=replies.append))
+
+    with pytest.raises(ValueError):
+        dispatch("old")
+    assert not events
+    dispatch(MACHINE)
+    assert events and replies == [{"shutdown": True}]
+    assert gate.locked == [True]
+
+
+@pytest.mark.parametrize("command", ["M109", "M190", "TEMPERATURE_WAIT"])
+def test_dashboard_interrupt_breaks_native_wait_without_continuing_sd_macro(gate, command):
+    device = gate.device
+    device.loader = device.colours = None
+    device.thermal_wait = None
+    native = gate.printer.lookup_object
+    sd = SimpleNamespace(is_cmd_from_sd=lambda: True, current_file=object())
+    events = []
+    heaters = SimpleNamespace(
+        _get_temp=lambda now: "T:22", turn_off_all_heaters=lambda: events.append("off")
+    )
+    gate.printer.lookup_object = lambda name: {"heaters": heaters, "virtual_sdcard": sd}.get(
+        name, native(name)
+    )
+
+    def interrupt(instance=MACHINE, sample=1, action="breakheater"):
+        gate.handlers["plus4/interrupt"](
+            SimpleNamespace(
+                get_str={"instance": instance, "action": action}.__getitem__,
+                get_float=lambda _: sample,
+                error=ValueError,
+                send=lambda response: events.append(response["accepted"]),
+            )
+        )
+
+    def warm(gcmd):
+        if not events:
+            with pytest.raises(ValueError):
+                interrupt("stale")
+            with pytest.raises(ValueError):
+                interrupt(sample=0)
+            interrupt()
+            if command != "M109":
+                heaters._get_temp(1)
+
+    commands = dict.fromkeys(["M109", "M190", "TEMPERATURE_WAIT"], warm)
+
+    def register(name, handler):
+        prev = commands.pop(name, None)
+        if handler:
+            commands[name] = handler
+        return prev
+
+    gate.gcode.register_command = register
+    gate.handlers["klippy:ready"]()
+    with pytest.raises(ValueError, match="interrupted"):
+        commands[command](SimpleNamespace(error=ValueError))
+        events.append("continued")
+    assert events == ["off", True]
+    assert device.thermal_wait is None
+    interrupt()
+    commands[command](SimpleNamespace(error=ValueError))
+    assert events == ["off", True, True]
+
+
+@pytest.mark.parametrize("phase", ["cutting", "to_inlet", "printing", "idle"])
+def test_dashboard_macro_break_targets_active_box_operations(gate, phase):
+    device = gate.device
+    device.loader = (
+        SimpleNamespace(phase=phase, last=0.5, cancel=False) if phase == "to_inlet" else None
+    )
+    device.colours = None if device.loader else SimpleNamespace(phase=phase, last=0.5, abort=False)
+    gate.handlers["klippy:ready"]()
+    handler = gate.handlers["plus4/interrupt"]
+
+    def send(stamp, action):
+        handler(
+            SimpleNamespace(
+                get_str={"instance": MACHINE, "action": action}.__getitem__,
+                get_float=lambda _: stamp,
+                error=ValueError,
+                send=lambda response: None,
+            )
+        )
+        return device.loader.cancel if device.loader else device.colours.abort
+
+    assert not send(0.4, "breakmacro")
+    assert not send(0.9, "breakheater")
+    assert send(1, "breakmacro") == (phase in ("cutting", "to_inlet"))
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+def test_local_cancel_falls_through_if_wait_finished_in_flight(monkeypatch, tmp_path, waiting):
+    requests = []
+
+    def request(work, method, **params):
+        requests.append(method)
+        if method == "objects/query":
+            return {
+                "status": {"plus4_handover": {"instance": MACHINE, "thermal_wait": 1}},
+                "eventtime": 2,
+            }
+        if method == "plus4/interrupt":
+            assert params == {
+                "instance": MACHINE,
+                "sample": 2,
+                "action": "breakheater",
+                "timeout": 3,
+            }
+            return {"accepted": True, "wait_interrupted": waiting}
+        assert params == {"script": "CANCEL_PRINT"}
+
+    monkeypatch.setattr(printctl, "request", request)
+    assert printctl.operate(tmp_path, "cancel") == {"accepted": "cancel"}
+    assert requests == ["objects/query", "plus4/interrupt"] + ([] if waiting else ["gcode/script"])

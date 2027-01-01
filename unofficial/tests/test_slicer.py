@@ -1444,3 +1444,373 @@ def test_dashboard_preferences_survive_restart_and_failed_write(client, tmp_path
         assert server.invoke("GET", url, key)["value"] == ["printer", "camera"]
     assert request(url + "?namespace=fluidd")[1]["result"]["value"] == {}
     assert not calls
+
+
+def test_fluidd_proxy_token_and_api_key_must_both_be_valid(client):
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
+    request, _, _, server = client
+    host = "127.0.0.1:" + str(server.server_port)
+
+    def open_socket(ticket, key=KEY):
+        return connect(
+            "ws://" + host + "/websocket?token=" + ticket,
+            additional_headers={"X-Api-Key": key},
+            origin="http://" + host,
+            proxy=None,
+            open_timeout=3,
+        )
+
+    ticket = request("/access/oneshot_token")[1]["result"]
+    with open_socket(ticket) as ws:
+        ws.send(json.dumps(rpc("server.info")))
+        assert json.loads(ws.recv(timeout=3))["result"]["klippy_connected"]
+    with pytest.raises(InvalidStatus) as used:
+        open_socket(ticket)
+    assert used.value.response.status_code == 401
+    ticket = request("/access/oneshot_token")[1]["result"]
+    with pytest.raises(InvalidStatus) as invalid:
+        open_socket(ticket, "bad")
+    assert invalid.value.response.status_code == 401
+
+
+def test_stock_dashboard_bootstrap(client):
+    request, calls, state, server = client
+    state["configfile"] = {
+        "settings": {
+            "printer": {"max_velocity": 600.0, "kinematics": "corexy", "secret": "private"},
+            "extruder": {"min_temp": 0.0, "max_temp": 330.0, "sensor_pin": "private"},
+            "mcu": {"serial": "private"},
+            "virtual_sdcard": {"path": "private"},
+            "gcode_macro cancel_print": {"gcode": "private"},
+            "gcode_macro START": {"gcode": "private"},
+        },
+        "config": {"printer": {"max_velocity": "600", "private": "private"}},
+    }
+
+    def call(method, params=None):
+        status, body = request("/server/jsonrpc", rpc(method, params))
+        assert status == 200 and "result" in body, (method, body)
+        assert "private" not in str(body)
+        return body["result"]
+
+    files = call("server.files.list", {"root": "config"})
+    assert len(files) == 1 and files[0]["permissions"] == "r"
+    info = call("machine.system_info")["system_info"]
+    assert info["cpu_info"]["cpu_count"] > 0 and info["provider"] == "none"
+    assert call("machine.proc_stats")["websocket_connections"] == 0
+    for root in ("gcodes", "config"):
+        listing = call("server.files.get_directory", {"path": root, "root": root, "extended": True})
+        assert listing["root_info"]["name"] == root
+    profile = call("printer.objects.query", {"objects": {"configfile": None}})["status"][
+        "configfile"
+    ]
+    assert profile["settings"]["extruder"]["max_temp"] == 330.0
+    assert profile["config"]["gcode_macro CANCEL_PRINT"] == {}
+    assert profile["settings"]["virtual_sdcard"] == {}
+    assert "pause_resume" not in profile["config"]
+    assert profile["config"]["printer"]["max_velocity"] == "600"
+    path = "/server/files/config/" + files[0]["path"]
+    assert request(path, key="bad")[0] == 401
+    code, content = request(path)
+    assert (
+        code == 200
+        and b"private" not in content
+        and b"[printer]" in content
+        and len(content) == files[0]["size"]
+    )
+    assert request(path, method="DELETE")[0] == 404
+    assert request("/server/files/config/../printer.cfg")[0] == 404
+    assert request("/server/files/directory?root=config&path=gcodes")[0] == 400
+    assert call("server.gcode_store") == {"gcode_store": []}
+    assert "PAUSE" in call("printer.gcode.help")
+    server.control = False
+    assert "PAUSE" not in call("printer.gcode.help")
+    assert not calls
+
+
+def dashboard_form(data=JOB, fields=(("path", ""), ("root", "gcodes"))):
+    return (
+        b'--sample\r\nContent-Disposition: form-data; name="file"; filename="Demo.gcode"\r\n'
+        b"Content-Type: text/plain\r\n\r\n"
+        + data
+        + b"".join(
+            f'\r\n--sample\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}'.encode()
+            for key, value in fields
+        )
+        + b"\r\n--sample--\r\n"
+    )
+
+
+def test_stock_dashboard_file_first_roundtrip_and_start(client):
+    request, calls, _, _ = client
+    path = "/server/files/upload"
+    assert request(path, dashboard_form())[0] == 201
+    assert request("/server/files/gcodes/Demo.gcode") == (200, JOB)
+    data = dashboard_form(fields=(("path", "folder"), ("root", "gcodes"), ("print", "true")))
+    status, result = request(path, data)
+    assert status == 201 and result["print_started"]
+    assert calls == [("start", JOB)]
+    assert request("/server/files/gcodes/folder/Demo.gcode?date=1234567890123") == (200, JOB)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        (("root", "config"),),
+        (("path", "../jobs"),),
+        (("print", "true"), ("print", "false")),
+        (("root", "gcodes"), ("file", "overlap")),
+        (("unknown", "x"),),
+        (("print", "true"), ("root", "USB")),
+    ],
+)
+def test_invalid_dashboard_tail_never_published_or_started(client, tail):
+    request, calls, _, _ = client
+    assert request("/server/files/upload", dashboard_form(fields=tail))[0] == 400
+    assert not request("/server/files/list")[1]["result"] and not calls
+
+
+@pytest.mark.parametrize("width", [1, 3, 7, 12, 19, 65536])
+def test_multipart_split_and_near_boundary_preserves_bytes(width, monkeypatch):
+    monkeypatch.setattr(slicer, "CHUNK", width)
+    data = b";" + b"." * 60 + b"\r\n--sample-no\r\n;--sample\n" + JOB
+    message = dashboard_form(data)
+    out = io.BytesIO()
+    result = slicer.fields(io.BytesIO(message), len(message), "sample", out)
+    assert result == {"file": "Demo.gcode", "path": "", "root": "gcodes"}
+    assert out.getvalue() == data
+
+
+def test_console_bounded_and_live(client):
+    request, calls, state, server = client
+    server.control = False
+    state.update(
+        extruder={"temperature": 23.5, "target": 0},
+        heater_bed={"temperature": 24, "target": 0},
+        gcode_move={"gcode_position": [1.2, 0, 4, 0]},
+    )
+    session = slicer.bridge_rpc.Session(server, live=True)
+    server.events.connect(session)
+    state["heater_generic chamber"] = {}
+    for command in ("M105", "M114", "STATUS", "HELP"):
+        assert (
+            request("/server/jsonrpc", rpc("printer.gcode.script", {"script": command}))[1][
+                "result"
+            ]
+            == "ok"
+        )
+    events = server.events.pending(session)
+    assert [e["method"] for e in events] == ["notify_gcode_response"] * 4
+    assert events[0]["params"] == ["T:23.5 /0.0 B:24.0 /0.0"]
+    assert "X:1.200" in events[1]["params"][0]
+    assert "PAUSE" not in events[-1]["params"][0]
+    assert request("/printer/gcode/script", {"script": "M105\nG28"})[0] == 403
+    rows = request("/server/gcode_store?count=2")[1]["result"]["gcode_store"]
+    assert [r["type"] for r in rows] == ["command", "response"]
+    assert rows[0]["message"] == "HELP" and rows[1]["message"] == events[-1]["params"][0]
+    assert request("/server/gcode_store?count=-1")[0] == 400
+    assert not calls
+
+
+def test_host_sampling_and_live_opt_in(client, monkeypatch):
+    _, _, _, server = client
+    session = slicer.bridge_rpc.Session(server, live=True)
+    assert session.stats_update() is None
+    fixture = {
+        "/proc/stat": "cpu 10 0 10 80\ncpu0 10 0 10 80\n",
+        "/proc/uptime": "453.80 12.00\n",
+        "/proc/meminfo": "MemTotal: 2000 kB\nMemAvailable: 1200 kB\n",
+        "/sys/class/thermal/thermal_zone0/temp": "45750\n",
+        "/proc/self/status": "VmRSS: 444 kB\n",
+    }
+    monkeypatch.setattr(slicer.dashboard, "read", lambda path: fixture.get(path, ""))
+    host = server.host = slicer.dashboard.Host()
+    host.observe()
+    first = session.call("machine.proc_stats", {})
+    assert first["system_uptime"] == 453.8
+    assert first["moonraker_stats"][0]["memory"] == 444
+    assert session.stats_update() is None
+    fixture["/proc/stat"] = "cpu 20 0 25 155\n"
+    host.last -= 1
+    host.observe()
+    event = session.stats_update()
+    assert event["method"] == "notify_proc_stat_update"
+    sample = event["params"][0]
+    assert sample["system_cpu_usage"] == {"cpu": 25.0}
+    assert sample["system_memory"]["used"] == 800 and sample["cpu_temp"] == 45.75
+    assert sample["mqtt_state"] == {"mqtt_status": "offline"}
+    assert session.stats_update() is None
+
+
+def test_stock_dashboard_shutdown_never_queues_behind_file_or_job(client, monkeypatch):
+    from websockets.sync.client import connect
+
+    request, calls, _, server = client
+    entered, release = threading.Event(), threading.Event()
+    method = "printer.emergency_stop"
+    url = "/printer/emergency_stop"
+    stopped = []
+    original = printctl.request
+
+    def query(work, endpoint, **params):
+        if endpoint == "plus4/emergency_stop":
+            stopped.append(params)
+            return {"shutdown": True}
+        return original(work, endpoint, **params)
+
+    def busy(*a, **kw):
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(printctl, "request", query)
+    monkeypatch.setattr(server, "start", busy)
+    assert request(url, {}, key="bad")[0] == 401
+    server.control = False
+    assert request(url, {})[0] == 403
+    server.control = True
+    assert request(url, {"script": "G28"})[0] == 400
+    assert not stopped
+    with connect(
+        "ws://127.0.0.1:" + str(server.server_port) + "/websocket",
+        additional_headers={"X-Api-Key": KEY},
+        proxy=None,
+    ) as ws:
+        ws.send(json.dumps(rpc("printer.print.start", {"filename": "demo.gcode"}, 1)))
+        try:
+            assert entered.wait(2)
+            ws.send(json.dumps(rpc(method, {}, 2)))
+            assert json.loads(ws.recv(timeout=2)) == {"id": 2, "jsonrpc": "2.0", "result": "ok"}
+            assert stopped == [{"instance": "session", "timeout": 3}]
+        finally:
+            release.set()
+        assert json.loads(ws.recv(timeout=2))["id"] == 1
+    assert not calls
+
+
+def test_optional_dashboard_auth_origin_and_assets(client, tmp_path):
+    source = tmp_path / "ui.zip"
+    with zipfile.ZipFile(source, "w") as z:
+        z.writestr("index.html", b"<html>Fixture</html>")
+        z.writestr("config.json", b"{}")
+        z.writestr("assets/a.js", b"/* fixture */")
+        z.writestr("printer.cfg", b"private")
+        z.writestr("sw.js", b"unavailable")
+    with slicer.Server(tmp_path, KEY, port=0, control=True, dashboard_zip=source) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            local = "http://127.0.0.1:" + str(server.server_port)
+            auth = (
+                "Basic "
+                + base64.b64encode(("plus4:" + server.dashboard.password).encode()).decode()
+            )
+
+            def visit(path, verb="GET", **headers):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+                try:
+                    conn.request(verb, path, headers=headers)
+                    response = conn.getresponse()
+                    return response.status, response.getheader("WWW-Authenticate"), response.read()
+                finally:
+                    conn.close()
+
+            assert visit("/")[0:2] == (401, 'Basic realm="Plus4"')
+            assert visit("/", Authorization="Basic bad")[0] == 401
+            assert visit("/", Authorization=auth)[2] == b"<html>Fixture</html>"
+            assert visit("/assets/a.js", Authorization=auth)[2] == b"/* fixture */"
+            assert visit("/sw.js", Authorization=auth)[0] == 404
+            assert visit("/printer.cfg", Authorization=auth)[0] == 404
+            assert visit("/server/info", Authorization=auth, Host="example.org")[0] == 403
+            assert visit("/server/info", Authorization=auth, Origin="https://example.org")[0] == 403
+            assert visit("/server/info", Authorization=auth)[0] == 200
+            assert visit("/printer/print/pause", "POST", Authorization=auth)[0] == 403
+            assert visit("/printer/print/pause", "POST", Authorization=auth, Origin=local)[0] == 200
+            assert client[1] == [("pause", None)]
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_fluidd_receives_a_second_tick_to_flush_an_isolated_change(client, monkeypatch):
+    _, _, state, server = client
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    stream.call(
+        "server.connection.identify",
+        {
+            "client_name": "QIDI Tech",
+            "version": "1.30.4",
+            "type": "web",
+            "url": "https://example.invalid",
+        },
+    )
+    clock = [21.0]
+
+    def query(*a, **kw):
+        return {"eventtime": clock[0], "status": state}
+
+    monkeypatch.setattr(printctl, "request", query)
+    stream.call("printer.objects.subscribe", {"objects": {"print_stats": ["state"]}})
+    state["print_stats"]["state"] = "paused"
+    assert stream.update()["params"][0] == {"print_stats": {"state": "paused"}}
+    clock[0] += 0.5
+    assert stream.update() is None
+    clock[0] += 0.5
+    assert stream.update()["params"] == [{}, 22.0]
+    stream.call("printer.objects.subscribe", {"objects": {}})
+    clock[0] += 2
+    assert stream.update() is None
+
+
+@pytest.mark.parametrize("action", ["breakmacro", "breakheater"])
+def test_dashboard_break_requests_are_instance_bound_control_only(client, monkeypatch, action):
+    request, calls, _, server = client
+    path = "/printer/" + action
+    seen = []
+    native = printctl.request
+
+    def dispatch(work, endpoint, **params):
+        if endpoint == "plus4/interrupt":
+            seen.append(params)
+            return {"accepted": True}
+        return native(work, endpoint, **params)
+
+    monkeypatch.setattr(printctl, "request", dispatch)
+    assert request(path, {}, key="invalid")[0] == 401
+    server.control = False
+    assert request(path, {})[0] == 403
+    server.control = True
+    assert request(path, {"script": "M109"})[0] == 400
+    assert not seen
+    assert request(path, {}) == (200, {"result": "ok"})
+    assert request("/server/jsonrpc", rpc("printer." + action, {}, 2))[1]["result"] == "ok"
+    assert seen == [{"instance": "session", "action": action, "sample": 42, "timeout": 3}] * 2
+    assert not calls
+
+
+def test_dashboard_preserves_distinct_utf8_filenames(client):
+    from urllib.parse import quote
+
+    request, calls, _, _ = client
+    for name, data in (("café.gcode", JOB), ("café 红.gcode", JOB + b";end\n")):
+        body = dashboard_form(data).replace(b"Demo.gcode", name.encode())
+        status, reply = request("/server/files/upload", body)
+        assert status == 201 and reply["item"]["path"] == name
+        assert request("/server/files/gcodes/" + quote(name)) == (200, data)
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        b"\xff.gcode",
+        b'demo.gcode"; filename="another.gcode',
+        b'demo.gcode"\r\nContent-Disposition: form-data; name="file',
+    ],
+)
+def test_dashboard_rejects_ambiguous_filename(client, name):
+    request, calls, _, _ = client
+    body = dashboard_form().replace(b"Demo.gcode", name)
+    assert request("/server/files/upload", body)[0] == 400
+    assert not request("/server/files/list")[1]["result"] and not calls

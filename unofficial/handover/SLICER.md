@@ -18,17 +18,40 @@ device web views, cloud connections and real printing remain unverified.
 | --- | --- |
 | `GET /api/version`, `GET /server/info` | OctoPrint compatibility probe and Moonraker version probe. The bridge identifies itself as `plus4-independent`. |
 | `GET /printer/objects/list`, `GET /printer/objects/query` | One Klippy sample per request. Select fields with `?print_stats=state&display_status=progress`. If display status is absent the progress comes from virtual SD. |
-| `POST /server/files/upload` | Multipart `root=gcodes`, optional `path`, `print=true` or `false`, optional `plateindex` for 3MF, then the `file` part last. Accepts a fixed content length and up to 256 MiB per file, subject to runtime free space. |
+| `POST /server/files/upload` | Multipart `root=gcodes`, optional `path`, `print=true` or `false`, optional `plateindex` for 3MF, and one `file` part. Fields may come before or after the file. Accepts a fixed content length and up to 256 MiB per file, subject to runtime free space. |
 | `GET /server/files/roots`, `GET /server/files/list?root=gcodes`, `GET /server/files/directory?path=gcodes` | Inspect the virtual root, list the whole library or browse one logical folder. Add `extended=true` to directory queries for metadata. Both `gcodes/` and the display client's `gcodes//.cache` lookup are accepted. |
 | `POST /server/files/directory`, `DELETE /server/files/directory` | Create a logical folder or remove an empty one. Supply `path` including the `gcodes/` prefix. |
 | `POST /server/files/move`, `POST /server/files/copy` | Move, rename or copy a job or folder. Supply `source` and `dest` including the `gcodes/` prefix. |
 | `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG previews. |
-| `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview. For 3MF entries this returns only the selected plate's G-code. |
+| `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview, optionally with a numeric `date` query. For 3MF entries this returns only the selected plate's G-code. |
 | `DELETE /server/files/delete_batch_file` | Send `path` as one `gcodes/` path or a JSON array of up to 256 distinct job paths. Also available as `server.files.delete_batch_file`. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
 | `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. An explicit `plateindex` must match the stored selection. |
 | `POST /printer/multi_color_controller/flow_stop` | Request interruption of an active Box feed or colour operation. No parameters. |
-| `POST /printer/print/pause`, `resume`, `cancel` | The corresponding local controls. The script endpoint accepts only `PAUSE`, `RESUME` and `CANCEL_PRINT`. Manual change confirmation stays local. |
+| `POST /printer/print/pause`, `resume`, `cancel` | The corresponding local controls. The script equivalents are `PAUSE`, `RESUME` and `CANCEL_PRINT`. Manual change confirmation stays local. |
+
+### Interrupting a job
+
+The 2.1.3 web client can send extra POST requests after print cancellation.
+The following calls take no parameters and require control mode. They also
+work as `printer.breakmacro`, `printer.breakheater` and `printer.emergency_stop`.
+
+* `/printer/breakheater` interrupts an active virtual SD `M190`, `M109` or
+  `TEMPERATURE_WAIT`. It clears heater targets and raises a command error
+  at the next wait report or command return. This aborts the enclosing
+  macro before it can set another target. The SD error handler runs
+  `CANCEL_PRINT` and the job may report an error. Ordinary cancellation
+  also checks for an active wait.
+* `/printer/breakmacro` interrupts the same waits and signals an active
+  preparation, loader or colour operation to stop at its next check.
+  These two requests leave no pending interrupt when idle. Neither can
+  unwind arbitrary macros or retract moves already queued on a controller.
+* `/printer/emergency_stop` requests an immediate Klipper shutdown without
+  acquiring the job or G-code lock. The resident supervisor can react to
+  the resulting service failure. Inspect the machine before recovery.
+
+An acknowledgement only confirms dispatch. Verify motion, heater targets
+and printer state locally. Keep an independent physical stop available.
 
 ### Stock local print options
 
@@ -221,9 +244,53 @@ for file and queue changes. Refresh the catalog and resubscribe after
 a disconnect. Four live connections may run at once. A slow consumer
 can be disconnected when its notification buffer fills.
 
-Only the documented subset is available. There is no raw Klippy bridge,
-unrestricted script execution, access-token service or hosted dashboard.
-The bridge does not offer full Fluidd or QIDIStudio device sessions.
+For a single live `printer.print.start` request the connection remains
+available for stop requests during loading. A second start on that session
+is refused while the first is pending. Batch requests remain sequential.
+Identified Fluidd and QIDI Tech sessions get a follow-up status update
+after an isolated change so the client redraws even when the printer is quiet.
+
+### Local dashboard
+
+The optional server reads a trusted web build from a local ZIP with
+`index.html` and `config.json` at its root. No client files are shipped.
+All scripts in that build can act with the bridge's permissions. Inspect
+the source and any configured endpoints before use. Use a fresh browser
+profile, the WebSocket environment and the SSH tunnel described above.
+
+```sh
+"$HOME/plus4-bridge/bin/python" -I -B /usr/local/lib/plus4-handover/slicer.py \
+  --dashboard "$HOME/trusted-fluidd.zip"
+```
+
+Open `http://127.0.0.1:10088/` and sign in with HTTP Basic user `plus4`.
+Read the temporary `dashboard-password` file named at startup. It changes
+on restart and is separate from the slicer API key. Browser writes and
+WebSocket upgrades require a matching loopback origin. The bridge refuses
+service workers, so an offline app registration warning is expected.
+Read-only sessions reject preference writes as well as job commands.
+Add `--control` only for an attended, commissioned bench.
+
+* `machine.system_info` and `machine.proc_stats` expose selected platform
+  and resource data. Live sessions requesting statistics also receive
+  `notify_proc_stat_update`. Process statistics describe the bridge.
+* `configfile` and `/server/files/config/plus4-view.cfg` show selected
+  dimensions, limits and tuning values. Empty section markers identify SD,
+  pause and display support and the cancel macro. This read-only view
+  excludes the live configuration paths, pins and executable macro bodies.
+* `printer.gcode.help` lists supported console commands. `M105`, `M114`,
+  `STATUS` and `HELP` use bridge snapshots. `server.gcode_store` keeps up
+  to 1,000 recent bridge entries in memory, with live responses via
+  `notify_gcode_response`. The console cannot run arbitrary scripts.
+
+In an offline Chromium session, the unmodified QIDI Tech Fluidd
+`v1.30.4-0e2802f` from Plus4 2.1.3 opened the dashboard, uploaded a job
+with **Upload & Print**, displayed progress and sent pause, resume,
+cancel, both interrupts and confirmed emergency stop to a synthetic
+printer. The packaged Klippy replay below the HTTP layer uses file output
+and no physical heat. Other controls visible in the stock UI, including
+restart, manual motion and heater editing, are outside this test and
+remain unsupported.
 
 ### Dashboard preferences
 
@@ -248,7 +315,7 @@ that library can read the settings. Keep credentials out of them.
 Dashboard values have no authority over printer settings, broker binding
 or camera sources. The vendor configuration database and its account
 records are unavailable here. The packaged WebSocket replay exercises
-these methods during a paused job. A full browser session remains unverified.
+these methods during a paused job.
 
 ### Heater and fan graphs
 
