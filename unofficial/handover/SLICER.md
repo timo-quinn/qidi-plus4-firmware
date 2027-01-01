@@ -1141,6 +1141,54 @@ inverts the current value (111732–111745). The renderer (105569–105608)
 uses `b5.picc` and `b5.picc2` with picture 403 for enabled and 402 for
 disabled. Only the existing panel resources supply these images.
 
+### Local accounts
+
+Enable `--accounts --control` only on a trusted loopback bridge with
+an SSH tunnel. Install `PyJWT>=2.15.1,<3` in the bridge environment
+using Python 3.10 or newer. Only enable this option if every local
+account should have **all enabled printer controls**, including
+heating, motion and remote jobs. The temporary bridge API key remains
+the sole account administrator credential. Keep it out of scripts,
+URLs and shared files. A dashboard Basic login or camera ticket cannot
+administer accounts.
+
+| JSON-RPC | HTTP | Required identity and fields |
+| --- | --- | --- |
+| `access.users.list` | `GET /access/users/list` | Bridge key. Lists usernames, source and creation time. |
+| `access.post_user` | `POST /access/user` | Bridge key. Supply `username` and `password`. Returns a new user session. |
+| `access.get_user` | `GET /access/user` | Current account. Clients without a named account get null fields. |
+| `access.user.password` | `POST /access/user/password` | User session. Supply `password` and `new_password`. |
+| `access.user.password_by_name` | `POST /access/user/password_by_name` | Bridge key. Supply `username` and `new_password`. |
+| `access.delete_user` | `DELETE /access/user` | Bridge key. Supply `username`. |
+
+Use JSON request bodies for passwords. Usernames use up to 64 ASCII
+letters, digits, dots, hyphens or underscores. Choose a unique password
+of 15–256 characters. The bridge supports 32 accounts, 64 sessions
+and up to ten failed password checks per minute across the bridge.
+The private library stores a salt and a PBKDF2-HMAC-SHA256 verifier
+with 600,000 iterations per password. See the
+[OWASP password storage guidance](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html).
+Protect library backups like the original. Without a persistent library
+the accounts disappear on restart.
+
+Read `GET /access/info`, then send `username` and `password` to
+`POST /access/login`. The only supported source is `moonraker`.
+Use the returned `token` in an HTTP `Authorization: Bearer` header or
+the WebSocket identification field `access_token`. Access lasts one
+hour. Send `refresh_token` to `POST /access/refresh_jwt` within seven
+days to replace the access token. Reconnect with the replacement.
+The server verifies tokens with [PyJWT](https://pyjwt.readthedocs.io/en/stable/api.html)
+and checks active session membership. A restart ends all sessions.
+
+Send an empty JSON object to `POST /access/logout` with the user token
+to sign that user out everywhere. Deletion and password changes also
+revoke sessions, including open WebSockets, one-use tickets and live
+camera feeds. Signing out does not stop a print or undo accepted actions.
+The [account tests](../tests/test_accounts.py) use disposable identities
+and synthetic camera frames. The [stock log exporter](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md)
+queries the user list. No QIDI account or cloud binding is provisioned
+by this interface.
+
 ### Local dashboard
 
 The optional server reads a trusted web build from a local ZIP with

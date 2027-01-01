@@ -105,6 +105,12 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "access.get_user": ("GET", "/access/user"),
+    "access.post_user": ("POST", "/access/user"),
+    "access.delete_user": ("DELETE", "/access/user"),
+    "access.users.list": ("GET", "/access/users/list"),
+    "access.user.password": ("POST", "/access/user/password"),
+    "access.user.password_by_name": ("POST", "/access/user/password_by_name"),
     "server.announcements.post_feed": ("POST", "/server/announcements/feed"),
     "server.announcements.delete_feed": ("DELETE", "/server/announcements/feed"),
     "server.database.post_backup": ("POST", "/server/database/backup"),
@@ -366,8 +372,10 @@ def script_name(payload):
 
 
 class Session:
-    def __init__(self, server, *, live=False, authorized=True):
+    def __init__(self, server, *, live=False, authorized=True, admin=False, token=None):
         self.server = server
+        self.admin = admin
+        self.token = token
         self.live = live
         self.authorized = authorized
         self.identity = secrets.randbits(52)
@@ -458,6 +466,8 @@ class Session:
         )
 
     def call(self, method, args):
+        if self.token:
+            self.server.accounts.identify(self.token)
         if self.live and method == "server.connection.identify":
             require(
                 all(
@@ -469,12 +479,21 @@ class Session:
                 raise Failure(409, "Already identified")
             kind = args["type"].lower()
             require(kind in ("web", "mobile", "desktop", "display", "bot", "agent", "other"))
-            if not self.authorized or "api_key" in args:
+            if (
+                not self.authorized
+                and "api_key" not in args
+                and "access_token" in args
+                and self.server.accounts
+            ):
+                self.server.accounts.identify(args["access_token"])
+                self.token = args["access_token"]
+            elif not self.authorized or "api_key" in args:
                 key = args.get("api_key")
                 if not isinstance(key, str) or not hmac.compare_digest(
                     key.encode(), self.server.key.encode()
                 ):
                     raise Failure(401, "API key required")
+                self.admin = True
             if kind == "agent":
                 if not self.server.control:
                     raise Failure(403, "Read-only bridge")
@@ -533,6 +552,12 @@ class Session:
             raise Failure(-32601, "Method not found")
         if method not in (
             *MQTT_CONTROL,
+            "access.get_user",
+            "access.post_user",
+            "access.delete_user",
+            "access.users.list",
+            "access.user.password",
+            "access.user.password_by_name",
             "server.extensions.request",
             "server.announcements.update",
             "server.announcements.dismiss",
@@ -566,7 +591,7 @@ class Session:
                 self.failed_mesh_save = True
             elif self.failed_mesh_save and instruction.split() == ["BED_MESH_PROFILE", "REMOVE"]:
                 raise Failure(409, "Profile save failed. Check the existing mesh before removal.")
-        if self.live and method == "server.extensions.request":
+        if method.startswith("access.") or (self.live and method == "server.extensions.request"):
             return self.server.invoke(verb, path, args, caller=self)
         result = self.server.invoke(verb, path, args)
         if saving:
@@ -711,7 +736,7 @@ class Session:
         return None
 
 
-def websocket(handler, authorized):
+def websocket(handler, authorized, *, admin=False, token=None):
     """Upgrade a loopback connection. Websockets is optional for HTTP hosts."""
     import select
     from concurrent.futures import ThreadPoolExecutor
@@ -767,13 +792,15 @@ def websocket(handler, authorized):
             return
 
         upgraded = True
-        client = Session(server, live=True, authorized=authorized)
+        client = Session(server, live=True, authorized=authorized, admin=admin, token=token)
         server.events.connect(client)
         deadline = time.monotonic() + 10
         refresh = time.monotonic() + 0.5
         message = bytearray()
         while not server.closing.is_set():
             now = time.monotonic()
+            if client.token:
+                server.accounts.identify(client.token)
             if not client.authorized and now >= deadline:
                 protocol.send_close(1008, "Authentication required")
                 break

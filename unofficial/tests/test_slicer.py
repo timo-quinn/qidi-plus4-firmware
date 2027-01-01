@@ -561,6 +561,15 @@ def test_mqtt_controls_are_local_and_opt_in(client):
     assert not calls
 
 
+def test_account_routes_require_explicit_enablement(client):
+    request, calls, _, _ = client
+    assert request("/access/info")[0] == 403
+    assert request("/access/login", {})[0] == 403
+    assert request("/access/users/list")[0] == 403
+    assert request("/server/jsonrpc", rpc("access.post_user"))[1]["error"]["code"] == 403
+    assert not calls
+
+
 def test_moonraker_rpc_uses_same_permissions_and_jobs(client):
     request, calls, _, server = client
     path = "/server/jsonrpc"

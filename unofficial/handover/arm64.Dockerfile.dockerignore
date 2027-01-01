@@ -2,6 +2,7 @@
 !unofficial/remote_agent.py
 !unofficial/handover/control.py
 !unofficial/handover/candidate.py
+!unofficial/handover/accounts.py
 !unofficial/handover/accessories.py
 !unofficial/handover/box_environment.py
 !unofficial/handover/panel_files.py

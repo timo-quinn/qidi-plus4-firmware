@@ -17,6 +17,7 @@ EXTRA = "host/klipper/klippy/extras/plus4_handover.py"
 
 RUNTIME = (
     "candidate.py",
+    "accounts.py",
     "accessories.py",
     "box_environment.py",
     "panel_files.py",

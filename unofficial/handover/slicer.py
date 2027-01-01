@@ -555,6 +555,7 @@ class Server(ThreadingHTTPServer):
         mqtt_materials=False,
         mqtt_agent_events=(),
         agent_requests=(),
+        accounts=False,
         announcement_origin=None,
         announcement_ca=None,
         mqtt_control=False,
@@ -573,6 +574,8 @@ class Server(ThreadingHTTPServer):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
         self.agent_requests = set()
+        if accounts and not control:
+            raise ValueError("Local accounts require control")
         if announcement_ca and not announcement_origin:
             raise ValueError("Announcement CA needs an HTTPS origin")
         for rule in agent_requests:
@@ -728,6 +731,7 @@ class Server(ThreadingHTTPServer):
                 panel_images.Publisher(Path(self.inbox.name)) if panel_thumbnails else None
             )
             self.library = Library(Path(self.inbox.name), library)
+            self.accounts = None
             self.exports = {}
             self.usb = usb.Media(usb_directory, self) if usb_directory else None
             if library is not None:
@@ -737,6 +741,12 @@ class Server(ThreadingHTTPServer):
                 fd = os.open(library, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 self.resources.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if accounts:
+                if __package__:
+                    from .accounts import Accounts
+                else:
+                    from accounts import Accounts
+                self.accounts = Accounts(self.library)
             if announcement_origin:
                 self.announcements.configure(
                     self.library, cloud.origin(announcement_origin), announcement_ca
@@ -1706,6 +1716,7 @@ class Server(ThreadingHTTPServer):
                 "sensor",
             ]
             + (["notifier"] if self.notifier else [])
+            + (["authorization"] if self.accounts else [])
             + (["webcam"] if self.camera else [])
             + (["timelapse"] if self.recorder else []),
             "failed_components": [],
@@ -1731,6 +1742,16 @@ class Server(ThreadingHTTPServer):
     def invoke(self, method, path, params, *, studio=False, caller=None):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
+        if path.startswith("/access/") and path != "/access/oneshot_token":
+            if not self.accounts or not self.control:
+                raise Failure(403, "Local accounts disabled")
+            return self.accounts.request(
+                method,
+                path,
+                params,
+                admin=bool(caller and caller.admin),
+                token=caller.token if caller else None,
+            )
         if method == "POST" and path in ("/printer/breakheater", "/printer/breakmacro"):
             if not self.control:
                 raise Failure(403, "Read-only bridge")
@@ -1972,7 +1993,7 @@ class Server(ThreadingHTTPServer):
                 return commands
             if path == "/access/oneshot_token":
                 require(not params)
-                return self.tickets.issue()
+                return self.tickets.issue(caller.token if caller else None)
             if path == "/server/webcams/list":
                 require(not params)
                 return {"webcams": self.views.listing() if self.camera else []}
@@ -2588,14 +2609,25 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         keys = self.headers.get_all("X-Api-Key", [])
         authorized = len(keys) == 1 and hmac.compare_digest(keys[0].encode(), server.key.encode())
+        admin = authorized
+        token = None
         url = urlsplit(self.path)
         require(not url.scheme and not url.netloc and not url.fragment)
         params = unique(parse_qsl(url.query, keep_blank_values=True, max_num_fields=64))
         path = url.path
         upgrade = self.command == "GET" and path == "/websocket"
-        login = self.headers.get_all("Authorization", []) if server.dashboard else []
+        login = (
+            self.headers.get_all("Authorization", []) if server.dashboard or server.accounts else []
+        )
+        if server.accounts and len(login) == 1 and login[0].startswith("Bearer "):
+            if keys:
+                raise Failure(401, "Conflicting credentials")
+            token = login[0][7:]
+            server.accounts.identify(token)
+            authorized = True
+            login = []
         if login:
-            if keys or not server.dashboard.authenticate(login):
+            if keys or not server.dashboard or not server.dashboard.authenticate(login):
                 raise Failure(401, "Invalid dashboard login")
             authorized = True
             if self.headers.get("Sec-Fetch-Site", "none") not in ("none", "same-origin") or (
@@ -2622,16 +2654,25 @@ class Handler(BaseHTTPRequestHandler):
         ):
             if keys and not authorized:
                 raise Failure(401, "Invalid key")
-            authorized = server.tickets.consume(params.pop("token"))
+            if server.accounts and (login or token or keys):
+                raise Failure(401, "Conflicting credentials")
+            authorized, token = server.tickets.claim(params.pop("token"))
             if not authorized:
                 raise Failure(401, "Invalid ticket")
+            if token:
+                server.accounts.identify(token)
         if upgrade:
             require(not params)
-        if not authorized and (keys or not upgrade):
+        public_account = server.accounts and (self.command, path) in (
+            ("GET", "/access/info"),
+            ("POST", "/access/login"),
+            ("POST", "/access/refresh_jwt"),
+        )
+        if not authorized and (keys or not (upgrade or public_account)):
             raise Failure(401, "API key required")
         hosts = self.headers.get_all("Host", [])
         origins = self.headers.get_all("Origin", [])
-        if (upgrade or origins or login or server.dashboard) and (
+        if (upgrade or origins or login or server.dashboard or server.accounts) and (
             len(hosts) != 1
             or not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", hosts[0])
             or (origins and origins not in (["http://" + hosts[0]], ["https://" + hosts[0]]))
@@ -2641,7 +2682,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Failure(403, "Unsupported transport")
         self.checking_headers = False
         if upgrade:
-            return bridge_rpc.websocket(self, authorized)
+            return bridge_rpc.websocket(self, authorized, admin=admin, token=token)
         if server.dashboard and self.command == "GET":
             asset = "index.html" if path == "/" else path[1:]
             if asset in server.dashboard.assets and "Service-Worker" not in self.headers:
@@ -2682,7 +2723,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not server.camera:
                     raise Failure(404, "Camera disabled")
                 server.snapshot()
-                return server.camera.serve(self, params)
+                return server.camera.serve(self, params, token=token)
             if path in octoprint.PROBES:
                 return 200, octoprint.probe(server, path, params, VERSION)
             if path.startswith(FILES):
@@ -2701,7 +2742,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             data = self.rfile.read(length)
             require(len(data) == length)
-            response = bridge_rpc.Session(server).message(data)
+            response = bridge_rpc.Session(server, admin=admin, token=token).message(data)
             if response is None:
                 self.send_response(204)
                 self.send_header("Connection", "close")
@@ -2718,6 +2759,8 @@ class Handler(BaseHTTPRequestHandler):
             local = path == "/api/files/local"
             change = server.store(self.rfile, length, self.headers.get_boundary(), local=local)
             return 201, octoprint.uploaded(change, FILES) if local else change
+        if path.startswith("/access/") and self.command == "POST":
+            require(not params)
         if path in ("/server/mqtt/publish", "/server/mqtt/subscribe"):
             for key in ("qos", "timeout", "retain"):
                 if key in params:
@@ -2734,6 +2777,7 @@ class Handler(BaseHTTPRequestHandler):
                             "/server/database/backup",
                             "/server/webcams/item",
                             "/server/announcements/feed",
+                            "/access/user",
                         )
                     )
                 )
@@ -2755,11 +2799,16 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(data, object_pairs_hook=unique)
             require(isinstance(body, dict) and not params.keys() & body.keys())
             params.update(body)
+        if token:
+            server.accounts.identify(token)
         if self.command == "POST":
             if path == "/api/login":
                 return 200, octoprint.probe(server, path, params, VERSION)
             if path == "/api/printer/command" or path.startswith(octoprint.RESOURCE):
                 return 200, octoprint.control(server, path, params)
+        if path.startswith("/access/"):
+            caller = bridge_rpc.Session(server, admin=admin, token=token)
+            return 200, {"result": server.invoke(self.command, path, params, caller=caller)}
         return 200, {"result": server.invoke(self.command, path, params)}
 
     def do_GET(self):
@@ -2951,6 +3000,11 @@ def main():
     )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
+        "--accounts",
+        action="store_true",
+        help="Enable local Moonraker accounts with control and PyJWT",
+    )
+    parser.add_argument(
         "--announcement-origin", help="Trusted HTTPS origin for public announcement feeds"
     )
     parser.add_argument("--announcement-ca", type=Path, help="CA for the announcement origin")
@@ -3075,6 +3129,7 @@ def main():
         mqtt_materials=args.mqtt_materials,
         mqtt_agent_events=args.mqtt_agent_events,
         agent_requests=args.agent_request,
+        accounts=args.accounts,
         announcement_origin=args.announcement_origin,
         announcement_ca=args.announcement_ca,
         mqtt_control=args.mqtt_control,

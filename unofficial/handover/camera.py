@@ -145,19 +145,23 @@ class Tickets:
         self.lock = threading.Lock()
         self.live = {}
 
-    def issue(self):
+    def issue(self, principal=None):
         with self.lock:
             now = time.monotonic()
-            self.live = {k: v for k, v in self.live.items() if v > now}
+            self.live = {k: v for k, v in self.live.items() if v[0] > now}
             if len(self.live) >= 32:
                 raise Failure(429, "Too many outstanding tickets")
             token = base64.b32encode(secrets.token_bytes(20)).decode()
-            self.live[token] = now + 5
+            self.live[token] = (now + 5, principal)
             return token
 
     def consume(self, key):
+        return self.claim(key)[0]
+
+    def claim(self, key):
         with self.lock:
-            return self.live.pop(key, -1) > time.monotonic()
+            expires, principal = self.live.pop(key, (-1, None))
+            return expires > time.monotonic(), principal
 
 
 def snapshots(stop):
@@ -339,7 +343,7 @@ class Camera:
         result = {k: item[k] for k in ("name", "stream_url", "snapshot_url")}
         return dict(result, snapshot_reachable=ok)
 
-    def serve(self, handler, params):
+    def serve(self, handler, params, *, token=None):
         # Fluidd appends Date.now() when reconnecting a camera. Keep it local.
         if "cacheBust" in params and re.fullmatch("[0-9]{1,16}", params["cacheBust"]):
             params = {k: v for k, v in params.items() if k != "cacheBust"}
@@ -349,6 +353,8 @@ class Camera:
             raise Failure(503, "Camera busy")
         try:
             stamp, image = self.frame()
+            if token:
+                handler.server.accounts.identify(token)
             stream = params["action"] == "stream"
             handler.send_response(200)
             handler.send_header("Cache-Control", "no-store")
@@ -366,6 +372,8 @@ class Camera:
                     return
                 check = stamp + 2
                 while not handler.server.closing.is_set():
+                    if token:
+                        handler.server.accounts.identify(token)
                     handler.wfile.write(
                         b"--plus4\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
                         % len(image)
