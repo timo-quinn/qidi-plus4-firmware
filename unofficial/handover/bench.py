@@ -14,6 +14,7 @@ import control as ctl
 
 CASE = Path("/run/case")
 ZIP_SHA = "a" * 64
+PROFILE = "b" * 64
 
 
 def candidate():
@@ -28,11 +29,34 @@ def candidate():
         time.sleep(45)
     if mode == "startup-failure":
         raise SystemExit(1)
+    listener = None
+    if (ctl.STATE / "device").exists() and "profile" in ctl.read("device"):
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(ctl.printing.SOCKET)
+        listener.listen()
+        listener.settimeout(0.2)
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
         sock.connect(os.environ["NOTIFY_SOCKET"])
         sock.send(b"READY=1")
         while True:
-            time.sleep(0.25)
+            if listener:
+                try:
+                    client, _ = listener.accept()
+                except TimeoutError:
+                    pass
+                else:
+                    with client:
+                        request = json.loads(client.recv(4096).rstrip(b"\x03"))
+                        assert request["method"] == "plus4/ownership"
+                        idle = not CASE.exists() or CASE.read_text() != "busy"
+                        result = {
+                            "profile": PROFILE,
+                            "idle": idle,
+                            "sealed": idle and request["params"]["action"] == "seal",
+                        }
+                        client.sendall(json.dumps({"id": 1, "result": result}).encode() + b"\x03")
+            else:
+                time.sleep(0.25)
             if mode != "watchdog":
                 sock.send(b"WATCHDOG=1")
 
@@ -54,6 +78,7 @@ def shim():
         assert ctl.snapshot()[:2] == [ctl.KLIPPER, ctl.MOONRAKER]
         return "/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SYNTHETIC-if00"
 
+    ctl.printing.check_manifest = lambda c, r, sha: c.ensure(sha == PROFILE, "profile")
     ctl.health = health
     ctl.main(sys.argv[1:])
 

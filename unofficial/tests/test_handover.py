@@ -533,3 +533,52 @@ def test_disabled_boot_recovery_blocks_promotion(disk, monkeypatch):
     )
     with pytest.raises(ValueError, match="disabled"):
         r.prerequisites(ctl, disk.data["active"])
+
+
+def test_interrupted_print_recovers_only_after_independent_check(disk, bench, monkeypatch):
+    r = disk.api
+    data = dict(disk.data, profile=DIGEST)
+    r.write(ctl, data, "running")
+    for name in bench.units:
+        bench.units[name] = False
+
+    def not_safe(box):
+        raise ValueError("hot")
+
+    with monkeypatch.context() as m:
+        times = iter([0, 0, 46])
+        m.setattr(ctl.time, "monotonic", lambda: next(times))
+        m.setattr(ctl, "last_idle", not_safe)
+        with pytest.raises(ValueError, match="hot"):
+            r.dispatch(ctl, "boot", "")
+    assert r.record(ctl)["phase"] == "recovering"
+    assert bench.events == [("start", ctl.KLIPPER)]
+    assert r.dispatch(ctl, "restore", "") == "stock"
+    assert not disk.path.exists()
+    assert bench.units == bench.original
+
+
+def test_print_requires_fresh_shutdown_seal(disk, monkeypatch):
+    r = disk.api
+    data = dict(disk.data, profile=DIGEST, boot=r.boot_id())
+    monkeypatch.setattr(ctl, "systemctl", lambda *a: SimpleNamespace(stdout=b"stopping"))
+    monkeypatch.setenv("SERVICE_RESULT", "success")
+    for token, expected in (("f" * 32, "recovering"), (TOKEN, "clean")):
+        r.write(ctl, data, "running")
+        ctl.save("quiesced", token)
+        assert r.ending(ctl, TOKEN)
+        assert r.record(ctl)["phase"] == expected
+
+
+def test_active_job_blocks_restore_before_revocation(disk, monkeypatch):
+    r = disk.api
+    r.write(ctl, dict(disk.data, profile=DIGEST, boot=r.boot_id()), "running")
+    monkeypatch.setattr(ctl, "properties", lambda unit: {"ActiveState": "active"})
+
+    def busy(*args):
+        raise ValueError("printing")
+
+    monkeypatch.setattr(ctl.printing, "query", busy)
+    with pytest.raises(ValueError, match="printing"):
+        r.dispatch(ctl, "restore", "")
+    assert r.record(ctl)["phase"] == "running"

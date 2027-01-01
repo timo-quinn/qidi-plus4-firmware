@@ -4,8 +4,10 @@ This experimental companion to the alpha.17 ARM64 host ZIP exercises a
 temporary switch from the stock service stack to diagnostic Klippy.
 The [file-only trial](../REMOTE.md) remains the first test. Handover
 disconnects the stock screen client, API and Klippy and opens the real
-mainboard, toolhead and Box transports. The diagnostic configuration
-omits printing and heater controls. The candidate has a private input
+mainboard, toolhead and Box transports. The optional
+[commissioned printing mode](#commissioned-single-spool-printing)
+uses a separate approval path. The diagnostic configuration
+omits printing and heater controls. The diagnostic process has a private input
 pipe without a G-code producer and no API socket. It does not flash the
 controllers, install a panel resource or change service enablement.
 
@@ -174,6 +176,105 @@ unit, a controller that needs reset or power loss during a physical
 operation can require local intervention. The mechanism assumes storage
 honours flushes. It cannot repair an unbootable host.
 
+## Commissioned single-spool printing
+
+`promote-print` is an experimental, separate opt-in to the packaged
+Klipper operations stack. Plain `promote` always selects diagnostics.
+The print service takes over all three controller links and uses the Box
+for passive inputs only. Use a single externally loaded spool. The stock
+panel, Moonraker and QIDI cloud services remain offline. There is no
+automatic feeder, cutter, purge sequence or cloud upload.
+
+**Bench verification required.** This code has only been exercised with
+simulated hardware. Independently verify the board, probe, Z reference,
+travel, heater sensors, PID calibration, cooling and shutdown behaviour.
+Follow the [profile checks](../printer/README.md#review-the-commissioning-profile)
+and [Klipper commissioning checks](https://www.klipper3d.org/Config_checks.html).
+Keep independent stop and recovery access. A successful diagnostics
+trial cannot certify a print profile or prove that an MCU will accept it.
+
+### Prepare the print service offline
+
+Use the same administrator prerequisites as persistent diagnostics,
+including stock-first boot and independent filesystem checks. Supply a
+verified, locally rendered commission directory with measured PID values
+for every enabled heater. A Beacon profile requires its calibrated
+default model. Use the intended host's machine ID and exact retained
+Box path. Keep this data, its output and job files out of Git.
+
+```sh
+python3 -m unofficial.handover.provision \
+  --bundle "$HOST_ZIP" --sha256 "$TRUSTED_SHA256" \
+  --commissioned-profile "$COMMISSION_DIR" --machine-id "$MACHINE_ID" \
+  --box "$BOX_DEVICE" --out artifacts/bench/print-host
+```
+
+The output reports `profile_sha256` for `commission.json`. It binds
+the verified settings, host ZIP, machine ID and Box path. Independently
+review the manifest and companion code before provisioning. A digest
+identifies those settings and does not establish their accuracy. Keep
+the installed manifest root-owned and readable by the local service.
+Install the matching service unit with its quiesce hook as a set.
+Allow the fixed coordinator operation `promote-print` with exactly the
+two lowercase SHA-256 values. No new script path is supplied over SSH.
+
+On an attended, independently commissioned bench, qualify one activation
+through a timed handover followed by explicit verified restoration.
+
+```sh
+hlab printer firmware unofficial handover bench16 --sha256 "$TRUSTED_SHA256" --yes
+hlab printer firmware unofficial restore bench16 --yes
+hlab printer firmware unofficial promote-print bench16 --sha256 "$TRUSTED_SHA256" --profile-sha256 "$PROFILE_SHA256" --yes
+hlab printer firmware unofficial handover-status bench16
+```
+
+A `print-service` receipt confirms service ownership. Activation does
+not select or start a job. At every start, the service regenerates the
+configuration, checks the operations and passive Box profiles, and uses
+a fresh virtual SD directory under `/run/plus4-diagnostics`.
+
+### Local operator controls
+
+Run `python3 -I -B /usr/local/lib/plus4-handover/printctl.py status` as
+the print service user on the bench. Substitute a control below for
+`status` and add `--yes` to issue an explicit command. The private
+[Klipper API](https://www.klipper3d.org/API_Server.html) socket and PTY
+are trusted operator interfaces. Do not expose them over a network.
+They accept raw Klipper commands beyond this helper's checks.
+
+| Command | Purpose |
+| --- | --- |
+| `home`, `tram`, `home-z`, `mesh` | Separate attended preparation steps. Verify each result before continuing. |
+| `start --job FILE` | Copy a trusted job to temporary storage and request native SD preflight. |
+| `pause`, `resume` | Pause or resume a supervised job. |
+| `resume-filament` | Confirm a completed manual M600 change and request resume. |
+| `cancel`, `cooldown` | Request cancellation or the profile stop macro. Verify targets and actual temperatures. |
+
+A job needs a homed, trammed machine, a nonempty mesh, a first command
+of `PRINT_START` with the required targets, and a final `PRINT_END` or
+`END_PRINT`. Follow the [job requirements](../printer/README.md#native-virtual-sd-preflight).
+Use only reviewed G-code. Preflight is not a sandbox. Keep the original
+file outside the runtime directory. An accepted command is not evidence
+of print completion. Check status after every transition.
+
+### Print recovery
+
+The operator's `restore` request checks the service PID and invocation,
+then tries to acquire Klipper's G-code mutex without waiting. An active,
+selected or paused job, pending filament change, queued motion, hot or
+unknown heater or nonzero target blocks the request. On success the
+service retains the lock until shutdown. If a response is lost after
+this point, check status and retry restore instead of sending more work.
+
+During orderly shutdown the service must confirm idle and cold state
+before it can qualify for clean resume. Otherwise the next boot selects
+stock. After a failure the host checks port release, then requires the
+stock Klippy process to own the devices and independently confirm idle
+and cold conditions before starting missing API and display services.
+Failed verification leaves recovery pending. Stock boot enablement is
+unchanged. Review the journal and retry `restore` after the underlying
+problem is resolved. The service never restarts a job after a reboot.
+
 ## Reproduce the isolated service tests
 
 ```sh
@@ -225,3 +326,31 @@ marker and before unmount, then tests explicit revocation and repeated
 restore. No real block device is passed to QEMU. These tests exercise
 the recovery protocol independently of the printer's initramfs,
 flash storage, controller firmware and electrical behaviour.
+
+## Reproduce the print checks
+
+From the repository root, use a trusted local archive directory containing
+the verified ZIP and `SHA256SUMS`.
+
+```sh
+docker buildx build --platform linux/amd64 --output type=cacheonly \
+  --build-context archive=artifacts/unofficial/host-alpha.17 \
+  -f unofficial/handover/print.Dockerfile unofficial
+docker buildx build --platform linux/amd64 --output type=cacheonly \
+  --build-context archive=artifacts/unofficial/host-alpha.17 \
+  --build-arg PRINT_MODE=1 -f unofficial/handover/arm64.Dockerfile .
+docker buildx build --platform linux/amd64 --output type=cacheonly \
+  --build-arg PRINT_MODE=1 -f unofficial/handover/power.Dockerfile unofficial
+```
+
+The first test rebuilds the native helper in a scratch copy of the
+packaged Klippy tree. Real Unix socket requests and virtual SD playback
+exercise the local operator tool, a manual filament change, resume,
+completion, cancellation and final command lock. The fixture supplies
+homing, tramming, mesh, filament, sensor and clock inputs. All three
+MCU streams go to files. The second test uses the bundled ARM64 runtime
+and intercepts its first serial connection. The third runs the print
+service recovery protocol in the power-cycle guest with a synthetic
+Klippy socket and busy-job refusal. None of these tests validates physical
+motion, heating, the 90-second startup deadline on the printer or a
+real power interruption.

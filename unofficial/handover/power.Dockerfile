@@ -10,7 +10,7 @@ COPY --from=guest /etc/ /vm/etc/
 WORKDIR /vm
 RUN ln -s usr/bin bin && ln -s usr/lib lib && ln -s usr/lib64 lib64 && ln -s usr/sbin sbin && mkdir -p usr/local/lib/plus4-handover dev proc sys run tmp var/log var/lib root home/mks && chmod 1777 tmp && touch etc/machine-id
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
-COPY remote_agent.py handover/resident.py handover/control.py handover/bench.py handover/power.py handover/premount.sh usr/local/lib/plus4-handover/
+COPY remote_agent.py handover/printing.py handover/resident.py handover/control.py handover/bench.py handover/power.py handover/premount.sh usr/local/lib/plus4-handover/
 COPY handover/*.service etc/systemd/system/
 RUN <<'SH'
 set -eu
@@ -45,6 +45,7 @@ EOF
 for name in fixture-disk plus4-boot power-test; do ln -s "../$name.service" multi-user.target.wants/; done
 mkdir -p /vm/var/lib/plus4-handover
 SH
+ARG PRINT_MODE=0
 RUN --network=none <<'SH'
 set -eu
 find . -print0 | cpio --null -o --format=newc | gzip -1 >/tmp/initrd.gz
@@ -54,7 +55,7 @@ for stage in activate resume dirty late dirty revoke; do
     if [ "$stage" = late ] || [ "$stage" = revoke ]; then cp /tmp/clean /tmp/disk; fi
     log="/tmp/$stage.log"
     echo "Starting guest $stage"
-    qemu-system-x86_64 -nodefaults -machine accel=tcg -cpu max -m 1600 -smp 2 -serial stdio -display none -no-reboot -nic none -drive file=/tmp/disk,format=raw,if=virtio,cache=writethrough -kernel /vmlinuz -initrd /tmp/initrd.gz -append "console=ttyS0 quiet rdinit=/lib/systemd/systemd plus4_test_guest=1 systemd.unit=multi-user.target systemd.show_status=no systemd.log_level=warning scenario=$stage panic=1" > "$log" 2>&1 &
+    qemu-system-x86_64 -nodefaults -machine accel=tcg -cpu max -m 1600 -smp 2 -serial stdio -display none -no-reboot -nic none -drive file=/tmp/disk,format=raw,if=virtio,cache=writethrough -kernel /vmlinuz -initrd /tmp/initrd.gz -append "console=ttyS0 quiet rdinit=/lib/systemd/systemd plus4_test_guest=1 systemd.unit=multi-user.target systemd.show_status=no systemd.log_level=warning scenario=$stage printmode=$PRINT_MODE panic=1" > "$log" 2>&1 &
     guest=$!
     for i in $(seq 1 130); do
         kill -0 "$guest" 2>/dev/null || break

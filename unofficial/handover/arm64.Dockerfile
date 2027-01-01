@@ -7,6 +7,7 @@ WORKDIR /src
 COPY unofficial/remote_agent.py unofficial/
 COPY unofficial/handover/*.py unofficial/handover/*.service unofficial/handover/*.sh unofficial/handover/
 COPY --from=archive / /zip/
+ARG PRINT_MODE=0
 RUN --network=none <<'SH'
 set -eu
 cd /zip
@@ -25,6 +26,24 @@ PY
 mkdir -p /run/plus4-diagnostics /run/plus4-recovery
 chown nobody /run/plus4-diagnostics
 echo '{"box":"/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SYNTHETIC-if00"}' > /run/plus4-recovery/device
+if [ "$PRINT_MODE" = 1 ]; then
+    echo 1234567890abcdef1234567890abcdef >/etc/machine-id
+    PYTHONPATH=/usr/local/lib/plus4-handover/payload/recipe python3 -B - "$1" <<'PY'
+import json, sys
+from pathlib import Path
+from unofficial import printer
+from unofficial.handover import printing
+root=Path("/usr/local/lib/plus4-handover")
+device=Path("/run/plus4-recovery/device")
+req=json.loads(device.read_bytes())
+profile=Path("/tmp/fixture")
+printer.render(profile,stage="commission",part_fan="stock",x_offset=0,y_offset=0,z_offset=1,
+               calibration={"extruder":{"pid_kp":10,"pid_ki":1,"pid_kd":20},"heater_bed":{"pid_kp":30,"pid_ki":2,"pid_kd":40}})
+printing.provision(root,profile,sys.argv[1],Path("/etc/machine-id").read_text().strip(),req["box"])
+req.update(sha256=sys.argv[1],profile=printing.digest((root/printing.MANIFEST).read_bytes()))
+device.write_text(json.dumps(req))
+PY
+fi
 SH
 USER nobody
 WORKDIR /run/plus4-diagnostics
@@ -45,6 +64,10 @@ def stop(self,port,baud,*args):
     if port.startswith("/dev/ttyS"):
         assert baud == 500000
     assert "extras.plus4_handover" in sys.modules
+    if os.environ.get("PRINT_MODE")=="1":
+        assert "extras.plus4_job" in sys.modules
+        assert Path("/run/plus4-diagnostics/klippy.sock").is_socket()
+        print("Commissioned ARM64 job module and socket active",flush=True)
     print("Reached retained transport in packaged ARM64 Klippy",port,baud,flush=True)
     Path("/run/plus4-diagnostics/intercepted").touch()
     os._exit(0)

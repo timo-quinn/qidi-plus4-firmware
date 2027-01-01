@@ -44,7 +44,8 @@ def record(c):
     r = json.loads(path.read_bytes())
     c.ensure(
         isinstance(r, dict)
-        and set(r) == {"phase", "token", "boot", "sha256", "box", "active", "unit"}
+        and set(r) - {"profile"} == {"phase", "token", "boot", "sha256", "box", "active", "unit"}
+        and ("profile" not in r or re.fullmatch("[a-f0-9]{64}", r["profile"]))
         and r["unit"] == UNIT
         and r["phase"] in ("starting", "running", "clean", "recovering")
         and re.fullmatch("[a-f0-9]{32}", r["token"])
@@ -111,7 +112,20 @@ def confirm(c):
             "unexpected permanent activation",
         )
         c.check_ports(r["box"], False, pid)
+        if "profile" in r:
+            c.printing.query(c, r, False)
         write(c, r, "running")
+
+
+def quiesce(c):
+    # ExecStop can run after the main process is gone. Only a live, idle
+    # candidate can qualify a later clean boot, never a stale file.
+    with locked(c):
+        r = record(c)
+        if r and "profile" in r and r["phase"] == "running":
+            c.ensure(r["token"] == c.invocation(), "unrelated print service")
+            c.printing.query(c, r, True)
+            c.save("quiesced", r["token"])
 
 
 def ending(c, token):
@@ -126,6 +140,10 @@ def ending(c, token):
                 r["phase"] == "running"
                 and r["boot"] == boot_id()
                 and os.environ.get("SERVICE_RESULT") == "success"
+                and (
+                    "profile" not in r
+                    or ((c.STATE / "quiesced").exists() and c.read("quiesced") == token)
+                )
             )
             write(c, r, "clean" if clean else "recovering")
             return True
@@ -157,8 +175,11 @@ def start(c, sha, baseline):
         "box": baseline["box"],
         "boot": boot_id(),
     }
+    if "profile" in baseline:
+        c.printing.check_manifest(c, baseline, baseline["profile"])
+        request["profile"] = baseline["profile"]
     c.operate("handover", sha, UNIT, request)
-    return "resident"
+    return "print-service" if "profile" in baseline else "resident"
 
 
 def recover_previous(c, r):
@@ -174,11 +195,18 @@ def recover_previous(c, r):
     c.recover_with_deadline(r["token"])
 
 
-def dispatch(c, action, sha):
-    if action == "promote":
+def dispatch(c, action, sha, profile=""):
+    c.ensure(
+        (action == "promote-print" and re.fullmatch("[a-f0-9]{64}", profile))
+        or (action != "promote-print" and not profile),
+        "invalid profile request",
+    )
+    if action in ("promote", "promote-print"):
         c.ensure(record(c) is None and c.session_state() == "stock", "not in stock state")
         proof = c.read("restored")
         c.ensure(proof["boot"] == boot_id(), "stale trial")
+        if profile:
+            proof["profile"] = profile
         (c.STATE / "restored").unlink()
         return start(c, sha, proof)
     with locked(c):
@@ -186,6 +214,8 @@ def dispatch(c, action, sha):
         if r and action in ("restore", "boot"):
             if action == "boot":
                 c.ensure(r["boot"] != boot_id(), "already handled this boot")
+            elif "profile" in r and c.properties(UNIT)["ActiveState"] == "active":
+                c.printing.query(c, r, True)
             # Consume permission even if preflight or the next boot is interrupted.
             write(c, r, "recovering")
     if action == "boot":
@@ -207,5 +237,5 @@ def dispatch(c, action, sha):
     c.ensure(action == "handover-status", "permanent handover outstanding")
     if r["phase"] == "running" and r["boot"] == boot_id():
         c.ensure(c.session_state(UNIT) == "diagnostics" and record(c) == r, "resident changed")
-        return "resident"
+        return "print-service" if "profile" in r else "resident"
     return "recovery-required"

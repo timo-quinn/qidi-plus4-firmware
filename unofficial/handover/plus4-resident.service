@@ -17,6 +17,7 @@ Environment=PYTHONPATH=/usr/local/lib/plus4-handover/payload/runtime/usr/lib/pyt
 ExecStartPre=+/usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py prepare-resident
 ExecStart=/usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 --library-path /usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu:/usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu/blas:/usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu/lapack /usr/local/lib/plus4-handover/payload/runtime/usr/bin/python3.12 -s -B -S -P /usr/local/lib/plus4-handover/candidate.py
 ExecStartPost=+/usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py confirm
+ExecStop=+/usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py quiesce
 ExecStopPost=+/usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py recover
 TimeoutStartSec=90
 WatchdogSec=15

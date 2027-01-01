@@ -14,6 +14,8 @@ import resident
 
 def check():
     stage = Path("/proc/cmdline").read_text().split("scenario=")[1].split()[0]
+    printing = "printmode=1" in Path("/proc/cmdline").read_text().split()
+    state = "print-service" if printing else "resident"
     bench.CASE.write_text("resident")
     bench.CASE.chmod(0o644)
 
@@ -28,9 +30,12 @@ def check():
     if stage == "activate":
         assert call("handover", bench.ZIP_SHA) == "diagnostics"
         assert call("restore") == "stock"
-        assert call("promote", bench.ZIP_SHA) == "resident"
+        if printing:
+            assert call("promote-print", bench.ZIP_SHA, bench.PROFILE) == state
+        else:
+            assert call("promote", bench.ZIP_SHA) == state
     if stage == "revoke":
-        assert call("handover-status") == "resident"
+        assert call("handover-status") == state
         assert call("restore") == "stock"
         assert call("restore") == "stock"
         assert resident.record(c) is None
@@ -41,9 +46,19 @@ def check():
         assert c.snapshot() == list(c.STOCK[:-1])
         assert resident.record(c) is None
     else:
-        assert call("handover-status") == "resident"
+        assert call("handover-status") == state
         assert not c.snapshot()
         assert resident.record(c)["phase"] == "running"
+    if printing and stage == "resume":
+        bench.CASE.write_text("busy")
+        try:
+            call("restore")
+        except subprocess.CalledProcessError:
+            assert call("handover-status") == state
+            assert resident.record(c)["phase"] == "running"
+            print("BUSY_RESTORE_REFUSED", flush=True)
+        else:
+            raise AssertionError("busy print was interrupted")
     if stage != "late":
         print("POWER_PASS", stage, flush=True)
     if stage == "resume":

@@ -1,0 +1,168 @@
+"""Commissioning manifest and private Klipper handover protocol (host Python 3.7)."""
+
+import hashlib
+import json
+import re
+import socket
+import struct
+from pathlib import Path
+
+SOCKET = "/run/plus4-diagnostics/klippy.sock"
+MANIFEST = "commission.json"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def validate(data, profile, host, machine, box):
+    require(
+        re.fullmatch("[a-f0-9]{64}", profile) and digest(data) == profile,
+        "commissioning digest mismatch",
+    )
+    doc = json.loads(data)
+    require(
+        re.fullmatch("[a-f0-9]{32}", machine)
+        and machine != "0" * 32
+        and doc["machine"] == machine
+        and doc["box"] == box
+        and doc["host"] == host
+        and doc["mode"] == "commissioned-single-spool-v1",
+        "commissioning identity mismatch",
+    )
+    settings = doc["settings"]
+    calibration = settings.get("calibration", {})
+    required = {"heater_bed", "extruder"}
+    if settings["chamber"]:
+        required.add("heater_generic chamber")
+    if settings["probe"] == "beacon":
+        required.add("beacon model default")
+    require(
+        settings["stage"] == "commission" and required <= set(calibration), "incomplete calibration"
+    )
+    return settings
+
+
+def provision(root, source, host, machine, box):
+    from .. import printer, remote_agent
+
+    require(remote_agent.BOX.fullmatch(box), "unknown retained Box")
+    printer.verify(source)
+    settings = json.loads((source / "profile.json").read_bytes())["settings"]
+    doc = {
+        "mode": "commissioned-single-spool-v1",
+        "host": host,
+        "machine": machine,
+        "box": box,
+        "settings": settings,
+    }
+    data = (json.dumps(doc, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
+    validate(data, digest(data), host, machine, box)
+    (root / MANIFEST).write_bytes(data)
+
+
+def check_manifest(c, baseline, profile):
+    path = c.BASE / MANIFEST
+    c.trusted(path)
+    require(path.stat().st_size <= 65536, "oversized commissioning manifest")
+    validate(
+        path.read_bytes(),
+        profile,
+        baseline["sha256"],
+        Path("/etc/machine-id").read_text().strip(),
+        baseline["box"],
+    )
+
+
+def query(c, record, seal):
+    service = c.properties(c.resident.UNIT)
+    pid = int(service["MainPID"])
+    require(pid > 1 and service["InvocationID"] == record["token"], "print process changed")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        client.connect(SOCKET)
+        peer = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        require(peer == pid, "unexpected print socket owner")
+        request = {
+            "id": 1,
+            "method": "plus4/ownership",
+            "params": {"action": "seal" if seal else "inspect"},
+        }
+        client.sendall(json.dumps(request).encode() + b"\x03")
+        buf = bytearray()
+        while b"\x03" not in buf:
+            chunk = client.recv(4096)
+            require(chunk and len(buf) < 8192, "no print ownership reply")
+            buf.extend(chunk)
+    result = json.loads(buf.split(b"\x03")[0])
+    require(
+        result == {"id": 1, "result": {"profile": record["profile"], "sealed": seal, "idle": True}},
+        "print service must be ready, stationary, idle and cool",
+    )
+
+
+def idle(printer):
+    if printer.get_state_message()[1] != "ready":
+        return False
+    now = printer.get_reactor().monotonic()
+
+    def status(name):
+        return printer.lookup_object(name).get_status(now)
+
+    sd = status("virtual_sdcard")
+    end, clock, empty = printer.lookup_object("toolhead").check_busy(now)
+    if (
+        not (empty is True and end <= clock)
+        or sd["is_active"] is not False
+        or sd["file_path"] is not None
+        or status("print_stats")["state"] not in ("standby", "complete", "cancelled")
+        or status("idle_timeout")["state"] not in ("Idle", "Ready")
+        or status("pause_resume")["is_paused"] is not False
+        or status("gcode_macro M600")["pending"] is not False
+    ):
+        return False
+    heaters = status("heaters")["available_heaters"]
+    if not {"extruder", "heater_bed"} <= set(heaters):
+        return False
+    for name in heaters:
+        h = status(name)
+        if (
+            type(h["target"]) not in (int, float)
+            or h["target"] != 0
+            or type(h["temperature"]) not in (int, float)
+            or not 0 < h["temperature"] < 45
+        ):
+            return False
+    return True
+
+
+def register(printer, profile):
+    # Hold the same mutex as virtual SD and gcode/script from the final idle
+    # observation until process exit. Never wait behind an in-flight command.
+    mutex = printer.lookup_object("gcode").get_mutex()
+    sealed = False
+
+    def ownership(req):
+        nonlocal sealed
+        action = req.get_str("action")
+        ok = False
+        if action in ("inspect", "seal") and (sealed or not mutex.test()):
+            if not sealed:
+                mutex.lock()
+            try:
+                ok = idle(printer)
+                if ok and action == "seal":
+                    sealed = True
+            except (KeyError, TypeError, ValueError, AttributeError):
+                ok = False
+            finally:
+                if not sealed:
+                    mutex.unlock(None, None, None)
+        req.send({"profile": profile, "sealed": sealed, "idle": ok})
+
+    printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)

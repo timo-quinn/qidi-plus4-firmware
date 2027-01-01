@@ -25,7 +25,18 @@ def load_config(config):
 
     printer = config.get_printer()
     args = printer.get_start_args()
-    if not args.get("debuginput") or args.get("debugoutput") or args.get("apiserver"):
+    profile = config.get("profile", None) if hasattr(config, "get") else None
+    if profile:
+        import printing
+
+        if (
+            args.get("debuginput")
+            or args.get("debugoutput")
+            or args.get("apiserver") != printing.SOCKET
+        ):
+            raise config.error("Expected private print socket and live controllers")
+        printing.register(printer, profile)
+    elif not args.get("debuginput") or args.get("debugoutput") or args.get("apiserver"):
         raise config.error("Expected private input and retained MCU transports")
     reactor = printer.get_reactor()
 
@@ -37,6 +48,8 @@ def load_config(config):
             printer.request_exit("error_exit")
             return reactor.NEVER
         if not ready_sent:
+            if profile and not printing.idle(printer):
+                return eventtime + 1
             notify(b"READY=1")
             ready_sent = True
         notify(b"WATCHDOG=1")
@@ -60,6 +73,27 @@ def load_config(config):
     return ready
 
 
+def print_config(work, settings, device, profile):
+    from unofficial import printer
+    from unofficial.stack import prepare, verify
+
+    # Keep the retained Box on the existing read-only diagnostics profile.
+    # Never pass it to the independent actuator or tool mapping renderer.
+    measured = work / "measured"
+    monitor = work / "monitor"
+    config = work / "config"
+    printer.render(measured, **settings)
+    prepare(config, commission_from=measured, operations=True)
+    verify(config)
+    prepare(monitor, devices=[device], probe="beacon", retained_box=True)
+    verify(monitor)
+    (config / "box.cfg").write_bytes((monitor / "box.cfg").read_bytes())
+    with (config / "printer.cfg").open("a") as f:
+        f.write("\n[include box.cfg]\n[plus4_handover]\nprofile: " + profile + "\n")
+    (work / "printer_data/gcodes").mkdir(parents=True)
+    return config / "printer.cfg"
+
+
 def main():
     if os.geteuid() == 0 or not os.environ.get("NOTIFY_SOCKET"):
         raise SystemExit("Requires unprivileged systemd activation")
@@ -69,9 +103,35 @@ def main():
     from unofficial.stack import prepare, verify
 
     os.chdir(WORK)
-    device = json.loads(Path("/run/plus4-recovery/device").read_bytes())["box"]
+    request = json.loads(Path("/run/plus4-recovery/device").read_bytes())
+    device = request["box"]
     if not BOX.fullmatch(device):
         raise SystemExit("Unsupported Box")
+    if "profile" in request:
+        sys.path.insert(0, str(BASE))
+        import printing
+
+        profile = request["profile"]
+        settings = printing.validate(
+            (BASE / printing.MANIFEST).read_bytes(),
+            profile,
+            request["sha256"],
+            Path("/etc/machine-id").read_text().strip(),
+            device,
+        )
+        config = print_config(WORK, settings, device, profile)
+        sys.argv = [
+            "klippy",
+            "-a",
+            printing.SOCKET,
+            "-I",
+            str(WORK / "klippy.tty"),
+            "-l",
+            str(WORK / "klippy.log"),
+            str(config),
+        ]
+        klippy.main()
+        return
     cfg = WORK / "config"
     prepare(cfg, devices=[device], probe="beacon", retained_box=True)
     verify(cfg)

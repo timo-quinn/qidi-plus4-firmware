@@ -18,10 +18,11 @@ from pathlib import Path
 
 if __package__:
     from .. import remote_agent as agent
-    from . import resident
+    from . import printing, resident
 else:
     # Installed under a root-owned administrator directory. Never import from HOME.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import printing
     import remote_agent as agent
     import resident
 
@@ -277,10 +278,13 @@ def verify_release(sha):
         ensure(not expected, "incomplete host tree")
 
 
-def candidate_config(box):
+def candidate_config(box, request):
     # RuntimeDirectory is owned by the unprivileged candidate. Never follow a
     # path inside it as root. Pass a read-only, validated device name instead.
-    save("device", {"box": box})
+    data = {"box": box}
+    if "profile" in request:
+        data.update(profile=request["profile"], sha256=request["sha256"])
+    save("device", data)
     (STATE / "device").chmod(0o644)
 
 
@@ -332,7 +336,7 @@ def prepare(unit=UNIT):
     ensure(active[:2] == [KLIPPER, MOONRAKER], "stock services required")
     box = health()
     check_ports(box, True)
-    candidate_config(box)
+    candidate_config(box, request)
     # ExecStopPost can now compensate even if this process never returns.
     ledger = {
         "token": token,
@@ -342,6 +346,9 @@ def prepare(unit=UNIT):
         "unit": unit,
     }
     if unit == resident.UNIT:
+        if "profile" in request:
+            ledger["profile"] = request["profile"]
+            printing.check_manifest(sys.modules[__name__], ledger, request["profile"])
         resident.begin(sys.modules[__name__], ledger, request)
     save("ledger", ledger)
     interlock(token, True)
@@ -411,6 +418,19 @@ def recover(token):
         check_ports(box, False)
     interlock(token, False)
     for name in active:
+        if name == MOONRAKER and "profile" in ledger:
+            # Before releasing the stock interfaces, verify safety independently
+            # via the restarted stock Klippy, even if the candidate died.
+            until = time.monotonic() + 45
+            while True:
+                try:
+                    check_ports(box, True)
+                    last_idle(box)
+                    break
+                except (ValueError, OSError, KeyError, subprocess.SubprocessError):
+                    if time.monotonic() >= until:
+                        raise
+                    time.sleep(1)
         if name not in current:
             change("start", name)
     ensure(snapshot() == active, "stock service mismatch")
@@ -520,6 +540,9 @@ def main(args):
     trusted(STATE)
     STATE.chmod(0o711)
     this = sys.modules[__name__]
+    if args == ["quiesce"]:
+        resident.quiesce(this)
+        return
     if args == ["confirm"]:
         resident.confirm(this)
         return
@@ -538,20 +561,22 @@ def main(args):
             recover_with_deadline(token)
         return
     ensure(
-        len(args) == (2 if args and args[0] in ("handover", "promote") else 1),
+        args and len(args) == {"promote-print": 3, "promote": 2, "handover": 2}.get(args[0], 1),
         "unexpected arguments",
     )
     with (STATE / "control.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        sha = args[1] if len(args) == 2 else ""
-        state = resident.dispatch(this, args[0], sha)
+        sha = args[1] if len(args) >= 2 else ""
+        profile = args[2] if len(args) == 3 else ""
+        state = resident.dispatch(this, args[0], sha, profile)
         if args == ["boot"]:
             return
         print(
             json.dumps(
                 {
                     "state": state,
-                    "active": state in ("diagnostics", "resident"),
+                    "active": state in ("diagnostics", "resident", "print-service"),
+                    **({"profile_sha256": profile} if profile else {}),
                     "sha256": sha,
                     "version": VERSION,
                 }
