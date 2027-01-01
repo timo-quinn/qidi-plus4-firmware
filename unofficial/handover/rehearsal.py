@@ -820,6 +820,19 @@ def exercise(work, process, guarded):
     if guarded:
         session = accessories.panel_session()
         assert panel_cycle(work, session, 3)["properties"] == 3
+        if guarded == "cancel":
+            from .slicer import Server
+
+            with Server(work, "a" * 64, port=0, panel_files=True) as browser:
+                browser.library.publish(
+                    "parts/test.gcode", work / "test.gcode", "simulation", ({}, [])
+                )
+                browser.refresh_panel()
+                assert panel_cycle(work, session, 3, 35, 4)["page"] == 4
+                page = panel_cycle(work, session, 4, 0)
+                assert any(frame.startswith(b't0.txt="test.gcode"') for frame in page["frames"])
+                assert panel_cycle(work, session, 4, 33, 3)["page"] == 3
+                print("Verified paired library browsing and home return", flush=True)
         assert panel_cycle(work, session, 3, 0)["action"] == "light"
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         try:

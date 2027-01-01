@@ -21,12 +21,14 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
     from . import bridge_rpc, camera, printctl, studio, timelapse
+    from . import panel_files as catalog
     from .job_history import History
     from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job, validate_parts
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bridge_rpc
     import camera
+    import panel_files as catalog
     import printctl
     import studio
     import timelapse
@@ -178,10 +180,12 @@ class Server(ThreadingHTTPServer):
         library=None,
         camera_source=None,
         recording=None,
+        panel_files=False,
     ):
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
         self.key, self.work, self.control = key, work, control
+        self.panel_files = panel_files
         self.studio_profile = studio_profile
         self.instance = None
         initial = self.snapshot()
@@ -219,6 +223,10 @@ class Server(ThreadingHTTPServer):
             self.resources.close()
             raise
 
+    def refresh_panel(self):
+        if self.panel_files:
+            catalog.publish(self.work, self.instance, self.library)
+
     def _monitor(self, stop):
         # Observe local and panel controls even with no HTTP clients. Keep
         # polling and disk I/O off the accept and emergency control paths.
@@ -235,6 +243,11 @@ class Server(ThreadingHTTPServer):
                     },
                 )
                 self.history.observe(sample)
+                try:
+                    self.refresh_panel()
+                except (OSError, ValueError, sqlite3.Error):
+                    # The previous catalog expires independently of camera and history.
+                    pass
                 if self.recorder:
                     try:
                         self.recorder.observe(sample["status"], lambda: self.snapshot()["status"])
@@ -847,6 +860,9 @@ def main():
     parser.add_argument(
         "--timelapse", type=Path, help="Enable recording in a dedicated private directory"
     )
+    parser.add_argument(
+        "--panel-files", action="store_true", help="Share local job names with a paired display"
+    )
     args = parser.parse_args()
     work = printctl.WORK
     if os.geteuid() == 0 or work.stat().st_uid != os.geteuid() or work.stat().st_mode & 0o077:
@@ -862,6 +878,7 @@ def main():
         library=args.library,
         camera_source=args.camera,
         recording=args.timelapse,
+        panel_files=args.panel_files,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")

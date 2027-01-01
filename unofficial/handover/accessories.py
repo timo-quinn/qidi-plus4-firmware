@@ -7,8 +7,9 @@ import uuid
 from typing import ClassVar
 
 if __package__:
-    from . import printctl
+    from . import panel_files, printctl
 else:
+    import panel_files
     import printctl
 
 
@@ -290,6 +291,7 @@ def cycle(session, port, work, stop):
     from unofficial.screen.status import OBJECTS
 
     data = {}
+    current = {}
     display = AutomaticTitle(session, port)
 
     def sample(previous):
@@ -315,7 +317,9 @@ def cycle(session, port, work, stop):
         display.update(status)
         if status.get("plus4_panel", {}).get("profile") != "2.1.3":
             raise ValueError("Missing commissioned panel endpoint")
-        return stamp, status, deadline_origin + bench._MAX_AGE - (now - min(started, stamp))
+        deadline = deadline_origin + bench._MAX_AGE - (now - min(started, stamp))
+        current.update(status=status, deadline=deadline)
+        return stamp, status, deadline
 
     def dispatch(event):
         if port.in_waiting or stop.is_set():
@@ -333,7 +337,31 @@ def cycle(session, port, work, stop):
     previous = getattr(session, "release", None)
     session.release = None
     before = session.stamp
+    if getattr(session, "browser", None) is not None:
+        return panel_files.refresh(session, display, work, stop, sample)
+    confirmed = session.confirmed
     report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
+    if (
+        report["page"] == 3
+        and report["properties"]
+        and confirmed
+        and confirmed == session.confirmed
+        and 0 < session.stamp - before <= 2
+    ):
+        press = {"kind": "touch", "page": 3, "widget": 35, "type_id": 1, "intent": "files.open"}
+        if getattr(session, "gestures", []) in ([press], [press, dict(press, type_id=0)]):
+            catalog = panel_files.read(work, current["status"])
+            if catalog:
+                return panel_files.browse(
+                    session,
+                    display,
+                    current["status"],
+                    current["deadline"],
+                    stop,
+                    report,
+                    catalog,
+                    True,
+                )
     # Only a fresh, isolated press between two confirmed print-page samples.
     # A permission issued after the touch cannot cause motion.
     panel = session.confirmed

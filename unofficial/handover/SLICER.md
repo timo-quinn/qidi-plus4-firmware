@@ -199,6 +199,33 @@ of base64. It checks the header and size without decoding image pixels.
 Archive artwork, proprietary panel formats, range requests and a full
 Moonraker metadata scan are outside this implementation.
 
+### Browse on the 2.1.3 panel
+
+With a commissioned 2.1.3 display, add `--panel-files` to share job and
+folder names from this bridge. This is optional even when `--library` is
+enabled. It works in read-only mode. The bridge periodically writes an
+owner-only `panel-library.json` in the private runtime directory.
+It contains names, a service instance identifier and a monotonic timestamp.
+Treat the file as private even after the bridge stops. The display ignores
+it after eight seconds or a service change.
+
+With the printer idle, press Files on the main page. Page 4 shows up to
+six entries. Select a folder, use the parent and previous/next controls,
+or return to the local root or the main page. Folder names precede
+filenames. Rows clear when a list shrinks. The browser replaces characters
+outside a small ASCII set and limits labels to 40 characters. Similar
+names can look alike. A changed list must be displayed again before a
+row press is accepted. Pressing a file cannot start a job. Start reviewed
+jobs from the bridge or the local print tool. USB, thumbnails and file
+details remain outside this panel view.
+
+This mapping comes from the 2.1.3 `xindi` host export. See `go_to_file_list`
+and `refresh_page_files_list` for the page and row properties and the
+page 4 branch at `decompiled.c` lines 157414–157579 for navigation.
+[Transcript tests](../tests/test_panel_files.py) and the packaged cancellation
+replay verify the host frames. The physical panel layout and UART timing
+still need a bench check.
+
 ### Trusted uploads and printing
 
 Restart with `--control` only when prepared for the slicer to start a

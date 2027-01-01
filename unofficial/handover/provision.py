@@ -150,6 +150,7 @@ def prepare(
         for name in (
             "candidate.py",
             "accessories.py",
+            "panel_files.py",
             "feed.py",
             "colours.py",
             "runout.py",
