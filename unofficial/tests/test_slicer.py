@@ -2543,6 +2543,171 @@ def material_client(client, tmp_path):
     return client
 
 
+def test_studio_box_status_for_clients_without_identification(material_client, tmp_path):
+    _, calls, status, _ = material_client
+    with slicer.Server(tmp_path, KEY, port=0, studio_box_status=True) as server:
+        status["plus4_handover"]["colour"] = {"phase": "loading", "operation_slot": "slot1"}
+        query = {"multi_color_controller": "box"}
+        http = server.invoke("GET", "/printer/objects/query", query)
+        rpc = slicer.bridge_rpc.Session(server, live=True)
+        assert (
+            rpc.call("printer.objects.subscribe", {"objects": {"multi_color_controller": ["box"]}})
+            == http
+        )
+        flat = http["status"]["multi_color_controller"]["box"]
+        assert len(flat) == 449 and flat["box0_flow_state"] == 1
+        assert not server.control and not calls
+
+
+def test_studio_box_flow_is_per_connection_and_clears_on_recovery(material_client):
+    request, calls, status, server = material_client
+    service = status["plus4_handover"]
+    controller = "multi_color_controller"
+    params = {"objects": {controller: ["box"]}}
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    other = slicer.bridge_rpc.Session(server, live=True)
+    identity = {"type": "desktop", "client_name": "QIDIStudio", "version": "1", "url": "local"}
+    stream.call("server.connection.identify", identity)
+    other.call("server.connection.identify", dict(identity, type="web"))
+    stock = other.call("printer.objects.subscribe", params)["status"][controller]["box"]
+    assert len(stock) == 441
+    first = stream.call("printer.objects.subscribe", params)["status"][controller]["box"]
+    assert first == dict(
+        stock, **{f"box{i}_{k}": 0 for i in range(4) for k in ("flow_state", "error_status")}
+    )
+    assert stream.update() is None
+
+    def check(flow, error=0):
+        change = stream.update()
+        assert change and change["method"] == "notify_status_update"
+        current = change["params"][0][controller]["box"]
+        assert current["box0_flow_state"] == flow and current["box0_error_status"] == error
+        assert stream.call("printer.objects.query", params)["status"][controller]["box"] == current
+        assert "private" not in json.dumps(current) and stream.update() is None
+        assert len(request(BOX_QUERY)[1]["result"]["status"][controller]["box"]) == 441
+
+    service["colour"] = {"phase": "box_feed", "operation_slot": "slot1"}
+    check(1)
+    service["colour"]["phase"] = "box_withdraw"
+    check(2)
+    for phase in (
+        "loading",
+        "unloading",
+        "initial_feed",
+        "end_withdrawing",
+        "box_insert",
+        "box_insert_back",
+        "box_feed",
+        "box_eject",
+    ):
+        service["colour"]["phase"] = phase
+        check(1 if phase in ("loading", "initial_feed", "box_insert", "box_feed") else 2)
+    service["colour"]["phase"] = "box_heat"
+    check(0)
+    service["feed"] = {"phase": "to_inlet"}
+    check(1)
+    status["plus4_box_guard"].update(state="runout", latched=True)
+    check(0, 1)
+    status["plus4_box_guard"].update(state="disarmed", latched=False)
+    check(1)
+    service["feed"] = {"phase": "fault", "reason": "private"}
+    check(0, 1)
+    service["feed"] = None
+    service["colour"] = {"phase": "idle"}
+    check(0)
+    service["colour"] = {"phase": "fault", "fault_id": "private"}
+    check(0, 1)
+    service["colour"] = {"phase": "idle"}
+    check(0)
+    service["colour"] = {"phase": "loading", "operation_slot": "slot1"}
+    check(1)
+    status["plus4_box box1"]["online"] = False
+    check(0, 1)
+    service["colour"] = None
+    status["plus4_box box1"]["online"] = True
+    check(0)
+    assert other.update() is None and not calls
+
+
+@pytest.mark.parametrize(
+    "phase,reason,flow",
+    [
+        ("box_withdraw", "filament", 2),
+        ("box_clear", "filament", 0),
+        ("box_return", "filament", 0),
+        ("box_done", "filament", 0),
+        ("end_withdrawing", "filament", 2),
+        ("end_clear", "filament", 0),
+        ("end_return", "filament", 0),
+        ("unloading", "path", 2),
+        ("loading", "changed", 1),
+        ("stabilizing", "filament", 0),
+        ("check_load", "changed", 0),
+        ("draining", "changed", 0),
+        ("cleared", "changed", 0),
+    ],
+)
+def test_studio_supervised_path_release_is_not_a_failed_transfer(
+    material_client, phase, reason, flow
+):
+    _, _, status, server = material_client
+    status["plus4_handover"]["colour"] = {"phase": phase, "operation_slot": "slot1"}
+    guard = status["plus4_box_guard"]
+    guard.update(state="runout", latched=True, lost_slot="slot1", reason=reason)
+
+    def view():
+        return server.box_view.observe(server.snapshot(), studio=True)["multi_color_controller"][
+            "box"
+        ]
+
+    flat = view()
+    assert (flat["box0_flow_state"], flat["box0_error_status"]) == (flow, 0)
+    guard["lost_slot"] = "slot3"
+    assert view()["box0_error_status"] == 1
+    guard["lost_slot"] = "slot1"
+    guard["reason"] = "pause_failed"
+    assert view()["box0_error_status"] == 1
+    guard["reason"] = reason
+    status["plus4_handover"]["colour"]["phase"] = "fault"
+    assert view()["box0_error_status"] == 1
+
+
+def test_studio_reader_reports_only_the_unchanged_spool(material_client):
+    _, calls, status, server = material_client
+    service = status["plus4_handover"]
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    stream.call(
+        "server.connection.identify",
+        {"type": "desktop", "client_name": "QIDIStudio", "version": "1", "url": "local"},
+    )
+    params = {"objects": {"multi_color_controller": ["box"], "box_extras": ["boxes"]}}
+    stream.call("printer.objects.subscribe", params)
+    activity = service["box_activity"] = {"reading": {"lane": 1, "counter": 1}}
+
+    def check(reading):
+        delta = stream.update()["params"][0]
+        flat = delta["multi_color_controller"]["box"]
+        assert flat["box0_flow_state"] == 3 * reading
+        for group in ("slots", "filament_info"):
+            for i, slot in enumerate(delta["box_extras"]["boxes"][0][group]):
+                expected = int(reading and i == 1)
+                assert slot["read_rfid_state"] == expected
+                assert flat[f"box0_{group}_{i}_read_rfid_state"] == expected
+        assert flat["loaded_slot"] is None
+
+    check(1)
+    status["plus4_box box1"]["lane_changes"][1] += 2
+    check(0)
+    for invalid in (True, 1.0, -1, 4, "1"):
+        activity["reading"] = {"lane": invalid, "counter": 3}
+        assert stream.update() is None
+    activity["reading"] = {"lane": 1, "counter": 3}
+    check(1)
+    activity["reading"] = None
+    check(0)
+    assert not calls
+
+
 def test_stock_box_projection_follows_sensors_without_mixing_operation_and_load(material_client):
     request, calls, status, server = material_client
     from unofficial.box import status_report
@@ -3556,6 +3721,85 @@ def test_material_label_over_bound_tls_subscription(material_client, loopback_br
     finally:
         observer.disconnect()
         observer.loop_stop()
+
+
+def test_studio_subscription_updates_during_its_own_reader_request(material_client, monkeypatch):
+    from websockets.sync.client import connect
+
+    _, calls, status, server = material_client
+    original = printctl.request
+    finish = threading.Event()
+
+    def read(work, method, **params):
+        if method != "plus4/reader":
+            return original(work, method, **params)
+        calls.append(params["slot"])
+        service["box_activity"] = {"reading": {"lane": 1, "counter": 1}}
+        try:
+            if not finish.wait(5):
+                raise RuntimeError("No subscription update")
+            return {"material": 1, "color": 4}
+        finally:
+            service["box_activity"] = {}
+
+    monkeypatch.setattr(printctl, "request", read)
+    status["toolhead"] = {"print_time": 11.25}
+    status["plus4_box box1"]["path_changes"] = 5
+    service = status["plus4_handover"]
+    service["reader_map"] = "1122"
+    server.manual_controls = True
+    server.catalog = SimpleNamespace(
+        public={
+            "filament": {"1": "Sample PLA"},
+            "vendor_list": {"1": "Example"},
+            "colordict": {"4": "#ABCDEF"},
+            "type": {"1": "PLA"},
+            "min_temp": {"1": 190},
+            "max_temp": {"1": 218},
+            "box_min_temp": {"1": 30},
+            "box_max_temp": {"1": 45},
+        }
+    )
+    with connect(f"ws://127.0.0.1:{server.server_port}/websocket", proxy=None) as ws:
+
+        def receive(key):
+            for _ in range(15):
+                data = json.loads(ws.recv(timeout=3))
+                if data.get("id", data.get("method")) == key:
+                    return data
+                assert data.get("method") in ("notify_agent_event", "notify_proc_stat_update")
+            pytest.fail(f"Missing {key}")
+
+        identity = {
+            "type": "desktop",
+            "client_name": "QIDIStudio",
+            "version": "1",
+            "url": "local",
+            "api_key": KEY,
+        }
+        ws.send(json.dumps(rpc("server.connection.identify", identity)))
+        assert "connection_id" in receive(1)["result"]
+        params = {"objects": {"multi_color_controller": ["box"]}}
+        ws.send(json.dumps(rpc("printer.objects.subscribe", params, 2)))
+        assert (
+            receive(2)["result"]["status"]["multi_color_controller"]["box"]["box0_flow_state"] == 0
+        )
+        cmd = {"script": "READ_RFID SLOT=1"}
+        ws.send(json.dumps(rpc("printer.gcode.script", cmd, 3)))
+        try:
+            flat = receive("notify_status_update")["params"][0]["multi_color_controller"]["box"]
+            assert (
+                flat["box0_flow_state"] == 3 and flat["box0_filament_info_1_read_rfid_state"] == 1
+            )
+            ws.send(json.dumps(rpc("printer.gcode.script", cmd, 4)))
+            assert receive(4)["error"]["code"] == 409
+        finally:
+            finish.set()
+        assert receive(3)["result"] == "ok"
+        flat = receive("notify_status_update")["params"][0]["multi_color_controller"]["box"]
+        assert flat["box0_flow_state"] == flat["box0_filament_info_1_read_rfid_state"] == 0
+        assert flat["box0_filament_info_1_filament_id"] == "PLA01"
+    assert calls == ["slot1"]
 
 
 def test_stock_read_rfid_projects_only_confirmed_labels(material_client, monkeypatch):

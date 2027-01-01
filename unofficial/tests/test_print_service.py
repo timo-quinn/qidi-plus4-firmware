@@ -2052,6 +2052,7 @@ def test_reader_binds_two_samples_to_idle_unambiguous_lane(gate, fault):
     )
 
     def sample():
+        assert reader.reading == {"lane": 1, "counter": 1}
         reads.append(1)
         if fault == "counter":
             box["lane_changes"][1] += 2
@@ -2121,6 +2122,7 @@ def test_reader_binds_two_samples_to_idle_unambiguous_lane(gate, fault):
         assert not result and len(reads) == (
             2 if fault == "mismatch" else int(fault in ("counter", "late", "guard"))
         )
+    assert reader.reading is None
     assert not gate.locked
 
 

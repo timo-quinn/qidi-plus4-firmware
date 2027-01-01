@@ -124,6 +124,7 @@ class Accessories:
         )
         activity = {
             "reader_settings": reader_settings,
+            "reading": self.tags.reading if self.tags else None,
             "preparation": {"phase": self.preparation["phase"]},
             "feed": {"phase": feed["phase"]} if feed else None,
             "colour": {

@@ -157,8 +157,9 @@ def selection(objects):
 
 
 class Session:
-    def __init__(self, client, *, serial, version, ver, clock=time.time):
+    def __init__(self, client, *, serial, version, ver, clock=time.time, studio_box_status=False):
         self.client = client
+        self.studio_box_status = studio_box_status
         self.identity = {"v": 1, "serialNumber": serial, "version": version, "ver": ver}
         self.clock = clock
         self.reset()
@@ -317,13 +318,15 @@ class Session:
         activity = service.get("box_activity") or {}
         inputs = {
             "slot": service.get("slot"),
-            "box_activity": {"drying": activity.get("drying")},
+            "box_activity": {"drying": activity.get("drying"), "reading": activity.get("reading")},
             "colour": activity.get("colour"),
             "reader_settings": activity.get("reader_settings"),
             "feed": activity.get("feed"),
             "preparation": activity.get("preparation", {}),
         }
-        return self.box.observe(dict(sample, status=dict(status, plus4_handover=inputs)))
+        return self.box.observe(
+            dict(sample, status=dict(status, plus4_handover=inputs)), studio=self.studio_box_status
+        )
 
     def snapshot(self, sample, objects):
         """Limit both subscription updates and one-off reads to public fields."""

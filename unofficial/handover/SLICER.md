@@ -687,7 +687,7 @@ the last verified observation in this bridge session. These distinctions
 follow the [observed stock schemas](../../docs/firmware/FIRMWARE-2.1.1-LIVE-REVIEW.md#exact-live-box-schemas-and-a-slot-state-distinction).
 
 The views are generated only for clients. The independent guard and
-panel continue to read the native sensors. The `box_v1` adapter exposes
+panel continue to read the native sensors. The base `box_v1` adapter exposes
 441 keys in `multi_color_controller.box`. Each Box contributes 107,
 including the original `test_date` spellings and indexed counter arrays.
 Five `buffer_*` keys and eight shared fields complete the dictionary.
@@ -727,6 +727,35 @@ remain null. The controller returns an empty `box_warning_info` list as
 in the stock V1 status constructor. Use `plus4_box_guard` for faults and
 the local service status for recovery. Rotating RFID scans and the stock
 scheduler remain incomplete.
+
+#### QIDIStudio Box activity
+
+On a WebSocket identified through `server.connection.identify` as
+`type=desktop` and `client_name=QIDIStudio`, query or subscribe to
+`multi_color_controller.box`. The bridge adds two integers per Box,
+giving 449 keys. Other clients keep the base dictionary. To include the
+same fields for clients without identification, run the slicer bridge
+with `--studio-box-status`. This applies to all its HTTP, WebSocket and
+[configured MQTT clients](REPORTING.md#box-subscriptions). It works in
+read-only mode and is independent of the slicer profile.
+
+| Field for Box 1 | Meaning |
+| --- | --- |
+| `box0_flow_state` | 1 for forward feeding, 2 for withdrawal or ejection, 3 for a stationary RFID read, 0 otherwise. |
+| `box0_error_status` | 1 for a controller or feed fault, an unexpected guard release or loss of a previously observed Box. Otherwise 0. |
+
+Faults clear the movement indication. A supervised path release during a
+lane change can leave the guard latched while the controller loads the
+next spool. The display checks phase, lane and reason before reporting
+a fault. The guard itself remains in control. Heating, cutting, purging
+and extruder-only tail removal have no lane drive indication. The three
+unused Boxes receive explicit zeros so an old value cannot win priority.
+
+The [QIDIStudio reader](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1080-L1118)
+consumes these fields. Its [status calculation](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/DeviceCore/QDSMachineBridge.cpp#L396-L434)
+maps any nonzero error to unknown before considering flow. The bridge
+uses a local fault flag. The released application's identification
+message and rendering still need verification.
 
 #### Refill groups
 
@@ -867,6 +896,15 @@ path and inlet, and stable Box inputs. The host issues two reads under the
 Klipper command lock. It checks the original selection, tool timestamp,
 guard, switches and counters around both reads. The complete replies must
 agree. Manual mode never rotates, retries, writes tags or schedules reads.
+
+During the two reads, the selected lane sets `read_rfid_state` to 1 in
+both `slots` and `filament_info`, including their flattened equivalents.
+QIDIStudio [uses that flag with material presence](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/DeviceCore/QDSMachineBridge.cpp#L341-L355)
+to indicate which spool is being read. A changed insertion counter or
+loss of the stationary path clears the indication. A single WebSocket
+command leaves subscriptions responsive during the scan. A quick scan
+can finish between polls. Check the command result and `info_from_rfid`
+for the outcome.
 
 The bridge receives only the material and palette numbers. It uses
 catalogue vendor 1 by [retained protocol convention](../../analysis/github-releases/qidi-klipper-1.7.0-box-source/box_rfid.py).

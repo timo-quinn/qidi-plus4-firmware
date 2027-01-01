@@ -119,6 +119,20 @@ positions and 24 colours. Of these, 720 matched a preset by exact name.
 The packaged simulation passed synthetic reader replies through the retained
 decoder, QIDIStudio command and page 114 RFID controls with no Box steps.
 The simulated query replaces the physical reader and MCU transaction.
+A delayed reply exposed the lane flag during both desktop and MQTT
+sampling. A loopback WebSocket received the update while waiting for its
+own read and rejected a concurrent request. The
+[QIDIStudio activity view](handover/SLICER.md#qidistudio-box-activity)
+also distinguishes forward feed, withdrawal and a fault. File-output
+replays compared these fields against controller phases, including
+supervised releases during recovery. A separate C++17 test compiled
+the linked QIDIStudio JSON field readers, Box parsing loop, reader bit
+calculation and activity selector with stand-in data structures. All
+18 synthetic responses produced the expected activity and lane mask.
+They covered all four reader positions and their resets, feed, withdrawal,
+ejection, fault, disconnection and recovery. This did not run the
+application. The released desktop's connection handshake, display timing
+and physical reader remain unverified.
 Two packaged cases covered the saved startup preference with one spool
 per reader, page 133 insertion enablement and a single read pair on
 reinsertion. Neither case produced Box step packets.

@@ -527,6 +527,7 @@ class Server(ThreadingHTTPServer):
         port=17125,
         control=False,
         studio_profile=False,
+        studio_box_status=False,
         library=None,
         camera_source=None,
         recording=None,
@@ -647,6 +648,7 @@ class Server(ThreadingHTTPServer):
         self.panel_response = []
         self.panel_stamp = -1
         self.studio_profile = studio_profile
+        self.studio_box_status = studio_box_status
         self.instance = None
         self.endstop_lock = threading.Lock()
         self.config_view = None
@@ -1685,7 +1687,7 @@ class Server(ThreadingHTTPServer):
             "klippy_state": state,
         }
 
-    def invoke(self, method, path, params):
+    def invoke(self, method, path, params, *, studio=False):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
         if method == "POST" and path in ("/printer/breakheater", "/printer/breakmacro"):
@@ -1953,7 +1955,9 @@ class Server(ThreadingHTTPServer):
             if path in ("/printer/objects/list", "/printer/objects/query"):
                 projected = {}
                 if path.endswith("/list") or params.keys() & set(box_view.OBJECTS):
-                    projected = self.box_view.observe(report)
+                    projected = self.box_view.observe(
+                        report, studio=studio or self.studio_box_status
+                    )
                 fields = params.get("print_stats")
                 if fields == "" or (
                     fields and {"filename", "plateindex"}.intersection(fields.split(","))
@@ -2795,6 +2799,11 @@ def main():
         help="Allow bounded attended dashboard controls with --control",
     )
     parser.add_argument(
+        "--studio-box-status",
+        action="store_true",
+        help="Include QIDIStudio Box activity fields for all clients, including configured MQTT reports",
+    )
+    parser.add_argument(
         "--filament-catalog",
         type=Path,
         help="Display a local material list to authenticated clients",
@@ -2911,6 +2920,7 @@ def main():
         key,
         control=args.control,
         studio_profile=args.studio_profile,
+        studio_box_status=args.studio_box_status,
         library=args.library,
         camera_source=args.camera,
         recording=args.timelapse,

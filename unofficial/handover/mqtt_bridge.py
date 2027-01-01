@@ -27,6 +27,7 @@ class Broker:
         self, server, path, jobs, agent_events=(), *, materials=False, models=False, queries=False
     ):
         self.server = server
+        self.studio_box_status = getattr(server, "studio_box_status", False)
         self.profile = mqtt_report.read(path)
         if jobs and (not self.profile.get("focus_topic") or not server.cloud or not server.control):
             raise ValueError(
@@ -94,7 +95,7 @@ class Broker:
             session.publish(session.user, session.envelope("notify_from_printer", rpc))
 
     def sample(self):
-        sample = mqtt_report.sample(self.server.work)
+        sample = mqtt_report.sample(self.server.work, studio_box_status=self.studio_box_status)
         status = sample["status"]
         service = status["plus4_handover"]
         if service["instance"] != self.server.instance:

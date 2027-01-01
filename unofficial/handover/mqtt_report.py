@@ -114,13 +114,17 @@ def private_json(path):
         return json.loads(source.read(32769), object_pairs_hook=unique)
 
 
-def sample(work=printctl.WORK):
+def sample(work=printctl.WORK, *, studio_box_status=False):
     fields = {
         name: list(keys)
         for name, keys in reporting.PUBLIC.items()
         if name not in reporting.BOX_FIELDS
     }
     fields["plus4_box box1"].append("lane_changes")
+    if studio_box_status:
+        # Distinguish supervised path releases from unexpected trips locally.
+        # The reason remains outside the public field selection.
+        fields["plus4_box_guard"].append("reason")
     # The job route uses the supplied ID, never the local filename. Keep
     # this identifier out of the user-selectable focus fields.
     fields["print_stats"].append("uid")
@@ -198,7 +202,11 @@ def connected(profile, stop, query, *, broker=None):
     client.username_pw_set(profile["username"], profile["password"])
     client.max_queued_messages_set(8)
     session = reporting.Session(
-        client, serial=profile["serial"], version=profile["version"], ver=profile["ver"]
+        client,
+        serial=profile["serial"],
+        version=profile["version"],
+        ver=profile["ver"],
+        studio_box_status=bool(broker and broker.studio_box_status),
     )
     topic = profile.get("focus_topic")
     ready = False

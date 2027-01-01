@@ -65,6 +65,11 @@ def load_config(config):
             assert args == [7] and not retry
             with Path("reader-count").open("a") as f:
                 f.write("1")
+            if Path("delay-reader").exists():
+                # Keep the synthetic query in flight while the real Klippy
+                # webhook serves both desktop and MQTT status requests.
+                reactor = printer.get_reactor()
+                reactor.pause(reactor.monotonic() + 0.4)
             return {"oid": 7, "status": 1, "data": bytes([1, 4, 20])}
 
         reader = BoxReader.__new__(BoxReader)
@@ -1919,6 +1924,40 @@ def exercise(work, process, guarded):
         print("Verified cold preparation through native print completion", flush=True)
         return
     if guarded in AUTOMATIC:
+        from .box_view import BoxView
+
+        desktop_view = BoxView()
+
+        def check_activity(data, phase):
+            # Use the same sample for native and desktop observations. A
+            # second query can cross a state transition during a lane move.
+            report = {"status": data, "eventtime": time.monotonic()}
+            flat = desktop_view.observe(report, studio=True)["multi_color_controller"]["box"]
+            expected = {
+                "box_insert": 1,
+                "box_feed": 1,
+                "loading": 1,
+                "box_insert_back": 2,
+                "box_withdraw": 2,
+                "box_eject": 2,
+                "unloading": 2,
+                "end_withdrawing": 2,
+                "box_clear": 0,
+                "stabilizing": 0,
+                "end_clear": 0,
+                "fault": 0,
+            }
+            if phase in expected:
+                assert (flat["box0_flow_state"], flat["box0_error_status"]) == (
+                    expected[phase],
+                    int(phase == "fault"),
+                ), (
+                    phase,
+                    data["plus4_box_guard"],
+                    flat["box0_flow_state"],
+                    flat["box0_error_status"],
+                )
+
         time.sleep(2.5)
         if (work / "standalone").exists():
             case = (work / "standalone").read_text()
@@ -1963,6 +2002,7 @@ def exercise(work, process, guarded):
                     data = status()
                     colour = data["plus4_handover"]["colour"]
                     phase = colour["phase"]
+                    check_activity(data, phase)
                     if phase == "fault":
                         assert colour["fault_phase"] == {
                             "standalone-abort": "box_heat",
@@ -2060,6 +2100,7 @@ def exercise(work, process, guarded):
                     assert data["extruder"]["target"] == data["heater_bed"]["target"] == 0
                     assert data["plus4_box_guard"]["state"] == "disarmed"
                     phase = colour["phase"]
+                    check_activity(data, phase)
                     if (
                         phase == "box_insert_wait"
                         and "box_insert_wait" not in phases
@@ -2122,6 +2163,7 @@ def exercise(work, process, guarded):
                 print("Verified stationary startup tags", flush=True)
                 return
             if case == "standalone-tags":
+                from . import bridge_rpc, mqtt_report, reporting
                 from .slicer import Server as Bridge
 
                 presets = work / "material.json"
@@ -2144,12 +2186,45 @@ def exercise(work, process, guarded):
                     filament_presets=presets,
                     filament_catalog=catalog,
                 ) as bridge:
-                    assert (
-                        bridge.invoke(
-                            "POST", "/printer/gcode/script", {"script": "READ_RFID SLOT=1"}
-                        )
-                        == "ok"
+                    desktop = bridge_rpc.Session(bridge, live=True)
+                    desktop.call(
+                        "server.connection.identify",
+                        {
+                            "type": "desktop",
+                            "client_name": "QIDIStudio",
+                            "version": "1",
+                            "url": "local",
+                        },
                     )
+                    fields = {"multi_color_controller": ["box"]}
+                    mqtt = reporting.Session(None, serial="sim", version="1", ver="test")
+
+                    def flat():
+                        data = desktop.call("printer.objects.query", {"objects": fields})
+                        return data["status"]["multi_color_controller"]["box"]
+
+                    def published():
+                        return mqtt.project_box(mqtt_report.sample(work))["multi_color_controller"][
+                            "box"
+                        ]
+
+                    flag = "box0_filament_info_1_read_rfid_state"
+                    assert flat()["box0_flow_state"] == published()[flag] == 0
+                    delay = work / "delay-reader"
+                    delay.touch()
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(
+                            bridge.invoke,
+                            "POST",
+                            "/printer/gcode/script",
+                            {"script": "READ_RFID SLOT=1"},
+                        )
+                        wait(lambda: flat()["box0_flow_state"] == 3, 3)
+                        assert published()[flag] == flat()[flag] == 1
+                        assert future.result(timeout=3) == "ok"
+                    delay.unlink()
+                    assert flat()["box0_flow_state"] == flat()[flag] == published()[flag] == 0
+                    print("Verified in-flight reader activity on desktop and MQTT", flush=True)
                     assert (work / "reader-count").read_text() == "11"
                     bridge.refresh_panel()
                     session = accessories.panel_session()
@@ -2385,6 +2460,7 @@ def exercise(work, process, guarded):
             data = status()
             state = data["plus4_handover"]["colour"]
             phase = state["phase"]
+            check_activity(data, phase)
             if guarded in SPARE_LOSS and phase == "runout_wait":
                 slot = state["pending_spare"]
                 if slot not in proposals:

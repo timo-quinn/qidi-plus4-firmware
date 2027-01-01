@@ -192,6 +192,78 @@ def busy(service):
     )
 
 
+def reading_lane(status, box):
+    service = status["plus4_handover"]
+    reading = (service.get("box_activity") or {}).get("reading")
+    guard = status.get("plus4_box_guard", {})
+    if not box or not isinstance(reading, dict):
+        return None
+    lane, counter = reading.get("lane"), reading.get("counter")
+    if (
+        type(lane) is int
+        and 0 <= lane < 4
+        and type(counter) is int
+        and box["lane_changes"][lane] == counter
+        and box["present"][lane]
+        and not box["path_occupied"]
+        and inlet(status) is False
+        and guard.get("state") == "disarmed"
+        and guard.get("latched") is False
+        and (service.get("colour") or {}).get("phase") in (None, "idle", "ended", "box_insert_wait")
+        and (service.get("feed") or {}).get("phase") in (None, "idle")
+    ):
+        return lane
+    return None
+
+
+def unexpected_release(service, guard):
+    # The native guard stays latched between releasing the old path and
+    # disarming it or arming its replacement. Only the controller can
+    # decide that the transfer succeeded. This affects the display only.
+    if guard.get("latched") is not True:
+        return False
+    slot = service.get("slot")
+    if slot not in ("slot0", "slot1", "slot2", "slot3") or guard.get("lost_slot") != slot:
+        return True
+    phase = (service.get("colour") or {}).get("phase")
+    reason = guard.get("reason")
+    if phase in ("unloading", "loading", "stabilizing", "check_load"):
+        return reason not in ("filament", "path", "changed")
+    if phase in ("runout_wait", "parking", "draining", "cleared"):
+        return reason != "changed"
+    if phase in (
+        "box_withdraw",
+        "box_clear",
+        "box_return",
+        "box_done",
+        "end_withdrawing",
+        "end_clear",
+        "end_return",
+    ):
+        return reason != "filament"
+    return True
+
+
+def studio_activity(status, box, reading):
+    """QIDIStudio's per-Box status. Only classify actual lane drive phases."""
+    service = status["plus4_handover"]
+    phase = (service.get("colour") or {}).get("phase")
+    feed = (service.get("feed") or {}).get("phase")
+    guard = status.get("plus4_box_guard", {})
+    if not box or "fault" in (phase, feed) or unexpected_release(service, guard):
+        return 0, 1
+    if feed in ("to_path", "to_inlet") or phase in (
+        "loading",
+        "initial_feed",
+        "box_feed",
+        "box_insert",
+    ):
+        return 1, 0
+    if phase in ("unloading", "end_withdrawing", "box_withdraw", "box_insert_back", "box_eject"):
+        return 2, 0
+    return (3 if reading is not None else 0), 0
+
+
 def empty_material():
     return {
         "filament_id": "",
@@ -395,7 +467,7 @@ class BoxView:
             if lane in self.labels and self.labels[lane][1].get("info_from_rfid"):
                 del self.labels[lane]
 
-    def observe(self, report, material=None, *, monitor=False, tag=None):
+    def observe(self, report, material=None, *, monitor=False, tag=None, studio=False):
         status = report["status"]
         service = status["plus4_handover"]
         box = status.get(MONITOR, {})
@@ -492,7 +564,7 @@ class BoxView:
                 self.labels[lane] = (box["lane_changes"][lane], info)
                 return None
             if external:
-                return self.project(status, box, None, external=True)
+                return self.project(status, box, None, external=True, studio=studio)
             if not self.seen:
                 return {}
             slot = guard.get("slot")
@@ -510,9 +582,9 @@ class BoxView:
                 and inlet(status) is True
             ):
                 loaded = self.last_load = slot
-            return self.project(status, box, loaded)
+            return self.project(status, box, loaded, studio=studio)
 
-    def project(self, status, box, loaded, *, external=False):
+    def project(self, status, box, loaded, *, external=False, studio=False):
         service = status["plus4_handover"]
         moving = int(busy(service))
         detected = inlet(status)
@@ -545,6 +617,10 @@ class BoxView:
             if not self.seen:
                 return {"multi_color_controller": controller}
         boxes = [record(0, box, self.labels, status.get("aht10 box1", {}))]
+        reading = reading_lane(status, box)
+        if reading is not None:
+            for group in ("slots", "filament_info"):
+                boxes[0][group][reading]["read_rfid_state"] = 1
         # Only explicit, consistent timer readings can replace unknown
         # dryer fields. An ordinary climate sample never implies drying.
         drying = (service.get("box_activity") or {}).get("drying")
@@ -575,6 +651,13 @@ class BoxView:
             "e_endstop_state": int(detected) if detected is not None else None,
         }
         controller["box"] = flatten(extras, controller["box_count"])
+        if studio:
+            flow, error = studio_activity(status, box, reading)
+            # The desktop caches all four entries, including disconnected
+            # Boxes. Explicitly reset unused positions on every full sample.
+            for i in range(4):
+                controller["box"][f"box{i}_flow_state"] = flow if i == 0 else 0
+                controller["box"][f"box{i}_error_status"] = error if i == 0 else 0
         view = {"box_extras": extras, "multi_color_controller": controller}
         for lane, key in enumerate(STEPPERS):
             view[key] = {"runout_button": int(not box["present"][lane]) if box else None}

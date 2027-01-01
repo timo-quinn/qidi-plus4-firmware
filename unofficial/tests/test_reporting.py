@@ -311,6 +311,11 @@ def test_box_focus_projects_only_public_hardware_with_reload_deltas(session):
     assert controller["box"]["box0_aht20_humidity"] == 38
     assert len(controller["box"]) == 441
     assert not client.report(token, 1, data)
+    activity = state["plus4_handover"]["box_activity"]
+    activity["reading"] = {"lane": 2, "counter": 0, "raw": "private"}
+    # A loaded path cannot represent a stationary read.
+    assert not client.report(token, 1.1, data)
+    activity["reading"] = None
     colour["auto_reload"] = False
     assert client.report(token, 2, data)
     assert broker.sent[-1][1]["data"]["status"] == {
@@ -322,6 +327,18 @@ def test_box_focus_projects_only_public_hardware_with_reload_deltas(session):
     assert delta["box_extras"]["loaded_slot"] is None
     assert delta["multi_color_controller"]["box_count"] == 0
     assert delta["box_stepper slot2"]["runout_button"] is None
+    state["plus4_box box1"].update(online=True, path_occupied=False)
+    state["filament_switch_sensor filament"]["filament_detected"] = False
+    state["plus4_box_guard"].update(state="disarmed", slot=None)
+    activity["colour"] = None
+    activity["reading"] = {"lane": 2, "counter": 0, "raw": "private"}
+    assert client.report(token, 4, data)
+    flat = broker.sent[-1][1]["data"]["status"]["multi_color_controller"]["box"]
+    assert len(flat) == 441 and flat["box0_filament_info_2_read_rfid_state"] == 1
+    activity["reading"] = None
+    assert client.report(token, 5, data)
+    flat = broker.sent[-1][1]["data"]["status"]["multi_color_controller"]["box"]
+    assert flat["box0_filament_info_2_read_rfid_state"] == 0
     assert "private" not in json.dumps(broker.sent)
 
 

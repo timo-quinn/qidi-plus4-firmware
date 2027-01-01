@@ -734,6 +734,7 @@ class StationaryTags:
         self.last = -1
         self.settings = None
         self.labels = {}
+        self.reading = None
         printer.lookup_object("webhooks").register_endpoint("plus4/reader", self.handle)
 
     def current_labels(self, now):
@@ -971,10 +972,16 @@ class StationaryTags:
             )
 
         check()
-        first = reader.sample()
-        check()
-        second = reader.sample()
-        check()
+        # The two MCU requests yield to Klippy. Advertise just the verified
+        # lane and its insertion counter until both samples are complete.
+        self.reading = {"lane": lane, "counter": evidence["lane_changes"][lane]}
+        try:
+            first = reader.sample()
+            check()
+            second = reader.sample()
+            check()
+        finally:
+            self.reading = None
         require(
             first == second and len(first) >= 2 and 1 <= first[0] <= 99 and 1 <= first[1] <= 24,
             "Invalid or inconsistent spool samples",

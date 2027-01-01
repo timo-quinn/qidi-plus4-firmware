@@ -97,11 +97,59 @@ def test_focus_has_no_control_channel_or_retained_replay():
     assert calls == [("focus.start", {"objects": {"extruder": []}, "expireAt": 123})]
 
 
+def test_studio_mqtt_guard_release_classification_stays_private(monkeypatch):
+    from unofficial.handover import reporting
+
+    def query(work, method, *, objects, timeout):
+        assert "reason" in objects["plus4_box_guard"]
+        return {
+            "eventtime": 5,
+            "status": {
+                "webhooks": {"state": "ready"},
+                "plus4_handover": {
+                    "instance": "private",
+                    "slot": "slot0",
+                    "box_activity": {"colour": {"phase": "box_withdraw"}},
+                },
+                "plus4_box box1": {
+                    "online": True,
+                    "present": [True] * 4,
+                    "path_occupied": False,
+                    "lane_changes": [0] * 4,
+                    "motion_edges": 3,
+                },
+                "plus4_box_guard": {
+                    "state": "runout",
+                    "latched": True,
+                    "reason": "filament",
+                    "lost_slot": "slot0",
+                },
+            },
+        }
+
+    monkeypatch.setattr(bridge.printctl, "request", query)
+    sample = bridge.sample(studio_box_status=True)
+    session = reporting.Session(
+        None, serial="test", version="1", ver="test", studio_box_status=True
+    )
+    fields = reporting.selection({"multi_color_controller": ["box"], "plus4_box_guard": None})
+    values = session.snapshot(sample, fields)
+    flat = values["multi_color_controller"]["box"]
+    assert (flat["box0_flow_state"], flat["box0_error_status"]) == (2, 0)
+    assert "reason" not in values["plus4_box_guard"]
+    sample["status"]["plus4_box_guard"]["reason"] = "private"
+    values = session.snapshot(sample, fields)
+    flat = values["multi_color_controller"]["box"]
+    assert (flat["box0_flow_state"], flat["box0_error_status"]) == (0, 1)
+    assert "private" not in json.dumps(values)
+
+
 def test_sample_never_queries_arbitrary_fields(monkeypatch):
     def query(work, method, *, objects, timeout):
         assert method == "objects/query" and timeout <= 3
         assert objects["plus4_handover"] == ["instance", "job_uid", "slot", "box_activity"]
         assert "lane_changes" in objects["plus4_box box1"]
+        assert "reason" not in objects["plus4_box_guard"]
         assert not {"box_extras", "multi_color_controller", "box_stepper slot0"} & objects.keys()
         assert "filename" not in objects["print_stats"]
         assert "plateindex" not in objects["print_stats"]
@@ -153,9 +201,14 @@ def test_authenticated_tls_broker_round_trip(broker, monkeypatch, discovery):
         from unofficial.handover import mqtt_bridge, slicer
 
         monkeypatch.setattr(bridge, "read", lambda _: broker)
-        monkeypatch.setattr(bridge, "sample", lambda _: sample())
+        monkeypatch.setattr(bridge, "sample", lambda _, **kwargs: sample())
         server = SimpleNamespace(
-            version=slicer.Server.version, work=None, instance="private", cloud=None, closing=stop
+            version=slicer.Server.version,
+            work=None,
+            instance="private",
+            cloud=None,
+            closing=stop,
+            studio_box_status=True,
         )
         handler = mqtt_bridge.Broker(server, None, False, queries=True)
 
@@ -242,6 +295,14 @@ def test_authenticated_tls_broker_round_trip(broker, monkeypatch, discovery):
         view = msg["data"]["status"]
         assert view["multi_color_controller"]["auto_reload_detect"] == 0
         assert view["multi_color_controller"]["box"]["box0_hall_pulses"] == 7
+        assert len(view["multi_color_controller"]["box"]) == (449 if discovery else 441)
+        if discovery:
+            state["plus4_handover"]["box_activity"]["colour"]["phase"] = "loading"
+            update = inbox.get(timeout=4)[1]["data"]["status"]["multi_color_controller"]
+            assert update["box"]["box0_flow_state"] == 1
+            state["plus4_handover"]["box_activity"]["colour"]["phase"] = "fault"
+            update = inbox.get(timeout=4)[1]["data"]["status"]["multi_color_controller"]
+            assert update["box"]["box0_error_status"] == 1 and update["box"]["box0_flow_state"] == 0
         assert view["box_stepper slot0"]["runout_button"] == 0
         state["plus4_handover"]["box_activity"]["colour"]["auto_reload"] = True
         assert inbox.get(timeout=4)[1]["data"]["status"] == {

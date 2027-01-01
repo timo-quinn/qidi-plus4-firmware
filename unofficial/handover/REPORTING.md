@@ -356,7 +356,15 @@ a future `expireAt` in milliseconds.
 }
 ```
 
-Select `multi_color_controller.box` for the complete 441-field dictionary.
+Select `multi_color_controller.box` for the base 441-field dictionary.
+The lane's `read_rfid_state` is 1 during an observed stationary read.
+This flag does not enable label sharing. With
+[`--studio-box-status`](SLICER.md#qidistudio-box-activity) on the slicer
+bridge, queries and focus updates include eight more fields for Box
+activity and faults. The bridge uses the guard reason locally to check
+for a planned path release. Subscribers cannot select the reason.
+The standalone reporter keeps the base dictionary.
+
 Allow room for the full response on the broker. The 16 KiB input limit
 applies only to inbound requests. The reporter builds the client objects
 from native sensor readings and a summary of the current operation. It

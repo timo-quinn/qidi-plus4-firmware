@@ -321,14 +321,16 @@ class Session:
                 return error(-32600, "Invalid batch")
             replies = [self.respond(item) for item in payload]
             return [r for r in replies if r is not None] or None
+        script = script_name(payload)
         if (
             submit
             and self.authorized
             and isinstance(payload, dict)
             and (
                 payload.get("method") in ("printer.print.start", "server.job_queue.start")
-                or script_name(payload).startswith("G28")
-                or script_name(payload) in ("BED_MESH_CALIBRATE", "Z_TILT_ADJUST")
+                or script.startswith("G28")
+                or script.split(maxsplit=1)[:1] == ["READ_RFID"]
+                or script in ("BED_MESH_CALIBRATE", "Z_TILT_ADJUST")
             )
         ):
             return submit(payload)
@@ -355,6 +357,11 @@ class Session:
         except (OSError, RuntimeError, KeyError, sqlite3.Error):
             reply = error(-32603, "Check printer before retrying", number)
         return reply if "id" in item else None
+
+    def query(self, fields):
+        return self.server.invoke(
+            "GET", "/printer/objects/query", fields, studio=self.studio_incidents is not None
+        )
 
     def call(self, method, args):
         if self.live and method == "server.connection.identify":
@@ -402,7 +409,7 @@ class Session:
         if self.live and method == "printer.objects.subscribe":
             fields = select_fields(args)
             if fields:
-                initial = self.server.invoke("GET", "/printer/objects/query", fields)
+                initial = self.query(fields)
             else:
                 initial = {"eventtime": self.server.snapshot()["eventtime"], "status": {}}
             self.flush_at = None
@@ -411,7 +418,7 @@ class Session:
             self.previous = initial["status"]
             return initial
         if method == "printer.objects.query":
-            args = select_fields(args)
+            return self.query(select_fields(args))
         elif method == "server.files.delete_file":
             require(
                 set(args) == {"path"}
@@ -571,7 +578,7 @@ class Session:
             return None
         generation = self.server.events.generation
         try:
-            result = self.server.invoke("GET", "/printer/objects/query", self.subscription)
+            result = self.query(self.subscription)
         except KlippyUnavailable:
             # Keep the transport alive. Only poll the already bound instance.
             self.flush_at = None
@@ -624,8 +631,8 @@ def websocket(handler, authorized):
     pending = None
 
     def start(payload):
-        # Keep the WebSocket available for stop and cancellation during
-        # an initial Box feed, home or calibration. Never enqueue a second operation.
+        # Keep the WebSocket available for status and cancellation during
+        # a Box operation, home or calibration. Never enqueue a second operation.
         nonlocal pending
         if pending is not None:
             if "id" in payload:

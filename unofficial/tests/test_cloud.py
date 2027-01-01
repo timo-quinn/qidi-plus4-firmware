@@ -719,7 +719,9 @@ def test_bound_status_report_isolated_failure_and_revocation(
     network = []
     monkeypatch.setattr(dashboard, "ip_snapshot", lambda: json.dumps(network))
     monkeypatch.setattr(
-        mqtt_report, "sample", lambda work: {"eventtime": time.monotonic(), "status": bench.state}
+        mqtt_report,
+        "sample",
+        lambda work, *, studio_box_status: {"eventtime": time.monotonic(), "status": bench.state},
     )
     with bench.server(
         source.origin, source.ca, mqtt_profile=path, mqtt_jobs=True, device_report_profile=config
