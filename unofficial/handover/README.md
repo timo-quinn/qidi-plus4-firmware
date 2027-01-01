@@ -318,6 +318,7 @@ They accept raw Klipper commands beyond this helper's checks.
 | `reset-feed` | After inspection and manual clearance, release the one-shot feed latch. |
 | `confirm-loaded` | After manually checking the configured lane, path and inlet, arm the guard with two seconds of stable evidence. Repeat after clearing a runout. |
 | `disarm` | Clear supervision while idle after cancellation or completion. |
+| `prepare-start --job FILE` | Check one external-spool job, run attended cold preparation and start the selected job automatically after a successful mesh. |
 | `start --job FILE` | Copy a trusted job to temporary storage and request native SD preflight. |
 | `start-colour --job FILE` | Request SD preflight and enable supervised changes for this job only. |
 | `start-auto --job FILE` | Start a commissioned automatic job from a clear path. Keep the client connected through the initial feed. |
@@ -368,6 +369,35 @@ The last cycle result does not certify the current machine position.
 An automatic colour job still needs the measured service entry position
 and all of its usual start checks. Cold preparation does not compensate
 for thermal expansion. Qualify the result at the intended print conditions.
+
+### Attended preparation and start
+
+On a commissioned external-spool printer with a qualified stock probe,
+`printctl.py prepare-start --job FILE --yes` combines the cold cycle with
+a print. Check the job, filament, nozzle, bed and clearances first.
+Only use this after qualifying the full preparation and print sequence
+separately. Remain present. **The job can heat and move immediately after
+probing without another confirmation.** Beacon and Box profiles must use
+their separate preparation and start procedures.
+
+The local client stages the file before requesting the cycle. Klipper holds
+the command lock and checks the selected file before homing. Throughout
+preparation, the same open file must stay selected, inactive and at byte
+zero. Immediately before dispatch the service checks the file identity,
+size and modification times again. The native `M24` path rescans the
+selection and applies the normal SD preflight. Until dispatch, an
+interruption discards the selection and an interrupted mesh is cleared.
+
+Keep the client connected and monitor `plus4_handover.preparation`.
+Use `abort-prepare --yes` during `running`. Once `dispatching` begins,
+use ordinary print cancellation even if the client disconnects. `started`
+describes the handoff. Follow `print_stats` for the actual job state.
+There is no automatic retry or broker command for this cycle.
+
+The packaged rehearsal rejects an unmapped tool before homing, aborts
+a selected job at a synthetic probe trigger, then runs a complete cold
+cycle and a combined start through a filament pause and print end.
+Physical trigger accuracy, thermal drift and clearance remain unverified.
 
 ### Inspect a manual load
 

@@ -1249,3 +1249,81 @@ def test_remote_control_checks_exact_selected_job(gate, action, condition, comma
         with pytest.raises(ValueError):
             handle(req)
         assert not commands
+
+
+@pytest.mark.parametrize("fault", ["slot", "colour", "invalid-name", "busy", "hot"])
+def test_integrated_preparation_rejects_before_motion(preparation, monkeypatch, tmp_path, fault):
+    gate = preparation
+    gate.device.colours = None
+    if fault == "slot":
+        gate.device.slot = "slot0"
+    if fault == "colour":
+        gate.device.colours = object()
+    if fault == "busy":
+        gate.locked.append(True)
+    if fault == "hot":
+        gate.obj["heater_bed"]["temperature"] = 62
+    monkeypatch.setattr(
+        printctl, "stage", lambda *a: "../tmp1.gcode" if fault == "invalid-name" else "tmp1.gcode"
+    )
+    with pytest.raises(ValueError):
+        printctl.operate(tmp_path, "prepare-start", tmp_path / "test.gcode")
+    assert not gate.commands
+
+
+@pytest.mark.parametrize(
+    "change", ["position", "modified", "disconnected", "replaced", "no-change"]
+)
+def test_prepare_start_requires_same_untouched_selection(
+    preparation, monkeypatch, tmp_path, change
+):
+    from unofficial.printer import job, plus4_job
+
+    monkeypatch.setitem(sys.modules, "extras.plus4_job", plus4_job)
+    monkeypatch.setitem(sys.modules, "extras.plus4_job_check", job)
+    gate = preparation
+    gate.device.colours = None
+    staged = tmp_path / "tmp123.gcode"
+    staged.write_bytes(b"PRINT_START BED=50 HOTEND=205\nM83\nPRINT_END\n")
+    monkeypatch.setattr(printctl, "stage", lambda *args: staged.name)
+    sd = SimpleNamespace(
+        current_file=None,
+        file_position=0,
+        is_active=lambda: False,
+        get_status=lambda t: gate.obj["virtual_sdcard"],
+    )
+    sd._reset_file = lambda: setattr(sd, "current_file", None)
+    check = SimpleNamespace(chamber=False, _lines=lambda f, size: iter(f))
+    objects = {"virtual_sdcard": sd, "plus4_job": check}
+    lookup = gate.printer.lookup_object
+    gate.printer.lookup_object = lambda key, *a: objects.get(key) or lookup(key, *a)
+
+    with staged.open("r+", encoding="ascii") as selected:
+
+        def after(command):
+            if command == "M23 " + staged.name:
+                sd.current_file = selected
+                gate.obj["virtual_sdcard"]["file_path"] = staged.name
+            if command == "BED_MESH_CALIBRATE":
+                if change == "modified":
+                    selected.seek(0, 2)
+                    selected.write("; revised\n")
+                    selected.flush()
+                elif change == "position":
+                    sd.file_position = 1
+                elif change == "disconnected":
+                    gate.closed = True
+                elif change == "replaced":
+                    sd.current_file = object()
+
+        gate.after = after
+        if change == "no-change":
+            assert printctl.operate(tmp_path, "prepare-start", staged)["phase"] == "started"
+            assert gate.commands[-1] == "M24"
+        else:
+            with pytest.raises(ValueError):
+                printctl.operate(tmp_path, "prepare-start", staged)
+            assert "M24" not in gate.commands
+            assert gate.commands[-1] == "BED_MESH_CLEAR"
+            assert (sd.current_file is not None) == (change == "replaced")
+        assert not gate.locked

@@ -375,7 +375,7 @@ def query(c, record, seal):
     )
 
 
-def idle(printer, *, preparing=False, probing=False):
+def idle(printer, *, preparing=False, probing=False, selection=None):
     if printer.get_state_message()[1] != "ready":
         return False
     now = printer.get_reactor().monotonic()
@@ -388,7 +388,15 @@ def idle(printer, *, preparing=False, probing=False):
     if (
         (not probing and not (empty is True and end <= clock))
         or sd["is_active"] is not False
-        or sd["file_path"] is not None
+        or (selection is None and sd["file_path"] is not None)
+        or (
+            selection is not None
+            and (
+                not preparing
+                or printer.lookup_object("virtual_sdcard").current_file is not selection
+                or printer.lookup_object("virtual_sdcard").file_position != 0
+            )
+        )
         or status("print_stats")["state"] not in ("standby", "complete", "cancelled")
         # Klipper reports Printing while our own moves hold the command lock.
         or status("idle_timeout")["state"]
@@ -428,7 +436,7 @@ def valid_mesh(matrix, size):
 
 
 class Preparation:
-    """One attended cycle on a commissioned stock probe, without heating or SD start."""
+    """One attended stock-probe cycle, optionally holding a single-spool selection."""
 
     steps = (
         ("clear", "BED_MESH_CLEAR"),
@@ -444,6 +452,7 @@ class Preparation:
         self.started = None
         self.cancel = False
         self.client = None
+        self.selection = None
         printer.register_event_handler("probe:update_results", self.probe)
 
     def probe(self, results):
@@ -475,7 +484,16 @@ class Preparation:
             return
         gcode = lookup("gcode")
         mutex = gcode.get_mutex()
-        if action != "prepare" or mutex.test() or lookup("beacon", None) is not None:
+        start = action == "prepare-start"
+        if start:
+            name = req.get_str("filename")
+            if device.slot or device.colours or not re.fullmatch(r"tmp[a-z0-9_]+\.gcode", name):
+                raise req.error("Expected a staged external-spool job")
+        if (
+            action not in ("prepare", "prepare-start")
+            or mutex.test()
+            or lookup("beacon", None) is not None
+        ):
             raise req.error("Expected an idle stock probe profile")
         mutex.lock()
         try:
@@ -486,33 +504,75 @@ class Preparation:
             state = device.preparation
             state.update(phase="running", step=None)
             try:
+                if start:
+                    from extras.plus4_job import _stamp
+                    from extras.plus4_job_check import inspect_job
+
+                    state["step"] = "preflight"
+                    sd = lookup("virtual_sdcard")
+                    job = lookup("plus4_job")
+                    require(sd.current_file is None, "Job already selected")
+                    gcode.run_script_from_command("M23 " + name)
+                    self.selection = sd.current_file
+                    require(
+                        self.selection is not None and Path(self.selection.name).name == name,
+                        "Unexpected selection",
+                    )
+                    stamp = _stamp(self.selection)
+                    report = inspect_job(
+                        job._lines(self.selection, stamp[-1]), {}, chamber=job.chamber
+                    )
+                    self.selection.seek(0)
+                    require(report["ok"] and stamp == _stamp(self.selection), "Invalid staged job")
+                    self.check(device, client, selecting=True)
                 for step, command in self.steps:
                     state["step"] = step
                     gcode.run_script_from_command(command)
                     lookup("toolhead").wait_moves()
                     self.check(device, client, step)
+                if start:
+                    require(stamp == _stamp(self.selection), "Staged job changed")
+                    # From this point use normal SD cancellation. The native
+                    # start scans the same descriptor again under this lock.
+                    self.started = self.client = None
+                    state.update(phase="dispatching", step="start")
+                    gcode.run_script_from_command("M24")
             except Exception:
                 state["phase"] = "fault"
+                if (
+                    self.selection is not None
+                    and sd.current_file is self.selection
+                    and not sd.is_active()
+                ):
+                    sd._reset_file()
                 # A rejected or interrupted last sample must not enable print start.
-                if state["step"] == "mesh" and self.printer.get_state_message()[1] == "ready":
+                if (
+                    state["step"] in ("mesh", "start")
+                    and self.printer.get_state_message()[1] == "ready"
+                ):
                     gcode.run_script_from_command("BED_MESH_CLEAR")
                 raise
-            state.update(phase="complete", step=None)
+            state.update(phase="started" if start else "complete", step=None)
             req.send(state.copy())
-        except (ValueError, TypeError, KeyError) as exc:
+        except (ValueError, TypeError, KeyError, OSError) as exc:
             raise req.error("Preparation refused or interrupted") from exc
         finally:
-            self.started = self.client = None
+            self.started = self.client = self.selection = None
             mutex.unlock(None, None, None)
 
-    def check(self, device, client, step=None, *, probing=False):
+    def check(self, device, client, step=None, *, probing=False, selecting=False):
         lookup = self.printer.lookup_object
         now = self.printer.get_reactor().monotonic()
         require(
             not self.cancel
             and not client.is_closed()
             and 0 <= now - self.started < 1800
-            and idle(self.printer, preparing=probing or step is not None, probing=probing)
+            and idle(
+                self.printer,
+                preparing=selecting or probing or step is not None,
+                probing=probing,
+                selection=self.selection,
+            )
             and lookup("pause_resume").pause_command_sent is False,
             "Preparation interrupted",
         )

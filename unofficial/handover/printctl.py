@@ -167,7 +167,12 @@ def colour_request(work, action, filename=None):
 
 
 def operate(work, action, source=None, *, staged=None, remote=None):
-    if action in ("prepare", "abort-prepare"):
+    if action in ("prepare", "prepare-start", "abort-prepare"):
+        options = {}
+        if action == "prepare-start":
+            if not source:
+                raise ValueError("A trusted job is required")
+            options["filename"] = stage(work, source)
         current = request(work, "objects/query", objects={"plus4_handover": None}, timeout=3)
         return request(
             work,
@@ -175,7 +180,8 @@ def operate(work, action, source=None, *, staged=None, remote=None):
             action=action,
             instance=current["status"]["plus4_handover"]["instance"],
             sample=current["eventtime"],
-            timeout=1810 if action == "prepare" else 3,
+            timeout=3 if action == "abort-prepare" else 2110,
+            **options,
         )
     if action in ("cancel", "cooldown"):
         # The G-code mutex may belong to a long-running exchange. Interrupt
@@ -376,6 +382,7 @@ def main():
             "status",
             "trace-load",
             "prepare",
+            "prepare-start",
             "abort-prepare",
             *START,
             "confirm-loaded",
@@ -390,8 +397,10 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0 or WORK.stat().st_uid != os.geteuid():
         parser.error("Run as the local print service user")
-    if (args.action in START) != bool(args.job):
-        parser.error("Use --job only and always with start, start-colour or start-auto")
+    if (args.action in (*START, "prepare-start")) != bool(args.job):
+        parser.error(
+            "Use --job only and always with prepare-start, start, start-colour or start-auto"
+        )
     if args.action not in ("status", "trace-load") and not args.yes:
         parser.error("Explicit --yes required for printer controls")
     try:

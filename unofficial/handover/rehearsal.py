@@ -715,8 +715,21 @@ def exercise(work, process, guarded):
     }
     if (work / "prepare").exists():
         assert status()["toolhead"]["homed_axes"] == ""
+        invalid = work / "unmapped.gcode"
+        invalid.write_bytes(b"PRINT_START BED=50 HOTEND=205\nT3\nPRINT_END\n")
+        try:
+            printctl.operate(work, "prepare-start", invalid)
+        except RuntimeError as error:
+            assert "Klippy rejected" in str(error)
+        else:
+            raise AssertionError("Unmapped external-spool tool accepted")
+        refused = status()
+        assert refused["plus4_handover"]["preparation"]["step"] == "preflight"
+        assert refused["toolhead"]["homed_axes"] == ""
+        assert refused["virtual_sdcard"]["file_path"] is None
+        print("Verified cold rejection of unmapped tool before homing", flush=True)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            task = pool.submit(printctl.operate, work, "prepare")
+            task = pool.submit(printctl.operate, work, "prepare-start", work / "test.gcode")
             wait(lambda: (work / "first-probe").exists())
             assert not api(work, "plus4/ownership", action="seal")["sealed"]
             assert printctl.operate(work, "abort-prepare") == {"phase": "stopping", "step": "mesh"}
@@ -731,6 +744,8 @@ def exercise(work, process, guarded):
         assert stopped["plus4_handover"]["preparation"] == {"phase": "fault", "step": "mesh"}
         assert stopped["bed_mesh"]["mesh_matrix"] == [[]]
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        assert stopped["virtual_sdcard"]["file_path"] is None
+        assert stopped["extruder"]["target"] == stopped["heater_bed"]["target"] == 0
         print("Verified cold probe cancellation and cleared mesh", flush=True)
         assert printctl.operate(work, "prepare")["phase"] == "complete"
         prepared = status()
@@ -740,8 +755,28 @@ def exercise(work, process, guarded):
         assert prepared["heater_bed"]["target"] == prepared["extruder"]["target"] == 0
         assert prepared["virtual_sdcard"]["file_path"] is None
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
-        assert api(work, "plus4/ownership", action="seal")["sealed"]
         print("Verified cold setup, Z adjustment and full mesh from synthetic triggers", flush=True)
+        # Consume the first calibration's console output before another 81
+        # probe messages. The replay has no terminal emulator attached.
+        fd = os.open(work / "tty", os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            while os.read(fd, 65536):
+                pass
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(fd)
+        assert printctl.operate(work, "prepare-start", work / "test.gcode")["phase"] == "started"
+        wait(lambda: status()["print_stats"]["state"] == "paused")
+        assert status()["gcode_macro M600"]["pending"]
+        printctl.operate(work, "resume-filament")
+        wait(lambda: status()["print_stats"]["state"] == "complete")
+        state = status()
+        assert state["toolhead"]["position"][0] == 24
+        assert state["extruder"]["target"] == state["heater_bed"]["target"] == 0
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        assert api(work, "plus4/ownership", action="seal")["sealed"]
+        print("Verified cold preparation through native print completion", flush=True)
         return
     if guarded in AUTOMATIC:
         time.sleep(2.5)
