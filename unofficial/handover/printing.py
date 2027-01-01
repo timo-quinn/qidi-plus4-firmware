@@ -20,12 +20,28 @@ def require(value, message):
         raise ValueError(message)
 
 
+def accessories(doc):
+    require(
+        isinstance(doc, dict)
+        and not set(doc) - {"mode", "host", "machine", "box", "settings", "panel", "slot"},
+        "unknown commissioning field",
+    )
+    if "panel" in doc:
+        require(doc["panel"] == "2.1.3", "expected a confirmed 2.1.3 panel")
+    if "slot" in doc:
+        require(
+            doc["slot"] in ("slot0", "slot1", "slot2", "slot3"), "expected one retained Box lane"
+        )
+    return {key: doc[key] for key in ("panel", "slot") if key in doc}
+
+
 def validate(data, profile, host, machine, box):
     require(
         re.fullmatch("[a-f0-9]{64}", profile) and digest(data) == profile,
         "commissioning digest mismatch",
     )
     doc = json.loads(data)
+    accessories(doc)
     require(
         re.fullmatch("[a-f0-9]{32}", machine)
         and machine != "0" * 32
@@ -48,7 +64,7 @@ def validate(data, profile, host, machine, box):
     return settings
 
 
-def provision(root, source, host, machine, box):
+def provision(root, source, host, machine, box, *, panel=None, slot=None):
     from .. import printer, remote_agent
 
     require(remote_agent.BOX.fullmatch(box), "unknown retained Box")
@@ -61,6 +77,10 @@ def provision(root, source, host, machine, box):
         "box": box,
         "settings": settings,
     }
+    if panel is not None:
+        doc["panel"] = panel
+    if slot is not None:
+        doc["slot"] = slot
     data = (json.dumps(doc, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
     validate(data, digest(data), host, machine, box)
     (root / MANIFEST).write_bytes(data)
@@ -70,13 +90,15 @@ def check_manifest(c, baseline, profile):
     path = c.BASE / MANIFEST
     c.trusted(path)
     require(path.stat().st_size <= 65536, "oversized commissioning manifest")
+    data = path.read_bytes()
     validate(
-        path.read_bytes(),
+        data,
         profile,
         baseline["sha256"],
         Path("/etc/machine-id").read_text().strip(),
         baseline["box"],
     )
+    return "panel" in json.loads(data)
 
 
 def query(c, record, seal):
@@ -126,6 +148,13 @@ def idle(printer):
         or status("gcode_macro M600")["pending"] is not False
     ):
         return False
+    return cold(printer, now)
+
+
+def cold(printer, now):
+    def status(name):
+        return printer.lookup_object(name).get_status(now)
+
     heaters = status("heaters")["available_heaters"]
     if not {"extruder", "heater_bed"} <= set(heaters):
         return False

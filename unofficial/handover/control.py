@@ -148,14 +148,19 @@ def stock_pid():
     return pid
 
 
-def check_ports(box, stock, candidate_pid=None):
+def check_ports(box, stock, candidate_pid=None, panel=False):
     ensure(agent.BOX.fullmatch(box), "unknown Box path")
     devices = {}
-    for path in ("/dev/ttyS0", "/dev/ttyS2", box):
+    paths = ["/dev/ttyS0", "/dev/ttyS2", box]
+    if panel:
+        paths.append("/dev/ttyS1")
+    for path in paths:
         info = os.stat(path)
         ensure(stat.S_ISCHR(info.st_mode), "expected controller device")
         devices[info.st_rdev] = set()
-    ensure(len(devices) == 3, "overlapping devices")
+        if path == "/dev/ttyS1":
+            screen_id = info.st_rdev
+    ensure(len(devices) == len(paths), "overlapping devices")
     for proc in Path("/proc").iterdir():
         if not proc.name.isdecimal():
             continue
@@ -169,6 +174,10 @@ def check_ports(box, stock, candidate_pid=None):
                     devices[info.st_rdev].add(int(proc.name))
         except (FileNotFoundError, ProcessLookupError):
             continue
+    if stock and panel:
+        # Stock Klippy never owns the panel UART.
+        # Require it free immediately before restarting makerbase-client.
+        ensure(not devices.pop(screen_id), "panel still in use")
     expected = {stock_pid()} if stock else ({candidate_pid} if candidate_pid else set())
     ensure(all(owners == expected for owners in devices.values()), "controller ownership mismatch")
 
@@ -345,10 +354,11 @@ def prepare(unit=UNIT):
         "sha256": request["sha256"],
         "unit": unit,
     }
+    panel = False
     if unit == resident.UNIT:
         if "profile" in request:
             ledger["profile"] = request["profile"]
-            printing.check_manifest(sys.modules[__name__], ledger, request["profile"])
+            panel = printing.check_manifest(sys.modules[__name__], ledger, request["profile"])
         resident.begin(sys.modules[__name__], ledger, request)
     save("ledger", ledger)
     interlock(token, True)
@@ -358,7 +368,10 @@ def prepare(unit=UNIT):
             last_idle(box)
         change("stop", name)
     ensure(not snapshot(), "stock service still running")
-    check_ports(box, False)
+    if panel:
+        check_ports(box, False, None, True)
+    else:
+        check_ports(box, False)
 
 
 def restored(box):
@@ -432,6 +445,8 @@ def recover(token):
                         raise
                     time.sleep(1)
         if name not in current:
+            if name == SCREEN and "profile" in ledger:
+                check_ports(box, True, None, True)
             change("start", name)
     ensure(snapshot() == active, "stock service mismatch")
     restored(box)

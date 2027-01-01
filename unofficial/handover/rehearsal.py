@@ -5,10 +5,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-from . import candidate, printctl, printing
+from . import accessories, candidate, printctl, printing
+from .feed_rehearsal import BOX as MONITOR
+from .feed_rehearsal import SWITCH, Feed
 from .printctl import request as api
 
 BOX = "/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SIMULATED-if00"
@@ -21,6 +24,26 @@ def load_config(config):
     if not printer.get_start_args().get("debugoutput"):
         raise config.error("Simulation requires file output")
     printing.register(printer, config.get("profile"))
+    devices = accessories.Accessories(config)
+    if devices.slot:
+        feed = Feed(printer, devices.slot)
+
+        def load(gcmd):
+            box = printer.lookup_object(MONITOR)
+            switch = printer.lookup_object(SWITCH).runout_helper
+
+            def inject(step):
+                # Encoder + shared path, then another edge + inlet switch.
+                box.on_sample(printer.get_reactor().monotonic(), 0x0E if step == 1 else 0x2E)
+                if step == 2:
+                    switch.filament_present = True
+                reactor = printer.get_reactor()
+                reactor.pause(reactor.monotonic() + 0.4)
+
+            feed.run(inject)
+            assert feed.phase == "awaiting_confirmation" and feed.increments == 2
+
+        printer.lookup_object("gcode").register_command("SIMULATE_BOX_LOAD", load)
 
     def ready():
         # File transports report an estimated MCU time of zero forever.
@@ -38,15 +61,54 @@ def load_config(config):
 
         status("z_tilt", applied=True)
         status("bed_mesh", mesh_matrix=[[0.0, 0.0], [0.0, 0.0]])
-        status("filament_switch_sensor filament", enabled=True, filament_detected=True)
+        if devices.slot:
+            box = printer.lookup_object(MONITOR)
+            box.on_sample(epoch, 0x3E)
+            # File output skips the wall time of a dwell. Supply the sensor
+            # transition and clock time only. The real guard must pause SD.
+            gcode = printer.lookup_object("gcode")
+            dwell = gcode.register_command("G4", None)
+
+            def lose_lane(gcmd):
+                dwell(gcmd)
+                if gcmd.get("P", None) == "600":
+                    reactor = printer.get_reactor()
+                    box.on_sample(reactor.monotonic(), 0x2F)
+                    reactor.pause(reactor.monotonic() + 0.6)
+
+            gcode.register_command("G4", lose_lane)
+        else:
+            status(SWITCH, enabled=True, filament_detected=True)
+        status("temperature_sensor chamber_probe", temperature=22.0)
         for name in ("heater_bed", "extruder"):
             status(name, temperature=22.0)
 
     printer.register_event_handler("klippy:ready", ready)
-    return ready
+    return devices
 
 
-def exercise(work, process):
+def panel_cycle(work, session, page, touch=None, destination=None):
+    from unofficial.screen.session import _Transcript
+
+    reply = {"reply_hex": f"66{page:02x}ffffff"}
+    if touch is not None:
+        reply["events_hex"] = f"65{page:02x}{touch:02x}01ffffff"
+    if destination is not None:
+        reply["navigation_hex"] = f"66{destination:02x}ffffff"
+    frames = []
+
+    class Panel(_Transcript):
+        def write(self, frame):
+            frames.append(frame)
+            return super().write(frame)
+
+    port = Panel(reply)
+    report = accessories.cycle(session, port, work, threading.Event())
+    assert not port.in_waiting and not port.reply and not port.navigation
+    return dict(report, frames=frames)
+
+
+def exercise(work, process, guarded):
     def wait(predicate):
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
@@ -67,7 +129,43 @@ def exercise(work, process):
         "idle": True,
         "sealed": False,
     }
-    for end in ("resume", "cancel"):
+    if guarded:
+        from unofficial.screen.session import _Session
+
+        session = _Session("2.1.3", "2.1.3", controls=True, initialize=True)
+        assert panel_cycle(work, session, 3)["properties"] == 3
+        assert panel_cycle(work, session, 3, 0)["action"] == "light"
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        try:
+            printctl.operate(work, "start", work / "test.gcode")
+        except ValueError as error:
+            assert "loaded Box lane" in str(error)
+        else:
+            raise AssertionError("Started without an armed Box")
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        from concurrent.futures import ThreadPoolExecutor
+
+        from unofficial.box.transport import Transport
+
+        replay = Transport(max_age=2, stall_timeout=5, operation_timeout=10)
+        trace = printctl.trace_load(work)
+        assert replay.step(**next(trace))["phase"] == "selected"
+        assert replay.step(**next(trace))["phase"] == "entering_path"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(api, work, "gcode/script", script="SIMULATE_BOX_LOAD")
+            for row in trace:
+                result = replay.step(**row)
+                assert result["reason"] is None, result
+            future.result()
+        assert result["loaded_slot"] == "slot0"
+        print("Verified passive trace replay of Box loading", flush=True)
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        time.sleep(2.5)
+        assert status()[MONITOR]["motion_edges"] == 2 and status()[SWITCH]["filament_detected"]
+        printctl.operate(work, "confirm-loaded")
+        assert status()["plus4_box_guard"]["slot"] == "slot0"
+        print("Verified automatic file-output feed, guard and touchscreen light", flush=True)
+    for end in ("cancel",) if guarded else ("resume", "cancel"):
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         printctl.operate(work, "start", work / "test.gcode")
         wait(lambda: status()["print_stats"]["state"] == "paused")
@@ -75,7 +173,25 @@ def exercise(work, process):
         assert paused["plus4_job"]["ok"] and paused["pause_resume"]["is_paused"]
         assert paused["extruder"]["target"] == 205 and paused["heater_bed"]["target"] == 50
         assert api(work, "plus4/ownership", action="seal")["sealed"] is False
-        printctl.operate(work, "resume-filament" if end == "resume" else "cancel")
+        if guarded:
+            guard = paused["plus4_box_guard"]
+            assert (
+                guard["latched"] and guard["pause_requested"] and guard["lost_slot"] == "slot0"
+            ), guard
+            assert not paused["gcode_macro M600"]["pending"]
+            assert paused["toolhead"]["position"][0] == 20
+            page = panel_cycle(work, session, 17)
+            assert (
+                page["properties"] >= 7
+                and b't5.txt="Check Box runout"\xff\xff\xff' in page["frames"]
+            ), page
+            print("Verified Box runout pause and touchscreen warning", flush=True)
+            assert panel_cycle(work, session, 17, 0, 53)["page"] == 53
+            assert status()["pause_resume"]["is_paused"]
+            assert panel_cycle(work, session, 53, 0)["action"] == "cancel"
+            print("Verified touchscreen cancellation with dialog", flush=True)
+        else:
+            printctl.operate(work, "resume-filament" if end == "resume" else "cancel")
         expected = "complete" if end == "resume" else "cancelled"
         wait(lambda expected=expected: status()["print_stats"]["state"] == expected)
         state = status()
@@ -83,7 +199,7 @@ def exercise(work, process):
         assert state["extruder"]["target"] == state["heater_bed"]["target"] == 0
         if end == "resume":
             assert state["toolhead"]["position"][0] == 24
-        print("SD preflight, start, extrusion, manual pause and", expected, flush=True)
+        print("SD preflight, start, extrusion, pause and", expected, flush=True)
 
     wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
     assert api(work, "plus4/ownership", action="seal") == {
@@ -94,7 +210,7 @@ def exercise(work, process):
     print("Verified final idle seal", flush=True)
 
 
-def simulate(payload, work):
+def simulate(payload, work, guarded):
     profile = {
         "stage": "commission",
         "probe": "stock",
@@ -107,10 +223,23 @@ def simulate(payload, work):
             "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
         },
     }
-    config = candidate.print_config(work, profile, BOX, SHA)
+    options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
+    config = candidate.print_config(work, profile, BOX, SHA, **options)
+    if guarded:
+        from unofficial.box.config import render_config
+
+        drive = next(
+            block
+            for block in render_config([BOX], bench_drives=True).split("\n\n")
+            if block.startswith("[plus4_box_drive plus4_lane0]")
+        )
+        with config.open("a") as out:
+            out.write("\n" + drive + "\n")
     job = work / "test.gcode"
     job.write_text(
-        "PRINT_START BED=50 HOTEND=205\nG90\nM83\nG1 X20 Y20 E0.1 F600\nM600\nG1 X24 E0.2 F600\nPRINT_END\n"
+        "PRINT_START BED=50 HOTEND=205\nG90\nM83\nG1 X20 Y20 E0.1 F600\n"
+        + ("G4 P600\n" if guarded else "M600\n")
+        + "G1 X24 E0.2 F600\nPRINT_END\n"
     )
     host = work / "klippy"
     shutil.copytree(
@@ -138,13 +267,29 @@ def simulate(payload, work):
         env=dict(os.environ, HOME=str(work), PYTHONPATH=str(Path(__file__).resolve().parents[2])),
     ) as proc:
         try:
-            exercise(work, proc)
+            exercise(work, proc, guarded)
         finally:
             proc.terminate()
+    from unofficial.simulate import _box_messages, box_parser
+
+    protocol, parser = box_parser(work / "packets", payload / "replay")
+    drives, directions, steps = {}, {}, {}
+    for name, params in _box_messages(protocol, parser, (work / "packets-mcu_box1").read_bytes()):
+        if name == "config_stepper":
+            drives[params["oid"]] = params["step_pin"]
+        elif name == "set_next_step_dir":
+            directions[params["oid"]] = params["dir"]
+        elif name == "queue_step":
+            oid = params["oid"]
+            key = drives[oid], directions.get(oid, 0)
+            steps[key] = steps.get(key, 0) + params["count"]
+    assert steps == ({("PC14", 1): 118} if guarded else {}), steps
+    print("Verified Box step packets", steps, flush=True)
     for suffix in ("", "-U_1", "-mcu_box1"):
         assert (work / ("packets" + suffix)).stat().st_size > 0
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp:
-        simulate(Path(sys.argv[1]).resolve(), Path(tmp))
+    for guarded in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            simulate(Path(sys.argv[1]).resolve(), Path(tmp), guarded)

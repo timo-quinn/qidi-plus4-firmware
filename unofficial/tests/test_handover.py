@@ -332,6 +332,20 @@ def test_controller_fd_scan_rejects_missing_and_shared_ports(monkeypatch):
         ctl.check_ports(box, True)
     processes.clear()
     ctl.check_ports(box, False)
+    ids["/dev/ttyS1"] = 5
+    ctl.check_ports(box, False, None, True)
+    processes.append(Process(45, [2, 3, 4, 5]))
+    ctl.check_ports(box, False, 45, True)
+    with pytest.raises(ValueError, match="panel"):
+        ctl.check_ports(box, True, None, True)
+    processes[0].devices.pop()
+    ctl.check_ports(box, True, None, True)
+    processes[0].devices.append(5)
+    processes.append(Process(78, [5]))
+    with pytest.raises(ValueError, match="ownership"):
+        ctl.check_ports(box, False, 45, True)
+    with pytest.raises(ValueError, match="ownership"):
+        ctl.check_ports(box, False, None, True)
 
 
 @pytest.fixture
@@ -582,3 +596,21 @@ def test_active_job_blocks_restore_before_revocation(disk, monkeypatch):
     with pytest.raises(ValueError, match="printing"):
         r.dispatch(ctl, "restore", "")
     assert r.record(ctl)["phase"] == "running"
+
+
+def test_print_rollback_holds_screen_until_uart_free(bench, monkeypatch):
+    ctl.prepare()
+    ctl.save("ledger", dict(ctl.read("ledger"), profile=DIGEST))
+
+    def busy(box, stock, pid=None, panel=False):
+        if stock and panel:
+            raise ValueError("panel still in use")
+
+    monkeypatch.setattr(ctl, "check_ports", busy)
+    with pytest.raises(ValueError, match="panel"):
+        ctl.recover(TOKEN)
+    assert bench.units[ctl.KLIPPER] and bench.units[ctl.MOONRAKER] and not bench.units[ctl.SCREEN]
+    assert (bench.home / "ledger").exists()
+    monkeypatch.setattr(ctl, "check_ports", lambda *args: None)
+    ctl.recover(TOKEN)
+    assert bench.units == bench.original

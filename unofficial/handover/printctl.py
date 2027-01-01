@@ -7,10 +7,12 @@ import socket
 import stat
 import struct
 import tempfile
+import time
 from pathlib import Path
 
 WORK = Path("/run/plus4-diagnostics")
 COMMANDS = {
+    "disarm": "PLUS_FOUR_BOX_DISARM",
     "home": "G28",
     "tram": "Z_TILT_ADJUST",
     "home-z": "G28 Z",
@@ -27,6 +29,10 @@ OBJECTS = (
     "virtual_sdcard",
     "pause_resume",
     "plus4_job",
+    "plus4_handover",
+    "plus4_box box1",
+    "plus4_box_guard",
+    "filament_switch_sensor filament",
     "gcode_macro M600",
     "idle_timeout",
     "toolhead",
@@ -38,9 +44,9 @@ OBJECTS = (
 )
 
 
-def request(work, method, **params):
+def request(work, method, *, timeout=120, **params):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(120)
+        client.settimeout(timeout)
         client.connect(str(work / "klippy.sock"))
         uid = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
         if uid != os.geteuid():
@@ -135,7 +141,12 @@ def operate(work, action, source=None):
             or state["gcode_macro M600"]["pending"] is not False
         ):
             raise ValueError("Check job, motion and pause state")
-    if action == "start":
+    if action == "confirm-loaded":
+        slot = operate(work, "status")["plus4_handover"]["slot"]
+        if slot not in ("slot0", "slot1", "slot2", "slot3"):
+            raise ValueError("No commissioned Box lane")
+        command = "PLUS_FOUR_BOX_ARM SLOT=" + slot + " CONFIRM=LOADED"
+    elif action == "start":
         if not source:
             raise ValueError("A trusted job is required")
         matrix = state["bed_mesh"]["mesh_matrix"]
@@ -146,6 +157,14 @@ def operate(work, action, source=None):
             or not matrix[0]
         ):
             raise ValueError("Check homing, tramming, loaded mesh, job and pause state")
+        slot = state.get("plus4_handover", {}).get("slot")
+        guard = state.get("plus4_box_guard", {})
+        if slot and (
+            guard.get("slot") != slot
+            or guard.get("state") != "armed"
+            or guard.get("latched") is not False
+        ):
+            raise ValueError("Confirm the loaded Box lane before starting")
         name = stage(work, source)
         command = "SDCARD_PRINT_FILE FILENAME=" + name
     else:
@@ -154,9 +173,76 @@ def operate(work, action, source=None):
     return {"accepted": action}
 
 
+def trace_load(work):
+    """Emit a bounded replay of manual loading. Never send a printer command."""
+    box = "plus4_box box1"
+    switch = "filament_switch_sensor filament"
+    objects = {
+        "webhooks": ["state"],
+        "print_stats": ["state"],
+        "pause_resume": ["is_paused"],
+        "virtual_sdcard": ["is_active", "file_path"],
+        "plus4_handover": ["slot", "instance"],
+        "plus4_box_guard": ["state", "latched"],
+        box: None,
+        switch: ["enabled", "filament_detected"],
+    }
+    previous, owner = -1, None
+    until = time.monotonic() + 120
+    for index in range(1200):
+        if time.monotonic() >= until:
+            break
+        reply = request(work, "objects/query", timeout=1, objects=objects)
+        now = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+        stamp = reply["eventtime"]
+        data = reply["status"]
+        identity = data.pop("plus4_handover")
+        sd = data.pop("virtual_sdcard")
+        guard = data.pop("plus4_box_guard")
+        if (
+            not previous < stamp <= now
+            or now - stamp >= 1
+            or (previous >= 0 and stamp - previous >= 1)
+            or not identity.get("instance")
+            or (owner and identity != owner)
+            or identity.get("slot") not in ("slot0", "slot1", "slot2", "slot3")
+            or data["webhooks"]["state"] != "ready"
+            or data["print_stats"]["state"] not in ("standby", "complete", "cancelled")
+            or data["pause_resume"]["is_paused"] is not False
+            or sd["file_path"] is not None
+            or sd["is_active"] is not False
+            or guard["state"] != "disarmed"
+            or guard["latched"] is not False
+            or data[box]["online"] is not True
+            or data[switch]["enabled"] is not True
+        ):
+            raise ValueError("Expected a fresh, idle, disarmed Box session")
+        owner, previous = identity, stamp
+        row = {"now": now, "sampled_at": stamp, "status": data}
+        if index < 2:
+            slot = identity["slot"]
+            if (
+                data[box]["path_occupied"] is not False
+                or data[switch]["filament_detected"] is not False
+                or data[box]["present"][int(slot[-1])] is not True
+            ):
+                raise ValueError("Expected a present lane and clear path before recording")
+            if index == 0:
+                row.update(action="select", slot=slot)
+            else:
+                row.update(action="load")
+        yield row
+        if data[switch]["filament_detected"] is True:
+            return
+        time.sleep(0.1)
+    raise ValueError("Load recording timed out")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["status", "start", *COMMANDS])
+    parser.add_argument(
+        "action", choices=["status", "trace-load", "start", "confirm-loaded", *COMMANDS]
+    )
     parser.add_argument("--job", type=Path)
     parser.add_argument("--yes", action="store_true")
     args = parser.parse_args()
@@ -164,9 +250,13 @@ def main():
         parser.error("Run as the local print service user")
     if (args.action == "start") != bool(args.job):
         parser.error("Use --job only and always with start")
-    if args.action != "status" and not args.yes:
+    if args.action not in ("status", "trace-load") and not args.yes:
         parser.error("Explicit --yes required for printer controls")
     try:
+        if args.action == "trace-load":
+            for row in trace_load(WORK):
+                print(json.dumps(row, allow_nan=False), flush=True)
+            return
         print(json.dumps(operate(WORK, args.action, args.job), allow_nan=False))
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         parser.exit(1, f"{error}. Confirm status before retrying.\n")

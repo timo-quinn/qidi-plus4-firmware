@@ -180,10 +180,13 @@ honours flushes. It cannot repair an unbootable host.
 
 `promote-print` is an experimental, separate opt-in to the packaged
 Klipper operations stack. Plain `promote` always selects diagnostics.
-The print service takes over all three controller links and uses the Box
-for passive inputs only. Use a single externally loaded spool. The stock
-panel, Moonraker and QIDI cloud services remain offline. There is no
-automatic feeder, cutter, purge sequence or cloud upload.
+By default the print service takes over all three controller links,
+reads the Box inputs and expects a single externally loaded spool.
+An optional [accessory profile](#box-and-panel-options) adds single-lane
+runout supervision and a local touchscreen session. Moonraker and QIDI
+cloud services remain offline. The service has no Box motor, cutter,
+purge sequence or cloud upload. Automatic feeding runs only in the
+file-output rehearsal.
 
 **Bench verification required.** This code has only been exercised with
 simulated hardware. Independently verify the board, probe, Z reference,
@@ -233,11 +236,43 @@ not select or start a job. At every start, the service regenerates the
 configuration, checks the operations and passive Box profiles, and uses
 a fresh virtual SD directory under `/run/plus4-diagnostics`.
 
+### Box and panel options
+
+The offline provisioner accepts either or both of the following flags
+with a commissioned print profile. Each changes `profile_sha256`. Review
+the new digest before any promotion. Plain diagnostics ignore these
+features. Older profiles keep their original behaviour.
+
+* `--box-slot slot0` selects lane A on the retained Box. Slots 1 through 3
+  select B through D. The independent host uses the existing polled inputs
+  and [runout guard](../box/README.md#supervised-runout-pause). No driver
+  pins are added. Verify switch polarity and path identity on an isolated
+  bench. A physical load needs operator confirmation at every startup.
+  A lane or path change, filament loss or monitoring gap can latch the
+  guard. Check that a pause actually occurred. Heater targets may remain
+  active. Encoder readings here are observations only.
+* `--panel 2.1.3` requires a separately verified GLOBAL panel resource
+  and service-user access to `/dev/ttyS1`. The host version cannot identify
+  the panel. The coordinator checks for other owners after stock stops,
+  then verifies the candidate PID owns all four ports. The display worker
+  uses exclusive serial access at 115200 baud and the private Klippy socket.
+  A valid page refresh is required before readiness. Initial faults or
+  timeouts trigger stock recovery. A later protocol failure closes the
+  session and reports `panel: fault` in `plus4_handover`. The print can
+  continue. Keep independent controls available. A busy UART prevents
+  a stock display restart until the conflict is resolved and recovery retried.
+
+The [paired controls](../screen/README.md#paired-controls-on-213) include
+pause and a separate cancellation dialog. Initialization requires a panel
+ready event while idle. A touch cannot confirm a loaded spool, move
+filament, resume a paused job or select a new file. The worker never
+retries an uncertain action. Check the actual job state after a timeout.
+
 ### Local operator controls
 
 Run `python3 -I -B /usr/local/lib/plus4-handover/printctl.py status` as
 the print service user on the bench. Substitute a control below for
-`status` and add `--yes` to issue an explicit command. The private
+`status` and add `--yes` for commands that change the printer. The private
 [Klipper API](https://www.klipper3d.org/API_Server.html) socket and PTY
 are trusted operator interfaces. Do not expose them over a network.
 They accept raw Klipper commands beyond this helper's checks.
@@ -245,6 +280,9 @@ They accept raw Klipper commands beyond this helper's checks.
 | Command | Purpose |
 | --- | --- |
 | `home`, `tram`, `home-z`, `mesh` | Separate attended preparation steps. Verify each result before continuing. |
+| `trace-load` | Record manual loading as JSONL, without arming or moving anything. |
+| `confirm-loaded` | After manually checking the configured lane, path and inlet, arm the guard with two seconds of stable evidence. Repeat after clearing a runout. |
+| `disarm` | Clear supervision while idle after cancellation or completion. |
 | `start --job FILE` | Copy a trusted job to temporary storage and request native SD preflight. |
 | `pause`, `resume` | Pause or resume a supervised job. |
 | `resume-filament` | Confirm a completed manual M600 change and request resume. |
@@ -256,6 +294,24 @@ of `PRINT_START` with the required targets, and a final `PRINT_END` or
 Use only reviewed G-code. Preflight is not a sandbox. Keep the original
 file outside the runtime directory. An accepted command is not evidence
 of print completion. Check status after every transition.
+
+### Inspect a manual load
+
+For an attended bench observation, begin with the commissioned lane
+present, both paths clear, the guard disarmed and no file selected.
+Capture `printctl.py trace-load` output privately. The first two records
+mark the selection and intended load for replay only. The command reads
+Klippy objects through the inlet transition for at most two minutes.
+It stops on a changed service instance, a gap of a second or more, or
+loss of idle supervision. Discard incomplete recordings.
+
+Use the [transport replay](../box/README.md#replay-a-material-change-offline)
+on a development machine with explicit observation and stall deadlines.
+Check for distinct path and inlet transitions with new encoder edges.
+Recordings can miss events between samples. Even a successful replay
+cannot establish motor direction, distance per step, permissible travel,
+drive force, nozzle engagement or cutter clearance. Confirm the physical
+load independently. No trace enables an actuator or qualifies a printer.
 
 ### Print recovery
 
@@ -348,7 +404,14 @@ packaged Klippy tree. Real Unix socket requests and virtual SD playback
 exercise the local operator tool, a manual filament change, resume,
 completion, cancellation and final command lock. The fixture supplies
 homing, tramming, mesh, filament, sensor and clock inputs. All three
-MCU streams go to files. The second test uses the bundled ARM64 runtime
+MCU streams go to files. A second job fixture uses two synthetic
+quarter-millimetre increments, verifies the resulting 118 steps on PC14,
+replays the recorded switches, confirms the loaded lane and simulates
+runout before another extrusion. It checks the actual pause, touchscreen
+warning, two-touch cancellation and cold idle seal. The default fixture
+emits no Box step packets. The [feed fixture](feed_rehearsal.py) refuses
+live transports and is excluded from the provisioned service.
+The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic
 Klippy socket and busy-job refusal. None of these tests validates physical

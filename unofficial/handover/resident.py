@@ -111,7 +111,11 @@ def confirm(c):
             and not c.snapshot(),
             "unexpected permanent activation",
         )
-        c.check_ports(r["box"], False, pid)
+        panel = "profile" in r and c.printing.check_manifest(c, r, r["profile"])
+        if panel:
+            c.check_ports(r["box"], False, pid, True)
+        else:
+            c.check_ports(r["box"], False, pid)
         if "profile" in r:
             c.printing.query(c, r, False)
         write(c, r, "running")

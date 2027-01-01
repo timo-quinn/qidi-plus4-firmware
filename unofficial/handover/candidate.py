@@ -28,6 +28,7 @@ def load_config(config):
     profile = config.get("profile", None) if hasattr(config, "get") else None
     if profile:
         import printing
+        from accessories import Accessories
 
         if (
             args.get("debuginput")
@@ -36,6 +37,7 @@ def load_config(config):
         ):
             raise config.error("Expected private print socket and live controllers")
         printing.register(printer, profile)
+        devices = Accessories(config)
     elif not args.get("debuginput") or args.get("debugoutput") or args.get("apiserver"):
         raise config.error("Expected private input and retained MCU transports")
     reactor = printer.get_reactor()
@@ -48,7 +50,10 @@ def load_config(config):
             printer.request_exit("error_exit")
             return reactor.NEVER
         if not ready_sent:
-            if profile and not printing.idle(printer):
+            if profile and devices.state == "fault":
+                printer.request_exit("error_exit")
+                return reactor.NEVER
+            if profile and (devices.state == "starting" or not printing.idle(printer)):
                 return eventtime + 1
             notify(b"READY=1")
             ready_sent = True
@@ -66,14 +71,16 @@ def load_config(config):
                 or str(cfg.get("PWM_MAX")) != "255"
             ):
                 raise config.error("Retained controller mismatch")
+        if profile:
+            devices.start()
         reactor.register_timer(heartbeat, reactor.NOW)
 
     printer.register_event_handler("klippy:ready", ready)
     printer.register_event_handler("klippy:shutdown", lambda: printer.request_exit("error_exit"))
-    return ready
+    return devices if profile else ready
 
 
-def print_config(work, settings, device, profile):
+def print_config(work, settings, device, profile, *, panel=None, slot=None):
     from unofficial import printer
     from unofficial.stack import prepare, verify
 
@@ -83,13 +90,20 @@ def print_config(work, settings, device, profile):
     monitor = work / "monitor"
     config = work / "config"
     printer.render(measured, **settings)
-    prepare(config, commission_from=measured, operations=True)
+    prepare(config, commission_from=measured, operations=True, panel_controls=bool(panel))
     verify(config)
     prepare(monitor, devices=[device], probe="beacon", retained_box=True)
     verify(monitor)
     (config / "box.cfg").write_bytes((monitor / "box.cfg").read_bytes())
     with (config / "printer.cfg").open("a") as f:
-        f.write("\n[include box.cfg]\n[plus4_handover]\nprofile: " + profile + "\n")
+        f.write("\n[include box.cfg]\n")
+        if slot:
+            f.write("[plus4_box_guard]\nobserve_motion: True\n")
+        f.write("[plus4_handover]\nprofile: " + profile + "\n")
+        if slot:
+            f.write("slot: " + slot + "\n")
+        if panel:
+            f.write("panel: " + panel + "\n")
     (work / "printer_data/gcodes").mkdir(parents=True)
     return config / "printer.cfg"
 
@@ -112,14 +126,17 @@ def main():
         import printing
 
         profile = request["profile"]
+        data = (BASE / printing.MANIFEST).read_bytes()
         settings = printing.validate(
-            (BASE / printing.MANIFEST).read_bytes(),
+            data,
             profile,
             request["sha256"],
             Path("/etc/machine-id").read_text().strip(),
             device,
         )
-        config = print_config(WORK, settings, device, profile)
+        config = print_config(
+            WORK, settings, device, profile, **printing.accessories(json.loads(data))
+        )
         sys.argv = [
             "klippy",
             "-a",

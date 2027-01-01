@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 EXTRA = "host/klipper/klippy/extras/plus4_handover.py"
 
 
-def prepare(bundle, sha, out, *, profile=None, machine=None, box=None):
+def prepare(bundle, sha, out, *, profile=None, machine=None, box=None, panel=None, slot=None):
     if out.exists() or out.is_symlink():
         raise FileExistsError("Use a new output directory")
     if not bundle.is_file() or bundle.stat().st_size > agent.MAX_BYTES:
@@ -48,6 +48,7 @@ def prepare(bundle, sha, out, *, profile=None, machine=None, box=None):
                     os.utime(target, (stamp, stamp))
         for name in (
             "candidate.py",
+            "accessories.py",
             "control.py",
             "resident.py",
             "printing.py",
@@ -61,12 +62,12 @@ def prepare(bundle, sha, out, *, profile=None, machine=None, box=None):
             shutil.copyfile(HERE / name, root / name)
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)
-        if any(item is not None for item in (profile, machine, box)):
+        if any(item is not None for item in (profile, machine, box, panel, slot)):
             if not all((profile, machine, box)):
                 raise ValueError(
                     "Print provisioning requires a commissioned profile, machine ID and Box"
                 )
-            printing.provision(root, profile, sha, machine, box)
+            printing.provision(root, profile, sha, machine, box, panel=panel, slot=slot)
         for path in root.rglob("*"):
             executable = (
                 path.is_relative_to(tree) and path.relative_to(tree).as_posix() in agent.EXECUTABLES
@@ -85,6 +86,8 @@ if __name__ == "__main__":
     parser.add_argument("--commissioned-profile", type=Path)
     parser.add_argument("--machine-id")
     parser.add_argument("--box")
+    parser.add_argument("--panel", choices=["2.1.3"])
+    parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])
     args = parser.parse_args()
     prepare(
         args.bundle,
@@ -93,6 +96,8 @@ if __name__ == "__main__":
         profile=args.commissioned_profile,
         machine=args.machine_id,
         box=args.box,
+        panel=args.panel,
+        slot=args.box_slot,
     )
     result = {"version": control.VERSION, "sha256": args.sha256, "installed": False}
     if args.commissioned_profile:
