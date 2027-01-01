@@ -1,7 +1,10 @@
 """Local job browser and preview for the commissioned 2.1.3 panel."""
 
+import hashlib
 import ipaddress
+import itertools
 import json
+import math
 import os
 import re
 import socket
@@ -42,6 +45,7 @@ class Catalog(NamedTuple):
     wifi_route: str = ""
     wifi: object = None
     icons: bool = False
+    tool_lists: object = None
 
 
 def publish(
@@ -65,11 +69,24 @@ def publish(
     wifi_route="",
     wifi=None,
     icons=False,
+    job_mapping=False,
 ):
+    tool_lists = {} if job_mapping else None
+
+    def describe(revision, details):
+        fields = json.loads(details)
+        if job_mapping and fields.get("box_tools"):
+            tool_lists[revision] = [
+                fields["box_tools"],
+                fields.get("filament_type", ""),
+                fields.get("filament_colour", ""),
+            ]
+        return [revision, fields.get("estimated_time")]
+
     with library.connect() as db:
         db.execute("BEGIN")
         jobs = {
-            name: [revision, json.loads(details).get("estimated_time")]
+            name: describe(revision, details)
             for name, revision, details in db.execute(
                 "SELECT name,id,details FROM jobs ORDER BY name"
             )
@@ -80,7 +97,7 @@ def publish(
         with media.library.connect() as db:
             jobs.update(
                 {
-                    name: [revision, json.loads(details).get("estimated_time")]
+                    name: describe(revision, details)
                     for name, revision, details in db.execute(
                         "SELECT name,id,details FROM jobs ORDER BY name"
                     )
@@ -110,6 +127,7 @@ def publish(
                 wifi_route,
                 wifi,
                 icons,
+                tool_lists,
             ),
         ],
         ensure_ascii=False,
@@ -172,6 +190,22 @@ def read(work, status):
             and not (catalog.network and "wlan0" in catalog.network)
             or not panel_wifi.valid(catalog.wifi)
             or type(catalog.icons) is not bool
+            or catalog.tool_lists is not None
+            and (
+                not isinstance(catalog.tool_lists, dict)
+                or not catalog.route
+                or not all(
+                    re.fullmatch("[a-f0-9]{32}", revision)
+                    and isinstance(entry, list)
+                    and len(entry) == 3
+                    and isinstance(entry[0], list)
+                    and 1 <= len(entry[0]) <= 16
+                    and all(type(i) is int and 0 <= i <= 15 for i in entry[0])
+                    and entry[0] == sorted(set(entry[0]))
+                    and all(isinstance(s, str) and len(s) <= 256 for s in entry[1:])
+                    for revision, entry in catalog.tool_lists.items()
+                )
+            )
             or (catalog.icons and not catalog.pictures)
             or type(catalog.adjust_bed) is not int
             or catalog.adjust_bed
@@ -208,6 +242,7 @@ class Browser:
         self.index = 0
         self.rows = None
         self.selection = None
+        self.mapping = None
         self.request = None
         self.notice = None
         self.until = 0
@@ -224,6 +259,10 @@ class Browser:
 
     def select(self, catalog, name, revision):
         self.selection = (name, revision)
+        self.mapping = None
+        self.tool_entry = (
+            None if catalog.tool_lists is None else catalog.tool_lists.get(revision, [])
+        )
         self.route = catalog.route
         self.pictures = catalog.pictures
         self.levelling = catalog.levelling
@@ -239,6 +278,8 @@ class Browser:
             and self.route == catalog.route
             and self.pictures == catalog.pictures
             and self.levelling is catalog.levelling
+            and self.tool_entry
+            == (None if catalog.tool_lists is None else catalog.tool_lists.get(revision, []))
         )
 
     def preview(self, catalog, preparation=None):
@@ -284,7 +325,7 @@ class Browser:
             "b2.picc2=22" if self.level else "b2.picc2=23",
         ]
 
-    def submit(self, work, catalog, widget, panel, stamp):
+    def submit(self, work, catalog, widget, panel, stamp, assignment=None):
         name, revision = self.selection
         if (
             self.request
@@ -309,7 +350,7 @@ class Browser:
             name,
             revision,
             "record" if widget == 3 else "level-start" if self.level else "start",
-            catalog.recording,
+            assignment if assignment is not None else catalog.recording,
         ]
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
@@ -651,6 +692,157 @@ def material_style(value, revision):
     return "?", 16904, 65535
 
 
+def mapping_evidence(status, materials):
+    service = status.get("plus4_handover", {})
+    box = status.get("plus4_box box1", {})
+    lanes = service.get("lanes")
+    present = box.get("present")
+    changes = box.get("lane_changes")
+    if not (
+        service.get("panel") == "connected"
+        and (service.get("colour") or {}).get("automatic") is True
+        and isinstance(lanes, list)
+        and 2 <= len(lanes) <= 4
+        and all(type(n) is int and 0 <= n <= 3 for n in lanes)
+        and len(lanes) == len(set(lanes))
+        and isinstance(present, list)
+        and len(present) == 4
+        and all(type(v) is bool for v in present)
+        and isinstance(changes, list)
+        and len(changes) == 4
+        and all(
+            type(v) is int and v >= 0
+            for v in [*changes, box.get("motion_edges"), box.get("path_changes")]
+        )
+    ):
+        return None
+    data = [
+        status["plus4_panel"]["instance"],
+        lanes,
+        present,
+        changes,
+        box["path_changes"],
+        box["motion_edges"],
+        materials,
+    ]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def file_colours(tools, types, colours):
+    names = [name.strip() for name in types.split(";")]
+    values = [value.strip() for value in colours.split(";")]
+    if len(names) != len(values) or not max(tools) < len(names) <= 16:
+        return {}
+    result = {}
+    for tool in tools:
+        style = material_style([0, names[tool], values[tool]], 0)
+        if style[0] == "?":
+            return {}
+        result[tool] = (style, bytes.fromhex(values[tool][1:]))
+    return result
+
+
+def closest_lanes(targets, available):
+    # At most 4! permutations. Minimise total RGB distance across distinct
+    # same-material lanes. A tied or incomplete solution needs manual input.
+    ranked = []
+    for order in itertools.permutations(available, len(targets)):
+        distances = []
+        for (style, rgb), lane in zip(targets.values(), order):
+            material, actual = available[lane]
+            if material != style[0]:
+                break
+            distances.append(math.sqrt(sum((a - b) ** 2 for a, b in zip(rgb, actual))))
+        else:
+            ranked.append((math.fsum(distances), order))
+    ranked.sort()
+    if not ranked or len(ranked) > 1 and math.isclose(ranked[0][0], ranked[1][0]):
+        return {}
+    return dict(zip(targets, ranked[0][1]))
+
+
+class MappingPage:
+    """2.1.3 page 121. A lane already in use exchanges places with the selected tool."""
+
+    def __init__(self, entry, status, catalog):
+        tools, types, colours = entry
+        self.targets = file_colours(tools, types, colours)
+        self.evidence = mapping_evidence(status, catalog.materials)
+        lanes = status["plus4_handover"].get("lanes") or []
+        self.tools = tools
+        self.selected = None
+        self.picks = [-1] * (max(tools) + 1)
+        self.labels = {}
+        self.shown = {}
+        if not self.evidence:
+            return
+        box = status["plus4_box box1"]
+        available = {}
+        for i, lane in enumerate(lanes):
+            if box["present"][lane]:
+                if i in tools and not self.targets:
+                    self.picks[i] = lane
+                value = (
+                    catalog.materials.get(str(lane))
+                    if isinstance(catalog.materials, dict)
+                    else None
+                )
+                self.labels[lane] = material_style(value, box["lane_changes"][lane])
+                if self.labels[lane][0] != "?":
+                    available[lane] = (self.labels[lane][0], bytes.fromhex(value[2][1:]))
+        if self.targets:
+            for tool, lane in closest_lanes(self.targets, available).items():
+                self.picks[tool] = lane
+
+    def ready(self):
+        return self.selected is None and all(self.picks[i] in self.labels for i in self.tools)
+
+    def press(self, widget):
+        if 11 <= widget <= 26 and widget - 11 in self.tools:
+            self.selected = widget - 11
+        elif 7 <= widget <= 10 and self.selected is not None and widget - 7 in self.labels:
+            lane = widget - 7
+            if lane in self.picks:
+                self.picks[self.picks.index(lane)] = self.picks[self.selected]
+            self.picks[self.selected] = lane
+            self.selected = None
+        else:
+            return False
+        return True
+
+    def lines(self):
+        # Update changed fields only. Do not turn any label into a command.
+        values = {}
+        for i in range(16):
+            used = i in self.tools
+            for field in (f"b{10 + i}", f"t{6 + i}", f"t{22 + i}"):
+                values["vis " + field + ","] = int(used)
+            if used:
+                lane = self.picks[i]
+                values[f"tsw b{10 + i},"] = 1
+                name, bg, fg = self.targets[i][0] if self.targets else (f"T{i}", 65535, 0)
+                if self.selected == i:
+                    name, bg, fg = f"T{i}", 65504, 0
+                values[f"t{6 + i}.txt="] = f'"{name}"'
+                values[f"t{6 + i}.bco="] = bg
+                values[f"t{6 + i}.pco="] = fg
+                values[f"t{22 + i}.txt="] = f'"A{lane + 1}"' if lane >= 0 else '"?"'
+                _, bg, fg = self.labels.get(lane, ("?", 16904, 65535))
+                values[f"t{22 + i}.bco="] = bg
+                values[f"t{22 + i}.pco="] = fg
+        for lane in range(4):
+            label, bg, fg = self.labels.get(lane, ("-", 16904, 65535))
+            values[f"tsw b{2 + lane},"] = 0
+            values[f"tsw b{6 + lane},"] = int(self.selected is not None and lane in self.labels)
+            values[f"t{2 + lane}.txt="] = f'"{label}"'
+            values[f"t{2 + lane}.bco="] = bg
+            values[f"t{2 + lane}.pco="] = fg
+        values["tsw b1,"] = int(self.ready())
+        lines = [f"{k}{v}" for k, v in values.items() if self.shown.get(k) != v]
+        self.shown = values
+        return lines
+
+
 def external_lines(session, status, materials):
     switch = status.get("filament_switch_sensor filament", {})
     box = status.get("plus4_box box1")
@@ -713,6 +905,9 @@ ADJUST_PAGES = (95, 14, 15, 16, 61)
 
 # Origin, widget and confirmed destination of a delayed release.
 NAV_RELEASES = {
+    (5, 1, 121),
+    (121, 1, 4),
+    (121, 2, 5),
     (3, 35, 4),
     (3, 3, 5),
     (3, 36, 95),
@@ -1030,7 +1225,7 @@ def browse(
     elif box_page:
         source = materials_page if opening else session.page
     else:
-        source = 5 if session.browser.selection else 4
+        source = 121 if session.browser.mapping else 5 if session.browser.selection else 4
     confirm(source)
     widget = report.get("widget")
     settings_valid = bool(
@@ -1221,10 +1416,60 @@ def browse(
     else:
         browser = session.browser
         widget = report.get("widget")
-        if source == 5:
+        if source == 121:
+            view = browser.mapping
+            valid = (
+                not report.get("discard")
+                and browser.available(catalog)
+                and browser.display_recording is catalog.recording
+                and time.monotonic() < browser.until
+                and view.evidence == mapping_evidence(status, catalog.materials)
+            )
+            if valid and widget == 2 and view.ready():
+                if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
+                    raise ValueError("Interrupted Box assignment")
+                browser.submit(
+                    work,
+                    catalog,
+                    1,
+                    status["plus4_panel"],
+                    session.stamp,
+                    {"consumable": view.picks, "evidence": view.evidence},
+                )
+                browser.mapping = None
+                lines = browser.preview(catalog)
+            elif valid and (widget is None or view.press(widget)):
+                lines = view.lines()
+            else:
+                browser.mapping = browser.selection = None
+                lines = browser.render(catalog, None)
+        elif source == 5:
             if widget in (0, 35) or not browser.available(catalog):
                 browser.selection = None
                 lines = browser.render(catalog, None)
+            elif (
+                widget == 1
+                and browser.tool_entry is not None
+                and not browser.request
+                and (status["plus4_handover"].get("colour") or {}).get("automatic")
+            ):
+                view = (
+                    MappingPage(browser.tool_entry, status, catalog) if browser.tool_entry else None
+                )
+                if (
+                    view
+                    and view.evidence
+                    and len(view.labels) >= len(view.tools)
+                    and label(browser.selection[0]) == browser.selection[0]
+                    and time.monotonic() < browser.until
+                    and browser.display_recording is catalog.recording
+                ):
+                    browser.mapping = view
+                    lines = view.lines()
+                else:
+                    browser.notice = "Check setup"
+                    browser.until = 0
+                    lines = browser.preview(catalog)
             else:
                 if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
                     raise ValueError("Interrupted file selection")
@@ -1236,7 +1481,7 @@ def browse(
                 lines = browser.preview(catalog, status["plus4_handover"].get("preparation"))
         else:
             lines = browser.render(catalog, widget)
-        page = 5 if browser.selection else 4
+        page = 121 if browser.mapping else 5 if browser.selection else 4
         if source != page:
             write(f"page {page}".encode("ascii") + END)
             confirm(page)
@@ -1307,7 +1552,7 @@ def refresh(session, port, work, stop, sample, keypad_input):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page not in (*SETTINGS_PAGES, *ADJUST_PAGES, 113, 114, 133)
+                session.page not in (*SETTINGS_PAGES, *ADJUST_PAGES, 113, 114, 121, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
@@ -1345,14 +1590,14 @@ def refresh(session, port, work, stop, sample, keypad_input):
         and 0 < session.stamp - previous <= 2
     ):
         report["widget"] = touches[0][0]
-    elif session.page == 114 and (
+    elif session.page in (114, 121) and (
         session.confirmed != status.get("plus4_panel")
         or not 0 < session.stamp - previous <= 2
         or touches
         and not (
             len(touches) == 1
             and touches[0][1] == 0
-            and touches[0][0] - 11 == session.browser.box.selected
+            and (session.page == 121 or touches[0][0] - 11 == session.browser.box.selected)
         )
     ):
         report["discard"] = True

@@ -931,6 +931,15 @@ def slicer_start(work, *, studio=False, octo=False, pair=False):
         assert slicer_request(work, "/server/files/upload", body)["print_started"]
 
 
+def reversed_plate(job):
+    # Use opposite file numbering while retaining the same expected physical sequence.
+    assert b"\nT0\n" in job and b"\nT1\n" in job
+    return b"".join(
+        {b"T0\n": b"T1\n", b"T1\n": b"T0\n"}.get(line, line)
+        for line in job.splitlines(keepends=True)
+    )
+
+
 def remote_start(work, lanes):
     """Feed a selected 3MF plate through real loopback HTTP and TLS."""
     import base64
@@ -973,13 +982,8 @@ def remote_start(work, lanes):
         z.writestr("Metadata/plate_1.gcode", b"NOT_A_JOB")
         job = (work / "test.gcode").read_bytes()
         if lanes:
-            # The downloaded plate numbers its tools in reverse order. The
-            # simulated printer still expects the original physical sequence.
-            assert lanes == [0, 1] and b"\nT0\n" in job and b"\nT1\n" in job
-            job = b"".join(
-                {b"T0\n": b"T1\n", b"T1\n": b"T0\n"}.get(line, line)
-                for line in job.splitlines(keepends=True)
-            )
+            assert lanes == [0, 1]
+            job = reversed_plate(job)
         if (work / "remote-controls").exists():
             job = job.replace(b"M600\n", b"PAUSE\n")
         z.writestr("Metadata/plate_2.gcode", job)
@@ -1746,7 +1750,24 @@ def exercise(work, process, guarded):
         return
 
     def panel_prepare(bridge, cancel=False):
-        bridge.prepare_upload(bridge.library, "Level.gcode", work / "test.gcode")
+        source = work / "test.gcode"
+        if bridge.job_mapping:
+            source = work / "reversed.gcode"
+            source.write_bytes(
+                b"; filament_type = PLA;PLA\n; filament_colour = #FF1100;#103ABC\n"
+                + reversed_plate((work / "test.gcode").read_bytes())
+            )
+            assert (
+                bridge.invoke(
+                    "POST",
+                    "/printer/gcode/script",
+                    {
+                        "script": "UPDATE_FILAMENT_INFORMATION SLOT=1 VENDOR=Example FILAMENT=PLA COLOR=FF1101"
+                    },
+                )
+                == "ok"
+            )
+        bridge.prepare_upload(bridge.library, "Level.gcode", source)
         bridge.refresh_panel()
         session = accessories.panel_session()
         assert panel_cycle(work, session, 3)["page"] == 3
@@ -1755,7 +1776,21 @@ def exercise(work, process, guarded):
         on = panel_cycle(work, session, 5, 2)
         assert b"b2.picc=25\xff\xff\xff" in on["frames"]
         assert status()["virtual_sdcard"]["file_path"] is None
-        assert panel_cycle(work, session, 5, 1)["page"] == 5
+        if bridge.job_mapping:
+            first = panel_cycle(work, session, 5, 1, 121)
+            assert b't22.txt="A2"\xff\xff\xff' in first["frames"], first
+            assert b't23.txt="A1"\xff\xff\xff' in first["frames"]
+            assert panel_cycle(work, session, 121, 11)["page"] == 121
+            manual = panel_cycle(work, session, 121, 7)
+            assert b't22.txt="A1"\xff\xff\xff' in manual["frames"]
+            assert panel_cycle(work, session, 121, 11)["page"] == 121
+            changed = panel_cycle(work, session, 121, 8)
+            assert b't22.txt="A2"\xff\xff\xff' in changed["frames"]
+            assert status()["virtual_sdcard"]["file_path"] is None
+            assert panel_cycle(work, session, 121, 2, 5)["page"] == 5
+            print("Verified panel colour suggestions and lane swaps before levelling", flush=True)
+        else:
+            assert panel_cycle(work, session, 5, 1)["page"] == 5
         if cancel:
             wait(
                 lambda: (work / "first-probe").exists() or bridge.panel_response[1:] == ["declined"]
@@ -2462,6 +2497,7 @@ def exercise(work, process, guarded):
                 panel_files=True,
                 filament_presets=presets,
                 panel_start=panel_level,
+                job_mapping=panel_level,
                 panel_levelling=panel_level,
             ) as bridge:
                 assert (

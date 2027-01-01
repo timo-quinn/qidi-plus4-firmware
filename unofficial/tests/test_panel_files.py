@@ -32,6 +32,16 @@ def replay(tmp_path, monkeypatch, request):
         if method == "plus4/ownership":
             return {"profile": "0" * 64, "sealed": False}
         assert method == "objects/query"
+        if "objects" in args and getattr(request, "param", None) == "mapping":
+            result = {}
+            for key, fields in args["objects"].items():
+                if key in status:
+                    result[key] = (
+                        status[key]
+                        if fields is None
+                        else {field: status[key][field] for field in fields if field in status[key]}
+                    )
+            return {"status": result, "eventtime": clock[0]}
         return {"status": status, "eventtime": clock[0]}
 
     monkeypatch.setattr(printctl, "request", read)
@@ -81,7 +91,7 @@ def replay(tmp_path, monkeypatch, request):
     manual = getattr(request, "param", False) == "manual"
     logs = getattr(request, "param", False) == "logs"
     level = getattr(request, "param", False) == "level"
-    control = level or getattr(request, "param", False) is True
+    control = level or getattr(request, "param", False) in (True, "mapping")
     box = getattr(request, "param", False) == "box"
     reload_control = getattr(request, "param", False) == "reload"
     icons = getattr(request, "param", False) == "icons"
@@ -116,6 +126,144 @@ def replay(tmp_path, monkeypatch, request):
         server.refresh_panel()
         assert tick(3)[0] == 3
         yield tick, server, status
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["mapping"], indirect=True)
+@pytest.mark.parametrize(
+    "change", ["swap", "back", "spool", "expired", "replaced", "staging", "label", "ambiguous"]
+)
+def test_panel_job_mapping(replay, monkeypatch, tmp_path, change):
+    tick, server, status = replay
+    status["plus4_handover"].update(panel="connected", lanes=[0, 1], colour={"automatic": True})
+    box = status["plus4_box box1"] = {
+        "present": [True] * 4,
+        "lane_changes": [2] * 4,
+        "path_changes": 0,
+        "motion_edges": 0,
+    }
+    server.job_mapping = True
+    job = tmp_path / "colour.gcode"
+    job.write_bytes(b"PRINT_START BED=50 HOTEND=205\nT0\nG90\nT1\nPRINT_END\n")
+    started = []
+
+    def operate(work, action, source, *, staged):
+        if change == "staging":
+            box["motion_edges"] += 1
+        staged("tmpsd.gcode")
+        started.append((action, source.read_bytes()))
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    server.prepare_upload(server.library, "sample0.gcode", job)
+    server.refresh_panel()
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    page, frames = tick(5, 1, 121)
+    assert page == 121 and b't22.txt="A1"' in frames and b"tsw b8,0" in frames
+    assert b"tsw b1,0" in tick(121, 11)[1]
+    assert not started and not server.panel_response
+    if change == "back":
+        assert tick(121, 1, 4)[0] == 4
+    elif change == "ambiguous":
+        assert tick(121, bytes([101, 121, 8, 1]) + END + bytes([101, 121, 2, 1]) + END, 4)[0] == 4
+    else:
+        frames = tick(121, 8)[1]
+        assert b't22.txt="A2"' in frames and b't23.txt="A1"' in frames and b"tsw b1,1" in frames
+        if change == "expired":
+            monkeypatch.setattr(
+                accessories.panel_files,
+                "time",
+                SimpleNamespace(monotonic=lambda: time.monotonic() + 61),
+            )
+            server.refresh_panel()
+        if change == "spool":
+            box["lane_changes"][1] += 2
+        if change == "replaced":
+            server.prepare_upload(server.library, "sample0.gcode", job)
+            server.refresh_panel()
+        if change == "label":
+            monkeypatch.setattr(
+                server.box_view, "panel_labels", lambda **kw: {"1": [2, "PLA", "#112233"]}
+            )
+        if change in ("swap", "staging", "label"):
+            assert tick(121, 2, 5)[0] == 5
+            assert reply(server) == ("accepted" if change == "swap" else "declined")
+        else:
+            assert tick(121, 2, 4)[0] == 4
+    if change == "swap":
+        assert started == [("start-auto", job.read_bytes().replace(b"T0\nG90\nT1", b"T1\nG90\nT0"))]
+    else:
+        assert not started
+
+
+def test_job_mapping_page_sparse_tools_and_label_validation():
+    catalog = SimpleNamespace(
+        materials={"0": [0, 'PLA"bad', "#121212"], "3": [0, "PETG", "#123456"]}
+    )
+    state = {
+        "plus4_handover": {"panel": "connected", "lanes": [0, 1, 3], "colour": {"automatic": True}},
+        "plus4_panel": {"instance": "b" * 32},
+        "plus4_box box1": {
+            "present": [True, False, True, True],
+            "lane_changes": [0] * 4,
+            "motion_edges": 0,
+            "path_changes": 0,
+        },
+    }
+    page = accessories.panel_files.MappingPage([[0, 15], "", ""], state, catalog)
+    lines = page.lines()
+    assert 't2.txt="?"' in lines and 't5.txt="PETG"' in lines
+    assert 't21.txt="T15"' in lines and 't37.txt="?"' in lines
+    assert not page.ready() and not page.press(10)
+    assert page.press(26) and not page.press(8) and not page.press(9)
+    assert page.press(10) and page.ready() and page.picks == [0] + [-1] * 14 + [3]
+    assert 't37.txt="A4"' in page.lines()
+    assert not page.lines()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["mapping"], indirect=True)
+@pytest.mark.parametrize("case", ["closest", "tie", "stale", "mismatch", "unsafe"])
+def test_panel_job_mapping_material_review(replay, monkeypatch, tmp_path, case):
+    tick, server, status = replay
+    server.job_mapping = True
+    status["plus4_handover"].update(panel="connected", lanes=[0, 1, 2], colour={"automatic": True})
+    status["plus4_box box1"] = {
+        "present": [True] * 4,
+        "lane_changes": [2] * 4,
+        "path_changes": 0,
+        "motion_edges": 0,
+    }
+    labels = {"0": [2, "PLA", "#0011FE"], "1": [2, "PLA", "#EE1122"], "2": [2, "PETG", "#FF0000"]}
+    if case == "tie":
+        labels["1"][2] = labels["0"][2]
+    if case == "stale":
+        labels["1"][0] = 1
+    if case == "mismatch":
+        labels["1"][1] = "ABS"
+    monkeypatch.setattr(server.box_view, "panel_labels", lambda **kwargs: labels)
+    job = tmp_path / "selection.gcode"
+    job.write_bytes(
+        (b'; filament_type = PLA";PLA\n' if case == "unsafe" else b"; filament_type = PLA;PLA\n")
+        + b"; filament_colour = #FF0000;#0000FF\nPRINT_START BED=50 HOTEND=205\nT0\nT1\nPRINT_END\n"
+    )
+    server.prepare_upload(server.library, "sample0.gcode", job)
+    server.refresh_panel()
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    page, frames = tick(5, 1, 121)
+    assert page == 121 and not server.panel_response
+    if case == "unsafe":
+        assert b't6.txt="T0"' in frames and b't22.txt="A1"' in frames
+        return
+    assert b't6.txt="PLA"' in frames and b"t6.bco=63488" in frames
+    assert b"t7.bco=31" in frames
+    if case == "closest":
+        assert b't22.txt="A2"' in frames and b't23.txt="A1"' in frames
+        assert b"tsw b1,1" in frames
+    else:
+        assert b't22.txt="?"' in frames and b"tsw b1,0" in frames
+    assert tick(121, 1, 4)[0] == 4 and not server.panel_response
 
 
 def test_files_page_browse_and_no_print(replay):

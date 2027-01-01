@@ -961,6 +961,7 @@ class Server(ThreadingHTTPServer):
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
                 network=addresses,
                 icons=bool(self.pictures and self.pictures.icons),
+                job_mapping=self.job_mapping and self.panel_start,
                 wifi_route=Path(self.inbox.name).name if self.wifi else "",
                 wifi=self.wifi.snapshot
                 if self.wifi and time.monotonic() < self.wifi.until
@@ -985,13 +986,16 @@ class Server(ThreadingHTTPServer):
                 self.panel_request(data)
                 del data
 
-    def check_panel(self, instance, stamp, *, permission=None, max_age=2):
+    def check_panel(self, instance, stamp, *, permission=None, max_age=2, mapping=False):
         sample = printctl.request(
             self.work,
             "objects/query",
             timeout=1,
             objects={
-                "plus4_handover": ["instance", "panel"],
+                "plus4_handover": ["instance", "panel", "lanes", "colour"]
+                if mapping
+                else ["instance", "panel"],
+                **({"plus4_box box1": None} if mapping else {}),
                 "plus4_panel": None,
                 "webhooks": ["state"],
                 "print_stats": ["state", "filename"],
@@ -1212,7 +1216,8 @@ class Server(ThreadingHTTPServer):
                 )
             )
             with self.exclusive():
-                self.check_panel(panel, stamp)
+                mapped = isinstance(enabled, dict)
+                current = self.check_panel(panel, stamp, mapping=mapped)
                 self.panel_stamp = stamp
                 if action == "record":
                     require(
@@ -1225,9 +1230,26 @@ class Server(ThreadingHTTPServer):
                         self.recorder.configure({"enabled": not enabled})
                     result = "updated"
                 else:
+                    assignment = None
+                    if mapped:
+                        require(self.job_mapping and set(enabled) == {"consumable", "evidence"})
+                        assignment = Assignment(current["plus4_handover"], enabled["consumable"])
+                        require(
+                            sorted(assignment.tools)
+                            == self.source(name).metadata(name).get("box_tools")
+                        )
+                    else:
+                        require(enabled is None or type(enabled) is bool)
+                        require(not self.job_mapping or self.mode() != "start-auto")
 
                     def checked():
-                        self.check_panel(panel, stamp)
+                        latest = self.check_panel(panel, stamp, mapping=mapped)
+                        if mapped:
+                            evidence = catalog.mapping_evidence(
+                                latest,
+                                self.box_view.panel_labels(include_external=True),
+                            )
+                            require(evidence and evidence == enabled["evidence"])
                         if action == "level-start":
                             self.panel_response = [request, "preparing"]
 
@@ -1235,6 +1257,7 @@ class Server(ThreadingHTTPServer):
                         name,
                         revision,
                         before_dispatch=checked,
+                        assignment=assignment,
                         level_panel=printctl.PanelStart(self.instance, panel, stamp)
                         if action == "level-start"
                         else None,
@@ -1793,6 +1816,8 @@ class Server(ThreadingHTTPServer):
     def prepare_upload(self, library, name, path, plate="1", details=None):
         mode = self.mode()
         path, metadata = self.prepare_file(path, mode)
+        if self.job_mapping and mode == "start-auto":
+            metadata[0]["box_tools"] = Assignment.file_tools(path)
         if name.lower().endswith(".3mf"):
             metadata[0]["plateindex"] = plate
             preview, objects = details or (None, [])

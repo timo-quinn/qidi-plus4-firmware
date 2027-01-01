@@ -73,6 +73,19 @@ class Assignment:
         if self.profile(state) != self.lanes:
             raise Failure(409, "Box assignment changed")
 
+    @staticmethod
+    def file_tools(path):
+        """Preview only. Dispatch parses the verified copy again."""
+        used = set()
+        with path.open("rb") as source:
+            for line in iter(lambda: source.readline(65537), b""):
+                if len(line) > 65536:
+                    return []
+                tool = re.fullmatch(rb"[tT]([0-9]|1[0-5])", line.partition(b";")[0].strip())
+                if tool:
+                    used.add(int(tool[1]))
+        return sorted(used)
+
     def translate(self, path, metadata):
         # Only bare tool commands change. The ordinary SD admission checks
         # still validate the resulting physical sequence and material targets.
@@ -577,6 +590,8 @@ class Library:
         revision, mode, raw = row
         with self.select(name, mode, revision) as path:
             details, images = inspect_job(path)
+            if "/start-auto/" in mode:
+                details["box_tools"] = Assignment.file_tools(path)
         # Translation strips source comments. Plate selection, object flags and
         # archive artwork are also unavailable in the stored G-code stream.
         translated = mode.startswith("studio/")

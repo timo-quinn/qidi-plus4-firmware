@@ -2047,7 +2047,9 @@ panel and service account are accessible exclusively to trusted operators.
 
 - Select the job, check its full path, then press Print within 60 seconds.
   Truncated or sanitised paths stay read-only. Replacing the upload, moving
-  it or restarting the bridge invalidates the selection. Pressing Box or
+  it or restarting the bridge invalidates the selection. For automatic Box
+  jobs with `--job-mapping`, review [the lane assignments](#assign-lanes-on-the-213-panel)
+  before starting. Pressing the Box toggle or
   a disabled levelling button requires going back and reselecting the job.
   To prepare a new mesh, see [Panel levelling](#panel-levelling).
 - The panel thread sends one request on a private Unix datagram socket.
@@ -2073,6 +2075,49 @@ Back, Print, bed levelling, recording and Box selection.
 [Transcript tests](../tests/test_panel_files.py) and the packaged cancellation
 replay verify the host frames. The physical panel layout and UART timing
 still need a bench check.
+
+### Assign lanes on the 2.1.3 panel
+
+Use `--panel-start --control --job-mapping` with an automatic Box profile.
+Upload the job with these options enabled or rescan an older saved job
+before selecting it. For a USB file, refresh the media with the option on.
+Preview Print opens page 121. The separate Box toggle cannot override
+the commissioned profile. Recording and optional levelling remain on Preview.
+
+- When the file supplies valid `filament_type` and `filament_colour` lists
+  for all used tools, the upper fields show the requested materials and
+  colours. The bridge suggests distinct lanes of the same material with
+  the smallest total RGB distance. If there is a tie or no complete match,
+  assign the lanes manually. Only labels for the current insertion count
+  participate. With incomplete file metadata the page shows tool numbers
+  and the commissioned order where available. No suggestions affect a
+  remote start, a queue entry or an unattended print.
+- Check each displayed file tool against the physical spools. A1 through
+  A4 refer to slot0 through slot3 of the first Box. Only present, commissioned
+  primary lanes are offered. A question mark for a spool label means the
+  material is unknown. A question mark for an assignment needs a selection.
+- Press a file tool and then a lane. Choosing a lane assigned to another
+  tool swaps the two assignments. Only a complete assignment with no pending
+  selection enables Start. Start returns to Preview and requests the
+  [mapped print](#per-job-box-assignments) once. Back discards edits.
+- Finish within the original 60 seconds. A changed upload, panel session,
+  lane switch count, path switch count, motion count or material label
+  invalidates the review. Reopen the file after any interruption. The
+  bridge checks the panel and Box again after staging. An absent spool,
+  stale status or incomplete file metadata can require a rescan or a new
+  selection. No assignment changes the default for later prints.
+
+The 2.1.3 `xindi` export associates the tool and lane fields in
+`MultiColorSlots::MultiColorSlots` (lines 83805–84214) and updates them
+in `ShowMultiColorPrintPage` (107330–109322). The page 121 handler at
+161712–161831 supplies the touch IDs. `CalculateColorDistance` and
+`InitializeSettingPage` (109371–110035) compare materials and RGB
+distances. The independent host considers all valid permutations of up to
+four lanes together and keeps the result local to this selection.
+The packaged `panel-level-auto` replay uses a plate with reversed
+numbering and verifies the suggestions and manual swaps before levelling,
+automatic feeding and two changes. Physical visibility, touch timing and
+spool routing remain unverified.
 
 ### Standalone levelling from Adjust
 
