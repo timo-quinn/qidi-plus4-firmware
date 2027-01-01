@@ -268,6 +268,26 @@ def record(index, box, labels, climate):
     return result
 
 
+def refill_groups(boxes):
+    """Group current display labels only. Never infer a spare from an unknown spool."""
+    groups = {}
+    for number, box in enumerate(boxes, 1):
+        if not box["is_online"]:
+            continue
+        for lane, info in enumerate(box["filament_info"]):
+            name, colors = info["filament_str"], info["color_rgb_str"]
+            if not box[f"box_inserted_{lane}"] or not name or not colors:
+                continue
+            key = name, tuple(colors)
+            groups.setdefault(key, []).append(str(number) + "ABCD"[lane])
+    # Walking physical lanes in order also orders groups by their first slot.
+    return [
+        {"type": name, "color": colors[0] if len(colors) == 1 else list(colors), "slot": slots}
+        for (name, colors), slots in groups.items()
+        if len(slots) >= 2
+    ]
+
+
 def flatten(extras, count):
     """Project the V1 client schema from our fixed, bounded Box records."""
     result = {"identity": "box_v1", "box_count": count}
@@ -522,7 +542,7 @@ class BoxView:
             "loaded_slot": loaded,
             "last_load_slot": self.last_load,
             "box_button_state": moving,
-            "auto_refill": [],
+            "auto_refill": refill_groups(boxes),
             "b_endstop_state": int(not box["path_occupied"]) if box else None,
             "e_endstop_state": int(detected) if detected is not None else None,
         }

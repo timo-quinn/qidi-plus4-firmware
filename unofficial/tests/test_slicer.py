@@ -3499,7 +3499,10 @@ def test_material_label_over_bound_tls_subscription(material_client, loopback_br
                 params = {
                     "action": "focus.start",
                     "expireAt": int(time.time() * 1000) + 12000,
-                    "objects": {"multi_color_controller": ["box"], "box_extras": ["boxes"]},
+                    "objects": {
+                        "multi_color_controller": ["box"],
+                        "box_extras": ["boxes", "auto_refill"],
+                    },
                 }
                 observer.publish("d/sample", json.dumps(params), qos=1).wait_for_publish(3)
                 first = inbox.get(timeout=5)["data"]["status"]
@@ -3507,11 +3510,24 @@ def test_material_label_over_bound_tls_subscription(material_client, loopback_br
                     "box0_filament_info_1_color_rgb_str"
                 ] == ["#123ABC"]
                 assert first["box_extras"]["boxes"][0]["filament_info"][1]["filament_id"] == "PLA01"
+                assert first["box_extras"]["auto_refill"] == []
+                server.invoke(
+                    "POST", "/printer/gcode/script", {"script": LABEL.replace("SLOT=1", "SLOT=2")}
+                )
+                paired = inbox.get(timeout=5)["data"]["status"]
+                expected = [
+                    {"slot": ["1B", "1C"], "type": "Example Sample PLA", "color": "#123ABC"}
+                ]
+                assert paired["multi_color_controller"]["box"]["auto_refill"] == expected
+                assert paired["box_extras"]["auto_refill"] == expected
                 status["plus4_box box1"]["lane_changes"][1] += 2
+                status["plus4_box box1"]["lane_changes"][2] += 2
                 delta = inbox.get(timeout=5)["data"]["status"]
                 assert delta["multi_color_controller"]["box"][
                     "box0_filament_info_1_color_rgb_str"
                 ] == [""]
+                assert delta["box_extras"]["auto_refill"] == []
+                assert delta["multi_color_controller"]["box"]["auto_refill"] == []
                 assert "PLA01" not in str(delta) and not calls
             finally:
                 server.shutdown()
@@ -3635,3 +3651,77 @@ def test_reader_settings_require_authority_and_host_confirmation(
     assert request(path, cmd)[0] == 200
     assert len(calls) == 1 and calls[0]["setting"] == setting
     assert request(BOX_QUERY)[1]["result"]["status"]["multi_color_controller"][field] == 1
+
+
+def test_refill_groups_use_full_labels_in_lane_order_and_expire(material_client):
+    request, calls, status, server = material_client
+    box = status["plus4_box box1"]
+    box["present"] = [True] * 4
+    labels = server.box_view.presets.rows
+    labels["Example Other PLA"] = dict(labels["Example Sample PLA"], filament_id="PLA02")
+
+    def assign(lane, name="Sample PLA", colour="123ABC"):
+        fields = dict(MATERIAL_FIELDS, slot=lane, filament=name, color=colour)
+        assert request(MATERIAL_PATH, fields) == (200, {"result": "ok"})
+
+    def groups():
+        view = request(BOX_QUERY)[1]["result"]["status"]
+        assert (
+            view["box_extras"]["auto_refill"]
+            == view["multi_color_controller"]["box"]["auto_refill"]
+        )
+        assert view["multi_color_controller"]["auto_reload_detect"] == 0
+        return view["box_extras"]["auto_refill"]
+
+    session = slicer.bridge_rpc.Session(server, live=True)
+    session.call("printer.objects.subscribe", {"objects": {"box_extras": ["auto_refill"]}})
+    assert not groups()
+    assign(3)
+    assign(2, "Other PLA")
+    assign(0, colour="ffaa00")
+    assert not groups() and session.update() is None
+    assign(1, colour="#123abc")
+    blue = {"slot": ["1B", "1D"], "type": "Example Sample PLA", "color": "#123ABC"}
+    assert groups() == [blue]
+    assert session.update()["params"][0] == {"box_extras": {"auto_refill": [blue]}}
+    assign(2, colour="ffaa00")
+    orange = {"slot": ["1A", "1C"], "type": "Example Sample PLA", "color": "#FFAA00"}
+    assert groups() == [orange, blue]
+    assign(0)
+    assert groups() == [dict(blue, slot=["1A", "1B", "1D"])]
+    box["lane_changes"][0] += 2
+    assert groups() == [blue]
+    box["present"][3] = False
+    assert not groups()
+    assert session.update()["params"][0] == {"box_extras": {"auto_refill": []}}
+    box["present"][3] = True
+    assert not groups()
+    assign(3)
+    assert groups() == [blue]
+    box["online"] = False
+    assert not groups() and not calls
+
+
+def test_refill_groups_require_material_sharing_on_mqtt(material_client):
+    from unofficial.handover import reporting
+
+    request, calls, _, server = material_client
+    for lane in (1, 2):
+        assert request(MATERIAL_PATH, dict(MATERIAL_FIELDS, slot=lane))[0] == 200
+    messages = []
+    client = SimpleNamespace(
+        publish=lambda topic, payload, **kw: messages.append(json.loads(payload))
+    )
+    session = reporting.Session(client, serial="test", version="1", ver="1", clock=lambda: 1)
+    params = {"expireAt": 10000, "objects": {"box_extras": ["auto_refill"]}}
+    for user, materials in (("one", None), ("two", server.box_view), ("three", None)):
+        session.connect(shard="", user=user, materials=materials)
+        token = session.focus("focus.start", params)
+        assert session.report(token, 1, server.snapshot())
+        expected = (
+            [{"slot": ["1B", "1C"], "type": "Example Sample PLA", "color": "#123ABC"}]
+            if materials
+            else []
+        )
+        assert messages[-1]["data"]["status"]["box_extras"]["auto_refill"] == expected
+    assert not calls

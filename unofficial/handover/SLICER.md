@@ -619,6 +619,37 @@ in the stock V1 status constructor. Use `plus4_box_guard` for faults and
 the local service status for recovery. Rotating RFID scans and the stock
 scheduler remain incomplete.
 
+#### Refill groups
+
+Query `box_extras.auto_refill` or `multi_color_controller.box.auto_refill`
+to display matching spools. Both return an ordered list. For example,
+two present spools with the same full preset name and colour produce
+
+```json
+[{"type":"Example Sample PLA","color":"#123ABC","slot":["1B","1D"]}]
+```
+
+The `type` field is the full `filament_str`, including the vendor.
+Two different presets named as PLA by `filament_type` need not match.
+Slot names use the one-based Box number and lane A through D. Groups
+and members follow physical lane order. The bridge requires current
+labels with a name and colour and omits groups with fewer than two
+members. Removing a spool, replacing it between polls or losing the Box
+invalidates its label. A manual label can still be wrong.
+
+These are display groups. A match neither enables automatic reload nor
+changes the [commissioned spare plan](README.md#automatic-spare-lanes).
+The independent host leaves unlabelled lanes ungrouped even if their
+empty compatibility fields compare equal.
+
+The [unchanged Box V1 module](../../docs/firmware/FIRMWARE-2.1.3.md)
+checks `is_online`, joins `slots` to `filament_info` by index and
+checks `box_inserted_N`. In the 2.1.1 decompilation, `_build_auto_refill`
+uses cached tuple 52 for `filament_str` (39494) and reads `color_rgb_str`
+(39627). The output loop keeps groups of at least two, unwraps single
+colours and emits `color`, `type` and `slot` (38665–38783).
+`_slot_label` formats the number and letter (43515–43764).
+
 #### Automatic reload
 
 With `--control` and [commissioned spare lanes](README.md#automatic-spare-lanes),

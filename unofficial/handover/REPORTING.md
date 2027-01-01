@@ -223,6 +223,9 @@ Select `multi_color_controller.box` or `box_extras.boxes` for Box lanes
 and `multi_color_controller.extra` for an external spool. Subscribers can
 see material names, types, identifiers, vendors, colours and temperature
 ranges. The Box views also indicate which labels came from the reader.
+Selecting `box_extras.auto_refill` or the full controller Box view
+includes [refill groups](SLICER.md#refill-groups) with matching names,
+colours and lane labels. Without material sharing these lists stay empty.
 The reporter cannot request a scan and receives no raw tag data.
 A lane change or loss of the external inlet signal clears the
 affected label. A superseded sample waits for a fresh reading. A full
