@@ -170,6 +170,29 @@ send changed fields, periodic full snapshots and explicit full requests.
 Renewal can adjust expiry, interval and full sync period together without
 resetting the selected objects or the last reported values.
 
+## Agent broadcasts
+
+On the [local bridge](SLICER.md#agent-events-and-service-status), use
+`--control --mqtt-profile /path/to/profile.json --mqtt-agent-event fixture:ready`
+to forward only `ready` broadcasts from the agent named `fixture`.
+Repeat the option for additional exact pairs. The private profile must
+specify a bound user. No device subscription or `--mqtt-jobs` is needed.
+
+**Every authenticated control client can claim an available agent name.**
+Enable this only with trusted clients and subscribers. The entire event
+data is shared with the configured user. Keep it free of credentials,
+private files and personal data. Connection metadata, ordinary agent
+events and lifecycle notifications stay local.
+
+The reporter wraps `notify_agent_event` in `notify_from_printer` on
+`u/<user>`. Delivery is best effort, non-retained QoS 0. It drops events
+when offline or when eight are waiting, expires them after five seconds
+and clears pending messages on disconnect. Local acceptance does not
+confirm delivery. The 2.1.3 MQTT export assigns the event topic from
+the user route in `decompiled.c` lines 4640–4662. The agent callback
+builds the notification and envelope in `coroutines.c` lines 35635–36080.
+A loopback WebSocket and TLS Mosquitto test checks the user message.
+
 ## Evidence and limits
 
 The 2.1.3 static export sets `klipper_status_topic` from `user_notify_topic`

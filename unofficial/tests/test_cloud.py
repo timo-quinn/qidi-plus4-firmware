@@ -445,3 +445,90 @@ def test_old_cancel_cannot_cross_transfer_publication(source, bench, monkeypatch
         assert server.invoke("POST", START, params(source.origin, uid="job-72")) == "ok"
         assert finish(server)["jobState"] == "started"
         assert len(bench.called) == 2
+
+
+def test_agent_broadcast_to_bound_user_over_tls(tmp_path, bench, loopback_broker):
+    import paho.mqtt.client as mqtt
+
+    connect = pytest.importorskip("websockets.sync.client").connect
+    record = dict(
+        loopback_broker,
+        host="127.0.0.1",
+        client_id="device",
+        username="fixture",
+        password="disposable",
+        serial="bench",
+        version="2",
+        ver="v1",
+        shard="test",
+        user="operator",
+        bound=True,
+        mapping={"standby": ["summary", "idle"]},
+    )
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+    observer = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="app")
+    observer.tls_set(ca_certs=record["ca"])
+    observer.username_pw_set("fixture", "disposable")
+    inbox = queue.Queue()
+    ready = threading.Event()
+    observer.on_connect = lambda c, *args: c.subscribe("u/operator", qos=1)
+    observer.on_subscribe = lambda *args: ready.set()
+    observer.on_message = lambda c, u, m: inbox.put(json.loads(m.payload))
+    observer.connect(record["host"], record["port"])
+    observer.loop_start()
+    try:
+        assert ready.wait(4)
+        with bench.server(None, mqtt_profile=path, mqtt_agent_events=["fixture:ready"]) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5
+                while not server.broker.online and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert server.broker.online
+                address = f"ws://127.0.0.1:{server.server_port}/websocket"
+                with connect(address, proxy=None) as ws:
+
+                    def send(method, args):
+                        ws.send(
+                            json.dumps(
+                                {"id": 1, "jsonrpc": "2.0", "method": method, "params": args}
+                            )
+                        )
+                        while True:
+                            reply = json.loads(ws.recv(timeout=3))
+                            if "id" in reply:
+                                assert "result" in reply
+                                return
+
+                    send(
+                        "server.connection.identify",
+                        {
+                            "client_name": "fixture",
+                            "version": "1",
+                            "url": "https://example.invalid",
+                            "type": "agent",
+                            "api_key": "a" * 64,
+                        },
+                    )
+                    send("connection.send_event", {"event": "ready", "data": "local only"})
+                    send("printer.connection.send_event_to_all", {"event": "unlisted"})
+                    event = {"event": "ready", "data": {"count": 3}}
+                    send("printer.connection.send_event_to_all", event)
+                    frame = inbox.get(timeout=4)
+                    assert frame["serialNumber"] == "bench"
+                    assert frame["event"] == "notify_from_printer"
+                    assert frame["data"] == {
+                        "jsonrpc": "2.0",
+                        "method": "notify_agent_event",
+                        "params": [event],
+                    }
+                    assert not bench.called and not bench.controls
+            finally:
+                server.shutdown()
+                thread.join(5)
+    finally:
+        observer.disconnect()
+        observer.loop_stop()

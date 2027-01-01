@@ -1,7 +1,9 @@
 """Public dashboard views for the commissioned loopback bridge."""
 
 import base64
+import configparser
 import hmac
+import io
 import math
 import os
 import platform
@@ -188,6 +190,79 @@ ROOT = {"name": "config", "path": "/config", "permissions": "r"}
 FILE = "plus4-view.cfg"
 
 
+CATALOG = "officiall_filas_list.cfg"
+
+
+class Catalog:
+    """A display-only snapshot. No profile or heater reads these values."""
+
+    def __init__(self, path):
+        try:
+            with open(
+                path,
+                "rb",
+                opener=lambda name, flags: os.open(
+                    name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                ),
+            ) as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError
+                raw = source.read(65537)
+            if len(raw) > 65536:
+                raise ValueError
+            config = configparser.ConfigParser(interpolation=None)
+            config.read_string(raw.decode("utf-8-sig"))
+            self.public = self.parse(config)
+            text = io.StringIO()
+            config.write(text)
+            self.data = text.getvalue().encode("ascii")
+        except (ValueError, configparser.Error, OSError):
+            raise ValueError("Invalid filament catalog") from None
+        self.item = {
+            "path": CATALOG,
+            "size": len(self.data),
+            "modified": time.time(),
+            "permissions": "r",
+        }
+
+    @staticmethod
+    def parse(config):
+        fields = ("filament", "type", "min_temp", "max_temp", "box_min_temp", "box_max_temp")
+        result = {field: {} for field in fields + ("colordict", "vendor_list")}
+        if config.defaults():
+            raise ValueError
+        label = r"[a-zA-Z0-9 .#+_/-]{1,96}"
+        for section in config.sections():
+            row = config[section]
+            if section in ("colordict", "vendor_list"):
+                pattern = r"#[0-9a-fA-F]{6}" if section == "colordict" else label
+                for key, value in row.items():
+                    if not re.fullmatch(r"0|[1-9][0-9]{0,2}", key) or not re.fullmatch(
+                        pattern, value
+                    ):
+                        raise ValueError
+                    result[section][key] = value
+                continue
+            match = re.fullmatch(r"fila([1-9][0-9]?)", section)
+            if not match or set(row) != set(fields):
+                raise ValueError
+            if not any(row.values()):
+                continue
+            index = match[1]
+            for field in fields:
+                value = row[field]
+                numeric = field.endswith("_temp")
+                if not re.fullmatch(r"[0-9]{1,3}" if numeric else label, value):
+                    raise ValueError
+                result[field][index] = int(value) if numeric else value
+            for prefix in ("", "box_"):
+                if result[prefix + "min_temp"][index] > result[prefix + "max_temp"][index]:
+                    raise ValueError
+        if not all(result.values()):
+            raise ValueError
+        return result
+
+
 class ConfigView:
     def __init__(self, source):
         self.public = profile(source)
@@ -203,13 +278,14 @@ class ConfigView:
             "permissions": "r",
         }
 
-    def directory(self, storage):
-        return {
-            "dirs": [],
-            "files": [dict(self.item, filename=FILE)],
-            "disk_usage": shutil.disk_usage(storage)._asdict(),
-            "root_info": ROOT,
-        }
+
+def config_directory(storage, items):
+    return {
+        "dirs": [],
+        "files": [dict(item, filename=item["path"]) for item in items],
+        "disk_usage": shutil.disk_usage(storage)._asdict(),
+        "root_info": ROOT,
+    }
 
 
 def read(path):

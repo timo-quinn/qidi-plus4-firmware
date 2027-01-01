@@ -1945,3 +1945,279 @@ def test_dashboard_manual_requires_explicit_opt_in_and_binds_sample(client, monk
         }
     ]
     assert not calls
+
+
+AGENT = {
+    "client_name": "fixture",
+    "version": "1",
+    "type": "agent",
+    "url": "https://example.invalid",
+}
+BROADCAST = "printer.connection.send_event_to_all"
+
+
+def test_extension_broadcasts_and_lifecycle_over_websockets(client):
+    connect = pytest.importorskip("websockets.sync.client").connect
+    request, calls, _, server = client
+    address = f"ws://127.0.0.1:{server.server_port}/websocket"
+
+    def receive(ws):
+        return json.loads(ws.recv(timeout=3))
+
+    def call(ws, method, args=None):
+        ws.send(json.dumps(rpc(method, args)))
+        return receive(ws)
+
+    def notice(ws, **detail):
+        assert receive(ws) == {"jsonrpc": "2.0", "method": "notify_agent_event", "params": [detail]}
+
+    public = dict(AGENT)
+    public["name"] = public.pop("client_name")
+    with connect(address, proxy=None, additional_headers={"X-Api-Key": KEY}) as observer:
+        assert call(observer, "server.extensions.list")["result"] == {"agents": []}
+        with connect(address, proxy=None) as agent:
+            info = dict(AGENT, type="Agent", api_key=KEY, access_token="never copy")
+            assert call(agent, "server.connection.identify", info)["result"]["connection_id"]
+            notice(observer, agent="fixture", event="connected", data=public)
+            notice(agent, agent="fixture", event="connected", data=public)
+            assert request("/server/extensions/list") == (200, {"result": {"agents": [public]}})
+            event = {"event": "ready", "data": {"state": False}}
+            assert call(agent, "connection.send_event", event)["result"] == "ok"
+            notice(observer, agent="fixture", **event)
+            notice(agent, agent="fixture", **event)
+            assert call(agent, BROADCAST, event)["result"] == "ok"
+            notice(observer, **event)
+            notice(agent, **event)
+            assert call(agent, BROADCAST, {"event": "reset", "data": None})["result"] == "ok"
+            notice(observer, event="reset")
+        notice(observer, agent="fixture", event="disconnected")
+        assert call(observer, "server.extensions.list")["result"] == {"agents": []}
+    assert not calls
+
+
+def test_extension_events_require_a_unique_authenticated_live_agent(client):
+    request, calls, _, server = client
+    events = server.events
+    agent, duplicate, guest = [
+        slicer.bridge_rpc.Session(server, live=True, authorized=False) for _ in range(3)
+    ]
+    for session in (agent, duplicate, guest):
+        events.connect(session)
+
+    def call(ws, method, args):
+        return ws.respond(rpc(method, args))
+
+    identify = "server.connection.identify"
+    event = {"event": "test"}
+    assert call(agent, identify, AGENT)["error"]["code"] == 401
+    assert call(agent, BROADCAST, event)["error"]["code"] == 401
+    info = dict(AGENT, api_key=KEY)
+    assert "result" in call(agent, identify, info)
+    assert call(agent, identify, dict(info, client_name="other"))["error"]
+    assert call(duplicate, identify, info)["error"]
+    assert call(duplicate, BROADCAST, event)["error"]
+    assert call(guest, identify, dict(info, type="web"))["result"]
+    assert not events.pending(guest)
+    for method in (BROADCAST, "connection.send_event"):
+        assert call(guest, method, event)["error"]["code"] == 403
+        assert request("/server/jsonrpc", rpc(method, event))[1]["error"]["code"] == -32601
+        for bad in (
+            {"event": "connected"},
+            {"event": "disconnected"},
+            {"event": False},
+            {"event": "ready", "agent": "spoof"},
+            dict(event, data=1e999),
+            dict(event, data="x" * 17000),
+        ):
+            assert call(agent, method, bad)["error"]["code"] == -32602
+    assert not events.pending(guest)
+    events.disconnect(agent)
+    assert "result" in call(duplicate, identify, info)
+    assert call(agent, BROADCAST, event)["error"]
+    events.disconnect(duplicate)
+    server.control = False
+    readonly = slicer.bridge_rpc.Session(server, live=True)
+    events.connect(readonly)
+    assert call(readonly, identify, info)["error"]["code"] == 403
+    assert not calls
+
+
+def test_qidiclient_library_across_plates_and_deletion(client):
+    request, calls, _, _ = client
+    path = "/api/qidiclient/files/"
+    assert request(path + "list", key="bad")[0] == 401
+    assert request(path + "list")[1] == {"result": []}
+    assert request(path + "stats?root=config")[0] == 400
+    header = (
+        b"; total filament weight [g] = 14.75\n"
+        b"; estimated printing time (normal mode) = 1h 4m 13s\n"
+        b"; used_extruders = 0,1\n; filament_colour = #FFFFFF;#000000\n"
+        b"; filament_type = PLA;PETG\n; nozzle_diameter = 0.4\n"
+        b"; curr_bed_type = Textured PEI Plate\n"
+    )
+    assert request("/server/files/upload", upload(header + JOB, path="parts"))[0] == 201
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as contents:
+        contents.writestr("Metadata/plate_1.gcode", header + JOB)
+        contents.writestr(
+            "Metadata/plate_2.gcode", b";TIME:12\n; total filament weight [g] = inf\n" + JOB
+        )
+    assert (
+        request("/server/files/upload", upload(archive.getvalue(), "test.gcode.3mf", plateindex=2))[
+            0
+        ]
+        == 201
+    )
+
+    def query(suffix):
+        return request("/server/jsonrpc", rpc("api.qidiclient.files." + suffix))[1]["result"]
+
+    plain, plate = query("list")
+    assert request(path + "list")[1]["result"] == [plain, plate]
+    assert plain == {
+        "filename": "Cube 1.gcode",
+        "filepath": "/gcodes/parts/Cube 1.gcode",
+        "extension": ".gcode",
+        "plate_count": "1",
+        "show_print_time": "1h 4m",
+        "show_filament_weight": "14g",
+        "thumbnails": [],
+        "print_objects": [],
+        "plates": [
+            {
+                "plate_index": "1",
+                "print_time": "1h4m",
+                "print_time_seconds": 3853,
+                "filament_weight": "14g",
+                "used_extruders": "0,1",
+                "filament_colour": "#FFFFFF;#000000",
+                "filament_type": "PLA;PETG",
+                "bed_type": "Textured PEI Plate",
+                "nozzle_diameter": "0.4",
+            }
+        ],
+    }
+    assert plate["plates"][0]["plate_index"] == "2"
+    assert plate["plates"][0]["filament_weight"] == ""
+    assert query("stats") == {
+        "root_path": "/gcodes",
+        "total_files": 2,
+        "total_plates": 2,
+        "total_print_time_seconds": 3865,
+        "total_filament_weight_grams": 14,
+        "file_types": {".gcode": 1, ".3mf": 1},
+    }
+    assert request("/server/files/gcodes/test.gcode.3mf", method="DELETE")[0] == 200
+    assert request(path + "stats")[1]["result"]["file_types"] == {".gcode": 1}
+    assert not calls
+
+
+def test_moonraker_service_deltas_are_distinct_from_klipper_updates(client):
+    from types import SimpleNamespace
+
+    _, _, _, server = client
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    server.broker = SimpleNamespace(online=False)
+    server.recorder = SimpleNamespace(settings={"enabled": True})
+    try:
+        assert stream.service_update() is None
+        stream.call("server.mqtt.mqtt_status", {})
+        stream.call("machine.timelapse.get_settings", {})
+        assert stream.service_update() is None
+        server.broker.online = True
+        server.recorder.settings = {"enabled": False}
+        event = stream.service_update()
+        assert event["method"] == "notify_moonraker_status_update"
+        changes, stamp = event["params"]
+        assert changes == {"mqtt": {"status": "online"}, "timelapse": {"enabled": False}}
+        assert stamp > 0
+        assert stream.service_update() is None
+        server.broker.online = False
+        assert stream.service_update()["params"][0] == {"mqtt": {"status": "offline"}}
+        assert stream.update() is None
+    finally:
+        server.broker = server.recorder = None
+
+
+CATALOG = """# private comment
+[fila1]
+filament =
+type =
+min_temp =
+max_temp =
+box_min_temp =
+box_max_temp =
+
+[fila2]
+filament = Sample PLA
+type = PLA
+min_temp = 185
+max_temp = 230
+box_min_temp = 0
+box_max_temp = 0
+
+[colordict]
+2 = #112233
+[vendor_list]
+0 = Example
+"""
+
+
+def test_local_filament_catalog_client_and_config_views(client, tmp_path):
+    request, calls, status, server = client
+    path = "/api/qidiclient/config/offical_filament_list"
+    assert request(path)[0] == 404
+    source = tmp_path / "local.cfg"
+    source.write_text(CATALOG)
+    with slicer.Server(tmp_path, KEY, port=0, filament_catalog=source) as configured:
+        server.catalog = configured.catalog
+    source.write_text("private")
+    expected = {
+        "filament": {"2": "Sample PLA"},
+        "type": {"2": "PLA"},
+        "min_temp": {"2": 185},
+        "max_temp": {"2": 230},
+        "box_min_temp": {"2": 0},
+        "box_max_temp": {"2": 0},
+        "colordict": {"2": "#112233"},
+        "vendor_list": {"0": "Example"},
+    }
+    assert request(path) == (200, {"result": expected})
+    assert (
+        request("/server/jsonrpc", rpc("api.qidiclient.config.offical_filament_list"))[1]["result"]
+        == expected
+    )
+    cfg = "/server/files/config/officiall_filas_list.cfg"
+    assert request(cfg, key="bad")[0] == 401
+    code, data = request(cfg)
+    assert code == 200 and b"private" not in data and b"[fila2]" in data
+    assert request(cfg, method="DELETE")[0] == 404
+    files = request("/server/files/list?root=config")[1]["result"]
+    assert len(files) == 1 and files[0]["size"] == len(data)
+    assert files[0]["path"] == "officiall_filas_list.cfg"
+    status["configfile"] = {"settings": {"printer": {"max_velocity": 200}}}
+    listing = request("/server/files/directory?path=config")[1]["result"]
+    assert {item["filename"] for item in listing["files"]} == {
+        "plus4-view.cfg",
+        "officiall_filas_list.cfg",
+    }
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "[DEFAULT]\nsecret = private\n" + CATALOG,
+        CATALOG + "\n[other]\nkey=123",
+        CATALOG.replace("230", "not set"),
+        CATALOG.replace("230", "120"),
+        CATALOG.replace("#112233", "#nope"),
+        CATALOG.replace("PLA\nmin_temp", "PLA\nsecret = x\nmin_temp"),
+        CATALOG + "x" * 65537,
+    ],
+)
+def test_malformed_material_catalog_refused(tmp_path, bad):
+    source = tmp_path / "local.cfg"
+    source.write_text(bad)
+    with pytest.raises(ValueError):
+        slicer.dashboard.Catalog(source)

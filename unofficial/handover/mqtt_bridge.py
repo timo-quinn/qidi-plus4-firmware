@@ -5,7 +5,9 @@ import re
 import sqlite3
 import ssl
 import sys
+import threading
 import time
+from collections import deque
 
 if __package__:
     from . import mqtt_report, printctl
@@ -17,7 +19,7 @@ else:
 
 
 class Broker:
-    def __init__(self, server, path, jobs):
+    def __init__(self, server, path, jobs, agent_events=()):
         self.server = server
         self.profile = mqtt_report.read(path)
         if jobs and (not self.profile.get("focus_topic") or not server.cloud or not server.control):
@@ -25,7 +27,45 @@ class Broker:
                 "Broker job requests need a bound device topic and a trusted job origin"
             )
         self.jobs = jobs
-        self.online = False
+        if agent_events and not (server.control and self.profile["bound"] and self.profile["user"]):
+            raise ValueError("Agent forwarding requires control and a bound user")
+        self.routes = set()
+        for rule in agent_events:
+            match = re.fullmatch(r"([a-zA-Z0-9_.-]{1,128}):([a-zA-Z0-9_.-]{1,128})", rule)
+            if not match or match[2] in ("connected", "disconnected"):
+                raise ValueError("Use an exact AGENT:EVENT pair")
+            self.routes.add(match.groups())
+        self.lock = threading.Lock()
+        self.outbox = deque(maxlen=8)
+        self._online = False
+
+    @property
+    def online(self):
+        return self._online
+
+    @online.setter
+    def online(self, value):
+        with self.lock:
+            self._online = value
+            if not value:
+                self.outbox.clear()
+
+    def broadcast(self, name, detail):
+        if (name, detail["event"]) not in self.routes:
+            return
+        with self.lock:
+            if self.online and len(self.outbox) < self.outbox.maxlen:
+                self.outbox.append((time.monotonic() + 5, detail))
+
+    def flush_event(self, session):
+        """Only the reporter thread touches Paho. Never replay across connections."""
+        with self.lock:
+            if not self.outbox or self.server.closing.is_set():
+                return
+            expires, detail = self.outbox.popleft()
+        if time.monotonic() < expires and session.user:
+            rpc = {"jsonrpc": "2.0", "method": "notify_agent_event", "params": [detail]}
+            session.publish(session.user, session.envelope("notify_from_printer", rpc))
 
     def sample(self):
         sample = mqtt_report.sample(self.server.work)

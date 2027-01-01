@@ -331,12 +331,16 @@ class Server(ThreadingHTTPServer):
         job_ca=None,
         mqtt_profile=None,
         mqtt_jobs=False,
+        mqtt_agent_events=(),
         dashboard_zip=None,
+        filament_catalog=None,
         manual_controls=False,
     ):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
         self.manual_controls = manual_controls
+        if mqtt_agent_events and not mqtt_profile:
+            raise ValueError("Agent forwarding requires a private MQTT profile")
         if mqtt_jobs and not mqtt_profile:
             raise ValueError("Broker job requests require a private MQTT profile")
         if job_origin is not None and (not control or library is None):
@@ -360,6 +364,7 @@ class Server(ThreadingHTTPServer):
         self.studio_profile = studio_profile
         self.instance = None
         self.config_view = None
+        self.catalog = dashboard.Catalog(filament_catalog) if filament_catalog else None
         initial = self.snapshot()
         self.host = dashboard.Host()
         self.host.observe()
@@ -407,7 +412,7 @@ class Server(ThreadingHTTPServer):
                     from .mqtt_bridge import Broker
                 else:
                     from mqtt_bridge import Broker
-                self.broker = Broker(self, mqtt_profile, mqtt_jobs)
+                self.broker = Broker(self, mqtt_profile, mqtt_jobs, mqtt_agent_events)
             self.preferences = Preferences(self.library)
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance, self.events)
@@ -611,6 +616,9 @@ class Server(ThreadingHTTPServer):
             super().process_request_thread(request, address)
         finally:
             self.connections.release()
+
+    def config_items(self):
+        return [view.item for view in (self.config_view, self.catalog) if view]
 
     def snapshot(self):
         report = printctl.request(
@@ -851,6 +859,9 @@ class Server(ThreadingHTTPServer):
             if reply.get("shutdown") is not True:
                 raise Failure(503, "Verify printer shutdown")
             return "ok"
+        if method == "GET" and path == "/server/extensions/list":
+            require(not params)
+            return self.events.list_agents()
         if method == "GET" and path == "/server/mqtt/mqtt_status":
             require(not params)
             return {"mqtt_status": "online" if self.broker and self.broker.online else "offline"}
@@ -954,6 +965,7 @@ class Server(ThreadingHTTPServer):
                     "moonraker_version": VERSION,
                     "components": [
                         "klippy_apis",
+                        "extensions",
                         "file_manager",
                         "history",
                         "job_queue",
@@ -966,7 +978,7 @@ class Server(ThreadingHTTPServer):
                     + (["timelapse"] if self.recorder else []),
                     "failed_components": [],
                     "registered_directories": ["gcodes"]
-                    + (["config"] if self.config_view else [])
+                    + (["config"] if self.config_items() else [])
                     + (["timelapse", "timelapse_frames"] if self.recorder else []),
                     "warnings": ["Independent Plus4 bridge with a limited command set"]
                     + (
@@ -1003,7 +1015,7 @@ class Server(ThreadingHTTPServer):
             if path == "/server/files/roots":
                 require(not params)
                 roots = [self.library.root_info(self.control)]
-                if self.config_view:
+                if self.config_items():
                     roots.append(dashboard.ROOT)
                 if self.recorder:
                     roots.extend(
@@ -1011,9 +1023,17 @@ class Server(ThreadingHTTPServer):
                         for name in ("timelapse", "timelapse_frames")
                     )
                 return roots
+            if path == "/api/qidiclient/config/offical_filament_list" and self.catalog:
+                require(not params)
+                return self.catalog.public
+            if path in ("/api/qidiclient/files/list", "/api/qidiclient/files/stats"):
+                require(not params)
+                return self.library.client_files(
+                    self.usb.library if self.usb else None, stats=path.endswith("/stats")
+                )
             if path == "/server/files/list":
                 if params == {"root": "config"}:
-                    return [self.config_view.item] if self.config_view else []
+                    return self.config_items()
                 if self.recorder and params in (
                     {"root": "timelapse"},
                     {"root": "timelapse_frames"},
@@ -1034,8 +1054,8 @@ class Server(ThreadingHTTPServer):
                     isinstance(directory, str)
                     and ("root" not in params or directory.partition("/")[0] == params["root"])
                 )
-                if directory.rstrip("/") == "config" and self.config_view:
-                    return self.config_view.directory(self.library.root)
+                if directory.rstrip("/") == "config" and self.config_items():
+                    return dashboard.config_directory(self.library.root, self.config_items())
                 if self.recorder and directory.partition("/")[0] in (
                     "timelapse",
                     "timelapse_frames",
@@ -1364,6 +1384,10 @@ class Handler(BaseHTTPRequestHandler):
                 (self.command != "GET" or upgrade) and not self.headers.get("Origin")
             ):
                 raise Failure(403, "Use the local dashboard origin")
+        config_name = (
+            path[len("/server/files/config/") :] if path.startswith("/server/files/config/") else ""
+        )
+        public_config = config_name in (dashboard.FILE, dashboard.CATALOG)
         if (
             self.command == "GET"
             and "token" in params
@@ -1372,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
                 or path in ("/webcam", "/webcam/")
                 or path.startswith(FILES)
                 or path.startswith(MEDIA)
-                or path == "/server/files/config/" + dashboard.FILE
+                or public_config
             )
         ):
             if keys and not authorized:
@@ -1401,16 +1425,15 @@ class Handler(BaseHTTPRequestHandler):
             if asset in server.dashboard.assets and "Service-Worker" not in self.headers:
                 return server.dashboard.serve(self, asset, hosts[0])
         if self.command == "GET":
-            if "date" in params and (
-                path.startswith(FILES) or path == "/server/files/config/" + dashboard.FILE
-            ):
+            if "date" in params and (path.startswith(FILES) or public_config):
                 require(re.fullmatch("[0-9]{1,16}", params.pop("date")))
-            if path == "/server/files/config/" + dashboard.FILE:
+            if public_config:
                 require(not params)
                 server.snapshot()
-                if not server.config_view:
+                view = server.config_view if config_name == dashboard.FILE else server.catalog
+                if not view:
                     raise Failure(404, "No active profile")
-                data = server.config_view.data
+                data = view.data
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=ascii")
                 self.send_header("Content-Length", str(len(data)))
@@ -1538,7 +1561,20 @@ def main():
         action="store_true",
         help="Allow bounded attended dashboard controls with --control",
     )
+    parser.add_argument(
+        "--filament-catalog",
+        type=Path,
+        help="Display a local material list to authenticated clients",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
+    parser.add_argument(
+        "--mqtt-agent-event",
+        dest="mqtt_agent_events",
+        action="append",
+        default=[],
+        metavar="AGENT:EVENT",
+        help="Forward this agent broadcast to the bound MQTT user (repeatable)",
+    )
     parser.add_argument(
         "--mqtt-jobs",
         action="store_true",
@@ -1570,7 +1606,9 @@ def main():
         job_ca=args.job_ca,
         mqtt_profile=args.mqtt_profile,
         mqtt_jobs=args.mqtt_jobs,
+        mqtt_agent_events=args.mqtt_agent_events,
         dashboard_zip=args.dashboard,
+        filament_catalog=args.filament_catalog,
         manual_controls=args.manual,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"

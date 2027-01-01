@@ -5,6 +5,7 @@ import json
 import secrets
 import sqlite3
 import threading
+import time
 from collections import deque
 from urllib.parse import quote
 
@@ -16,6 +17,10 @@ else:
 LIMIT = 64 * 1024
 READ = {
     "server.info",
+    "server.extensions.list",
+    "api.qidiclient.files.list",
+    "api.qidiclient.config.offical_filament_list",
+    "api.qidiclient.files.stats",
     "machine.proc_stats",
     "machine.system_info",
     "server.gcode_store",
@@ -116,8 +121,9 @@ class Notifications:
     """Never let a slow browser stall a file operation or print command."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.listeners = {}
+        self.agents = {}
 
     def count(self):
         with self.lock:
@@ -130,6 +136,57 @@ class Notifications:
     def disconnect(self, session):
         with self.lock:
             self.listeners.pop(session, None)
+            public = self.agents.pop(session, None)
+            if public:
+                self.publish(
+                    "notify_agent_event", {"agent": public["name"], "event": "disconnected"}
+                )
+
+    def list_agents(self):
+        with self.lock:
+            return {"agents": list(self.agents.values())}
+
+    def register_agent(self, session, info):
+        # Never include authentication parameters in shared metadata.
+        name = info["client_name"]
+        public = {"name": name, "type": "agent", "version": info["version"], "url": info["url"]}
+        require(all(v.isprintable() and len(v) <= 256 for v in public.values()))
+        with self.lock:
+            require(session in self.listeners and session not in self.agents)
+            if any(a["name"].casefold() == name.casefold() for a in self.agents.values()):
+                raise Failure(409, "Agent already connected")
+            self.agents[session] = public
+            session.authorized = True
+            self.publish(
+                "notify_agent_event", {"agent": name, "event": "connected", "data": public}
+            )
+
+    def agent_event(self, session, args, broadcast):
+        with self.lock:
+            if session not in self.agents or not session.server.control:
+                raise Failure(403, "Agent connection required")
+            name = self.agents[session]["name"]
+            event = args.get("event")
+            require(
+                set(args) <= {"event", "data"}
+                and isinstance(event, str)
+                and 0 < len(event) <= 128
+                and event.isprintable()
+                and event not in ("connected", "disconnected")
+            )
+            detail = {"event": event}
+            if not broadcast:
+                detail["agent"] = name
+            if args.get("data") is not None:
+                detail["data"] = args["data"]
+            try:
+                require(len(json.dumps(detail, allow_nan=False)) <= 16384)
+            except RecursionError:
+                raise ValueError("Invalid event") from None
+            self.publish("notify_agent_event", detail)
+            if broadcast and session.server.broker:
+                session.server.broker.broadcast(name, detail)
+            return "ok"
 
     def publish(self, method, detail):
         with self.lock:
@@ -172,6 +229,8 @@ class Session:
         self.identity = secrets.randbits(52)
         self.subscription = {}
         self.stats_sample = None
+        self.services = {}
+        self.identified = False
         self.fluidd = False
         self.flush_at = None
         self.previous = {}
@@ -235,20 +294,35 @@ class Session:
                     for k in ("client_name", "version", "type", "url")
                 )
             )
+            if self.identified:
+                raise Failure(409, "Already identified")
+            kind = args["type"].lower()
+            require(kind in ("web", "mobile", "desktop", "display", "bot", "agent", "other"))
             if not self.authorized or "api_key" in args:
                 key = args.get("api_key")
                 if not isinstance(key, str) or not hmac.compare_digest(
                     key.encode(), self.server.key.encode()
                 ):
                     raise Failure(401, "API key required")
-                self.authorized = True
-            self.fluidd = args["type"] == "web" and args["client_name"].lower() in (
+            if kind == "agent":
+                if not self.server.control:
+                    raise Failure(403, "Read-only bridge")
+                self.server.events.register_agent(self, args)
+            self.authorized = self.identified = True
+            self.fluidd = kind == "web" and args["client_name"].lower() in (
                 "qidi tech",
                 "fluidd",
             )
             return {"connection_id": self.identity}
         if not self.authorized:
             raise Failure(401, "API key required")
+        if self.live and method in (
+            "connection.send_event",
+            "printer.connection.send_event_to_all",
+        ):
+            return self.server.events.agent_event(
+                self, args, method == "printer.connection.send_event_to_all"
+            )
         if self.live and method == "server.websocket.id":
             return {"websocket_id": self.identity}
         if self.live and method == "printer.objects.subscribe":
@@ -294,7 +368,33 @@ class Session:
         result = self.server.invoke(verb, path, args)
         if self.live and method == "machine.proc_stats":
             self.stats_sample = result["moonraker_stats"][-1]
+        if self.live and method == "server.mqtt.mqtt_status":
+            self.services["mqtt"] = {"status": result["mqtt_status"]}
+        if self.live and method == "machine.timelapse.get_settings":
+            self.services["timelapse"] = {"enabled": result["enabled"]}
         return result
+
+    def service_update(self):
+        """Track service changes separately from Klipper object subscriptions."""
+        if not self.services or not self.authorized:
+            return None
+        changes = {}
+        for name, previous in self.services.items():
+            if name == "mqtt":
+                broker = self.server.broker
+                current = {"status": "online" if broker and broker.online else "offline"}
+            else:
+                current = {"enabled": self.server.recorder.settings["enabled"]}
+            if previous != current:
+                changes[name] = current
+        if changes:
+            self.services.update(changes)
+            return {
+                "jsonrpc": "2.0",
+                "method": "notify_moonraker_status_update",
+                "params": [changes, time.monotonic()],
+            }
+        return None
 
     def stats_update(self):
         if self.stats_sample is None or not self.authorized:
@@ -342,7 +442,6 @@ class Session:
 def websocket(handler, authorized):
     """Upgrade a loopback connection. Websockets is optional for HTTP hosts."""
     import select
-    import time
     from concurrent.futures import ThreadPoolExecutor
 
     try:
@@ -415,7 +514,7 @@ def websocket(handler, authorized):
                 refresh = now + 0.5
                 for notice in server.events.pending(client):
                     protocol.send_text(json.dumps(notice, allow_nan=False).encode())
-                for event in (client.update(), client.stats_update()):
+                for event in (client.update(), client.stats_update(), client.service_update()):
                     if event:
                         protocol.send_text(json.dumps(event, allow_nan=False).encode())
             for data in protocol.data_to_send():

@@ -200,6 +200,8 @@ def connected(profile, stop, query, *, broker=None):
                 due = now + 0.5
             else:
                 session.poll(now)
+            if broker and started:
+                broker.flush_event(session)
         return started
     finally:
         if broker:

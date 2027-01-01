@@ -268,3 +268,57 @@ def test_mqtt_job_admission_is_opt_in_fresh_and_targeted(monkeypatch, condition)
         assert "private" not in str(sent)
     else:
         assert not calls and not sent
+
+
+def test_agent_broadcast_delivery_boundaries(monkeypatch):
+    from unofficial.handover import mqtt_bridge, reporting
+
+    record = profile()
+    monkeypatch.setattr(bridge, "read", lambda path: record)
+    server = SimpleNamespace(control=True, closing=threading.Event())
+    sent = []
+    client = SimpleNamespace(publish=lambda t, p, **kw: sent.append((t, json.loads(p), kw)))
+    reporter = reporting.Session(client, serial="test-printer", version="1", ver="1")
+    reporter.connect(shard="test", user="example")
+    sent.clear()
+    detail = {"event": "ready", "data": False}
+    rules = ["fixture:ready"]
+    for invalid in (["fixture:*"], ["fixture"], ["fixture:ready/#"], ["x:connected"]):
+        with pytest.raises(ValueError):
+            mqtt_bridge.Broker(server, None, False, invalid)
+    controller = mqtt_bridge.Broker(server, None, False)
+    controller.online = True
+    controller.broadcast("fixture", detail)
+    controller.flush_event(reporter)
+    assert not sent
+    controller = mqtt_bridge.Broker(server, None, False, rules)
+    controller.broadcast("fixture", detail)
+    controller.online = True
+    controller.broadcast("other", detail)
+    controller.broadcast("fixture", {"event": "other"})
+    controller.flush_event(reporter)
+    assert not sent
+    controller.broadcast("fixture", detail)
+    controller.online = False
+    controller.online = True
+    controller.flush_event(reporter)
+    assert not sent
+    clock = [0]
+    monkeypatch.setattr(mqtt_bridge, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    controller.broadcast("fixture", detail)
+    clock[0] = 10
+    controller.flush_event(reporter)
+    assert not sent
+    for i in range(20):
+        controller.broadcast("fixture", dict(detail, data=i))
+    for _ in range(20):
+        controller.flush_event(reporter)
+    assert len(sent) == 8
+    assert [msg["data"]["params"][0]["data"] for _, msg, _ in sent] == list(range(8))
+    server.control = False
+    with pytest.raises(ValueError):
+        mqtt_bridge.Broker(server, None, False, rules)
+    server.control = True
+    record["bound"] = False
+    with pytest.raises(ValueError):
+        mqtt_bridge.Broker(server, None, False, rules)

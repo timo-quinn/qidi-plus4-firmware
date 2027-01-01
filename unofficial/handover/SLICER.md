@@ -258,6 +258,71 @@ is refused while the first is pending. Batch requests remain sequential.
 Identified Fluidd and QIDI Tech sessions get a follow-up status update
 after an isolated change so the client redraws even when the printer is quiet.
 
+### Agent events and service status
+
+An authenticated WebSocket can identify once. In `--control` mode use
+`type: "agent"` and a unique `client_name` to send events. The name,
+version, type and URL become public to all authenticated listeners.
+Keep credentials out of these fields. `server.extensions.list` or
+`GET /server/extensions/list` returns the current `agents` array.
+
+| WebSocket method | `notify_agent_event` payload in `params[0]` |
+| --- | --- |
+| Agent identification | `agent`, `event: "connected"` and public client metadata in `data` |
+| `connection.send_event` | `agent`, `event` and optional `data` |
+| `printer.connection.send_event_to_all` | `event` and optional `data` without the sender name |
+| Socket close | `agent` and `event: "disconnected"` |
+
+Both event methods return `"ok"` for local acceptance. Send a printable
+event name up to 128 characters and at most 16 KiB of encoded event
+detail. The bridge reserves the two lifecycle names. Local notifications
+include the sender. [MQTT forwarding](REPORTING.md#agent-broadcasts)
+requires separate configuration. Agent names are client claims. Never
+use these messages as permission to start a job or operate hardware.
+The bridge does not register arbitrary remote methods.
+
+A live query of `server.mqtt.mqtt_status` or `machine.timelapse.get_settings`
+also starts tracking that service on the connection. Changes arrive as
+`notify_moonraker_status_update` with `[changes, monotonic_seconds]`.
+The tracked fields are `mqtt.status` and `timelapse.enabled`. This is
+independent of `printer.objects.subscribe`. The subscription trigger is a
+bridge convention. The [stock research](../../docs/firmware/FIRMWARE-2.1.1.md#local-moonraker-and-agent-integration)
+establishes the message format. The stock live trigger remains unverified.
+
+### QIDI client library and materials
+
+Use authenticated GET requests without parameters or the corresponding
+JSON-RPC method with dots in place of slashes. These views work in
+read-only mode. The independent bridge answers from local data without
+running the stock agent.
+
+| Path | Result |
+| --- | --- |
+| `/api/qidiclient/files/list` | Prepared files under `/gcodes`, including indexed USB jobs, stored plate index, estimates, material comments and thumbnail dimensions and byte counts |
+| `/api/qidiclient/files/stats` | File and plate counts, counts by extension, total estimated seconds and whole grams |
+| `/api/qidiclient/config/offical_filament_list` | Material, temperature, colour and vendor tables keyed by numeric ID, when configured |
+
+The list counts only the selected plate of each uploaded archive. Object
+skipping is unavailable and `print_objects` is empty. Display weight is
+truncated to whole grams per file. Unknown estimates contribute zero.
+Re-upload older entries to capture newly supported slicer comments.
+
+To enable the catalogue, pass `--filament-catalog /path/to/officiall_filas_list.cfg`
+to the bridge. Use a local INI file of at most 64 KiB intended for
+sharing with authenticated clients. The bridge snapshots it at startup,
+checks fields and publishes a normalised read-only copy under
+`/server/files/config/officiall_filas_list.cfg`. Blank numbered slots
+keep their positions and are omitted from JSON. No temperatures in this
+file set heater targets, authorise drying or override commissioned limits.
+The original 2.1.3 file is not included.
+
+The 2.1.3 extension module has the same digest as
+[2.1.1](../../analysis/firmware/2.1.1/native-components.csv).
+The three GET handlers delegate to the stock display agent. Its
+`getAllFilesInfoAsJson`, `getFilesStatistics` and `getOfficalFilamentList`
+routines establish the field names and types. Virtual paths, selected
+plate handling and missing values here are local conventions.
+
 ### Local dashboard
 
 The optional server reads a trusted web build from a local ZIP with
