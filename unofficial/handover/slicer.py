@@ -42,6 +42,7 @@ if __package__:
         usb,
     )
     from . import panel_files as catalog
+    from .announcements import Announcements
     from .job_history import History
     from .job_library import (
         MAX_JOB,
@@ -71,6 +72,7 @@ else:
     import studio
     import timelapse
     import usb
+    from announcements import Announcements
     from job_history import History
     from job_library import (
         MAX_JOB,
@@ -577,6 +579,8 @@ class Server(ThreadingHTTPServer):
         self.events = bridge_rpc.Notifications()
         self.status_queries = itertools.count()
         initial = self.snapshot(history=True)
+        self.announcements = Announcements(self.events)
+        self.announcements.observe(initial)
         self.host = dashboard.Host(network_interfaces)
         self.host.observe()
         self.temperatures = Temperatures()
@@ -869,6 +873,7 @@ class Server(ThreadingHTTPServer):
         # Observe local and panel controls even with no HTTP clients. Keep
         # polling and disk I/O off the accept and emergency control paths.
         while not stop.wait(0.5 if self.recorder else 1):
+            self.announcements.wake(time.time())
             try:
                 sample = self.read_status(
                     {
@@ -885,10 +890,12 @@ class Server(ThreadingHTTPServer):
                             "timelapse",
                             "slot",
                             "colour",
+                            "feed",
                             "reader_labels",
                         ],
                     },
                 )
+                self.announcements.observe(sample)
                 self.history.observe(sample)
                 self.temperatures.observe(sample)
                 self.host.observe()
@@ -1361,6 +1368,7 @@ class Server(ThreadingHTTPServer):
                 "database",
                 "machine",
                 "proc_stats",
+                "announcements",
                 "data_store",
                 "sensor",
             ]
@@ -1419,6 +1427,27 @@ class Server(ThreadingHTTPServer):
             return "ok"
         if method == "GET" and path == "/server/info":
             return self.server_info()
+        if method == "GET" and path == "/server/announcements/feeds":
+            require(not params)
+            return {"feeds": ["plus4"]}
+        if method == "GET" and path == "/server/announcements/list":
+            include = params.get("include_dismissed", "true")
+            require(not set(params) - {"include_dismissed"} and include in ("true", "false"))
+            return {"entries": self.announcements.entries(include == "true"), "feeds": ["plus4"]}
+        if method == "POST" and path in (
+            "/server/announcements/update",
+            "/server/announcements/dismiss",
+        ):
+            if not self.control:
+                raise Failure(403, "Read-only bridge")
+            if path.endswith("/dismiss"):
+                return self.announcements.dismiss(params)
+            require(
+                not set(params) - {"subscriptions"}
+                and params.get("subscriptions", "plus4") in ("plus4", ["plus4"])
+            )
+            changed = self.announcements.observe(self.snapshot(history=True))
+            return {"entries": self.announcements.entries(), "modified": changed}
         if method == "GET" and path == "/server/extensions/list":
             require(not params)
             return self.events.list_agents()

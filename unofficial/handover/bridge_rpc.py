@@ -18,6 +18,8 @@ LIMIT = 64 * 1024
 READ = {
     "server.info",
     "server.extensions.list",
+    "server.announcements.list",
+    "server.announcements.feeds",
     "api.qidiclient.files.list",
     "api.qidiclient.config.offical_filament_list",
     "api.qidiclient.files.stats",
@@ -49,6 +51,8 @@ READ = {
     "server.job_queue.status",
 }
 CONTROL = {
+    "server.announcements.update",
+    "server.announcements.dismiss",
     "printer.breakheater",
     "printer.breakmacro",
     "printer.emergency_stop",
@@ -403,6 +407,8 @@ class Session:
         else:
             raise Failure(-32601, "Method not found")
         if method not in (
+            "server.announcements.update",
+            "server.announcements.dismiss",
             "server.job_queue.post_job",
             "printer.print.start",
             "printer.multi_color_controller.set_filament_info",

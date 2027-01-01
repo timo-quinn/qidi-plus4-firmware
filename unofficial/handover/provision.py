@@ -189,6 +189,7 @@ def prepare(
             "power_loss.py",
             "preferences.py",
             "dashboard.py",
+            "announcements.py",
             "manual.py",
             "print_status.py",
             "bridge_rpc.py",

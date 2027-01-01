@@ -4616,3 +4616,100 @@ def test_network_partial_and_malformed_samples(monkeypatch):
     assert not dash.links({"eth0"})
     monkeypatch.setattr(dash, "read", lambda p: "eth0: 100 20 30\neth0: bad " + "0 " * 15)
     assert not dash.traffic({"eth0"}, {}, 1)
+
+
+def test_announcements_follow_native_faults_without_exposing_jobs(client):
+    request, calls, status, server = client
+    live = slicer.bridge_rpc.Session(server, live=True)
+    guest = slicer.bridge_rpc.Session(server, live=True, authorized=False)
+    for s in (live, guest):
+        server.events.connect(s)
+    assert "announcements" in request("/server/info")[1]["result"]["components"]
+    assert live.call("server.announcements.feeds", {}) == {"feeds": ["plus4"]}
+    assert live.call("server.announcements.list", {}) == {"entries": [], "feeds": ["plus4"]}
+    status["plus4_handover"]["colour"] = {
+        "phase": "fault",
+        "fault_id": "sensitive",
+        "reason": "private",
+    }
+    result = live.call("server.announcements.update", {"subscriptions": ["plus4"]})
+    # A periodic observation can win the race with an explicit refresh.
+    assert type(result["modified"]) is bool
+    [entry] = result["entries"]
+    assert entry["source"] == "internal" and entry["feed"] == "plus4" and not entry["dismissed"]
+    assert "private" not in str(entry) and "sensitive" not in str(entry)
+    assert entry["title"] == "Box service stopped"
+    assert server.events.pending(live) == [
+        {"jsonrpc": "2.0", "method": "notify_announcement_update", "params": [{"entries": [entry]}]}
+    ]
+    ident = {"entry_id": entry["entry_id"]}
+    url = "/server/announcements/"
+    assert request(url + "dismiss", dict(ident, wake_time=30)) == (200, {"result": ident})
+    assert live.call("server.announcements.dismiss", ident) == ident
+    assert request(url + "list?include_dismissed=false")[1]["result"]["entries"] == []
+    [notice] = server.events.pending(live)
+    assert notice["method"] == "notify_announcement_dismissed" and notice["params"] == [ident]
+    [row] = live.call("server.announcements.list", {})["entries"]
+    assert row["dismiss_wake"] == row["date_dismissed"] + 30
+    server.announcements.wake(row["dismiss_wake"])
+    [notice] = server.events.pending(live)
+    assert notice["method"] == "notify_announcement_wake" and notice["params"] == [ident]
+    assert live.call("server.announcements.list", {"include_dismissed": False})["entries"] == [
+        entry
+    ]
+    assert request(url + "update", {})[1]["result"]["modified"] is False
+    status["plus4_handover"]["colour"] = None
+    status["plus4_run_log"] = {
+        "version": 1,
+        "storage": "ready",
+        "recent": [["a" * 32, "tmpabcde123.gcode", "interrupted", 1720000000, 15, 10, 22]],
+    }
+    result = request(url + "update", {})[1]["result"]
+    [interrupted] = result["entries"]
+    assert interrupted["title"] == "Print interrupted" and "tmpabcde123" not in str(result)
+    assert request(url + "dismiss", ident)[0] == 404
+    status["plus4_run_log"]["recent"] = []
+    assert request(url + "update", {})[1]["result"]["entries"] == []
+    assert not calls and not server.events.pending(guest)
+
+
+def test_announcements_refuse_invalid_requests_and_read_only_writes(client):
+    request, calls, _status, server = client
+    url = "/server/announcements/"
+    for bad in (True, 0, 1.5, -1, "3.2", 10**14):
+        assert request(url + "dismiss", {"entry_id": "a", "wake_time": bad})[0] == 400
+    assert request(url + "list?include_dismissed=maybe")[0] == 400
+    assert request(url + "update", {"subscriptions": ["http://invalid"]})[0] == 400
+    server.control = False
+    assert request(url + "list")[0] == 200
+    assert request(url + "dismiss", {"entry_id": "a"})[0] == 403
+    assert request(url + "update", {})[0] == 403
+    assert not calls
+
+
+def test_announcements_wake_only_for_the_same_incident():
+    events = slicer.bridge_rpc.Notifications()
+    announcements = slicer.Announcements(events)
+
+    def observe(stamp, key):
+        status = {
+            "plus4_handover": {"colour": {"phase": "fault", "fault_id": key}},
+            "plus4_run_log": {"storage": "fault", "recent": [["invalid"]]},
+        }
+        return announcements.observe({"eventtime": stamp, "status": status})
+
+    assert observe(2, "first")
+    [storage] = [
+        row for row in announcements.entries() if row["title"] == "Print history unavailable"
+    ]
+    [box] = [row for row in announcements.entries() if row["title"] == "Box service stopped"]
+    announcements.dismiss({"entry_id": box["entry_id"], "wake_time": 1})
+    announcements.dismiss({"entry_id": storage["entry_id"]})
+    assert not announcements.entries(False)
+    assert not observe(3, "first") and not observe(1, "other")
+    assert observe(4, "replacement")
+    [replacement] = announcements.entries(False)
+    assert replacement["title"] == box["title"] and replacement["entry_id"] != box["entry_id"]
+    announcements.dismiss({"entry_id": replacement["entry_id"]})
+    announcements.wake(replacement["date"] + 3600)
+    assert not announcements.entries(False)

@@ -1029,6 +1029,33 @@ started a fresh copy. The packaged Klippy replay below the HTTP layer
 uses file output and no physical heat. Restart and configuration editing
 remain unavailable.
 
+### Printer announcements
+
+The local `plus4` feed reports a stopped Box operation, a print history
+storage fault or an interrupted last job. Inspect the machine locally.
+An interruption notice alone cannot establish that a recovery checkpoint
+exists or that continuation is possible. No job names, private service
+tickets or raw device errors are included.
+
+Use the Fluidd notification bell or `GET /server/announcements/list`.
+`include_dismissed=false` hides dismissed rows. The bridge observes the
+native status during its regular sample. An incident disappears when its
+condition clears. A replacement fault receives a new ID.
+
+| JSON-RPC | HTTP | Behaviour |
+| --- | --- | --- |
+| `server.announcements.feeds` | `GET /server/announcements/feeds` | List the built-in feed. |
+| `server.announcements.list` | `GET /server/announcements/list` | Return the latest incidents first. |
+| `server.announcements.update` | `POST /server/announcements/update` | Refresh from the local print service. Requires `--control`. |
+| `server.announcements.dismiss` | `POST /server/announcements/dismiss` | Supply `entry_id` and optionally `wake_time` in positive whole seconds. Requires `--control`. |
+
+Authorised WebSocket clients receive `notify_announcement_update`,
+`notify_announcement_dismissed` and `notify_announcement_wake`.
+Dismissal applies to all clients of this bridge until a reminder, a
+new incident or a bridge restart. It cannot clear a printer fault,
+release a recovery checkpoint or resume motion. Remote feed subscriptions
+and persistent dismissals are unsupported.
+
 ### Network interface reporting
 
 By default, both network maps are empty. Add `--network-interface eth0`
