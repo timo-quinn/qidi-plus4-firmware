@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from concurrent.futures import Future, TimeoutError
 from urllib.parse import quote
 
 if __package__:
@@ -21,6 +22,7 @@ LEVELLING = {
     "BED_MESH_CALIBRATE": "dashboard-mesh",
 }
 LIMIT = 64 * 1024
+AGENT_TIMEOUT = 5
 READ = {
     "server.info",
     "server.extensions.list",
@@ -62,7 +64,16 @@ READ = {
     "server.history.totals",
     "server.job_queue.status",
 }
+MQTT_CONTROL = {
+    "server.mqtt.publish",
+    "server.mqtt.subscribe",
+    "server.mqtt.connect",
+    "server.mqtt.disconnect",
+    "server.mqtt.server_change",
+}
 CONTROL = {
+    "server.extensions.request",
+    *MQTT_CONTROL,
     "server.announcements.update",
     "server.announcements.dismiss",
     "printer.breakheater",
@@ -94,6 +105,8 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "server.announcements.post_feed": ("POST", "/server/announcements/feed"),
+    "server.announcements.delete_feed": ("DELETE", "/server/announcements/feed"),
     "server.database.post_backup": ("POST", "/server/database/backup"),
     "server.database.delete_backup": ("DELETE", "/server/database/backup"),
     "server.database.config.delete": ("DELETE", "/server/database/config/delete"),
@@ -163,6 +176,7 @@ class Notifications:
         self.lock = threading.RLock()
         self.listeners = {}
         self.agents = {}
+        self.calls = {}
         self.klippy_state = None
         self.klippy_sample = -1
         self.last_disconnect = -1
@@ -194,6 +208,9 @@ class Notifications:
     def disconnect(self, session):
         with self.lock:
             self.listeners.pop(session, None)
+            for target, future in self.calls.values():
+                if target is session and not future.done():
+                    future.set_exception(Failure(503, "Agent disconnected"))
             public = self.agents.pop(session, None)
             if public:
                 self.publish(
@@ -203,6 +220,65 @@ class Notifications:
     def list_agents(self):
         with self.lock:
             return {"agents": list(self.agents.values())}
+
+    def request_agent(self, args, allowed, caller=None):
+        name = args.get("agent")
+        method = args.get("method")
+        arguments = args.get("arguments")
+        require(
+            isinstance(name, str)
+            and isinstance(method, str)
+            and set(args) <= {"agent", "method", "arguments"}
+            and (arguments is None or isinstance(arguments, (list, dict)))
+        )
+        if (name, method) not in allowed:
+            raise Failure(403, "Agent method disabled")
+        with self.lock:
+            target = next((s for s, info in self.agents.items() if info["name"] == name), None)
+            if target is None:
+                raise Failure(404, "Agent not connected")
+            if caller is target:
+                raise Failure(409, "Cannot call the requesting agent")
+            outbox = self.listeners[target]
+            if outbox is None or len(outbox) == outbox.maxlen or len(self.calls) >= 8:
+                raise Failure(503, "Agent busy")
+            number = secrets.randbits(52)
+            while number in self.calls:
+                number = secrets.randbits(52)
+            item = {"jsonrpc": "2.0", "id": number, "method": method}
+            if arguments is not None:
+                item["params"] = arguments
+            require(len(json.dumps(item, allow_nan=False)) <= 16384)
+            future = Future()
+            self.calls[number] = (target, future)
+            outbox.append(item)
+        try:
+            return future.result(timeout=AGENT_TIMEOUT)
+        except TimeoutError:
+            raise Failure(504, "Agent request timed out") from None
+        finally:
+            with self.lock:
+                self.calls.pop(number, None)
+                if item in outbox:
+                    outbox.remove(item)
+
+    def agent_reply(self, session, item):
+        number = item.get("id")
+        if type(number) is not int:
+            return
+        with self.lock:
+            target, future = self.calls.get(number, (None, None))
+            if target is not session or future.done():
+                return
+            try:
+                require(
+                    set(item) == {"jsonrpc", "id", "result"}
+                    and len(json.dumps(item, allow_nan=False)) <= 16384
+                )
+            except (ValueError, RecursionError):
+                future.set_exception(Failure(502, "Agent request failed"))
+            else:
+                future.set_result(item["result"])
 
     def register_agent(self, session, info):
         # Never include authentication parameters in shared metadata.
@@ -327,7 +403,15 @@ class Session:
             and self.authorized
             and isinstance(payload, dict)
             and (
-                payload.get("method") in ("printer.print.start", "server.job_queue.start")
+                payload.get("method")
+                in (
+                    "server.announcements.post_feed",
+                    "server.announcements.update",
+                    "printer.print.start",
+                    "server.job_queue.start",
+                    "server.extensions.request",
+                    *MQTT_CONTROL,
+                )
                 or script.startswith("G28")
                 or script.split(maxsplit=1)[:1] == ["READ_RFID"]
                 or script in ("BED_MESH_CALIBRATE", "Z_TILT_ADJUST")
@@ -337,6 +421,16 @@ class Session:
         return self.respond(payload)
 
     def respond(self, item):
+        if (
+            self.live
+            and self.authorized
+            and isinstance(item, dict)
+            and item.get("jsonrpc") == "2.0"
+            and "method" not in item
+            and ("result" in item or "error" in item)
+        ):
+            self.server.events.agent_reply(self, item)
+            return None
         if (
             not isinstance(item, dict)
             or item.get("jsonrpc") != "2.0"
@@ -438,8 +532,12 @@ class Session:
         else:
             raise Failure(-32601, "Method not found")
         if method not in (
+            *MQTT_CONTROL,
+            "server.extensions.request",
             "server.announcements.update",
             "server.announcements.dismiss",
+            "server.announcements.post_feed",
+            "server.announcements.delete_feed",
             "server.job_queue.post_job",
             "printer.print.start",
             "printer.multi_color_controller.set_filament_info",
@@ -468,6 +566,8 @@ class Session:
                 self.failed_mesh_save = True
             elif self.failed_mesh_save and instruction.split() == ["BED_MESH_PROFILE", "REMOVE"]:
                 raise Failure(409, "Profile save failed. Check the existing mesh before removal.")
+        if self.live and method == "server.extensions.request":
+            return self.server.invoke(verb, path, args, caller=self)
         result = self.server.invoke(verb, path, args)
         if saving:
             self.failed_mesh_save = False

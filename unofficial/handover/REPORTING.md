@@ -223,10 +223,59 @@ QoS 1 reply. Job access and model sharing are independent permissions.
 A local Mosquitto test checked the correlated reply with synthetic data.
 The vendor service and app have not been tested.
 
+## Local broker controls
+
+The bridge supports the local stock MQTT methods below. Keep the
+standalone reporter stopped. Use a dedicated broker account, set
+`--control --mqtt-profile /private/main.json --mqtt-control` and
+configure the broker ACLs for each extra application topic. Every
+authenticated control client can use the enabled operations. Incoming
+device messages cannot invoke them.
+
+| JSON-RPC method | HTTP POST under `/server/mqtt/` | Input and result |
+| --- | --- | --- |
+| `server.mqtt.mqtt_status` | `mqtt_status` | No parameters. Also accepts GET and works without control. Returns `{"mqtt_status":"online"}` or `{"mqtt_status":"offline"}`. |
+| `server.mqtt.connect` | `connect` | No parameters. Resume reporting and wait for the online status. |
+| `server.mqtt.disconnect` | `disconnect` | No parameters. Close this session, stop retries and return offline status. |
+| `server.mqtt.server_change` | `server_change` | Select a provisioned name with `{"server":"lab"}`. Returns the selected server on connection or a region error for an unknown name. |
+| `server.mqtt.publish` | `publish` | Send `{"topic":"bench/status","payload":{"ready":true},"qos":1,"retain":true}`. Returns the topic on completion. |
+| `server.mqtt.subscribe` | `subscribe` | Read one message with `{"topic":"bench/status","timeout":2}`. Returns the topic and decoded payload, including a retained message if present. |
+
+Add `--mqtt-publish bench/status` and `--mqtt-subscribe bench/status`
+independently. Repeat each flag for additional exact topics. Device,
+user and reporting routes, wildcards and system topics are reserved.
+The default QoS is 0. Levels 1 and 2 are supported. Retention defaults to
+false. Omitted or null payload sends zero bytes, which can clear a retained
+value when sent with retention. Strings use UTF-8. Other JSON values use
+JSON encoding. Reads try JSON first and fall back to plain UTF-8.
+Keep payloads within 16 KiB. Use up to eight pending requests with
+one reader per topic. Timeouts are positive seconds up to 30, default 5.
+A timed-out publish may already have reached the broker. Check before
+retrying. Pending requests end on disconnect.
+
+For a second region, add `--mqtt-server lab=/private/lab.json` with
+the same serial, version fields, bound user and device topic. The
+primary profile is named `default`. The bridge rechecks the primary
+and selected profiles on each connection. Restart after editing them.
+Binding loss stops the worker even if a client requests reconnection.
+The region choice and manual disconnect last until the bridge restarts.
+Region switching is unavailable with `--mqtt-jobs` or
+`--device-report-profile` because those features rely on a fixed origin.
+Only provision regions trusted with the same data and topic permissions.
+
+The 2.1.3 MQTT export registers the POST routes in `decompiled.c`
+lines 76174–77012. The handlers in `coroutines.c` cover disconnect
+(1521–1780), region selection (22716–23400), connect (27655–28150),
+publish (38495–39398) and a single-message read (52801–54500).
+The permission flags, limits and region provisioning are independent
+bridge choices. The [TLS tests](../tests/test_cloud.py) use synthetic
+profiles on a loopback broker. Vendor regions and app behaviour remain
+unverified.
+
 ## Broker job requests
 
 Run the [slicer bridge](SLICER.md#remote-start) with `--mqtt-profile`
-to share the reporter with the bridge. This reads the profile once and
+to share the reporter with the bridge. This pins the profile at startup and
 keeps the same commissioned Klipper instance across reconnects. Restart
 the bridge to change the binding. Stop the standalone client first.
 `GET /server/mqtt/mqtt_status` and `server.mqtt.mqtt_status` return

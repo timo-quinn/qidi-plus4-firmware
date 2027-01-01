@@ -38,6 +38,7 @@
 !unofficial/handover/camera.py
 !unofficial/handover/timelapse.py
 !unofficial/handover/reporting.py
+!unofficial/handover/mqtt_controls.py
 !unofficial/handover/mqtt_bridge.py
 !unofficial/handover/mqtt_report.py
 !unofficial/handover/studio.py

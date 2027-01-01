@@ -97,6 +97,96 @@ def test_focus_has_no_control_channel_or_retained_replay():
     assert calls == [("focus.start", {"objects": {"extruder": []}, "expireAt": 123})]
 
 
+@pytest.mark.parametrize(
+    "topic", ["d/fixture", "u/operator", "up/report", "x/#", "$SYS/a", "+", "a\x00b", ""]
+)
+def test_application_topics_cannot_share_service_routes(topic):
+    from unofficial.handover.mqtt_controls import Exchange
+
+    for publish, subscribe in (([topic], []), ([], [topic])):
+        with pytest.raises(ValueError):
+            Exchange(None, publish, subscribe)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"qos": True},
+        {"qos": -1},
+        {"qos": 3},
+        {"retain": 1},
+        {"timeout": float("nan")},
+        {"timeout": False},
+        {"timeout": 31},
+        {"timeout": 0},
+        {"payload": [float("inf")]},
+        {"payload": "å" * 8193},
+        {"host": "example.invalid"},
+    ],
+)
+def test_invalid_mqtt_request_never_queued(values):
+    from unofficial.handover.job_library import Failure
+    from unofficial.handover.mqtt_controls import Exchange
+
+    exchange = Exchange(None, ["example"], [])
+    with pytest.raises(Failure) as exc:
+        exchange.request("publish", dict(values, topic="example"))
+    assert exc.value.status == 400
+    assert not exchange.pending
+
+
+def test_mqtt_session_rejects_cross_binding_and_commands_from_broker(monkeypatch):
+    from unofficial.handover import bridge_rpc, mqtt_bridge
+    from unofficial.handover.job_library import Failure
+
+    server = SimpleNamespace(control=True, closing=threading.Event(), cloud=True)
+    monkeypatch.setattr(
+        bridge, "read", lambda path: profile() if path == "base" else profile(user="other")
+    )
+    with pytest.raises(ValueError):
+        mqtt_bridge.Broker(server, "base", False, control=True, regions={"lab": "other"})
+    broker = mqtt_bridge.Broker(server, "base", True, control=True)
+    for method in bridge_rpc.MQTT_CONTROL:
+        with pytest.raises(Failure) as exc:
+            broker.dispatch(method, {}, 1)
+        assert exc.value.status == -32601
+    broker.stop = threading.Event()
+    broker.stop.set()
+    with pytest.raises(Failure) as exc:
+        broker.request("connect", {})
+    assert exc.value.status == 503 and broker.stop.is_set()
+
+
+def test_timeout_cannot_replay_unsent_publish_or_late_message():
+    from unofficial.handover.job_library import Failure
+    from unofficial.handover.mqtt_controls import Exchange, Request
+
+    broker = SimpleNamespace(lock=threading.Lock(), online=True, stopping=lambda: False)
+    exchange = Exchange(broker, ["test"], ["test"])
+    with pytest.raises(Failure) as exc:
+        exchange.request("publish", {"topic": "test", "timeout": 0.001})
+    assert exc.value.status == 504
+    exchange.poll(None)
+    assert not exchange.pending
+    closed = []
+    client = SimpleNamespace(
+        subscribe=lambda topic, qos: (0, 17), unsubscribe=lambda topic: (closed.append(topic), 18)
+    )
+    for data, status in [(b"bad\xff", 502), (b"x" * 17000, 502), (b"123", 200), (b"1e999", 502)]:
+        req = Request("subscribe", {"topic": "test"}, {"test"})
+        exchange.pending.append(req)
+        exchange.poll(client)
+        exchange.incoming(SimpleNamespace(topic="test", payload=b"late"))
+        exchange.subscribed(17, True)
+        exchange.incoming(SimpleNamespace(topic="test", payload=data))
+        exchange.incoming(SimpleNamespace(topic="test", payload=b"extra"))
+        exchange.poll(client)
+        assert req.status == status and req.done.is_set() and not exchange.pending
+        if status == 200:
+            assert req.result["payload"] == 123
+    assert closed == ["test"] * 4
+
+
 def test_studio_mqtt_guard_release_classification_stays_private(monkeypatch):
     from unofficial.handover import reporting
 

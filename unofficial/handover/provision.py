@@ -49,6 +49,7 @@ RUNTIME = (
     "camera.py",
     "timelapse.py",
     "reporting.py",
+    "mqtt_controls.py",
     "mqtt_bridge.py",
     "mqtt_report.py",
     "device_report.py",

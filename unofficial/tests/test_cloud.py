@@ -531,6 +531,174 @@ def test_old_cancel_cannot_cross_transfer_publication(source, bench, monkeypatch
         assert len(bench.called) == 2
 
 
+def test_remote_announcement_feeds_survive_restart_and_bad_updates(bench, source):
+    options = {"announcement_origin": source.origin, "announcement_ca": source.ca}
+    source.body = b"""<rss><channel><item><guid>updates/new</guid>
+        <title>New build</title><link>https://example.invalid/notice</link>
+        <description>Example</description><category>normal</category>
+        <pubDate>Sat, 02 Jan 2027 01:00:00 GMT</pubDate></item></channel></rss>"""
+    with bench.server(None, **options) as server:
+        call = bridge_rpc.Session(server).call
+        for name in ("../secret", "https://example.invalid", "bad?query", None):
+            with pytest.raises((ValueError, Failure)):
+                call("server.announcements.post_feed", {"name": name})
+        assert not source.requests
+        assert call("server.announcements.post_feed", {"name": "Updates"}) == {
+            "feed": "updates",
+            "action": "added",
+        }
+        assert call("server.announcements.post_feed", {"name": "updates"})["action"] == "skipped"
+        assert source.requests == [("/assets/updates.xml", None)]
+        [entry] = call("server.announcements.list", {})["entries"]
+        assert entry["entry_id"] == "updates/new" and entry["description"] == "Example"
+        assert not call("server.announcements.update", {"subscriptions": ["updates"]})["modified"]
+        call("server.announcements.dismiss", {"entry_id": "updates/new"})
+        assert not call("server.announcements.list", {"include_dismissed": False})["entries"]
+        source.status = 302
+        with pytest.raises(Failure):
+            call("server.announcements.update", {})
+        assert len(source.requests) == 3
+        assert call("server.announcements.list", {})["entries"][0]["dismissed"]
+    with bench.server(None, **options) as server:
+        call = bridge_rpc.Session(server).call
+        assert call("server.announcements.feeds", {}) == {"feeds": ["plus4", "updates"]}
+        assert call("server.announcements.list", {})["entries"] == [entry]
+        source.status = 200
+        old = source.body
+        for body in (
+            b"<!DOCTYPE rss>" + old,
+            old.replace(b"https://", b"javascript:"),
+            old.replace(b"updates/", b"plus4/"),
+            b"x" * 70000,
+        ):
+            source.body = body
+            with pytest.raises(Failure):
+                call("server.announcements.update", {"subscriptions": ["updates"]})
+            assert call("server.announcements.list", {})["entries"] == [entry]
+        source.body = old.replace(b"updates/new", b"updates/latest")
+        assert call("server.announcements.update", {})["modified"]
+        assert call("server.announcements.list", {})["entries"][0]["entry_id"] == "updates/latest"
+        assert call("server.announcements.delete_feed", {"name": "updates"}) == {
+            "feed": "updates",
+            "action": "removed",
+        }
+        with pytest.raises(Failure):
+            call("server.announcements.delete_feed", {"name": "plus4"})
+        assert call("server.announcements.list", {}) == {"entries": [], "feeds": ["plus4"]}
+    with bench.server(None, **options) as server:
+        assert server.announcements.feeds() == ["plus4"]
+    assert not bench.called
+
+
+def test_local_broker_controls_over_tls(tmp_path, bench, loopback_broker):
+    import http.client
+    from concurrent.futures import ThreadPoolExecutor
+
+    from unofficial.handover import mqtt_report
+
+    topic = "bench/status"
+
+    def profile(name):
+        path = tmp_path / name
+        path.write_text(
+            json.dumps(
+                dict(
+                    loopback_broker,
+                    host="127.0.0.1",
+                    client_id=name,
+                    username="fixture",
+                    password="disposable",
+                    serial="bench",
+                    version="2",
+                    ver="v1",
+                    shard=name,
+                    user="operator",
+                    bound=True,
+                    focus_topic="d/fixture",
+                    mapping={"standby": ["summary", "idle"]},
+                )
+            )
+        )
+        path.chmod(0o600)
+        return path
+
+    primary, alternate = profile("first"), profile("second")
+    with bench.server(
+        None,
+        mqtt_profile=primary,
+        mqtt_control=True,
+        mqtt_servers=[f"lab={alternate}"],
+        mqtt_publish=[topic],
+        mqtt_subscribe=[topic, "bench/empty"],
+    ) as server:
+
+        def post(action, **params):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=8)
+            try:
+                conn.request(
+                    "POST",
+                    "/server/mqtt/" + action,
+                    json.dumps(params),
+                    {"X-Api-Key": "a" * 64, "Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                data = json.loads(response.read())
+                return data["result"] if response.status == 200 else response.status
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            online, offline = {"mqtt_status": "online"}, {"mqtt_status": "offline"}
+            assert post("connect") == post("mqtt_status") == online
+            assert post("server_change", server="")["result"] == "error"
+            assert post("server_change", server="127.0.0.1")["result"] == "error"
+            assert post("publish", topic="d/fixture") == 403
+            assert post("subscribe", topic="bench/#") == 403
+            assert post("publish?topic=bench/status&qos=1&retain=true", payload="ok") == {
+                "topic": topic
+            }
+            assert post("subscribe?topic=bench/status&timeout=2") == {
+                "topic": topic,
+                "payload": "ok",
+            }
+            session = bridge_rpc.Session(server)
+            for payload in ({"sample": [1, False, None]}, "plain text"):
+                assert session.call(
+                    "server.mqtt.publish",
+                    {"topic": topic, "payload": payload, "qos": 1, "retain": True},
+                ) == {"topic": topic}
+                assert post("subscribe", topic=topic, qos=2, timeout=2) == {
+                    "topic": topic,
+                    "payload": payload,
+                }
+            assert post("subscribe", topic="bench/empty", timeout=0.35) == 504
+            assert post("server_change", server="lab") == {"server": "lab"}
+            assert server.broker.profile["shard"] == "second"
+            with ThreadPoolExecutor(1) as worker:
+                waiting = worker.submit(post, "subscribe", topic="bench/empty", timeout=4)
+                deadline = time.monotonic() + 2
+                while not server.broker.exchange.pending and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert post("subscribe", topic="bench/empty") == 409
+                assert post("disconnect") == post("disconnect") == offline
+                assert waiting.result(timeout=1) == 503
+            assert post("publish", topic=topic) == 503
+            assert post("connect") == online
+            assert post("server_change", server="default") == {"server": "default"}
+            assert server.broker.profile["shard"] == "first"
+            assert post("disconnect") == offline
+            mqtt_report.revocation(primary).touch()
+            assert post("server_change", server="lab") == 503
+            assert post("connect") == 503
+            assert post("mqtt_status") == offline
+            assert not bench.called
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_agent_broadcast_to_bound_user_over_tls(tmp_path, bench, loopback_broker):
     import paho.mqtt.client as mqtt
 

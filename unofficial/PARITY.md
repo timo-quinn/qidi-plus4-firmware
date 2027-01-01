@@ -17,6 +17,26 @@ No row here certifies physical operation or endorsement by QIDI.
 | Web and camera | [Read-only Moonraker queries](moonraker.py) and a commissioned [HTTP and WebSocket bridge](handover/SLICER.md#json-rpc-and-live-status) with JSON-RPC, [printer announcements and QIDIStudio incident updates](handover/SLICER.md#printer-announcements), [agent and service notifications](handover/SLICER.md#agent-events-and-service-status), [Klipper shutdown and connection events](handover/SLICER.md#klipper-connection-events), status subscriptions, [optional local dashboard](handover/SLICER.md#local-dashboard), [Fluidd preferences](handover/SLICER.md#dashboard-preferences), [QIDI client preferences](handover/SLICER.md#qidi-client-preferences), [local preference backup, restore and library compaction](handover/SLICER.md#preference-backups), [live print history](handover/SLICER.md#print-history) with [finished job corrections](handover/SLICER.md#correct-a-finished-history-entry), [attended motion, heat, tuning and single-spool object exclusion](handover/SLICER.md#manual-controls), [live endstops](handover/SLICER.md#live-endstops), [attended tramming, cold or heated calibration and session profiles](handover/SLICER.md#levelling-from-fluidd), [temperature history](handover/SLICER.md#heater-and-fan-graphs), [opt-in network addresses and traffic counters](handover/SLICER.md#network-interface-reporting), [serial, USB and video device listings](handover/SLICER.md#local-device-listings), [sensor readings, Box humidity history and change notifications](handover/SLICER.md#moonraker-sensor-queries) and file and queue notifications. [Camera discovery, JPEG and MJPEG](handover/SLICER.md#live-camera) with [saved client views](handover/SLICER.md#saved-camera-views) from a local service or direct V4L2 input and [layer and timed recordings](handover/SLICER.md#timelapse-recording) with target duration, orientation, JPEG previews, progress notifications, MP4 and ZIP export | Fluidd restart, configuration editing, unrestricted tuning ranges, complete Moonraker API, physical camera timing, motion-synchronised parked timelapse, Wi-Fi and network setup |
 | Mobile and remote services | [Read-only MQTT discovery, queries and subscription IDs](handover/REPORTING.md#read-only-broker-queries), [model configuration over HTTP, JSON-RPC and optional MQTT](handover/SLICER.md#model-configuration), [Print event notifications](handover/SLICER.md#print-event-notifications), [opt-in HTTPS status reports with local binding-loss handling](handover/REPORTING.md#periodic-https-device-reports) and [MQTT reporting](handover/REPORTING.md) from packaged Klippy and separate TLS tests of presence, job summaries with local ID fallback and focused status including [Box telemetry](handover/REPORTING.md#box-subscriptions) and [opt-in spool labels](handover/REPORTING.md#share-assigned-material-labels) on a loopback Mosquitto broker. [Opt-in agent broadcasts](handover/REPORTING.md#agent-broadcasts) to the bound user over TLS. [Remote job downloads and starts](handover/SLICER.md#remote-start) from a trusted HTTPS origin with plate selection, UID tracking and Box checks. [Opt-in broker job commands](handover/REPORTING.md#broker-job-requests) with correlated acknowledgements, job-specific pause, resume and cancel and [opt-in reconnection to active jobs](handover/SLICER.md#reconnect-to-an-active-remote-job) | Account pairing, device registration, QIDI broker and cloud job interoperability, app delivery of notifications, P2P video, remote control and update service interoperability |
 
+## Local RPC coverage
+
+The 2.1.3 xindi export lists 100 distinct method names in
+`decompiled.c` lines 15916–16216, counting `machine.update.status`
+once. With a simulated service behind the [bridge](handover/bridge_rpc.py),
+67 names reach a recognised route. This check counts a permission or
+parameter error as recognition. It cannot measure client compatibility
+or establish that the stock configuration enables every listed module.
+
+| Interface | Offline evidence |
+| --- | --- |
+| [MQTT controls](handover/REPORTING.md#local-broker-controls) | Connect, disconnect, select a provisioned region, publish and subscribe once over a disposable TLS broker. |
+| [Extension requests](handover/SLICER.md#agent-events-and-service-status) | Target an agent over a WebSocket, match replies by connection and ID, reject forged responses and expire pending calls. |
+| [Announcement feeds](handover/SLICER.md#printer-announcements) | Add, remove and refresh HTTPS subscriptions, recover the cache and retain local incidents independently. |
+
+The remaining 33 names cover printer and host service lifecycle (8),
+user administration (6), component updates (7), device power (6)
+and WLED (6). A stock client still needs testing with each supported
+operation and its actual parameters.
+
 ## Stock dashboard check
 
 The unmodified QIDI Tech Fluidd build from 2.1.3 connected to the bridge

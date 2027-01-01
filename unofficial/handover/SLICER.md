@@ -494,6 +494,25 @@ requires separate configuration. Agent names are client claims. Never
 use these messages as permission to start a job or operate hardware.
 The bridge does not register arbitrary remote methods.
 
+For a request and reply, explicitly enable a trusted method with
+`--control --agent-request fixture:status`. Each repeated option grants
+all authenticated control clients one exact agent and method pair.
+Use `POST /server/extensions/request` or `server.extensions.request`
+with `{"agent":"fixture","method":"status","arguments":{"slot":1}}`.
+Optional arguments may be an object or array. Only the named agent
+receives the JSON-RPC request on its registered socket. Its reply must
+echo the bridge request ID. The caller receives the result under its
+original ID. Keep requests and replies under 16 KiB. The bridge accepts
+up to eight pending requests and waits five seconds. A timeout or
+disconnect can leave the outcome unknown. Avoid sending credentials,
+commands for equipment or other sensitive data to client-claimed names.
+The [WebSocket tests](../tests/test_slicer.py) exercise reply isolation
+with simulated agents. The interface follows the
+[Moonraker extension handler](https://github.com/Arksine/moonraker/blob/master/moonraker/components/extensions.py).
+
+See [local broker controls](REPORTING.md#local-broker-controls) for
+separate opt-ins for connection changes and MQTT topic access.
+
 A live query of `server.mqtt.mqtt_status` or `machine.timelapse.get_settings`
 also starts tracking that service on the connection. Changes arrive as
 `notify_moonraker_status_update` with `[changes, monotonic_seconds]`.
@@ -1318,17 +1337,37 @@ condition clears. A replacement fault receives a new ID.
 
 | JSON-RPC | HTTP | Behaviour |
 | --- | --- | --- |
-| `server.announcements.feeds` | `GET /server/announcements/feeds` | List the built-in feed. |
+| `server.announcements.feeds` | `GET /server/announcements/feeds` | List the built-in and subscribed feeds. |
+| `server.announcements.post_feed` | `POST /server/announcements/feed` | Add one named feed or return `skipped` for an existing subscription. |
+| `server.announcements.delete_feed` | `DELETE /server/announcements/feed` | Remove a subscription and its cached entries. The built-in feed stays active. |
 | `server.announcements.list` | `GET /server/announcements/list` | Return the latest incidents first. |
-| `server.announcements.update` | `POST /server/announcements/update` | Refresh from the local print service. Requires `--control`. |
+| `server.announcements.update` | `POST /server/announcements/update` | Refresh all feeds or a `subscriptions` list. Requires `--control`. |
 | `server.announcements.dismiss` | `POST /server/announcements/dismiss` | Supply `entry_id` and optionally `wake_time` in positive whole seconds. Requires `--control`. |
 
 Authorised WebSocket clients receive `notify_announcement_update`,
 `notify_announcement_dismissed` and `notify_announcement_wake`.
 Dismissal applies to all clients of this bridge until a reminder, a
 new incident or a bridge restart. It cannot clear a printer fault,
-release a recovery checkpoint or resume motion. Remote feed subscriptions
-and persistent dismissals are unsupported.
+release a recovery checkpoint or resume motion.
+
+Optional RSS subscriptions follow the
+[Moonraker feed interface](https://github.com/Arksine/moonraker/blob/master/moonraker/components/announcements.py).
+Set `--control --announcement-origin https://notices.example.org`
+and optionally `--announcement-ca /private/ca.pem`. Add or remove
+`{"name":"updates"}`. The bridge fetches `/assets/updates.xml` on add
+and explicit refresh. It follows no redirects and sends no printer key.
+Choose a trusted public origin. Each authenticated control client can
+request up to four feeds with names made of letters, digits, hyphens
+and underscores. Names are lowercased. Use UTF-8 RSS with plain text,
+an RFC 2822 publication date, an optional HTTPS link and unique GUIDs
+starting with the feed name and a slash. Each feed is limited to 64 KiB,
+32 entries and 12,000 characters of serialised entry data.
+
+With a persistent library, subscriptions and the last successful
+snapshot survive a restart for the same origin. Dismissals expire on
+restart. Invalid refreshes leave cached entries intact. Remote entries
+never generate printer fault codes or replace the local `plus4` feed.
+[HTTPS tests](../tests/test_cloud.py) use a disposable loopback source.
 
 ### Local device listings
 

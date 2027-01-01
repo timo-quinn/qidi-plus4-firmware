@@ -552,6 +552,15 @@ def rpc(method, params=None, number=1):
     return {"jsonrpc": "2.0", "method": method, "id": number, "params": params or {}}
 
 
+def test_mqtt_controls_are_local_and_opt_in(client):
+    request, calls, _, _ = client
+    assert request("/server/mqtt/mqtt_status", {}) == (200, {"result": {"mqtt_status": "offline"}})
+    for method in ("connect", "disconnect", "server_change", "publish", "subscribe"):
+        assert request("/server/mqtt/" + method, {})[0] == 403
+        assert request("/server/jsonrpc", rpc("server.mqtt." + method))[1]["error"]["code"] == 403
+    assert not calls
+
+
 def test_moonraker_rpc_uses_same_permissions_and_jobs(client):
     request, calls, _, server = client
     path = "/server/jsonrpc"
@@ -2007,6 +2016,74 @@ AGENT = {
     "url": "https://example.invalid",
 }
 BROADCAST = "printer.connection.send_event_to_all"
+
+
+def test_extension_request_is_private_and_correlated(client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    connect = pytest.importorskip("websockets.sync.client").connect
+    request, calls, _, server = client
+    address = f"ws://127.0.0.1:{server.server_port}/websocket"
+    path = "/server/extensions/request"
+    args = {"agent": "fixture", "method": "status", "arguments": [{"sample": 1}]}
+    assert request(path, args)[0] == 403
+    server.agent_requests = {("fixture", "status")}
+    assert request(path, args)[0] == 404
+    assert request(path, dict(args, method="other"))[0] == 403
+    assert request(path, dict(args, arguments=True))[0] == 400
+
+    def receive(ws):
+        return json.loads(ws.recv(timeout=3))
+
+    with (
+        ThreadPoolExecutor(1) as pool,
+        connect(address, proxy=None, additional_headers={"X-Api-Key": KEY}) as app,
+    ):
+        with connect(address, proxy=None, additional_headers={"X-Api-Key": KEY}) as agent:
+            agent.send(json.dumps(rpc("server.connection.identify", AGENT)))
+            assert "result" in receive(agent)
+            assert receive(app) == receive(agent)
+            app.send(json.dumps(rpc("server.extensions.request", args, 13)))
+            message = receive(agent)
+            number = message.pop("id")
+            assert message == {"jsonrpc": "2.0", "method": "status", "params": args["arguments"]}
+            assert number != 13
+            app.send(json.dumps({"jsonrpc": "2.0", "id": number, "result": "forged"}))
+            app.send(json.dumps(rpc("server.extensions.list", number=14)))
+            assert receive(app)["id"] == 14
+            agent.send(json.dumps({"jsonrpc": "2.0", "id": number, "result": {"ready": True}}))
+            assert receive(app) == {"jsonrpc": "2.0", "id": 13, "result": {"ready": True}}
+            future = pool.submit(request, path, dict(args, arguments={"a": False}))
+            second = receive(agent)
+            assert second["params"] == {"a": False} and second["id"] != number
+            agent.send(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": second["id"],
+                        "error": {"code": -1, "message": "private"},
+                    }
+                )
+            )
+            response = future.result()
+            assert response[0] == 502 and "private" not in str(response)
+            future = pool.submit(request, path, args)
+            assert receive(agent)["method"] == "status"
+        assert future.result()[0] == 503
+    assert not calls
+
+
+def test_extension_request_timeout_removes_undelivered_call(client, monkeypatch):
+    request, _, _, server = client
+    server.agent_requests = {("fixture", "status")}
+    agent = slicer.bridge_rpc.Session(server, live=True)
+    server.events.connect(agent)
+    agent.call("server.connection.identify", AGENT)
+    server.events.pending(agent)
+    monkeypatch.setattr(slicer.bridge_rpc, "AGENT_TIMEOUT", 0.01)
+    assert request("/server/extensions/request", {"agent": "fixture", "method": "status"})[0] == 504
+    assert not server.events.pending(agent)
+    server.events.disconnect(agent)
 
 
 def test_extension_broadcasts_and_lifecycle_over_websockets(client):
@@ -4923,6 +5000,8 @@ def test_announcements_follow_native_faults_without_exposing_jobs(client):
 def test_announcements_refuse_invalid_requests_and_read_only_writes(client):
     request, calls, _status, server = client
     url = "/server/announcements/"
+    assert request(url + "feed", {"name": "updates"})[0] == 403
+    assert request(url + "feed?name=updates", method="DELETE")[0] == 403
     for bad in (True, 0, 1.5, -1, "3.2", 10**14):
         assert request(url + "dismiss", {"entry_id": "a", "wake_time": bad})[0] == 400
     assert request(url + "list?include_dismissed=maybe")[0] == 400

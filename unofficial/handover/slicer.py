@@ -554,6 +554,13 @@ class Server(ThreadingHTTPServer):
         mqtt_queries=False,
         mqtt_materials=False,
         mqtt_agent_events=(),
+        agent_requests=(),
+        announcement_origin=None,
+        announcement_ca=None,
+        mqtt_control=False,
+        mqtt_servers=(),
+        mqtt_publish=(),
+        mqtt_subscribe=(),
         dashboard_zip=None,
         filament_catalog=None,
         filament_presets=None,
@@ -565,6 +572,14 @@ class Server(ThreadingHTTPServer):
     ):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
+        self.agent_requests = set()
+        if announcement_ca and not announcement_origin:
+            raise ValueError("Announcement CA needs an HTTPS origin")
+        for rule in agent_requests:
+            match = re.fullmatch(r"([a-zA-Z0-9_.-]{1,128}):([a-zA-Z0-9_.-]{1,128})", rule)
+            if not control or not match or match[2].startswith("notify_"):
+                raise ValueError("Use control and a specific AGENT:METHOD for agent requests")
+            self.agent_requests.add(match.groups())
         self.manual_controls = manual_controls
         self.peripheral_groups = frozenset(peripheral_groups)
         if not self.peripheral_groups.issubset(peripherals.GROUPS):
@@ -583,6 +598,23 @@ class Server(ThreadingHTTPServer):
         ):
             raise ValueError("Invalid levelling bed temperature or missing permission")
         self.levelling_bed = levelling_bed
+        if (mqtt_control or mqtt_servers or mqtt_publish or mqtt_subscribe) and not (
+            control and mqtt_profile and mqtt_control
+        ):
+            raise ValueError("Local MQTT controls require control, MQTT control and a profile")
+        regions = {}
+        for entry in mqtt_servers:
+            name, _, path = entry.partition("=")
+            if (
+                not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name)
+                or name in regions
+                or name == "default"
+                or not path
+            ):
+                raise ValueError("Expected unique MQTT region NAME=PROFILE")
+            regions[name] = Path(path)
+        if regions and (device_report_profile or mqtt_jobs):
+            raise ValueError("Remote jobs and device reports require a fixed broker region")
         if device_report_profile and not mqtt_profile:
             raise ValueError("Device reporting requires a private MQTT profile")
         if mqtt_agent_events and not mqtt_profile:
@@ -594,7 +626,8 @@ class Server(ThreadingHTTPServer):
         if mqtt_models and not (mqtt_profile and model_config):
             raise ValueError("Model sharing requires public models and a private MQTT profile")
         self.model_config = dashboard.model_config(
-            model_config, private=(mqtt_profile, device_report_profile, notifier_profile)
+            model_config,
+            private=(mqtt_profile, device_report_profile, notifier_profile, *regions.values()),
         )
         if mqtt_jobs and not mqtt_profile:
             raise ValueError("Broker job requests require a private MQTT profile")
@@ -704,6 +737,10 @@ class Server(ThreadingHTTPServer):
                 fd = os.open(library, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 self.resources.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if announcement_origin:
+                self.announcements.configure(
+                    self.library, cloud.origin(announcement_origin), announcement_ca
+                )
             self.recorder = (
                 self.resources.enter_context(
                     timelapse.Recorder(
@@ -733,6 +770,10 @@ class Server(ThreadingHTTPServer):
                     materials=mqtt_materials,
                     models=mqtt_models,
                     queries=mqtt_queries,
+                    control=mqtt_control,
+                    regions=regions,
+                    publish=mqtt_publish,
+                    subscribe=mqtt_subscribe,
                 )
                 if device_report_profile:
                     if __package__:
@@ -1687,7 +1728,7 @@ class Server(ThreadingHTTPServer):
             "klippy_state": state,
         }
 
-    def invoke(self, method, path, params, *, studio=False):
+    def invoke(self, method, path, params, *, studio=False, caller=None):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
         if method == "POST" and path in ("/printer/breakheater", "/printer/breakmacro"):
@@ -1734,13 +1775,21 @@ class Server(ThreadingHTTPServer):
         if method == "GET" and path == "/server/notifiers/list":
             require(not params)
             return {"notifiers": [self.notifier.public()] if self.notifier else []}
+        if method in ("POST", "DELETE") and path == "/server/announcements/feed":
+            if not self.control:
+                raise Failure(403, "Read-only bridge")
+            return self.announcements.change(method, params)
         if method == "GET" and path == "/server/announcements/feeds":
             require(not params)
-            return {"feeds": ["plus4"]}
+            return {"feeds": self.announcements.feeds()}
         if method == "GET" and path == "/server/announcements/list":
             include = params.get("include_dismissed", "true")
             require(not set(params) - {"include_dismissed"} and include in ("true", "false"))
-            return {"entries": self.announcements.entries(include == "true"), "feeds": ["plus4"]}
+            with self.announcements.lock:
+                return {
+                    "entries": self.announcements.entries(include == "true"),
+                    "feeds": self.announcements.feeds(),
+                }
         if method == "POST" and path in (
             "/server/announcements/update",
             "/server/announcements/dismiss",
@@ -1749,21 +1798,45 @@ class Server(ThreadingHTTPServer):
                 raise Failure(403, "Read-only bridge")
             if path.endswith("/dismiss"):
                 return self.announcements.dismiss(params)
+            available = self.announcements.feeds()
+            selected = params.get("subscriptions", available)
+            if isinstance(selected, str):
+                selected = selected.split(",")
             require(
                 not set(params) - {"subscriptions"}
-                and params.get("subscriptions", "plus4") in ("plus4", ["plus4"])
+                and isinstance(selected, list)
+                and selected
+                and all(name in available for name in selected)
+                and len(selected) == len(set(selected))
             )
-            changed = self.announcements.observe(self.snapshot(history=True))
+            changed = "plus4" in selected and self.announcements.observe(
+                self.snapshot(history=True)
+            )
+            remote = [name for name in selected if name != "plus4"]
+            if remote:
+                changed = self.announcements.change("refresh", remote) or changed
             return {"entries": self.announcements.entries(), "modified": changed}
+        if method == "POST" and path == "/server/extensions/request":
+            if not self.control or not self.agent_requests:
+                raise Failure(403, "Agent requests disabled")
+            return self.events.request_agent(params, self.agent_requests, caller)
         if method == "GET" and path == "/server/extensions/list":
             require(not params)
             return self.events.list_agents()
         if method == "GET" and path == "/server/mqtt/model_config":
             require(not params)
             return self.model_config or {"error": "model_config directory not found"}
-        if method == "GET" and path == "/server/mqtt/mqtt_status":
+        if method in ("GET", "POST") and path == "/server/mqtt/mqtt_status":
             require(not params)
             return {"mqtt_status": "online" if self.broker and self.broker.online else "offline"}
+        if (
+            method == "POST"
+            and path.startswith("/server/mqtt/")
+            and "server.mqtt." + path[len("/server/mqtt/") :] in bridge_rpc.MQTT_CONTROL
+        ):
+            if not self.control or not self.broker or not self.broker.local_control:
+                raise Failure(403, "Local broker controls disabled")
+            return self.broker.request(path.rsplit("/", 1)[1], params)
         if (
             method == "POST"
             and self.control
@@ -2645,6 +2718,10 @@ class Handler(BaseHTTPRequestHandler):
             local = path == "/api/files/local"
             change = server.store(self.rfile, length, self.headers.get_boundary(), local=local)
             return 201, octoprint.uploaded(change, FILES) if local else change
+        if path in ("/server/mqtt/publish", "/server/mqtt/subscribe"):
+            for key in ("qos", "timeout", "retain"):
+                if key in params:
+                    params[key] = json.loads(params[key])
         if length:
             require(
                 (
@@ -2652,10 +2729,25 @@ class Handler(BaseHTTPRequestHandler):
                     or (
                         self.command == "DELETE"
                         and path
-                        in (BATCH_DELETE, "/server/database/backup", "/server/webcams/item")
+                        in (
+                            BATCH_DELETE,
+                            "/server/database/backup",
+                            "/server/webcams/item",
+                            "/server/announcements/feed",
+                        )
                     )
                 )
-                and length <= (bridge_rpc.LIMIT if path == "/server/database/item" else MAX_FIELDS)
+                and length
+                <= (
+                    bridge_rpc.LIMIT
+                    if path
+                    in (
+                        "/server/database/item",
+                        "/server/mqtt/publish",
+                        "/server/extensions/request",
+                    )
+                    else MAX_FIELDS
+                )
                 and self.headers.get_content_type() == "application/json"
             )
             data = self.rfile.read(length)
@@ -2850,7 +2942,42 @@ def main():
         action="store_true",
         help="Allow public object queries and subscription registration via MQTT",
     )
+    parser.add_argument(
+        "--agent-request",
+        action="append",
+        default=[],
+        metavar="AGENT:METHOD",
+        help="Allow one local extension method on a named agent (repeatable)",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
+    parser.add_argument(
+        "--announcement-origin", help="Trusted HTTPS origin for public announcement feeds"
+    )
+    parser.add_argument("--announcement-ca", type=Path, help="CA for the announcement origin")
+    parser.add_argument(
+        "--mqtt-control", action="store_true", help="Allow local MQTT connection controls"
+    )
+    parser.add_argument(
+        "--mqtt-server",
+        action="append",
+        default=[],
+        metavar="NAME=PROFILE",
+        help="Alternative TLS broker profile for this binding",
+    )
+    parser.add_argument(
+        "--mqtt-publish",
+        action="append",
+        default=[],
+        metavar="TOPIC",
+        help="Permit publishing on one exact application topic",
+    )
+    parser.add_argument(
+        "--mqtt-subscribe",
+        action="append",
+        default=[],
+        metavar="TOPIC",
+        help="Permit single-message reads on one exact application topic",
+    )
     parser.add_argument(
         "--mqtt-agent-event",
         dest="mqtt_agent_events",
@@ -2947,6 +3074,13 @@ def main():
         mqtt_queries=args.mqtt_queries,
         mqtt_materials=args.mqtt_materials,
         mqtt_agent_events=args.mqtt_agent_events,
+        agent_requests=args.agent_request,
+        announcement_origin=args.announcement_origin,
+        announcement_ca=args.announcement_ca,
+        mqtt_control=args.mqtt_control,
+        mqtt_servers=args.mqtt_server,
+        mqtt_publish=args.mqtt_publish,
+        mqtt_subscribe=args.mqtt_subscribe,
         dashboard_zip=args.dashboard,
         filament_catalog=args.filament_catalog,
         filament_presets=args.filament_presets,

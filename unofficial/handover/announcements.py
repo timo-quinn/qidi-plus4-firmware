@@ -1,9 +1,16 @@
 """Moonraker internal announcements for the current local service session."""
 
+import contextlib
+import http.client
+import json
 import re
 import secrets
+import ssl
 import threading
 import time
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 if __package__:
     from . import run_log
@@ -79,20 +86,202 @@ def entry(kind):
     }
 
 
+def feed_entries(name, data):
+    """Public plain-text RSS. Keep remote entries outside the incident namespace."""
+    if len(data) > 65536:
+        raise ValueError
+    xml = data.decode("utf8")
+    if "<!DOCTYPE" in xml.upper() or "\0" in xml:
+        raise ValueError
+    root = ElementTree.fromstring(xml)
+    channel = root.find("channel")
+    if root.tag != "rss" or channel is None:
+        raise ValueError
+    rows = {}
+    for item in channel.findall("item"):
+        key = item.findtext("guid", "")
+        title = item.findtext("title", "")
+        text = item.findtext("description", "")
+        link = item.findtext("link", "")
+        url = urlsplit(link)
+        if (
+            not key.startswith(name + "/")
+            or len(key) > 192
+            or key in rows
+            or not title
+            or any(c in key + title + text + link + item.findtext("category", "") for c in "<>\x00")
+            or (
+                link
+                and (
+                    url.scheme != "https"
+                    or not url.hostname
+                    or url.username is not None
+                    or not re.fullmatch(r'[^\s"\x27\\]+', link)
+                )
+            )
+        ):
+            raise ValueError
+        rows[key] = {
+            "entry_id": key,
+            "title": title,
+            "description": text,
+            "url": link,
+            "priority": item.findtext("category", "normal"),
+            "date": parsedate_to_datetime(item.findtext("pubDate", "")).timestamp(),
+            "dismissed": False,
+            "date_dismissed": None,
+            "dismiss_wake": None,
+            "source": "moonlight",
+            "feed": name,
+        }
+    if len(rows) > 32 or len(json.dumps(rows)) > 12000:
+        raise ValueError
+    return rows
+
+
+def feed_name(name):
+    if not isinstance(name, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,48}", name):
+        raise ValueError("Invalid announcement feed")
+    return name.lower()
+
+
+class Feeds:
+    """Only fetch explicit requests from one configured origin. Cache by origin."""
+
+    def __init__(self, library, origin, ca):
+        self.library = library
+        self.origin = origin
+        self.tls = ssl.create_default_context(cafile=str(ca) if ca else None)
+        self.lock = threading.Lock()
+        self.saved = {}
+        with library.connect() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS announcement_feeds (origin TEXT,name TEXT,data BLOB,PRIMARY KEY(origin,name))"
+            )
+            for name, data in db.execute(
+                "SELECT name,data FROM announcement_feeds WHERE origin=?", (origin.geturl(),)
+            ):
+                self.saved[feed_name(name)] = feed_entries(name, data)
+
+    def download(self, name):
+        try:
+            with contextlib.closing(
+                http.client.HTTPSConnection(
+                    self.origin.hostname, self.origin.port, timeout=3, context=self.tls
+                )
+            ) as conn:
+                conn.request("GET", "/assets/" + name + ".xml")
+                with conn.getresponse() as response:
+                    if response.status != 200:
+                        raise ValueError
+                    data = response.read(65537)
+                    if response.length:
+                        raise ValueError
+            return data, feed_entries(name, data)
+        except (
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            OverflowError,
+            ElementTree.ParseError,
+        ):
+            raise Failure(502, "Announcement feed unavailable") from None
+
+    def change(self, names, remove=False):
+        updates = {} if remove else {n: self.download(n) for n in names}
+        with self.library.connect() as db:
+            for name in names:
+                args = (self.origin.geturl(), name)
+                if remove:
+                    db.execute("DELETE FROM announcement_feeds WHERE origin=? AND name=?", args)
+                else:
+                    db.execute(
+                        "INSERT OR REPLACE INTO announcement_feeds VALUES(?,?,?)",
+                        args + (updates[name][0],),
+                    )
+        for name in names:
+            if remove:
+                self.saved.pop(name)
+            else:
+                self.saved[name] = updates[name][1]
+
+
 class Announcements:
-    """Only active local incidents. A dismissal never acknowledges a printer fault."""
+    """A dismissal never acknowledges a printer fault."""
 
     def __init__(self, events):
         self.events = events
         self.current = {}
+        self.remote = None
+        self.external = {}
         self.lock = threading.RLock()
         self.stamp = -1
 
+    def configure(self, library, origin, ca):
+        self.remote = Feeds(library, origin, ca)
+        self.sync()
+
+    def feeds(self):
+        with self.lock:
+            return ["plus4", *sorted(self.external)]
+
+    def sync(self):
+        with self.lock:
+            incoming = {}
+            for name, rows in self.remote.saved.items():
+                old = self.external.get(name, {})
+                incoming[name] = {}
+                for key, row in rows.items():
+                    copy = dict(row)
+                    if key in old:
+                        for field in ("dismissed", "date_dismissed", "dismiss_wake"):
+                            copy[field] = old[key][field]
+                    incoming[name][key] = copy
+            if self.external == incoming:
+                return False
+            self.external = incoming
+            self.events.publish("notify_announcement_update", {"entries": self.entries()})
+            return True
+
+    def change(self, method, params):
+        if not self.remote:
+            raise Failure(403, "Remote announcement feeds disabled")
+        if not self.remote.lock.acquire(False):
+            raise Failure(409, "Announcement refresh in progress")
+        try:
+            if method == "refresh":
+                if any(name not in self.remote.saved for name in params):
+                    raise Failure(404, "Unknown announcement feed")
+                self.remote.change(params)
+                return self.sync()
+            if set(params) != {"name"}:
+                raise ValueError
+            name = feed_name(params["name"])
+            if method == "POST":
+                if name in self.feeds():
+                    return {"feed": name, "action": "skipped"}
+                if len(self.remote.saved) >= 4:
+                    raise Failure(409, "Announcement feed limit reached")
+                action = "added"
+            else:
+                if name not in self.remote.saved:
+                    raise Failure(404, "Unknown removable feed")
+                action = "removed"
+            self.remote.change([name], method == "DELETE")
+            self.sync()
+            return {"feed": name, "action": action}
+        finally:
+            self.remote.lock.release()
+
+    def rows(self):
+        for _, row in self.current.values():
+            yield row
+        for feed in self.external.values():
+            yield from feed.values()
+
     def entries(self, include=True):
         with self.lock:
-            rows = [
-                dict(row) for _, row in self.current.values() if include or not row["dismissed"]
-            ]
+            rows = [dict(row) for row in self.rows() if include or not row["dismissed"]]
             return sorted(rows, key=lambda r: r["date"], reverse=True)
 
     def observe(self, report):
@@ -135,7 +324,7 @@ class Announcements:
 
     def wake(self, now):
         with self.lock:
-            for _, row in self.current.values():
+            for row in self.rows():
                 if row["dismiss_wake"] is not None and row["dismiss_wake"] <= now:
                     row.update(dismissed=False, date_dismissed=None, dismiss_wake=None)
                     self.events.publish("notify_announcement_wake", {"entry_id": row["entry_id"]})
@@ -151,7 +340,7 @@ class Announcements:
                 raise Failure(400, "Expected positive seconds")
             delay = int(value)
         with self.lock:
-            for _, row in self.current.values():
+            for row in self.rows():
                 if row["entry_id"] != key:
                     continue
                 result = {"entry_id": key}

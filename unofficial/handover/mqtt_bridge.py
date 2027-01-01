@@ -10,9 +10,10 @@ import time
 from collections import deque
 
 if __package__:
-    from . import mqtt_report, printctl, reporting
+    from . import mqtt_controls, mqtt_report, printctl, reporting
     from .job_library import Failure
 else:
+    import mqtt_controls
     import mqtt_report
     import printctl
     import reporting
@@ -22,13 +23,52 @@ else:
 DISCOVERY = ("printer.info", "server.info", "printer.objects.list", "server.mqtt.mqtt_status")
 
 
+class Connection:
+    """An individual connection can stop without clearing a binding revocation."""
+
+    def __init__(self, stop):
+        self.stop = stop
+        self.cancel = threading.Event()
+
+    def is_set(self):
+        return self.stop.is_set() or self.cancel.is_set()
+
+
 class Broker:
     def __init__(
-        self, server, path, jobs, agent_events=(), *, materials=False, models=False, queries=False
+        self,
+        server,
+        path,
+        jobs,
+        agent_events=(),
+        *,
+        materials=False,
+        models=False,
+        queries=False,
+        control=False,
+        regions=None,
+        publish=(),
+        subscribe=(),
     ):
         self.server = server
         self.studio_box_status = getattr(server, "studio_box_status", False)
         self.profile = mqtt_report.read(path)
+        self.local_control = control
+        if control and not (server.control and self.profile["bound"] and self.profile["user"]):
+            raise ValueError("Local MQTT controls require a bound profile and control")
+        self.paths = {"default": path}
+        self.profiles = {"default": self.profile}
+        self.region = "default"
+        for name, other in (regions or {}).items():
+            record = mqtt_report.read(other)
+            if any(
+                record.get(k) != self.profile.get(k)
+                for k in ("serial", "version", "ver", "user", "bound", "focus_topic")
+            ):
+                raise ValueError("MQTT region must use the same device and binding")
+            self.paths[name] = other
+            self.profiles[name] = record
+        self.exchange = mqtt_controls.Exchange(self, publish, subscribe)
         if jobs and (not self.profile.get("focus_topic") or not server.cloud or not server.control):
             raise ValueError(
                 "Broker job requests need a bound device topic and a trusted job origin"
@@ -62,7 +102,13 @@ class Broker:
             if not match or match[2] in ("connected", "disconnected"):
                 raise ValueError("Use an exact AGENT:EVENT pair")
             self.routes.add(match.groups())
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.transition = threading.Lock()
+        self.stop = None
+        self.connection = None
+        self.enabled = True
+        self.failed = False
+        self.retry_at = 0
         self.outbox = deque(maxlen=8)
         self._online = False
 
@@ -73,9 +119,13 @@ class Broker:
     @online.setter
     def online(self, value):
         with self.lock:
+            if value and self.connection and self.connection.is_set():
+                return
             self._online = value
             if not value:
                 self.outbox.clear()
+                self.exchange.cancel()
+            self.lock.notify_all()
 
     def broadcast(self, name, detail):
         if (name, detail["event"]) not in self.routes:
@@ -119,22 +169,107 @@ class Broker:
                 stats["plateindex"] = plate
         return sample
 
+    def stopping(self):
+        return (
+            self.failed
+            or self.server.closing.is_set()
+            or (self.stop and self.stop.is_set())
+            or not self.enabled
+        )
+
+    def check_binding(self, region):
+        for name in {"default", region}:
+            if mqtt_report.read(self.paths[name]) != self.profiles[name]:
+                raise ValueError("Broker provisioning changed")
+
+    def request(self, action, args):
+        if not self.local_control:
+            raise Failure(403, "Local MQTT controls disabled")
+        if action in ("publish", "subscribe"):
+            return self.exchange.request(action, args)
+        if not self.transition.acquire(False):
+            raise Failure(409, "Broker transition in progress")
+        try:
+            with self.lock:
+                return self.change(action, args)
+        finally:
+            self.transition.release()
+
+    def change(self, action, args):
+        region = self.region
+        if action == "server_change":
+            region = args.get("server", "")
+            if not isinstance(region, str) or args.keys() - {"server"}:
+                raise Failure(400, "Expected a region")
+            if region not in self.paths:
+                return {
+                    "result": "error",
+                    "msg": "Region is not existed!" if region else "Region cannot be empty!",
+                }
+        elif action not in ("connect", "disconnect") or args:
+            raise Failure(400, "Unexpected broker request")
+        deadline = time.monotonic() + 12
+        if action == "disconnect" or region != self.region:
+            self.enabled = False
+            self.retry_at = 0
+            if self.connection:
+                self.connection.cancel.set()
+            self.online = False
+            self.lock.notify_all()
+            if not self.lock.wait_for(lambda: self.connection is None, timeout=12):
+                raise Failure(504, "Broker disconnect timed out")
+            if action == "disconnect":
+                return {"mqtt_status": "offline"}
+        self.region = region
+        self.profile = self.profiles[region]
+        self.enabled = True
+        self.lock.notify_all()
+        while not self.online and not self.stopping():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Failure(504, "Broker connection timed out")
+            self.lock.wait(min(0.1, remaining))
+        if self.stopping():
+            raise Failure(503, "MQTT unavailable")
+        return {"server": region} if action == "server_change" else {"mqtt_status": "online"}
+
     def run(self, stop):
         delay = 2
+        with self.lock:
+            self.stop = stop
         while not stop.is_set():
+            with self.lock:
+                if not self.enabled:
+                    self.retry_at = 0
+                    self.lock.wait(0.1)
+                    continue
+                if time.monotonic() < self.retry_at:
+                    self.lock.wait(0.1)
+                    continue
+                self.connection = Connection(stop)
             try:
-                mqtt_report.connected(self.profile, stop, self.sample, broker=self)
+                if self.local_control:
+                    self.check_binding(self.region)
+                mqtt_report.connected(self.profile, self.connection, self.sample, broker=self)
             except (ImportError, PermissionError, ssl.SSLError, ValueError, KeyError):
+                with self.lock:
+                    self.failed = True
                 print(
                     "MQTT disabled. Check Paho, TLS, permissions and the commissioned service.",
                     file=sys.stderr,
                 )
                 return
             except (RuntimeError, OSError):
-                stop.wait(delay)
+                self.retry_at = time.monotonic() + delay
                 delay = min(delay * 2, 60)
             finally:
-                self.online = False
+                with self.lock:
+                    self.online = False
+                    if self.connection.cancel.is_set():
+                        self.retry_at = 0
+                        delay = 2
+                    self.connection = None
+                    self.lock.notify_all()
 
     def handle(self, session, frame):
         if (

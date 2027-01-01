@@ -213,6 +213,9 @@ def connected(profile, stop, query, *, broker=None):
 
     def subscribed(client, userdata, mid, codes, properties):
         nonlocal ready
+        if ready and broker:
+            broker.exchange.subscribed(mid, len(codes) == 1 and not codes[0].is_failure)
+            return
         if len(codes) != 1 or codes[0].is_failure:
             raise PermissionError("Focus subscription rejected")
         ready = True
@@ -232,6 +235,9 @@ def connected(profile, stop, query, *, broker=None):
 
     def incoming(client, userdata, msg):
         if not stop.is_set():
+            if broker and msg.topic != topic:
+                broker.exchange.incoming(msg)
+                return
             receive(session, topic, msg, broker)
 
     client.on_message = incoming
@@ -269,6 +275,7 @@ def connected(profile, stop, query, *, broker=None):
             else:
                 session.poll(now)
             if broker and started:
+                broker.exchange.poll(client)
                 broker.flush_event(session)
         return started
     finally:
