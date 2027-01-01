@@ -14,6 +14,12 @@ if __package__:
 else:
     from job_library import Failure
 
+LEVELLING = {
+    "BED_MESH_PROFILE": "dashboard-profile",
+    "BED_MESH_CLEAR": "dashboard-clear",
+    "Z_TILT_ADJUST": "dashboard-tram",
+    "BED_MESH_CALIBRATE": "dashboard-mesh",
+}
 LIMIT = 64 * 1024
 READ = {
     "server.info",
@@ -272,6 +278,14 @@ class Notifications:
             return events
 
 
+def script_name(payload):
+    if isinstance(payload, dict) and payload.get("method") == "printer.gcode.script":
+        params = payload.get("params")
+        if isinstance(params, dict) and isinstance(params.get("script"), str):
+            return params["script"].strip().upper().partition(" ")[0]
+    return ""
+
+
 class Session:
     def __init__(self, server, *, live=False, authorized=True):
         self.server = server
@@ -284,6 +298,7 @@ class Session:
         self.sensor_sample = None
         self.services = {}
         self.identified = False
+        self.failed_mesh_save = False
         self.fluidd = False
         self.studio_incidents = None
         self.flush_at = None
@@ -297,7 +312,9 @@ class Session:
         except (ValueError, RecursionError):
             return error(-32700, "Parse error")
         if isinstance(payload, list):
-            if not 1 <= len(payload) <= 16:
+            if not 1 <= len(payload) <= 16 or any(
+                script_name(item) in LEVELLING for item in payload
+            ):
                 return error(-32600, "Invalid batch")
             replies = [self.respond(item) for item in payload]
             return [r for r in replies if r is not None] or None
@@ -307,12 +324,8 @@ class Session:
             and isinstance(payload, dict)
             and (
                 payload.get("method") in ("printer.print.start", "server.job_queue.start")
-                or (
-                    payload.get("method") == "printer.gcode.script"
-                    and isinstance(payload.get("params"), dict)
-                    and isinstance(payload["params"].get("script"), str)
-                    and payload["params"]["script"].lstrip().startswith("G28")
-                )
+                or script_name(payload).startswith("G28")
+                or script_name(payload) in ("BED_MESH_CALIBRATE", "Z_TILT_ADJUST")
             )
         ):
             return submit(payload)
@@ -435,7 +448,19 @@ class Session:
         ):
             require(all(type(value) in (str, int, float, bool) for value in args.values()))
             args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}
+        # Fluidd can send Save As and Remove default in adjacent frames.
+        # Keep profile edits synchronous, and retain the original on a failed save.
+        saving = False
+        if self.live and method == "printer.gcode.script":
+            instruction = args.get("script", "").strip().upper().partition("=")[0]
+            saving = instruction.split() == ["BED_MESH_PROFILE", "SAVE"]
+            if saving:
+                self.failed_mesh_save = True
+            elif self.failed_mesh_save and instruction.split() == ["BED_MESH_PROFILE", "REMOVE"]:
+                raise Failure(409, "Profile save failed. Check the existing mesh before removal.")
         result = self.server.invoke(verb, path, args)
+        if saving:
+            self.failed_mesh_save = False
         if self.live and method == "server.sensors.list":
             self.sensor_sample = {
                 name: entry["values"] for name, entry in result["sensors"].items()
@@ -591,7 +616,7 @@ def websocket(handler, authorized):
 
     def start(payload):
         # Keep the WebSocket available for stop and cancellation during
-        # an initial Box feed or home. Never enqueue a second operation.
+        # an initial Box feed, home or calibration. Never enqueue a second operation.
         nonlocal pending
         if pending is not None:
             if "id" in payload:

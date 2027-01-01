@@ -5187,3 +5187,168 @@ def test_endstops_reject_stale_partial_or_unavailable_readings(client, monkeypat
     mode = "restart"
     assert request(path)[0] == 409
     assert not calls
+
+
+def test_dashboard_levelling_requires_separate_opt_in_and_fresh_service(
+    client, monkeypatch, tmp_path
+):
+    request, calls, state, server = client
+    path = "/printer/gcode/script"
+    command = "BED_MESH_CALIBRATE"
+    with pytest.raises(ValueError, match="control"):
+        slicer.Server(tmp_path, KEY, port=0, dashboard_levelling=True)
+    server.manual_controls = True
+    assert request(path, {"script": command})[0] == 403
+    assert command not in request("/printer/gcode/help")[1]["result"]
+    server.manual_controls = False
+    server.dashboard_levelling = True
+    state.update(
+        toolhead={"homed_axes": "xyz", "print_time": 8.5},
+        configfile={"settings": {"z_tilt": {"points": "private"}}},
+    )
+    state["print_stats"]["state"] = "standby"
+    state["virtual_sdcard"].update(file_path=None, is_active=False)
+    assert (
+        request("/printer/objects/query?configfile=settings")[1]["result"]["status"]["configfile"][
+            "settings"
+        ]["z_tilt"]
+        == {}
+    )
+    original = printctl.request
+    actions = []
+
+    def native(work, method, **args):
+        if method != "plus4/prepare":
+            return original(work, method, **args)
+        action = args.pop("action")
+        assert args == {"instance": "session", "sample": 42, "print_time": 8.5, "timeout": 2110}
+        actions.append(action)
+        return {"phase": "complete" if action == "dashboard-mesh" else "idle", "step": None}
+
+    monkeypatch.setattr(printctl, "request", native)
+    for script in (
+        "BED_MESH_CALIBRATE PROFILE=bad",
+        "BED_MESH_CLEAR\nG28",
+        "Z_TILT_ADJUST X=1",
+        'BED_MESH_PROFILE SAVE="x/G28"',
+    ):
+        assert request(path, {"script": script})[0] == 400
+    session = slicer.bridge_rpc.Session(server, live=True)
+    work = []
+    packet = rpc("printer.gcode.script", {"script": command})
+    assert session.message(json.dumps(packet), submit=work.append) is None and work == [packet]
+    assert "error" in session.message(json.dumps([packet]), submit=work.append)
+    assert not actions
+    for script in ("Z_TILT_ADJUST", command, "BED_MESH_CLEAR"):
+        assert script in request("/printer/gcode/help")[1]["result"]
+        assert (
+            request("/server/jsonrpc", rpc("printer.gcode.script", {"script": script.lower()}))[1][
+                "result"
+            ]
+            == "ok"
+        )
+    assert actions == ["dashboard-tram", "dashboard-mesh", "dashboard-clear"]
+    state["toolhead"]["homed_axes"] = ""
+    assert request(path, {"script": command})[0] == 409
+    state["webhooks"]["state"] = "shutdown"
+    assert request(path, {"script": "BED_MESH_CLEAR"})[0] == 409
+    server.control = False
+    assert request(path, {"script": command})[0] == 403
+    assert len(actions) == 3 and not calls
+
+
+def test_dashboard_level_profile_keeps_quoted_names_and_denies_other_scripts(client, monkeypatch):
+    request, calls, state, server = client
+    server.dashboard_levelling = True
+    state["print_stats"]["state"] = "standby"
+    state["toolhead"] = {"print_time": 2, "homed_axes": "xyz"}
+    original = printctl.request
+
+    def native(work, method, **params):
+        if method != "plus4/prepare":
+            return original(work, method, **params)
+        assert params["action"] == "dashboard-profile" and params["profile"] == "Plate A"
+        calls.append(params["operation"])
+        return {"phase": "profile", "step": None}
+
+    monkeypatch.setattr(printctl, "request", native)
+
+    def post(tail):
+        return request("/printer/gcode/script", {"script": "BED_MESH_PROFILE " + tail})[0]
+
+    for tail in ('SAVE="Plate A"', 'load="Plate A"', 'REMOVE="Plate A"'):
+        assert post(tail) == 200
+    for tail in (
+        'SAVE="A" LOAD="B"',
+        'SAVE="a;\\"G28"',
+        'SAVE="a\\nG28"',
+        "LOAD=bad/dir",
+        'SAVE="default"',
+        "SAVE=X\nG28",
+        "REMOVE=",
+        "LOAD='X'",
+    ):
+        assert post(tail) == 400
+    assert calls == ["SAVE", "LOAD", "REMOVE"]
+
+
+def test_dashboard_level_live_socket_can_interrupt_and_issue_paired_profile_commands(
+    client, monkeypatch
+):
+    connect = pytest.importorskip("websockets.sync.client").connect
+    _, calls, state, server = client
+    server.dashboard_levelling = True
+    state.update(toolhead={"homed_axes": "xyz", "print_time": 2})
+    state["print_stats"]["state"] = "standby"
+    entered, stop = threading.Event(), threading.Event()
+    original = printctl.request
+
+    def native(work, method, **params):
+        if method == "plus4/interrupt":
+            assert params["action"] == "breakmacro"
+            stop.set()
+            return {"accepted": True}
+        if method == "plus4/prepare":
+            if params["action"] == "dashboard-profile":
+                calls.append(params["operation"])
+                return {"phase": "profile", "step": None}
+            entered.set()
+            assert stop.wait(6)
+            raise RuntimeError("aborted")
+        return original(work, method, **params)
+
+    monkeypatch.setattr(printctl, "request", native)
+    with connect(
+        "ws://127.0.0.1:" + str(server.server_port) + "/websocket",
+        additional_headers={"X-Api-Key": KEY},
+        proxy=None,
+        close_timeout=2,
+    ) as ws:
+
+        def send(command, number):
+            ws.send(json.dumps(rpc("printer.gcode.script", {"script": command}, number)))
+
+        def read():
+            while True:
+                data = json.loads(ws.recv(timeout=3))
+                if "id" in data:
+                    return data
+
+        send("BED_MESH_CALIBRATE", 1)
+        assert entered.wait(2)
+        send("Z_TILT_ADJUST", 2)
+        assert read()["error"]["code"] == 409
+        ws.send(json.dumps(rpc("printer.breakmacro", {}, 3)))
+        results = [read(), read()]
+        by_id = {row["id"]: row for row in results}
+        assert "error" in by_id[1] and by_id[3]["result"] == "ok"
+        send('BED_MESH_PROFILE SAVE="Bad/Name"', 6)
+        send('BED_MESH_PROFILE REMOVE="default"', 7)
+        assert read()["error"]["code"] == -32602
+        assert read()["error"]["code"] == 409
+        assert not calls
+        send('BED_MESH_PROFILE SAVE="Plate A"', 4)
+        send('BED_MESH_PROFILE REMOVE="default"', 5)
+        assert read()["result"] == "ok"
+        assert read()["result"] == "ok"
+        assert calls == ["SAVE", "REMOVE"]

@@ -961,6 +961,16 @@ class StationaryTags:
         return {"material": first[0], "color": first[1]}
 
 
+def valid_profile(operation, name):
+    return (
+        operation in ("LOAD", "SAVE", "REMOVE")
+        and isinstance(name, str)
+        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}", name)
+        and name == name.rstrip(" .")
+        and (operation != "SAVE" or name.lower() != "default")
+    )
+
+
 class Preparation:
     """One attended stock-probe cycle, optionally holding a staged job."""
 
@@ -979,10 +989,91 @@ class Preparation:
         self.cancel = False
         self.client = None
         self.selection = self.supply = self.panel = self.ticket = None
+        # The pinned Klipper profile manager replaces entries on every save.
+        # Keep only entries from this tramming cycle and this Klippy process.
+        self.mesh_profiles = {}
         printer.register_event_handler("probe:update_results", self.probe)
+        printer.register_event_handler("stepper_enable:motor_off", self.mesh_profiles.clear)
+
+    def profile(self, req, device, client, gcode, now):
+        operation = req.get_str("operation")
+        name = req.get_str("profile")
+        require(valid_profile(operation, name), "Invalid mesh profile")
+        bed = self.printer.lookup_object("bed_mesh")
+        mesh = bed.get_status(now)
+        profiles = mesh["profiles"]
+        if operation == "SAVE":
+            self.check(device, client, "mesh")
+            source = mesh["profile_name"]
+            require(
+                (name in profiles or len(profiles) < 16)
+                and source in profiles
+                and self.mesh_profiles.get(source) is profiles[source]
+                and mesh["probed_matrix"] == profiles[source]["points"],
+                "Expected a verified active mesh and available profile space",
+            )
+        else:
+            require(name in profiles, "Missing profile")
+        if operation == "LOAD":
+            require(
+                self.mesh_profiles.get(name) is profiles[name]
+                and self.printer.lookup_object("z_tilt").get_status(now)["applied"] is True,
+                "Recalibrate this profile after tramming",
+            )
+        try:
+            gcode.run_script_from_command(f'BED_MESH_PROFILE {operation}="{name}"')
+            after = bed.get_status(self.printer.get_reactor().monotonic())
+            if operation == "LOAD":
+                self.check(device, client, "mesh")
+                require(
+                    after["profile_name"] == name
+                    and after["probed_matrix"] == profiles[name]["points"],
+                    "Unexpected loaded mesh",
+                )
+                device.panel_mesh = None
+                device.preparation.update(phase="complete", step=None)
+            elif operation == "SAVE":
+                saved = after["profiles"][name]
+                require(saved["points"] == mesh["probed_matrix"], "Profile save failed")
+                self.mesh_profiles[name] = saved
+            else:
+                require(name not in after["profiles"], "Profile removal failed")
+                self.mesh_profiles.pop(name, None)
+        except Exception:
+            if operation == "LOAD" and self.printer.get_state_message()[1] == "ready":
+                device.panel_mesh = None
+                device.preparation.update(phase="fault", step="mesh")
+                gcode.run_script_from_command("BED_MESH_CLEAR")
+            raise
+        req.send({"phase": "profile", "step": None})
+
+    def dashboard_steps(self, req, action, now):
+        lookup = self.printer.lookup_object
+        tool = lookup("toolhead")
+        stamp = req.get_float("print_time")
+        require(math.isfinite(stamp) and stamp == tool.check_busy(now)[0], "Stale motion sample")
+        if action == "dashboard-profile":
+            require(tool.get_status(now)["homed_axes"] == "xyz", "Home before using profiles")
+            return ()
+        steps = dict(self.steps)
+        names = ["clear"]
+        if action != "dashboard-clear":
+            require(tool.get_status(now)["homed_axes"] == "xyz", "Home before levelling")
+            previous = lookup("plus4_handover").preparation
+            if (
+                action == "dashboard-tram"
+                or previous.get("step") in ("tram", "home-z")
+                or lookup("z_tilt").get_status(now)["applied"] is not True
+            ):
+                names.extend(("tram", "home-z"))
+            if action == "dashboard-mesh":
+                names.append("mesh")
+        return [(name, steps[name]) for name in names]
 
     def probe(self, results):
         if self.client is None:
+            # Standalone probe sessions (including local tramming) bypass this cycle.
+            self.mesh_profiles.clear()
             return
         try:
             self.check(self.printer.lookup_object("plus4_handover"), self.client, probing=True)
@@ -1032,8 +1123,17 @@ class Preparation:
                     )
             elif device.slot or device.colours:
                 raise req.error("Expected a staged external-spool job")
+        dashboard = action in (
+            "dashboard-tram",
+            "dashboard-mesh",
+            "dashboard-clear",
+            "dashboard-profile",
+        )
         if (
-            action not in ("prepare", "prepare-start", "prepare-auto", "panel-prepare")
+            (
+                not dashboard
+                and action not in ("prepare", "prepare-start", "prepare-auto", "panel-prepare")
+            )
             or mutex.test()
             or lookup("beacon", None) is not None
         ):
@@ -1054,6 +1154,9 @@ class Preparation:
                     "Changed panel or position before preparation",
                 )
             self.check(device, client)
+            steps = self.dashboard_steps(req, action, now) if dashboard else self.steps
+            if action == "dashboard-profile":
+                return self.profile(req, device, client, gcode, now)
             self.client = client
             state = device.preparation
             device.panel_mesh = self.ticket
@@ -1086,11 +1189,22 @@ class Preparation:
                         require(report["ok"], "Invalid staged job")
                     require(stamp == _stamp(self.selection), "Staged job changed")
                     self.check(device, client, selecting=True)
-                for step, command in self.steps:
+                for step, command in steps:
                     state["step"] = step
+                    if step == "tram":
+                        self.mesh_profiles.clear()
+                    if step == "mesh":
+                        self.mesh_profiles.pop("default", None)
                     gcode.run_script_from_command(command)
                     lookup("toolhead").wait_moves()
                     self.check(device, client, step)
+                    if step == "mesh":
+                        measured = lookup("bed_mesh").get_status(
+                            self.printer.get_reactor().monotonic()
+                        )
+                        profile = measured.get("profiles", {}).get("default")
+                        if profile and profile.get("points") == measured["probed_matrix"]:
+                            self.mesh_profiles["default"] = profile
                 if automatic:
                     state["step"] = "entry"
 
@@ -1130,7 +1244,9 @@ class Preparation:
                 ):
                     gcode.run_script_from_command("BED_MESH_CLEAR")
                 raise
-            state.update(phase="started" if start else "complete", step=None)
+            # A cleared or trammed bed has no mesh and cannot signal readiness.
+            phase = "complete" if steps[-1][0] == "mesh" else "idle"
+            state.update(phase="started" if start else phase, step=None)
             req.send(state.copy())
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise req.error("Preparation refused or interrupted") from exc

@@ -565,6 +565,10 @@ move can still finish. This is not an emergency stop. A fault records the
 step and a failed mesh run clears the surface while Klipper is ready.
 Inspect the machine before retrying. There is no automatic retry.
 
+After homing, [Fluidd levelling](SLICER.md#levelling-from-fluidd) can
+tram the bed, probe a mesh or switch between verified session profiles.
+This requires a separate bridge option and the same cold bench conditions.
+
 The [standalone Adjust option](SLICER.md#standalone-levelling-from-adjust)
 requests this cold cycle from the paired touchscreen without a print file.
 

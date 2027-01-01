@@ -154,7 +154,7 @@ VISIBLE = {
 }
 
 
-def profile(source):
+def profile(source, *, levelling=False):
     settings, config = {}, {}
     for section, fields in VISIBLE.items():
         for name in fields:
@@ -182,7 +182,10 @@ def profile(source):
     # Fluidd checks section presence on startup. A marker reveals no
     # virtual SD directory, macro contents or private service options.
     present = {k.lower() for group in ("settings", "config") for k in source.get(group, {})}
-    for name in ("virtual_sdcard", "pause_resume", "display_status", "gcode_macro CANCEL_PRINT"):
+    markers = ["virtual_sdcard", "pause_resume", "display_status", "gcode_macro CANCEL_PRINT"]
+    if levelling:
+        markers.extend(("z_tilt", "bed_mesh"))
+    for name in markers:
         if name.lower() in present:
             config[name] = {}
             settings[name.lower()] = {}
@@ -330,8 +333,8 @@ class Catalog:
 
 
 class ConfigView:
-    def __init__(self, source):
-        self.public = profile(source)
+    def __init__(self, source, *, levelling=False):
+        self.public = profile(source, levelling=levelling)
         lines = ["# Selected running Plus4 settings. Incomplete, for display only."]
         for section, fields in self.public["config"].items():
             lines.extend(("", "[" + section + "]"))

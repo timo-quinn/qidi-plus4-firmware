@@ -2586,3 +2586,159 @@ def test_adjust_panel_runs_only_one_attended_cold_mesh(preparation, change):
         assert gate.commands.count("G28") == 1
     assert not any(cmd.startswith(("M23", "M24", "M104", "M140", "M190")) for cmd in gate.commands)
     assert not gate.locked
+
+
+@pytest.mark.parametrize(
+    "mode,applied,expected",
+    [
+        ("mesh", False, ["BED_MESH_CLEAR", "Z_TILT_ADJUST", "G28 Z", "BED_MESH_CALIBRATE"]),
+        ("mesh", True, ["BED_MESH_CLEAR", "BED_MESH_CALIBRATE"]),
+        ("tram", True, ["BED_MESH_CLEAR", "Z_TILT_ADJUST", "G28 Z"]),
+        ("clear", True, ["BED_MESH_CLEAR"]),
+    ],
+)
+def test_dashboard_level_steps_are_scoped_and_consumed_once(preparation, mode, applied, expected):
+    gate = preparation
+    gate.tool.get_status(0)["homed_axes"] = "xyz" if mode != "clear" else ""
+    gate.obj["z_tilt"]["applied"] = applied
+    args = {"action": "dashboard-" + mode, "sample": 0.5, "instance": MACHINE, "print_time": 0.0}
+    result = printctl.request(None, "plus4/prepare", **args)
+    assert result == {"phase": "complete" if mode == "mesh" else "idle", "step": None}
+    with pytest.raises(ValueError):
+        printctl.request(None, "plus4/prepare", **args)
+    assert gate.commands == expected
+    assert gate.device.panel_mesh is None
+    assert not gate.locked
+    if mode != "mesh":
+        assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+
+
+@pytest.mark.parametrize(
+    "fault", ["heat", "job", "unhomed", "moved", "busy", "probe", "disconnect", "late-heat", "box"]
+)
+def test_dashboard_level_refuses_and_clears_interrupted_mesh(preparation, fault):
+    gate = preparation
+    gate.tool.get_status(0)["homed_axes"] = "xyz" if fault != "unhomed" else "xy"
+    if fault == "heat":
+        gate.obj["heater_bed"]["target"] = 60
+    if fault == "job":
+        gate.obj["virtual_sdcard"]["file_path"] = "other.gcode"
+    if fault == "busy":
+        gate.obj["idle_timeout"]["state"] = "Printing"
+    if fault == "box":
+        gate.device.slot = "slot0"
+        gate.obj["plus4_box_guard"] = {"state": "armed", "latched": False}
+
+    def intercept(cmd):
+        if cmd != "BED_MESH_CALIBRATE":
+            return
+        if fault == "probe":
+            gate.handlers["plus4/prepare"](
+                SimpleNamespace(
+                    get_str={"action": "abort-prepare", "instance": MACHINE}.get,
+                    get_float=lambda _: 1.0,
+                    send=lambda _: None,
+                    error=ValueError,
+                )
+            )
+            gate.handlers["probe:update_results"]([])
+        if fault == "disconnect":
+            gate.closed = True
+        if fault == "late-heat":
+            gate.obj["extruder"]["temperature"] = 46
+
+    gate.after = intercept
+    with pytest.raises(ValueError):
+        printctl.request(
+            None,
+            "plus4/prepare",
+            action="dashboard-mesh",
+            sample=0.5,
+            instance=MACHINE,
+            print_time=1.0 if fault == "moved" else 0.0,
+        )
+    if fault in ("disconnect", "probe", "late-heat"):
+        assert gate.device.preparation == {"phase": "fault", "step": "mesh"}
+        assert gate.commands[-2:] == ["BED_MESH_CALIBRATE", "BED_MESH_CLEAR"]
+        assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+    else:
+        assert not gate.commands
+    assert not gate.locked
+
+
+@pytest.mark.parametrize("invalidate", ["replaced", "probe", "motors", "tram"])
+def test_dashboard_session_mesh_profiles_validate_origin_and_rollback(preparation, invalidate):
+    gate = preparation
+    gate.tool.get_status(0)["homed_axes"] = "xyz"
+    gate.obj["z_tilt"]["applied"] = True
+    profiles = {}
+    point_sets = {}
+
+    def on_command(cmd):
+        mesh = gate.obj["bed_mesh"]
+        mesh["profiles"] = profiles
+        if cmd == "BED_MESH_CALIBRATE":
+            mesh["profile_name"] = "default"
+            point_sets["default"] = mesh.copy()
+            profiles["default"] = {"points": mesh["probed_matrix"]}
+        if cmd.startswith("BED_MESH_PROFILE "):
+            operation, tail = cmd.split(" ", 1)[1].split("=", 1)
+            name = tail.strip('"')
+            if operation == "SAVE":
+                profiles[name] = {"points": mesh["probed_matrix"]}
+                point_sets[name] = mesh.copy()
+            if operation == "LOAD":
+                mesh.update(point_sets[name], profile_name=name)
+            if operation == "REMOVE":
+                del profiles[name]
+
+    gate.after = on_command
+
+    def run(action="profile", op="LOAD", name="Plate A"):
+        gate.sample += 0.01
+        return printctl.request(
+            None,
+            "plus4/prepare",
+            action="dashboard-" + action,
+            operation=op,
+            profile=name,
+            sample=gate.sample,
+            instance=MACHINE,
+            print_time=0.0,
+        )
+
+    run("mesh")
+    gate.obj["idle_timeout"]["state"] = "Ready"
+    for name in ("a;M112", "a\nG28", 'x" LOAD="a', "..", "default", "  bad", "z" * 41):
+        with pytest.raises(ValueError):
+            run(op="SAVE", name=name)
+    assert gate.commands == ["BED_MESH_CLEAR", "BED_MESH_CALIBRATE"]
+    run(op="SAVE")
+    run("clear")
+    assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+    run()
+    assert gate.obj["bed_mesh"]["profile_name"] == "Plate A"
+    run("clear")
+    if invalidate == "probe":
+        gate.handlers["probe:update_results"]([])
+    elif invalidate == "motors":
+        gate.handlers["stepper_enable:motor_off"]()
+    elif invalidate == "tram":
+        run("tram")
+    else:
+        profiles["Plate A"] = dict(profiles["Plate A"])
+    with pytest.raises(ValueError):
+        run()
+    assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+    if invalidate != "replaced":
+        return
+    run(name="default")
+    run(op="REMOVE", name="Plate A")
+    assert set(profiles) == {"default"}
+    run("clear")
+    point_sets["default"]["mesh_matrix"] = [[0]]
+    with pytest.raises(ValueError):
+        run(name="default")
+    assert gate.commands[-1] == "BED_MESH_CLEAR"
+    assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+    assert not gate.locked

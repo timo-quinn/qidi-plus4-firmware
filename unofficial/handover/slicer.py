@@ -540,11 +540,15 @@ class Server(ThreadingHTTPServer):
         filament_catalog=None,
         filament_presets=None,
         manual_controls=False,
+        dashboard_levelling=False,
         network_interfaces=(),
     ):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
         self.manual_controls = manual_controls
+        if dashboard_levelling and not control:
+            raise ValueError("Dashboard levelling requires control mode")
+        self.dashboard_levelling = dashboard_levelling
         if device_report_profile and not mqtt_profile:
             raise ValueError("Device reporting requires a private MQTT profile")
         if mqtt_agent_events and not mqtt_profile:
@@ -1203,6 +1207,49 @@ class Server(ThreadingHTTPServer):
             self.instance = instance
         return report
 
+    def level(self, command, report, script):
+        if not self.dashboard_levelling:
+            raise Failure(403, "Dashboard levelling disabled")
+        status = report["status"]
+        tool = status.get("toolhead") or {}
+        if (
+            status["webhooks"]["state"] != "ready"
+            or status["print_stats"]["state"] not in ("standby", "complete", "cancelled")
+            or type(tool.get("print_time")) not in (int, float)
+            or (command != "BED_MESH_CLEAR" and tool.get("homed_axes") != "xyz")
+        ):
+            raise Failure(409, "Check service, job and homing before levelling")
+        extra = {}
+        if command == "BED_MESH_PROFILE":
+            match = re.fullmatch(
+                r'BED_MESH_PROFILE +(LOAD|SAVE|REMOVE)=(?:"([^"]+)"|([^ ]+))',
+                script.strip(),
+                re.ASCII | re.IGNORECASE,
+            )
+            require(match)
+            operation = match[1].upper()
+            name = match[2] or match[3]
+            require(printing.valid_profile(operation, name))
+            extra.update(operation=operation, profile=name)
+        with self.exclusive():
+            result = printctl.request(
+                self.work,
+                "plus4/prepare",
+                action=bridge_rpc.LEVELLING[command],
+                sample=report["eventtime"],
+                instance=self.instance,
+                print_time=tool["print_time"],
+                timeout=5 if extra else 2110,
+                **extra,
+            )
+            expected = {"BED_MESH_CALIBRATE": "complete", "BED_MESH_PROFILE": "profile"}.get(
+                command, "idle"
+            )
+            if result != {"phase": expected, "step": None}:
+                raise Failure(409, "Verify bed levelling locally")
+            self.console.record(command)
+        return "ok"
+
     def endstops(self, status):
         if status["webhooks"]["state"] != "ready":
             raise Failure(409, "Endstops require a ready print service")
@@ -1239,7 +1286,7 @@ class Server(ThreadingHTTPServer):
         status = report["status"]
         source = status.get("configfile")
         if source and not self.config_view:
-            self.config_view = dashboard.ConfigView(source)
+            self.config_view = dashboard.ConfigView(source, levelling=self.dashboard_levelling)
         if self.config_view:
             status = dict(status, configfile=self.config_view.public)
             report = dict(report, status=status)
@@ -1751,6 +1798,13 @@ class Server(ThreadingHTTPServer):
             if path == "/printer/gcode/help":
                 require(not params)
                 commands = self.console.help(self.control)
+                if self.control and self.dashboard_levelling:
+                    commands.update(
+                        BED_MESH_CALIBRATE="Calibrate cold bed after tramming if needed",
+                        BED_MESH_CLEAR="Clear the active cold bed mesh",
+                        BED_MESH_PROFILE="Save, load or remove a session mesh",
+                        Z_TILT_ADJUST="Clear mesh, tram cold bed and home Z",
+                    )
                 colour = report["status"]["plus4_handover"].get("colour") or {}
                 if self.control and self.manual_controls and colour.get("standalone") is True:
                     commands["LOAD_FILAMENT_CONTROL"] = (
@@ -2089,6 +2143,11 @@ class Server(ThreadingHTTPServer):
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
+                command = params["script"].strip().upper()
+                if command.startswith("BED_MESH_PROFILE "):
+                    command = "BED_MESH_PROFILE"
+                if command in bridge_rpc.LEVELLING:
+                    return self.level(command, report, params["script"])
                 if params["script"].upper().startswith(tuple(box_view.READERS)):
                     if not self.manual_controls:
                         raise Failure(403, "Manual Box service is disabled")
@@ -2657,6 +2716,11 @@ def main():
         "--dashboard", type=Path, help="Serve a trusted Fluidd web build from a local ZIP"
     )
     parser.add_argument(
+        "--dashboard-levelling",
+        action="store_true",
+        help="Allow attended cold tramming, Z homing and mesh controls with --control",
+    )
+    parser.add_argument(
         "--manual",
         action="store_true",
         help="Allow bounded attended dashboard controls with --control",
@@ -2743,6 +2807,8 @@ def main():
         parser.error("--panel-reload requires --control")
     if args.panel_box_service and not args.manual:
         parser.error("--panel-box-service requires --manual")
+    if args.dashboard_levelling and not args.control:
+        parser.error("--dashboard-levelling requires --control")
     if args.manual and not args.control:
         parser.error("--manual requires --control")
     if args.panel_levelling and not args.panel_start:
@@ -2792,6 +2858,7 @@ def main():
         filament_catalog=args.filament_catalog,
         filament_presets=args.filament_presets,
         manual_controls=args.manual,
+        dashboard_levelling=args.dashboard_levelling,
         network_interfaces=args.network_interface,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"

@@ -1314,6 +1314,70 @@ def exercise(work, process, guarded):
             flush=True,
         )
         return
+    if (work / "dashboard-level").exists():
+        from . import bridge_rpc, slicer
+
+        def idle():
+            return api(work, "plus4/ownership", action="inspect")["idle"]
+
+        with slicer.Server(
+            work, "b" * 64, control=True, port=0, manual_controls=True, dashboard_levelling=True
+        ) as bridge:
+            client = bridge_rpc.Session(bridge, live=True)
+
+            def script(command):
+                return client.respond(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "printer.gcode.script",
+                        "params": {"script": command},
+                    }
+                )
+
+            assert script("G28")["result"] == "ok"
+            wait(idle)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                task = pool.submit(script, "BED_MESH_CALIBRATE")
+                wait(lambda: task.done() or (work / "first-probe").exists())
+                assert not task.done(), task.result()
+                assert status()["print_stats_manager"]["main_status"] == "meshing"
+                assert client.call("printer.breakmacro", {}) == "ok"
+                (work / "release-probe").touch()
+                assert "error" in task.result(timeout=15)
+            wait(idle)
+            assert status()["bed_mesh"]["mesh_matrix"] == [[]]
+            assert status()["plus4_handover"]["preparation"]["phase"] == "fault"
+            print("Verified dashboard probe interruption", flush=True)
+            assert script("Z_TILT_ADJUST")["result"] == "ok"
+            wait(idle)
+            assert status()["z_tilt"]["applied"] and status()["toolhead"]["homed_axes"] == "xyz"
+            assert script("BED_MESH_CALIBRATE")["result"] == "ok"
+            wait(idle)
+            mesh = client.call("printer.objects.query", {"objects": {"bed_mesh": None}})["status"][
+                "bed_mesh"
+            ]
+            assert len(mesh["probed_matrix"]) == 9 and len(mesh["mesh_matrix"]) == 25
+            assert script('BED_MESH_PROFILE SAVE="Plate A"')["result"] == "ok"
+            assert script("BED_MESH_CLEAR")["result"] == "ok"
+            assert status()["bed_mesh"]["mesh_matrix"] == [[]]
+            assert script('BED_MESH_PROFILE LOAD="Plate A"')["result"] == "ok"
+            restored = status()["bed_mesh"]
+            assert restored["profile_name"] == "Plate A"
+            assert restored["probed_matrix"] == mesh["probed_matrix"]
+            assert restored["mesh_matrix"] == mesh["mesh_matrix"]
+            assert script("BED_MESH_CLEAR")["result"] == "ok"
+            assert script('BED_MESH_PROFILE REMOVE="Plate A"')["result"] == "ok"
+            assert "Plate A" not in status()["bed_mesh"]["profiles"]
+            assert "error" in script('BED_MESH_PROFILE LOAD="Plate A"')
+            print("Verified dashboard session mesh profiles", flush=True)
+            wait(idle)
+            final = status()
+            assert final["bed_mesh"]["mesh_matrix"] == [[]]
+            assert final["virtual_sdcard"]["file_path"] is None
+            assert final["extruder"]["target"] == final["heater_bed"]["target"] == 0
+            print("Verified dashboard Z tilt, mesh, query and clear", flush=True)
+        return
     if (work / "dashboard-manual").exists():
 
         def gesture(script):
@@ -3036,6 +3100,9 @@ def simulate(payload, work, guarded):
     if guarded in ("remote", "remote-auto"):
         (work / "remote").touch()
         guarded = "auto" if guarded == "remote-auto" else False
+    if guarded == "dashboard-level":
+        (work / guarded).touch()
+        guarded = "prepare"
     if guarded == "panel-adjust":
         (work / "panel-adjust").touch()
         guarded = "panel-level"
@@ -3495,6 +3562,7 @@ if __name__ == "__main__":
         "dashboard-break",
         "dashboard-cancel",
         "dashboard-manual",
+        "dashboard-level",
         "dashboard-tune",
         "panel-warmup",
         "panel-resume",

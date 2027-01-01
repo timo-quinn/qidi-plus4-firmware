@@ -1071,6 +1071,48 @@ establish a homed position or confirm probe calibration. A busy query,
 a service change or a missing reading returns an error. The bridge
 does not return a cached reading on failure.
 
+### Levelling from Fluidd
+
+Add `--control --dashboard-levelling` to the bridge to let authenticated
+clients use the stock **Tools** menu and **Tune → Bed Mesh Controls**.
+The option grants these commands to API clients too. The separate
+`--manual` and `--panel-adjust` options do not enable them.
+
+**Tram and Calibrate can move the toolhead and both Z drives immediately.**
+Follow the [cold preparation checks](README.md#attended-cold-preparation)
+first. Use only the commissioned stock probe on a clear, attended bench.
+All heater targets must be zero and readings strictly between 0 and 45 °C.
+Disarm the Box. Release any selected file. Home all axes before calibration,
+tramming or profile changes. Use the local operator controls or the
+[manual option](#manual-controls) for homing.
+
+| Control | Effect |
+| --- | --- |
+| **Tools → Z_TILT_ADJUST** | Clear the active surface, adjust both Z drives and home Z again. No mesh remains active. |
+| **Calibrate** | Clear the active surface. If tramming is missing or was interrupted, tram and home Z first. Check 9×9 measurements and a 25×25 interpolated surface. |
+| **Clear Profile** | `BED_MESH_CLEAR` turns off mesh compensation. Saved profiles remain listed. |
+| **Save As** | Save the current verified mesh under a local name. The optional removal of `default` follows the save on the same WebSocket. After a failed save the socket blocks removal until a successful save or reconnection. |
+| **Load Profile** | Load a verified profile from this Klippy session and tramming cycle. The bridge checks the measured points and the resulting surface. |
+| **Delete Profile** | Remove a session entry. Clear the active surface separately. |
+
+The same commands work through `printer.gcode.script`. Send one command per
+request. The profile form is `BED_MESH_PROFILE SAVE="Plate A"`, with
+`LOAD` and `REMOVE` using the same syntax. Use up to 40 ASCII letters,
+digits, spaces, dots, underscores or hyphens. Start with a letter or digit
+and avoid trailing dots and spaces. The bridge reserves `default` for
+calibration and limits saves to 16 profiles including the default.
+Klippy keeps the profiles in memory. Releasing motors, repeating Z tilt
+or probing outside this preparation cycle invalidates earlier profiles
+for loading even if they are still listed. The bridge does not run
+`SAVE_CONFIG` or restart Klippy.
+
+Use `printer.breakmacro` or the local `abort-prepare --yes` during probing.
+The request takes effect at a probe sample or command boundary. Closing a
+browser does not cancel motion. Verify the controller state locally before
+retrying after any communication failure. A failed mesh or failed load
+clears the active surface while Klippy is ready. These commands do not
+start a job.
+
 ### Dashboard verification
 
 In an offline Chromium session, the unmodified QIDI Tech Fluidd
