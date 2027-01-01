@@ -69,6 +69,7 @@ def replay(tmp_path, monkeypatch, request):
         assert report["action"] is None
         return report["page"], frames
 
+    manual = getattr(request, "param", False) == "manual"
     logs = getattr(request, "param", False) == "logs"
     level = getattr(request, "param", False) == "level"
     control = level or getattr(request, "param", False) is True
@@ -83,7 +84,8 @@ def replay(tmp_path, monkeypatch, request):
         port=0,
         panel_files=True,
         panel_thumbnails=pictures,
-        control=control or box or reload_control or logs,
+        control=control or box or reload_control or logs or manual,
+        panel_manual=manual,
         panel_diagnostics=tmp_path / "media" if logs else None,
         panel_reload=reload_control,
         panel_start=control,
@@ -1160,3 +1162,148 @@ def test_settings_lost_permission_returns_home_instead_of_controls(replay, monke
     server.panel_network = False
     server.refresh_panel()
     assert tick(32, 34, 3)[0] == 3
+
+
+def controls_status(status):
+    status["plus4_handover"]["panel"] = "connected"
+    status["toolhead"] = {"print_time": 17.0}
+    status["extruder"]["target"] = status["heater_bed"]["target"] = 0
+    for name in ("fan", "fan_generic auxiliary_cooling_fan", "fan_generic chamber_circulation_fan"):
+        status[name] = {"speed": 0.0}
+
+
+def test_panel_manual_needs_control(tmp_path):
+    with pytest.raises(ValueError, match="control"):
+        slicer.Server(tmp_path, "a" * 64, port=0, panel_manual=True)
+
+
+@pytest.mark.parametrize("replay", ["manual"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="local panel datagrams")
+def test_manual_panel_transmits_one_fresh_selection_without_raw_script(replay, monkeypatch):
+    tick, server, status = replay
+    assert not server.manual_controls and not server.panel_start
+    status["print_stats"]["filename"] = ""
+    controls_status(status)
+    calls = []
+    orig = printctl.request
+
+    def request(work, method, **kwargs):
+        if method != "plus4/panel_manual":
+            return orig(work, method, **kwargs)
+        calls.append(kwargs)
+        return {"accepted": True}
+
+    monkeypatch.setattr(printctl, "request", request)
+    server.refresh_panel()
+    page, frames = tick(3, 34, 35)
+    assert page == 35 and b"b6.picc=114" in frames
+    assert tick(35, 17)[0] == 35
+    assert b"b7.picc=115" in tick(35, 7)[1]
+    assert tick(35, bytes([101, 35, 7, 0]) + END)[0] == 35
+    assert not calls
+
+    def receive():
+        for _ in range(100):
+            if server.panel_response:
+                break
+            time.sleep(0.01)
+        assert server.panel_response[1] == "accepted"
+        server.refresh_panel()
+        tick(35)
+        server.panel_response = []
+
+    tick(35, 17)
+    receive()
+    assert len(calls) == 1 and calls[0]["gesture"] == {"widget": 17, "value": 10, "target": 0}
+    assert "command" not in calls[0] and calls[0]["panel"] == "c" * 32
+    assert calls[0]["print_time"] == 17
+    assert tick(35, bytes([113, 0x23, 0, 205, 0]) + END)[0] == 35
+    receive()
+    assert len(calls) == 2 and calls[1]["gesture"] == {"widget": 0, "value": 205, "target": 0}
+    assert tick(35, bytes([113, 0x23, 2, 55, 0]) + END)[0] == 35
+    status["toolhead"]["print_time"] = 18
+    assert b"b7.picc=115" in tick(35, 17)[1]
+    assert not server.panel_response
+    tick(35, 17)
+    receive()
+    assert len(calls) == 3 and calls[-1]["print_time"] == 18
+    assert calls[-1]["gesture"] == {"widget": 17, "value": 10, "target": 0}
+    status["plus4_handover"]["panel"] = "fault"
+    tick(35, 10)
+    status["plus4_handover"]["panel"] = "connected"
+    assert b"b7.picc=114" in tick(35)[1]
+    tick(35, 17)
+    assert len(calls) == 3 and not server.panel_response
+    tick(35, bytes([113, 35, 0, 205, 0]) + END)
+    for _ in range(100):
+        if server.panel_response:
+            break
+        time.sleep(0.01)
+    assert calls[-1]["gesture"]["value"] == 205
+    server.panel_response = []
+    status["extruder"]["target"] = 205
+    tick(35, bytes([113, 35, 0, 0, 0]) + END)
+    receive()
+    assert len(calls) == 5 and calls[-1]["gesture"] == {"widget": 0, "value": 0, "target": 205}
+
+
+def test_panel_manual_disabled_and_distance_buttons_safe_without_bridge(replay):
+    tick, server, status = replay
+    controls_status(status)
+    assert tick(3, 34, 35)[0] == 35
+    for widget in (6, 7, 8, 9, 10, 14, 16, 18, 20, 21, bytes([113, 35, 0, 205, 0]) + END):
+        assert tick(35, widget)[0] == 35
+    assert not server.panel_response
+
+
+@pytest.mark.parametrize(
+    "replay,widget,page", [(False, 35, 4), ("logs", 37, 29)], indirect=["replay"]
+)
+@pytest.mark.skipif(os.name != "posix", reason="local panel datagrams")
+def test_open_tabs_from_controls(replay, widget, page):
+    tick, _, status = replay
+    controls_status(status)
+    assert tick(3, 34, 35)[0] == 35
+    assert tick(35, widget, page)[0] == page
+
+
+@pytest.mark.parametrize("replay", ["manual"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="local panel datagrams")
+@pytest.mark.parametrize("reply", ["accepted", "declined", "lost", "other", "different", "leave"])
+def test_panel_heater_toggle_requires_confirmed_local_target(replay, monkeypatch, reply):
+    tick, server, status = replay
+    controls_status(status)
+    packets = []
+    monkeypatch.setattr(
+        accessories.panel_files, "send_box", lambda work, route, msg: packets.append(msg)
+    )
+    tick(3)
+    tick(3, 2)
+    assert packets.pop()[4] == {"widget": 11, "value": 0, "target": 0}
+    tick(3, 34, 35)
+    tick(35, 0)
+    assert not packets
+    tick(35, bytes([113, 35, 0, 205, 0]) + END)
+    request = packets.pop()
+    status["extruder"]["target"] = 206 if reply == "different" else 205
+    if reply != "lost":
+        server.panel_response = [
+            "e" * 32 if reply == "other" else request[0],
+            "declined" if reply == "declined" else "accepted",
+        ]
+        server.refresh_panel()
+    tick(35)
+    tick(35, 0)
+    off = packets.pop()
+    assert off[4] == {"widget": 0, "value": 0, "target": status["extruder"]["target"]}
+    status["extruder"]["target"] = 0
+    server.panel_response = [off[0], "accepted"]
+    server.refresh_panel()
+    tick(35)
+    if reply == "leave":
+        tick(35, 33, 3)
+        tick(3, 34, 35)
+    tick(35, 0)
+    if reply == "accepted":
+        assert packets.pop()[4] == {"widget": 0, "value": 205, "target": 0}
+    assert not packets

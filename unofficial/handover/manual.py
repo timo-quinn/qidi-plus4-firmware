@@ -21,6 +21,7 @@ HELP = {
     "M220": "Set active print speed to 50–100 percent",
     "M221": "Set active print flow to 90–100 percent",
     "G28": "Home cold idle axes",
+    "M84": "Release cold idle external-spool motors",
     "EXCLUDE_OBJECT": "Skip a named part in an active external-spool print",
 }
 
@@ -40,6 +41,8 @@ def decode(script):
     match = re.fullmatch(r"EXCLUDE_OBJECT NAME=([A-Z0-9_.+-]{1,128})", text)
     if match:
         return Operation("exclude", match[1])
+    if text == "M84":
+        return Operation("release", "M84")
     if text == "TURN_OFF_HEATERS":
         return Operation("off", "all")
     if text in ("G28", "G28 X", "G28 Y", "G28 Z", "G28 X Y", "G28 X Y Z"):
@@ -99,12 +102,89 @@ def number(value):
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
+DISTANCES = (1, 10, 50, 100)
+AXES = {
+    14: ("Y", 1),
+    15: ("Y", -1),
+    16: ("X", -1),
+    17: ("X", 1),
+    18: ("Z", -1),
+    19: ("Z", 1),
+    20: ("E", -1),
+    21: ("E", 1),
+}
+
+
+def panel_operation(widget, value):
+    """Page 35 sends a widget and unsigned value, never a command string."""
+    if type(widget) is not int or type(value) is not int:
+        raise ValueError("Invalid control packet")
+    if widget in (0, 1, 2) and (
+        value == 0 or (1, 1, 45)[widget] <= value <= (369, 120, 65)[widget]
+    ):
+        return Operation("heat", ("M104", "M140", "M141")[widget], value)
+    if widget in (22, 23, 24) and 0 <= value <= 100:
+        return Operation("fan", ("0", "2", "3")[widget - 22], value * 255 // 100)
+    if widget == 11 and value == 0:
+        return Operation("release", "M84")
+    if widget == 10 and value == 0:
+        return Operation("home", "G28")
+    if widget in AXES and value in DISTANCES:
+        axis, direction = AXES[widget]
+        if axis == "E":
+            return Operation("extrude", axis, direction * value, 300)
+        return Operation("relative", axis, direction * value, 600 if axis == "Z" else 6000)
+    raise ValueError("Unavailable panel control or value")
+
+
 class Manual:
     def __init__(self, printer):
         self.printer = printer
         self.lookup = printer.lookup_object
         self.gcode = self.lookup("gcode")
         self.last = -1
+
+    def panel(self, req):
+        mutex = self.gcode.get_mutex()
+        if mutex.test():
+            raise req.error("Printer busy")
+        mutex.lock()
+        try:
+            gesture = req.get_dict("gesture")
+            if set(gesture) != {"widget", "value", "target"}:
+                raise ValueError("Unexpected control parameters")
+            op = panel_operation(gesture["widget"], gesture["value"])
+            device = self.lookup("plus4_handover")
+            now = self.printer.get_reactor().monotonic()
+            panel = self.lookup("plus4_panel", None)
+            target = gesture["target"]
+            if (
+                device.panel != "2.1.3"
+                or device.state != "connected"
+                or panel is None
+                # The base endpoint may have accepted Off since this sample.
+                or req.get_float("sample") <= panel.last
+                or panel.get_status(now)
+                != {"profile": "2.1.3", "instance": req.get_str("panel"), "job": 0}
+                or device.thermal_wait is not None
+                or req.get_str("state") not in ("standby", "complete", "cancelled")
+                or self.lookup("toolhead").get_status(now)["print_time"]
+                != req.get_float("print_time")
+                or type(target) not in (int, float)
+            ):
+                raise ValueError("Changed panel or printer state")
+            if op.kind == "heat":
+                heater = self.lookup(HEATERS[op.name], None)
+                if not heater or (op.value != 0 and heater.get_status(now)["target"] != target):
+                    raise ValueError("Unavailable heater or changed target")
+            elif target != 0:
+                raise ValueError("Unexpected target")
+            self.apply(req, op)
+        except (KeyError, TypeError, ValueError, self.printer.command_error) as exc:
+            raise req.error(str(exc)) from exc
+        finally:
+            mutex.unlock(None, None, None)
+        req.send({"accepted": True})
 
     def handle(self, req):
         try:
@@ -235,7 +315,15 @@ class Manual:
                 if tool["homed_axes"] != "xyz" or not tool["position"][2] < 270:
                     raise ValueError("Check chamber clearance")
             run(f"{op.name} S{number(op.value)}")
-        elif idle and op.kind in ("home", "absolute", "relative", "extrude"):
+        elif idle and op.kind in ("home", "release", "absolute", "relative", "extrude"):
+            if op.kind == "release" and (
+                device.slot
+                or device.colours
+                or device.loader
+                or guard
+                or device.thermal_wait is not None
+            ):
+                raise ValueError("Release requires an idle external-spool profile")
             self.move(op, device, status, req.get_float("print_time"), now)
         else:
             raise ValueError("Manual action unavailable in this state")
@@ -251,12 +339,12 @@ class Manual:
         ):
             raise ValueError("Wait for motion to finish")
         run = self.gcode.run_script_from_command
-        if op.kind == "home":
+        if op.kind in ("home", "release"):
             if any(
                 status(name)["target"] != 0 or not 0 < status(name)["temperature"] < 45
                 for name in status("heaters")["available_heaters"]
             ):
-                raise ValueError("Expected cold homing")
+                raise ValueError("Expected cold heaters")
             run(op.name)
             return
         delta = op.value

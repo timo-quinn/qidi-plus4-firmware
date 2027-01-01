@@ -577,11 +577,16 @@ def load_config(config):
     return devices
 
 
-def panel_cycle(work, session, page, touch=None, destination=None):
+def panel_cycle(work, session, page, touch=None, destination=None, *, setting=None):
     from unofficial.screen.session import _Transcript
 
     reply = {"reply_hex": f"66{page:02x}ffffff"}
-    if touch is not None:
+    if setting is not None:
+        widget, value = setting
+        reply["events_hex"] = (
+            bytes([113, page, widget]) + value.to_bytes(2, "little") + b"\xff" * 3
+        ).hex()
+    elif touch is not None:
         reply["events_hex"] = f"65{page:02x}{touch:02x}01ffffff"
     if destination is not None:
         reply["navigation_hex"] = f"66{destination:02x}ffffff"
@@ -1405,6 +1410,65 @@ def exercise(work, process, guarded):
         wait(ready)
         assert view()["gcode_move"]["position"][3] == before["position"][3]
         print("Verified dashboard extrusion, retract, mode restoration and cooldown", flush=True)
+        from .slicer import Server
+
+        with Server(work, "c" * 64, port=0, control=True, panel_manual=True) as controls:
+            session = accessories.panel_session()
+            controls.refresh_panel()
+            panel_cycle(work, session, 3)
+            assert panel_cycle(work, session, 3, 34, 35)["page"] == 35
+
+            def button(touch=None, setting=None):
+                controls.refresh_panel()
+                panel_cycle(work, session, 35)
+                controls.panel_response = []
+                panel_cycle(work, session, 35, touch, setting=setting)
+                wait(lambda: bool(controls.panel_response))
+                assert controls.panel_response[1] == "accepted", (
+                    touch,
+                    setting,
+                    controls.panel_response,
+                )
+
+            button(10)
+            wait(ready)
+            base = view()["toolhead"]["position"][0]
+            controls.refresh_panel()
+            panel_cycle(work, session, 35)
+            time.sleep(1.1)
+            assert b"b6.picc=115\xff\xff\xff" in panel_cycle(work, session, 35, 6)["frames"]
+            time.sleep(1.0)
+            button(17)
+            wait(ready)
+            assert view()["toolhead"]["position"][0] == base + 1
+            print("Verified page 35 cold home and selected jog", flush=True)
+            for widget, target, heater in (
+                (0, 205, "extruder"),
+                (1, 55, "heater_bed"),
+                (2, 45, "heater_generic chamber"),
+            ):
+                time.sleep(2.05)
+                button(setting=(widget, target))
+                assert status()[heater]["target"] == target
+            wait(lambda: view()["idle_timeout"]["state"] == "Ready")
+            print("Verified page 35 PID heater targets", flush=True)
+            controls.refresh_panel()
+            panel_cycle(work, session, 35)
+            time.sleep(1.1)
+            panel_cycle(work, session, 35, 7)
+            time.sleep(1.0)
+            before = view()["gcode_move"]["position"][3]
+            button(21)
+            wait(lambda: view()["idle_timeout"]["state"] == "Ready")
+            assert view()["gcode_move"]["position"][3] == before + 10
+            print("Verified page 35 external extrusion", flush=True)
+            gesture("TURN_OFF_HEATERS")
+            wait(ready)
+            time.sleep(2.05)
+            button(11)
+            wait(ready)
+            assert view()["toolhead"]["homed_axes"] == ""
+            print("Verified page 35 motor release clears homing", flush=True)
         return
 
     def panel_prepare(bridge, cancel=False):
@@ -2896,7 +2960,13 @@ def simulate(payload, work, guarded):
         options["box_environment"] = True
     if any(
         (work / name).exists()
-        for name in ("panel-warmup", "panel-level", "panel-resume", "dashboard-tune")
+        for name in (
+            "panel-warmup",
+            "panel-level",
+            "panel-resume",
+            "dashboard-tune",
+            "dashboard-manual",
+        )
     ):
         options["panel"] = "2.1.3"
     if guarded == "recover":

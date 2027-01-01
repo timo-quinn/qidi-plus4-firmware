@@ -76,7 +76,9 @@ class Bench:
     def lookup_object(self, name, default=None):
         if name in self.state:
             return SimpleNamespace(
-                get_status=lambda t: self.state[name], check_busy=lambda t: (17, 18, True)
+                last=getattr(self, "panel_last", -10),
+                get_status=lambda t: self.state[name],
+                check_busy=lambda t: (17, 18, True),
             )
         return self.objects.get(name, default)
 
@@ -92,6 +94,7 @@ class Bench:
         params.update(changes)
         results = []
         req = SimpleNamespace(
+            get_dict=params.__getitem__,
             get_str=params.__getitem__,
             get_float=params.__getitem__,
             error=ValueError,
@@ -413,3 +416,177 @@ def test_studio_relative_extrusion_is_rebuilt_with_explicit_e_mode(amount):
 def test_refuse_other_studio_extrusion_scripts(line):
     with pytest.raises(ValueError):
         manual.decode("G91\nG1 " + line + "\nG90")
+
+
+@pytest.mark.parametrize(
+    ("widget", "value", "script"),
+    [
+        (0, 215, "M104 S215"),
+        (0, 0, "M104 S0"),
+        (1, 0, "M140 S0"),
+        (2, 0, "M141 S0"),
+        (1, 55, "M140 S55"),
+        (2, 45, "M141 S45"),
+        (10, 0, "G28"),
+        (11, 0, "M84"),
+        (14, 10, "G1 Y10 F6000"),
+        (15, 1, "G1 Y-1 F6000"),
+        (16, 1, "G1 X-1 F6000"),
+        (17, 100, "G1 X100 F6000"),
+        (18, 1, "G1 Z-1 F600"),
+        (19, 50, "G1 Z50 F600"),
+        (20, 10, "G1 E-10 F300"),
+        (21, 1, "G1 E1 F300"),
+        (22, 25, "M106 P0 S63"),
+        (23, 50, "M106 P2 S127"),
+        (24, 100, "M106 P3 S255"),
+    ],
+)
+def test_panel_controls_reuse_manual_dispatch(widget, value, script):
+    bench = Bench()
+    bench.device.state = "connected"
+    bench.device.panel = "2.1.3"
+    bench.device.thermal_wait = None
+    bench.state["plus4_panel"] = {"profile": "2.1.3", "instance": "b" * 32, "job": 0}
+    if widget in (20, 21):
+        bench.state["extruder"].update(can_extrude=True, temperature=210, target=210)
+    bench.handler = manual.Manual(bench).panel
+    bench.invoke(None, panel="b" * 32, gesture={"widget": widget, "value": value, "target": 0})
+    assert script in "\n".join(bench.scripts)
+
+
+@pytest.mark.parametrize(
+    ("widget", "value"),
+    [
+        (0, 370),
+        (0, -1),
+        (1, 121),
+        (2, 44),
+        (2, 66),
+        (2, 1),
+        (6, 1),
+        (10, 1),
+        (11, 1),
+        (15, 500),
+        (18, 2),
+        (20, 0),
+        (21, True),
+        (22, 101),
+        (23, 1.5),
+        (24, -1),
+        ("0", 200),
+    ],
+)
+def test_panel_controls_reject_other_commands(widget, value):
+    with pytest.raises(ValueError):
+        manual.panel_operation(widget, value)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "disconnected",
+        "swap",
+        "active",
+        "newer-off",
+        "new-target",
+        "queued",
+        "wrong-clock",
+        "m600",
+        "cold",
+        "axis",
+        "passive",
+        "wait",
+        "no-pid",
+        "stale",
+        "collision",
+        "tool",
+    ],
+)
+def test_panel_control_lost_conditions_refuse_without_side_effects(change):
+    bench = Bench()
+    bench.device.state = "connected"
+    bench.device.panel = "2.1.3"
+    bench.device.thermal_wait = None
+    bench.state["plus4_panel"] = {"profile": "2.1.3", "instance": "b" * 32, "job": 0}
+    bench.handler = manual.Manual(bench).panel
+    widget, value = 0, 200
+    if change == "disconnected":
+        bench.device.state = "fault"
+    if change == "swap":
+        bench.state["plus4_panel"]["instance"] = "c" * 32
+    if change == "active":
+        bench.active = True
+    if change == "newer-off":
+        bench.panel_last = 42
+    if change == "new-target":
+        bench.state["extruder"]["target"] = 180
+    if change == "queued":
+        bench.locked = True
+    if change == "wrong-clock":
+        bench.state["toolhead"]["print_time"] += 1
+    if change == "m600":
+        bench.state["gcode_macro M600"]["pending"] = True
+    if change == "cold":
+        widget, value = 21, 10
+    if change == "axis":
+        widget, value = 16, 50
+    if change == "passive":
+        widget, value = 2, 55
+        del bench.state["heater_generic chamber"]
+    if change == "wait":
+        bench.device.thermal_wait = "extruder"
+    if change == "no-pid":
+        bench.state["configfile"]["settings"]["extruder"]["control"] = "watermark"
+    if change == "collision":
+        widget, value = 2, 55
+        bench.state["toolhead"]["position"][2] = 270
+    if change == "tool":
+        bench.device.colours = SimpleNamespace(phase="cutting")
+    with pytest.raises(ValueError):
+        bench.invoke(
+            None,
+            panel="b" * 32,
+            gesture={"widget": widget, "value": value, "target": 0},
+            sample=39 if change == "stale" else 42,
+        )
+    assert not bench.scripts
+
+
+@pytest.mark.parametrize(
+    "change", ["slot", "colours", "guard", "hot", "target", "wait", "moving", "paused", "loading"]
+)
+def test_motor_release_requires_idle_cold_external_spool(change):
+    bench = Bench()
+    bench.device.thermal_wait = None
+    if change == "slot":
+        bench.device.slot = "slot1"
+    if change == "colours":
+        bench.device.colours = SimpleNamespace(phase="idle")
+    if change == "guard":
+        bench.state["plus4_box_guard"] = {"latched": False}
+    if change == "hot":
+        bench.state["heater_bed"]["temperature"] = 49
+    if change == "target":
+        bench.state["extruder"]["target"] = 200
+    if change == "wait":
+        bench.device.thermal_wait = "bed"
+    if change == "moving":
+        bench.state["idle_timeout"]["state"] = "Printing"
+    if change == "paused":
+        bench.pause.is_paused = True
+    if change == "loading":
+        bench.device.loader = SimpleNamespace(phase="idle")
+    with pytest.raises(ValueError):
+        bench.invoke("M84")
+    assert not bench.scripts
+
+
+def test_dashboard_motor_release():
+    bench = Bench()
+    bench.device.thermal_wait = None
+    bench.invoke("M84")
+    assert bench.scripts == ["M84"]
+    for command in ("M84 X", "M84 S0", "M18", "M84\nG28"):
+        with pytest.raises(ValueError):
+            bench.invoke(command)

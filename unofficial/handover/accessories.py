@@ -7,8 +7,9 @@ import uuid
 from typing import ClassVar
 
 if __package__:
-    from . import panel_files, printctl
+    from . import manual, panel_files, printctl
 else:
+    import manual
     import panel_files
     import printctl
 
@@ -376,7 +377,7 @@ def panel_session():
 
     class PairedSession(_Session):
         def _events(self, port, events, prefix=b""):
-            # The pinned session predates Control's Box button. Pass all
+            # The pinned session lacks some Controls buttons. Pass all
             # other complete or partial events back to its normal decoder.
             if self.page == 35 and not prefix and port.in_waiting:
                 from unofficial.screen.protocol import END
@@ -385,7 +386,9 @@ def panel_session():
                 if prefix == bytes([0x65]):
                     prefix += port.read(6)
                     if (
-                        prefix[:3] == bytes([101, 35, 13])
+                        prefix[:2] == bytes([101, 35])
+                        and len(prefix) == 7
+                        and prefix[2] in (6, 7, 8, 9, 13, 35, 37)
                         and prefix[3:4] in (b"\x00", b"\x01")
                         and prefix[4:] == END
                     ):
@@ -393,14 +396,18 @@ def panel_session():
                             {
                                 "kind": "touch",
                                 "page": 35,
-                                "widget": 13,
+                                "widget": prefix[2],
                                 "type_id": prefix[3],
-                                "intent": "box.open",
+                                "intent": {
+                                    13: "box.open",
+                                    35: "files.open",
+                                    37: "settings.open",
+                                }.get(prefix[2], "distance.select"),
                             }
                         )
                         if port.in_waiting:
-                            if port.read(7) != bytes([101, 35, 13, 0]) + END or port.in_waiting:
-                                raise ValueError("Ambiguous Box page request")
+                            if port.read(7) != prefix[:3] + b"\x00" + END or port.in_waiting:
+                                raise ValueError("Ambiguous Controls gesture")
                             events.append(dict(events[0], type_id=0))
                         prefix = b""
             super()._events(port, events, prefix)
@@ -475,6 +482,146 @@ class AutomaticTitle:
 
     def __getattr__(self, name):
         return getattr(self.port, name)
+
+
+class HeaterButtons:
+    """Remember a typed preset only while its page and acknowledgements agree."""
+
+    def __init__(self):
+        self.presets = {}
+        self.pending = None
+
+    def observe(self, targets, response, now):
+        for widget, (expected, _) in list(self.presets.items()):
+            if targets[widget] != expected:
+                del self.presets[widget]
+        if self.pending:
+            request, widget, expected, preset, until = self.pending
+            if now >= until or (response and response[0] == request):
+                self.pending = None
+                if (
+                    now < until
+                    and response == [request, "accepted"]
+                    and targets[widget] == expected
+                ):
+                    self.presets[widget] = (expected, preset)
+
+    def sent(self, request, widget, value, toggle, now):
+        _, preset = self.presets.pop(widget, (0, None))
+        # Only a button press preserves a preset across Off. Typing 0 clears it.
+        preset = value or (preset if toggle else None)
+        self.pending = (request, widget, value, preset, now + 3) if preset else None
+
+    def toggle(self, widget, target):
+        if target:
+            return 0
+        return self.presets.get(widget, (0, None))[1]
+
+
+def controls(session, port, work, stop, report, current, previous, before):
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END
+
+    old = getattr(session, "controls_view", None)
+    session.controls_view = None
+    page = report["page"]
+    if page not in (3, 35) or not report["properties"] or not session.confirmed:
+        return
+    status = current["status"]
+    data = status.get("plus4_handover", {})
+    stamp = status.get("toolhead", {}).get("print_time")
+    catalog = panel_files.read(work, status)
+    if (
+        not catalog
+        or not catalog.manual_route
+        or data.get("panel") != "connected"
+        or type(stamp) not in (int, float)
+        or data.get("thermal_wait") is not None
+    ):
+        return
+    targets = tuple(status.get(name, {}).get("target") for name in manual.HEATERS.values())
+    view = (catalog.manual_route, session.confirmed, page, stamp, targets)
+    continuous = (
+        old is not None
+        and old[:3] == view[:3]
+        and previous == session.confirmed
+        and 0 < session.stamp - before <= 2
+    )
+    if not continuous:
+        session.distance = None
+        session.buttons = HeaterButtons()
+    session.buttons.observe(targets, catalog.response, session.stamp)
+    session.controls_view = view
+    events = getattr(session, "gestures", [])
+    widget = value = None
+    if continuous and not report["action"] and events and events[0].get("page") == page:
+        first = events[0]
+        if (
+            first["kind"] == "touch"
+            and first["type_id"] == 1
+            and events in ([first], [first, dict(first, type_id=0)])
+        ):
+            widget = first["widget"]
+            if page == 3:
+                if widget == 2:
+                    widget, value = 11, 0
+                elif widget in (4, 5, 6) and targets[widget - 4]:
+                    widget, value = widget - 4, 0
+            elif widget in (0, 1, 2):
+                value = session.buttons.toggle(widget, targets[widget])
+            elif widget in (6, 7, 8, 9):
+                session.distance = manual.DISTANCES[widget - 6]
+            elif widget in (10, 11):
+                value = 0
+            elif widget in manual.AXES:
+                value = session.distance
+        elif first["kind"] == "setting" and len(events) == 1:
+            widget, value = first["widget"], first["value"]
+
+    def interrupted():
+        return port.in_waiting or stop.is_set() or bench.monotonic() >= current["deadline"]
+
+    for index, distance in enumerate(manual.DISTANCES if page == 35 else (), 6):
+        selected = session.distance == distance
+        for key, pic in (("picc", 114), ("picc2", 116)):
+            if interrupted():
+                session.controls_view = None
+                return
+            frame = f"b{index}.{key}={115 if selected else pic}".encode("ascii") + END
+            if port.write(frame) != len(frame):
+                raise OSError("Short distance selection write")
+            report["properties"] += 1
+    if value is None:
+        return
+    try:
+        op = manual.panel_operation(widget, value)
+    except ValueError:
+        return
+    # A newly applied target must not suppress an immediate Off gesture.
+    if not (op.kind == "heat" and value == 0) and (
+        old != view or session.stamp - session.last_action < 2
+    ):
+        return
+    target = targets[widget] if op.kind == "heat" else 0
+    if type(target) not in (int, float) or interrupted():
+        return
+    session.last_action = session.stamp
+    gesture = {"widget": widget, "value": value, "target": target}
+    request = uuid.uuid4().hex
+    if op.kind == "heat":
+        session.buttons.sent(request, widget, value, events[0]["kind"] == "touch", session.stamp)
+    panel_files.send_box(
+        work,
+        catalog.manual_route,
+        [
+            request,
+            session.stamp,
+            session.confirmed["instance"],
+            "panel-manual",
+            gesture,
+            stamp,
+        ],
+    )
 
 
 def quiet_button(session, port, work, stop, report, current, previous, before):
@@ -604,6 +751,7 @@ def cycle(session, port, work, stop):
     confirmed = session.confirmed
     report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
     quiet_button(session, port, work, stop, report, current, confirmed, before)
+    controls(session, port, work, stop, report, current, confirmed, before)
     if (
         report["page"] in (3, 35)
         and report["properties"]
@@ -611,38 +759,34 @@ def cycle(session, port, work, stop):
         and confirmed == session.confirmed
         and 0 < session.stamp - before <= 2
     ):
-        box_page = report["page"] == 35
-        press = {
-            "kind": "touch",
-            "page": report["page"],
-            "widget": 13 if box_page else 35,
-            "type_id": 1,
-            "intent": "box.open" if box_page else "files.open",
-        }
-        if not box_page:
-            for widget, intent, page in ((37, "settings.open", 29), (1, "network.open", 62)):
-                button = dict(press, widget=widget, intent=intent)
-                if session.gestures not in ([button], [button, dict(button, type_id=0)]):
-                    continue
-                catalog = panel_files.read(work, current["status"])
-                if page == 29 and catalog and not catalog.diagnostics_route:
-                    page = 32
-                if catalog and (catalog.diagnostics_route if page == 29 else catalog.network):
-                    return panel_files.browse(
-                        session,
-                        display,
-                        current["status"],
-                        current["deadline"],
-                        stop,
-                        report,
-                        catalog,
-                        True,
-                        work,
-                        settings_page=page,
-                    )
-        if getattr(session, "gestures", []) in ([press], [press, dict(press, type_id=0)]):
+
+        def pressed(widget, intent):
+            button = {
+                "kind": "touch",
+                "page": report["page"],
+                "widget": widget,
+                "type_id": 1,
+                "intent": intent,
+            }
+            return session.gestures in ([button], [button, dict(button, type_id=0)])
+
+        box = report["page"] == 35 and pressed(13, "box.open")
+        network = report["page"] == 3 and pressed(1, "network.open")
+        settings = pressed(37, "settings.open")
+        if box or network or settings or pressed(35, "files.open"):
             catalog = panel_files.read(work, current["status"])
-            if catalog and (not box_page or panel_files.material_page(current["status"])):
+            if (
+                catalog
+                and (not box or panel_files.material_page(current["status"]))
+                and (not network or catalog.network)
+                and (not settings or catalog.diagnostics_route or catalog.network)
+            ):
+                page = None
+                if network:
+                    page = 62
+                elif settings:
+                    page = 29 if catalog.diagnostics_route else 32
+                session.controls_view = None
                 return panel_files.browse(
                     session,
                     display,
@@ -652,7 +796,9 @@ def cycle(session, port, work, stop):
                     report,
                     catalog,
                     True,
-                    box_page=box_page,
+                    work,
+                    box_page=box,
+                    settings_page=page,
                 )
     # Only a fresh, isolated press between two confirmed print-page samples.
     # A permission issued after the touch cannot cause motion.

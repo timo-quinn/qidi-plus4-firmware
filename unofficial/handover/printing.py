@@ -1524,7 +1524,9 @@ def register(printer, profile):
 
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
-    printer.lookup_object("webhooks").register_endpoint("plus4/manual", Manual(printer).handle)
+    manual = Manual(printer)
+    printer.lookup_object("webhooks").register_endpoint("plus4/manual", manual.handle)
+    printer.lookup_object("webhooks").register_endpoint("plus4/panel_manual", manual.panel)
     printer.lookup_object("webhooks").register_endpoint("plus4/clear_finished", clear_finished)
     printer.lookup_object("webhooks").register_endpoint("plus4/emergency_stop", emergency_stop)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_start", remote_start)

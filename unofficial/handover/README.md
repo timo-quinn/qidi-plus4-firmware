@@ -323,7 +323,10 @@ features. Older profiles keep their original behaviour.
 The [paired controls](../screen/README.md#paired-controls-on-213) include
 pause and a separate cancellation dialog. Initialization requires a panel
 ready event while idle. The base controls cannot confirm a loaded spool,
-move filament or select a new file.
+move filament or select a new file. The separate
+[manual panel option](SLICER.md#manual-controls-on-the-213-panel)
+adds attended heating, cold homing, jogging, external-spool extrusion
+and motor release. Always check the selected distance and heater targets.
 
 During a verified SD print the Quiet button on page 17 requests 50%
 speed. Wait for the highlighted icon and the new speed before pressing

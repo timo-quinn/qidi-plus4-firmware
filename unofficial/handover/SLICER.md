@@ -1150,6 +1150,7 @@ request may need local inspection. Do not replay it automatically.
 | Control | Accepted behaviour |
 | --- | --- |
 | Home | `G28` for all axes or an individual axis, with no SD selection, cooled heaters and stationary toolhead. The commissioned homing routine still applies. |
+| Release motors | `M84` only, without arguments, on a cold stationary external-spool printer with no Box operation or thermal wait. Home again before jogging. |
 | Jog | One absolute or relative X, Y or Z move after homing. Relative travel is limited to 100 mm. Position checks account for the current G-code origin. Moves stay at or above zero within the configured limits. XY speed is capped at 100 mm/s and Z at 10 mm/s. Chamber heating requires Z below 270 mm. |
 | Extrude and retract | Relative E only on an idle external-spool profile. Both the target and the measured temperature must be in the configured extrusion range and Klipper must permit extrusion. Maximum 100 mm at up to 10 mm/s. |
 | Temperatures | Set hotend, bed and installed chamber targets on calibrated PID heaters. Hotend and bed must stay below the configured maximum and below 370 °C and 125 °C respectively. Chamber requests use `M141` with a 65 °C limit and the homing and clearance checks. While printing, only verified external-spool jobs accept positive changes and hotend targets must stay in the extrusion range. Use `TURN_OFF_HEATERS` when idle. |
@@ -1184,6 +1185,47 @@ and flow overrides. The packaged replays separately exercise the controller
 against synthetic endstops, temperature readings and SD traffic.
 The two-part SD replay also checks that a move inside the excluded part
 leaves the simulated toolhead in place and that the next part still moves.
+
+### Manual controls on the 2.1.3 panel
+
+Use `--control --panel-manual` on an attended commissioned printer with
+the [paired panel](README.md#box-and-panel-options). This shares the local
+file catalogue. Panel start and dashboard manual commands still need their
+own options. Keep independent shutdown controls available. Watch actual
+targets and movement before another press. A lost reply never triggers a
+retry. Leaving the page or stopping the bridge does not stop a move or
+turn off the heaters.
+
+* Open **Controls** from Home. Home all axes cold, then choose **1**,
+  **10**, **50** or **100 mm**. Check the highlight before jogging.
+  The same distance applies to XYZ and filament until you leave Controls,
+  lose the session or miss fresh samples. Each press requests one move.
+  Retraction and extrusion use 5 mm/s on a hot external spool. The
+  [dashboard travel and heater checks](#manual-controls) also apply here.
+* Enter a hotend target from 1 to 369 °C, a bed target from 1 to 120 °C
+  or an installed chamber heater target from 45 to 65 °C. The configured
+  PID maximum must be higher. Enter zero to turn a heater off. A passive
+  chamber probe cannot accept targets.
+* Press a heater button to switch it off. A second press on Controls can
+  restore a temperature entered on this visit only after the bridge has
+  acknowledged both requests and the observed targets agree. Typing zero
+  clears the selection. Home can switch heaters off only. Check the target
+  on Controls after each change.
+* Part, auxiliary and circulation fan settings accept 0–100%. Wait at
+  least two seconds between manual commands. A heater Off request can
+  follow immediately. The bridge checks the paired instance and idle
+  job again and Klipper checks the sampled motion clock under its lock.
+* Release motors on Home or Controls only when cold and stationary with
+  an external spool. Support the machine as needed and home again before
+  jogging. Files and enabled Settings tabs also open from Controls.
+
+The 2.1.3 `xindi` click handler maps page 35 buttons 6–9 to both move
+and filament distance, 10–11 to home and release, and 14–21 to signed
+axis and filament moves. Its separate numeric handler uses little-endian
+values on widgets 0–2 and 22–24. The companion rejects out-of-range
+temperatures and does not supply a default preheat or move distance.
+These mappings have been replayed offline. Actual panel input, motor
+release under load and heater response still require attended qualification.
 
 ### Dashboard preferences
 

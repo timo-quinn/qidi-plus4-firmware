@@ -521,6 +521,7 @@ class Server(ThreadingHTTPServer):
         panel_reload=False,
         panel_diagnostics=None,
         panel_network=False,
+        panel_manual=False,
         usb_directory=None,
         job_origin=None,
         job_ca=None,
@@ -569,8 +570,13 @@ class Server(ThreadingHTTPServer):
         ):
             raise ValueError("Expected a dedicated diagnostic mount")
         self.panel_diagnostics = panel_diagnostics
+        self.panel_manual = panel_manual
         self.panel_socket = (
-            panel_start or panel_box_service or panel_reload or panel_diagnostics is not None
+            panel_manual
+            or panel_start
+            or panel_box_service
+            or panel_reload
+            or panel_diagnostics is not None
         )
         if self.panel_socket and (
             not control
@@ -731,6 +737,7 @@ class Server(ThreadingHTTPServer):
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
                 network=addresses,
+                manual_route=Path(self.inbox.name).name if self.panel_manual else "",
             )
             if self.pictures:
                 self.pictures.refresh(self.library, self.usb)
@@ -756,7 +763,7 @@ class Server(ThreadingHTTPServer):
                 "plus4_handover": ["instance"],
                 "plus4_panel": None,
                 "webhooks": ["state"],
-                "print_stats": ["state"],
+                "print_stats": ["state", "filename"],
                 "pause_resume": ["is_paused"],
                 "virtual_sdcard": ["is_active", "file_path"],
             },
@@ -776,12 +783,37 @@ class Server(ThreadingHTTPServer):
             and 0 <= sample["eventtime"] - stamp < 2
         )
 
+        return status
+
     def panel_service(self, message):
         request, stamp, panel, action, *args = message
         require(
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action == "panel-manual":
+            gesture, print_time = args
+            require(isinstance(gesture, dict) and type(print_time) in (int, float))
+            op = manual.panel_operation(gesture["widget"], gesture["value"])
+            with self.exclusive():
+                require(stamp > self.panel_stamp)
+                status = self.check_panel(panel, stamp, permission=self.panel_manual)
+                self.panel_stamp = stamp
+                stats = status["print_stats"]
+                accepted = printctl.request(
+                    self.work,
+                    "plus4/panel_manual",
+                    instance=self.instance,
+                    panel=panel,
+                    sample=stamp,
+                    print_time=print_time,
+                    gesture=gesture,
+                    state=stats["state"],
+                    filename=stats["filename"],
+                    timeout=180 if op.kind == "home" else 5,
+                )
+                require(accepted.get("accepted") is True)
+            return
         if action == "panel-diagnostics":
             require(args == [True] and type(args[0]) is bool)
             with self.exclusive():
@@ -2508,6 +2540,11 @@ def main():
         help="Allow paired print starts and recording switches with --control",
     )
     parser.add_argument(
+        "--panel-manual",
+        action="store_true",
+        help="Allow attended page 35 manual controls with --control",
+    )
+    parser.add_argument(
         "--panel-reload",
         action="store_true",
         help="Allow changes to the automatic reload preference on the paired screen with --control",
@@ -2629,6 +2666,7 @@ def main():
         panel_reload=args.panel_reload,
         panel_diagnostics=args.panel_diagnostics,
         panel_network=args.panel_network,
+        panel_manual=args.panel_manual,
         panel_levelling=args.panel_levelling,
         usb_directory=args.usb,
         job_origin=args.job_origin,

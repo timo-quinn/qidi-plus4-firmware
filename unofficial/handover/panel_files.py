@@ -35,6 +35,7 @@ class Catalog(NamedTuple):
     reload_route: str = ""
     diagnostics_route: str = ""
     network: object = None
+    manual_route: str = ""
 
 
 def publish(
@@ -52,6 +53,7 @@ def publish(
     reload_route="",
     diagnostics_route="",
     network=None,
+    manual_route="",
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -91,6 +93,7 @@ def publish(
                 reload_route,
                 diagnostics_route,
                 network,
+                manual_route,
             ),
         ],
         ensure_ascii=False,
@@ -146,6 +149,7 @@ def read(work, status):
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.box_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.reload_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.diagnostics_route)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.manual_route)
             or catalog.network is not None
             and (
                 not isinstance(catalog.network, dict)
