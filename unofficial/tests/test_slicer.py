@@ -5352,3 +5352,244 @@ def test_dashboard_level_live_socket_can_interrupt_and_issue_paired_profile_comm
         assert read()["result"] == "ok"
         assert read()["result"] == "ok"
         assert calls == ["SAVE", "REMOVE"]
+
+
+def test_stock_devices_require_specific_opt_in_and_fresh_reads(client, monkeypatch, tmp_path):
+    request, calls, _, server = client
+    base = "/machine/peripherals/"
+    for group in ("serial", "usb", "video"):
+        assert request(base + group, key="wrong")[0] == 401
+        assert request(base + group)[0] == 403
+    with pytest.raises(ValueError):
+        slicer.Server(tmp_path, KEY, port=0, peripheral_groups=["other"])
+    server.control = False
+    server.peripheral_groups = {"usb"}
+    sysroot = tmp_path / "sys"
+    monkeypatch.setattr(slicer.peripherals, "SYS", sysroot)
+    monkeypatch.setattr(slicer.peripherals, "USB_IDS", ())
+    device = sysroot / "bus/usb/devices/1-1.3"
+    device.mkdir(parents=True)
+
+    def put(key, value):
+        (device / key).write_text(value + "\n", encoding="utf-8")
+
+    for name, v in {
+        "busnum": "1",
+        "devnum": "3",
+        "idVendor": "1D50",
+        "idProduct": "614E",
+        "bDeviceClass": "00",
+        "bDeviceSubClass": "00",
+        "bDeviceProtocol": "00",
+        "manufacturer": "Example",
+        "serial": "DEMO",
+        "product": "Box fixture",
+    }.items():
+        put(name, v)
+    assert request(base + "usb?path=other")[0] == 400
+    assert request(base + "serial")[0] == 403
+    result = request(base + "usb")[1]["result"]
+    assert result == {
+        "usb_devices": [
+            {
+                "bus_num": 1,
+                "device_num": 3,
+                "vendor_id": "1d50",
+                "product_id": "614e",
+                "manufacturer": "Example",
+                "product": "Box fixture",
+                "serial": "DEMO",
+                "class": None,
+                "subclass": None,
+                "protocol": None,
+                "description": None,
+                "usb_location": "1:3",
+            }
+        ]
+    }
+    assert request("/server/jsonrpc", rpc("machine.peripherals.usb"))[1]["result"] == result
+    put("devnum", "stale")
+    assert request(base + "usb")[1]["result"] == {"usb_devices": []}
+    assert not calls
+
+
+def test_stock_devices_serial_video_and_disconnection(client, tmp_path, monkeypatch):
+    request, calls, _, server = client
+    p = slicer.peripherals
+    sys, dev = tmp_path / "sys", tmp_path / "dev"
+    monkeypatch.setattr(p, "SYS", sys)
+    monkeypatch.setattr(p, "DEV", dev)
+    monkeypatch.setattr(p, "camera_devices", list)
+    server.peripheral_groups = {"serial", "video"}
+    server.control = False
+    driver = sys / "bus/usb/drivers/cdc_acm"
+    usb = sys / "devices/usb1/1-1"
+    function = usb / "interface"
+    for folder in (
+        driver,
+        function,
+        sys / "class/tty/ttyACM0",
+        sys / "class/video4linux/video2",
+        dev / "serial/by-id",
+    ):
+        folder.mkdir(parents=True)
+    for key, value in (("busnum", "1"), ("devnum", "7")):
+        (usb / key).write_text(value, encoding="ascii")
+    (dev / "ttyACM0").touch()
+    try:
+        (function / "driver").symlink_to(driver, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("Requires local symlinks")
+    (sys / "class/tty/ttyACM0/device").symlink_to(function, target_is_directory=True)
+    (dev / "serial/by-id/usb-Example").symlink_to(dev / "ttyACM0")
+    (sys / "class/video4linux/video2/device").symlink_to(function, target_is_directory=True)
+    (sys / "class/video4linux/video2/name").write_text("Fixture", encoding="ascii")
+    serial = request("/machine/peripherals/serial")[1]["result"]["serial_devices"]
+    assert serial == [
+        {
+            "device_name": "ttyACM0",
+            "device_path": "/dev/ttyACM0",
+            "usb_location": "1:7",
+            "driver_name": "cdc_acm",
+            "path_by_hardware": None,
+            "path_by_id": "/dev/serial/by-id/usb-Example",
+            "device_type": "usb",
+        }
+    ]
+    assert request("/machine/peripherals/usb")[0] == 403
+    (function / "driver").unlink()
+    assert request("/machine/peripherals/serial")[1]["result"] == {"serial_devices": []}
+    monkeypatch.setattr(p, "video_info", lambda node: {"camera_name": "Example"})
+    video = request("/server/jsonrpc", rpc("machine.peripherals.video"))[1]["result"]
+    assert video == {
+        "libcamera_devices": [],
+        "v4l2_devices": [
+            {
+                "device_name": "video2",
+                "device_path": "/dev/video2",
+                "usb_location": "1:7",
+                "camera_name": "Example",
+                "alt_name": "Fixture",
+                "path_by_hardware": None,
+                "path_by_id": None,
+            }
+        ],
+    }
+    assert not calls
+
+
+def test_stock_video_metadata_never_requests_capture(monkeypatch):
+    import errno
+    import struct
+
+    p = slicer.peripherals
+    calls = []
+
+    def ioctl(fd, command, request):
+        assert fd == 17
+        calls.append(command)
+        if command == 0x80685600:
+            assert request == bytes(104)
+            return struct.pack(
+                "=16s32s32sIII12x",
+                b"uvcvideo",
+                b"Example",
+                b"usb-1",
+                0x6010C,
+                0x80000000,
+                0x04000001,
+            )
+        index = struct.unpack_from("=I", request)[0]
+        if command == 0xC0405602:
+            assert len(request) == 64 and struct.unpack_from("=I", request, 4)[0] == 1
+            if index == 0:
+                return struct.pack("=III32s4s16x", 0, 1, 1, b"Motion-JPEG", b"MJPG")
+        else:
+            assert command == 0xC02C564A and len(request) == 44 and request[4:8] == b"MJPG"
+            if index == 0:
+                return struct.pack("=I4sIII24x", 0, b"MJPG", 1, 1280, 720)
+        raise OSError(errno.EINVAL, "end of list")
+
+    meta = p.video_metadata(17, ioctl)
+    assert meta == {
+        "camera_name": "Example",
+        "driver_name": "uvcvideo",
+        "hardware_bus": "usb-1",
+        "capabilities": ["VIDEO_CAPTURE", "STREAMING"],
+        "version": "6.1.12",
+        "modes": [
+            {
+                "format": "MJPG",
+                "description": "Motion-JPEG",
+                "flags": ["COMPRESSED"],
+                "resolutions": ["1280x720"],
+            }
+        ],
+    }
+    assert len(calls) == 5
+    assert p.video_metadata(17, lambda *args: bytes(104)) is None
+
+
+def test_stock_devices_camera_modes_and_usb_descriptions(client, monkeypatch, tmp_path):
+    import sys
+    from collections import namedtuple
+
+    request, calls, _, server = client
+    p = slicer.peripherals
+    monkeypatch.setattr(p, "SYS", tmp_path)
+    monkeypatch.setattr(p, "DEV", tmp_path)
+    database = tmp_path / "usb.ids"
+    database.write_text(
+        "1234  Test Vendor\n\t5678  Test model\nC 0e  Video\n\t02  Streaming\n\t\t01  Demo\n",
+        encoding="ascii",
+    )
+    monkeypatch.setattr(p, "USB_IDS", (database,))
+    server.peripheral_groups = {"usb", "video"}
+    first = tmp_path / "bus/usb/devices/1-1"
+    first.mkdir(parents=True)
+    for key, value in {
+        "busnum": "1",
+        "devnum": "2",
+        "idVendor": "1234",
+        "idProduct": "5678",
+        "manufacturer": "On device",
+        "bDeviceClass": "0e",
+        "bDeviceSubClass": "02",
+        "bDeviceProtocol": "01",
+    }.items():
+        (first / key).write_text(value, encoding="ascii")
+    record = request("/machine/peripherals/usb")[1]["result"]["usb_devices"][0]
+    assert record["manufacturer"] == "On device"
+    assert record["description"] == "Test Vendor Test model" and record["product"] == "Test model"
+    assert [record[k] for k in ("class", "subclass", "protocol")] == ["Video", "Streaming", "Demo"]
+
+    def configuration(roles):
+        assert roles == ["raw"]
+        return [
+            SimpleNamespace(
+                formats=SimpleNamespace(pixel_formats=["SBGGR10"], sizes=lambda _: ["640x480"])
+            )
+        ]
+
+    prop = namedtuple("Property", "name")
+    camera = SimpleNamespace(
+        id="test", properties={prop("Model"): "Fixture"}, generate_configuration=configuration
+    )
+    lib = SimpleNamespace(
+        CameraManager=SimpleNamespace(singleton=lambda: SimpleNamespace(cameras=[camera])),
+        StreamRole=SimpleNamespace(Raw="raw"),
+    )
+    monkeypatch.setitem(sys.modules, "libcamera", lib)
+    assert request("/machine/peripherals/video")[1]["result"] == {
+        "v4l2_devices": [],
+        "libcamera_devices": [
+            {
+                "libcamera_id": "test",
+                "model": "Fixture",
+                "modes": [{"format": "SBGGR10", "resolutions": ["640x480"]}],
+            }
+        ],
+    }
+    assert not calls

@@ -40,6 +40,7 @@ RUNTIME = (
     "power_loss.py",
     "preferences.py",
     "dashboard.py",
+    "peripherals.py",
     "announcements.py",
     "manual.py",
     "print_status.py",

@@ -1222,6 +1222,31 @@ new incident or a bridge restart. It cannot clear a printer fault,
 release a recovery checkpoint or resume motion. Remote feed subscriptions
 and persistent dismissals are unsupported.
 
+### Local device listings
+
+In stock Fluidd, open **System → System Information → Devices** and
+refresh the selected tab. On the Linux bridge, enable only the groups
+that authenticated clients may inspect. Repeat `--peripheral` for each
+group. All three default to off. These read-only requests work without
+`--control` and can reveal hardware identifiers, including serial numbers
+in persistent paths. They describe the bridge host.
+
+| Option | HTTP GET | JSON-RPC | Fields |
+| --- | --- | --- | --- |
+| `--peripheral serial` | `/machine/peripherals/serial` | `machine.peripherals.serial` | `serial_devices` lists port names, driver, type, stable paths when available and USB location. No serial port is opened. |
+| `--peripheral usb` | `/machine/peripherals/usb` | `machine.peripherals.usb` | `usb_devices` reports bus, address, vendor and product IDs, manufacturer, product and serial. An optional system `usb.ids` file supplies descriptions. |
+| `--peripheral video` | `/machine/peripherals/video` | `machine.peripherals.video` | `v4l2_devices` lists capture nodes, drivers, formats and discrete resolutions. `libcamera_devices` lists models and raw modes when the system Python bindings are available. |
+
+Refresh reads Linux sysfs and the current device links. A device that
+disappears or cannot be read may be omitted. Disabled groups return HTTP
+403. The client cannot supply a path. Video refresh briefly opens readable
+capture nodes for [capability](https://docs.kernel.org/userspace-api/media/v4l/vidioc-querycap.html),
+[format](https://docs.kernel.org/userspace-api/media/v4l/vidioc-enum-fmt.html)
+and [frame size](https://docs.kernel.org/userspace-api/media/v4l/vidioc-enum-framesizes.html)
+queries. It checks up to 64 formats and 64 sizes per format without
+starting a stream. Camera streaming needs [separate configuration](#live-camera).
+The bridge does not query CAN devices.
+
 ### Network interface reporting
 
 By default, both network maps are empty. Add `--network-interface eth0`

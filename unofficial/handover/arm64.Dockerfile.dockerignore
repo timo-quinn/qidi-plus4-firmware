@@ -26,6 +26,7 @@
 !unofficial/handover/run_log.py
 !unofficial/handover/preferences.py
 !unofficial/handover/dashboard.py
+!unofficial/handover/peripherals.py
 !unofficial/handover/power_loss.py
 !unofficial/handover/announcements.py
 !unofficial/handover/device_report.py

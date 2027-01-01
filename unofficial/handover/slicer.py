@@ -35,6 +35,7 @@ if __package__:
         manual,
         octoprint,
         panel_images,
+        peripherals,
         printctl,
         printing,
         studio,
@@ -67,6 +68,7 @@ else:
     import octoprint
     import panel_files as catalog
     import panel_images
+    import peripherals
     import printctl
     import printing
     import studio
@@ -542,10 +544,15 @@ class Server(ThreadingHTTPServer):
         manual_controls=False,
         dashboard_levelling=False,
         network_interfaces=(),
+        peripheral_groups=(),
     ):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
         self.manual_controls = manual_controls
+        self.peripheral_groups = frozenset(peripheral_groups)
+        if not self.peripheral_groups.issubset(peripherals.GROUPS):
+            raise ValueError("Unknown peripheral group")
+        self.peripheral_scan = threading.Lock()
         if dashboard_levelling and not control:
             raise ValueError("Dashboard levelling requires control mode")
         self.dashboard_levelling = dashboard_levelling
@@ -1665,6 +1672,17 @@ class Server(ThreadingHTTPServer):
             if reply.get("shutdown") is not True:
                 raise Failure(503, "Verify printer shutdown")
             return "ok"
+        if method == "GET" and path.startswith("/machine/peripherals/"):
+            group = path[len("/machine/peripherals/") :]
+            require(not params and group in peripherals.GROUPS)
+            if group not in self.peripheral_groups:
+                raise Failure(403, "Peripheral reporting disabled")
+            if not self.peripheral_scan.acquire(blocking=False):
+                raise Failure(409, "Peripheral query in progress")
+            try:
+                return peripherals.inventory(group)
+            finally:
+                self.peripheral_scan.release()
         if method == "GET" and path == "/server/info":
             return self.server_info()
         if method == "GET" and path == "/server/notifiers/list":
@@ -2736,6 +2754,13 @@ def main():
         help="Display local 0.4 mm JSON presets and enable supervised Box labels in control mode",
     )
     parser.add_argument(
+        "--peripheral",
+        choices=peripherals.GROUPS,
+        action="append",
+        default=[],
+        help="Share local Linux hardware details with authenticated clients. Repeat for another group.",
+    )
+    parser.add_argument(
         "--network-interface",
         action="append",
         default=[],
@@ -2860,6 +2885,7 @@ def main():
         manual_controls=args.manual,
         dashboard_levelling=args.dashboard_levelling,
         network_interfaces=args.network_interface,
+        peripheral_groups=args.peripheral,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")
