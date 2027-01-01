@@ -1043,6 +1043,9 @@ def test_mounted_usb_library_and_frozen_start(client, tmp_path, monkeypatch):
     assert request(base + "gcodes/" + name) == (200, JOB)
     revision = request(base + "metadata?filename=" + name)[1]["result"]["uuid"]
     assert request(base + "gcodes/" + name, method="DELETE")[0] == 403
+    assert (
+        request(base + "delete_batch_file", {"path": ["gcodes/" + name]}, method="DELETE")[0] == 403
+    )
     assert request(base + "upload", upload(path="USB"))[0] == 403
     assert request(base + "directory", {"path": "gcodes/USB/new"})[0] == 403
     assert (
@@ -1316,3 +1319,63 @@ def test_start_prepared_plate_with_stock_local_parameters(client):
         == 200
     )
     assert len(calls) == 3
+
+
+@pytest.mark.parametrize("transport", ["delete", "jsonrpc"])
+def test_stock_batch_file_delete(client, transport):
+    request, calls, _, server = client
+    path = "/server/files/delete_batch_file"
+    for name in ("A.gcode", "B.gcode", "C.gcode"):
+        assert request("/server/files/upload", upload(name=name))[0] == 201
+    session = slicer.bridge_rpc.Session(server, live=True)
+    server.events.connect(session)
+    request_data = {"path": ["gcodes/B.gcode", "gcodes/A.gcode"]}
+    if transport == "jsonrpc":
+        result = request("/server/jsonrpc", rpc("server.files.delete_batch_file", request_data))
+    else:
+        result = request(path, request_data, method="DELETE")
+    assert result[0] == 200 and result[1]["result"]["status"] == "batch_completed"
+    details = result[1]["result"]["details"]
+    assert [d["item"]["path"] for d in details] == ["B.gcode", "A.gcode"]
+    assert [e["params"][0] for e in server.events.pending(session)] == details
+    assert (
+        request(path + "?path=gcodes/C.gcode", method="DELETE")[1]["result"]["action"]
+        == "delete_file"
+    )
+    assert not request("/server/files/list")[1]["result"] and not calls
+
+
+@pytest.mark.parametrize(
+    "invalid,code",
+    [
+        ("gcodes/missing.gcode", 404),
+        ("gcodes/B.gcode", 409),
+        ("config/example.cfg", 400),
+        ("gcodes/A.gcode", 400),
+        ("gcodes/../A.gcode", 400),
+        (None, 400),
+    ],
+)
+def test_batch_refusal_is_atomic(client, invalid, code):
+    request, calls, _, server = client
+    path = "/server/files/delete_batch_file"
+    for name in ("A.gcode", "B.gcode"):
+        assert request("/server/files/upload", upload(name=name))[0] == 201
+    assert request("/server/job_queue/job", {"filenames": ["B.gcode"]})[0] == 200
+    session = slicer.bridge_rpc.Session(server, live=True)
+    server.events.connect(session)
+    body = {"path": ["gcodes/A.gcode", invalid]}
+    assert request(path, body, method="DELETE")[0] == code
+    server.control = False
+    assert request(path, {"path": "gcodes/A.gcode"}, method="DELETE")[0] == 403
+    assert len(request("/server/files/list")[1]["result"]) == 2 and not calls
+    assert not server.events.pending(session)
+
+
+def test_batch_cannot_remove_selected_job(client):
+    request, _, state, _ = client
+    assert request("/server/files/upload", upload(name="A.gcode"))[0] == 201
+    state["print_stats"] = {"state": "paused", "filename": "A.gcode"}
+    route = "/server/files/delete_batch_file"
+    assert request(route, {"path": ["gcodes/A.gcode"]}, method="DELETE")[0] == 409
+    assert len(request("/server/files/list")[1]["result"]) == 1

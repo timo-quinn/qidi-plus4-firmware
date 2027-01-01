@@ -51,6 +51,7 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "server.files.delete_batch_file": ("DELETE", "/server/files/delete_batch_file"),
     "machine.timelapse.get_settings": ("GET", "/machine/timelapse/settings"),
     "machine.timelapse.post_settings": ("POST", "/machine/timelapse/settings"),
     "server.webcams.get_item": ("GET", "/server/webcams/item"),
@@ -246,7 +247,11 @@ class Session:
             verb, path = SPECIAL[method]
         else:
             raise Failure(-32601, "Method not found")
-        if method not in ("server.job_queue.post_job", "printer.print.start"):
+        if method not in (
+            "server.job_queue.post_job",
+            "printer.print.start",
+            "server.files.delete_batch_file",
+        ):
             require(all(type(value) in (str, int, float, bool) for value in args.values()))
             args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}
         return self.server.invoke(verb, path, args)

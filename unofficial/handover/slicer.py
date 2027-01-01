@@ -64,6 +64,7 @@ MAX_FIELDS = 8192
 VERSION = "plus4-independent"
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
+BATCH_DELETE = "/server/files/delete_batch_file"
 MEDIA = ("/server/files/timelapse/", "/server/files/timelapse_frames/")
 LAPSE = "/machine/timelapse/"
 QUEUE = "/server/job_queue/"
@@ -952,6 +953,24 @@ class Server(ThreadingHTTPServer):
                 self.events.publish("notify_filelist_changed", change)
                 return change
         if method == "DELETE":
+            if path == BATCH_DELETE:
+                require(set(params) == {"path"})
+                paths = params["path"]
+                batch = isinstance(paths, list)
+                names = [relative(p) for p in (paths if batch else [paths])]
+                with self.exclusive():
+                    for name in names:
+                        self.writable(name)
+                    stats = self.snapshot()["status"]["print_stats"]
+                    if (
+                        stats["state"] in ("printing", "paused")
+                        and self.history.label(stats.get("filename", "")) in names
+                    ):
+                        raise Failure(409, "Job in progress")
+                    changes = self.library.delete_many(names)
+                    for change in changes:
+                        self.events.publish("notify_filelist_changed", change)
+                return {"status": "batch_completed", "details": changes} if batch else changes[0]
             if path == "/server/history/job":
                 self.history.observe(report, force=True)
                 return self.history.delete(params)
@@ -1228,7 +1247,7 @@ class Handler(BaseHTTPRequestHandler):
             return 201, server.store(self.rfile, length, self.headers.get_boundary())
         if length:
             require(
-                self.command == "POST"
+                (self.command == "POST" or (self.command == "DELETE" and path == BATCH_DELETE))
                 and length <= MAX_FIELDS
                 and self.headers.get_content_type() == "application/json"
             )

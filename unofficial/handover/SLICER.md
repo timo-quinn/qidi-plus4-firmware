@@ -24,6 +24,7 @@ device web views, cloud connections and real printing remain unverified.
 | `POST /server/files/move`, `POST /server/files/copy` | Move, rename or copy a job or folder. Supply `source` and `dest` including the `gcodes/` prefix. |
 | `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG previews. |
 | `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview. For 3MF entries this returns only the selected plate's G-code. |
+| `DELETE /server/files/delete_batch_file` | Send `path` as one `gcodes/` path or a JSON array of up to 256 distinct job paths. Also available as `server.files.delete_batch_file`. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
 | `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. An explicit `plateindex` must match the stored selection. |
 | `POST /printer/multi_color_controller/flow_stop` | Request interruption of an active Box feed or colour operation. No parameters. |
@@ -47,6 +48,17 @@ response acknowledges the request. Check the actual stop, print status and
 heater targets before further action. The controller can latch a fault and
 cancel the job. An idle Box or ordinary printing returns a conflict. Use
 print cancellation for an ordinary job. Fault clearance stays local.
+
+### Batch removal
+
+The [stock file manager](../../docs/firmware/FIRMWARE-CHANGES.md#cloud-printing-and-status-transport)
+in 2.1.3 accepts either a single file or a list on the batch route.
+The bridge returns the ordinary file change for one string, or
+`{"status":"batch_completed","details":[...]}` for an array.
+The bridge uses one transaction. Missing, active, queued, duplicate or
+read-only entries reject the whole batch, including preview deletion.
+Connected clients receive a change notification per file after commit.
+Refresh the listing after a disconnect during a large batch.
 
 ### Remote start
 

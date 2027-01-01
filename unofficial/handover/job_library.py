@@ -323,15 +323,31 @@ class Library:
             raise Failure(409, "Remove queued copies first")
 
     def delete(self, name):
+        return self.delete_many([name])[0]
+
+    def delete_many(self, names):
+        if not 1 <= len(names) <= 256 or len(set(names)) != len(names):
+            raise Failure(400, "Expected distinct saved jobs")
+        changes = []
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._unlocked(db, name)
-            if not db.execute("DELETE FROM jobs WHERE name=?", (name,)).rowcount:
-                raise Failure(404, "Unknown upload")
-        return {
-            "action": "delete_file",
-            "item": {"path": name, "root": "gcodes", "size": 0, "modified": 0, "permissions": ""},
-        }
+            for name in names:
+                self._unlocked(db, name)
+                if not db.execute("DELETE FROM jobs WHERE name=?", (name,)).rowcount:
+                    raise Failure(404, "Unknown upload")
+                changes.append(
+                    {
+                        "action": "delete_file",
+                        "item": {
+                            "path": name,
+                            "root": "gcodes",
+                            "size": 0,
+                            "modified": 0,
+                            "permissions": "",
+                        },
+                    }
+                )
+        return changes
 
     @staticmethod
     def root_info(writable):
