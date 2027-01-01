@@ -58,6 +58,7 @@ CONTROL = {
     "printer.print.resume",
     "printer.print.cancel",
     "printer.multi_color_controller.flow_stop",
+    "printer.multi_color_controller.set_filament_info",
     "printer.gcode.script",
     "server.history.reset_totals",
     "server.job_queue.pause",
@@ -359,6 +360,7 @@ class Session:
         if method not in (
             "server.job_queue.post_job",
             "printer.print.start",
+            "printer.multi_color_controller.set_filament_info",
             "server.files.delete_batch_file",
             "server.database.get_item",
             "server.database.post_item",

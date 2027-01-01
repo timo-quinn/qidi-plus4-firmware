@@ -17,6 +17,7 @@ else:
 
 FILE = "filament-0.4.json"
 COMMAND = "UPDATE_FILAMENT_INFORMATION"
+ENDPOINT = "multi_color_controller/set_filament_info"
 MONITOR = "plus4_box box1"
 STEPPERS = tuple(f"box_stepper slot{i}" for i in range(4))
 OBJECTS = ("box_extras", "multi_color_controller", *STEPPERS)
@@ -118,29 +119,36 @@ class Presets:
         args = {}
         for field in words[1:]:
             key, sep, value = field.partition("=")
-            if not sep or key.upper() in args:
+            if not sep or key.lower() in args:
                 raise Failure(400, "Invalid material field")
-            args[key.upper()] = value
+            args[key.lower()] = value
+        if not words or words[0].upper() != COMMAND:
+            raise Failure(400, "Expected one material command")
+        return self.resolve(args)
+
+    def resolve(self, args):
         if (
-            words[0].upper() != COMMAND
-            or set(args) != {"SLOT", "COLOR", "VENDOR", "FILAMENT"}
-            or args["SLOT"] not in ("0", "1", "2", "3", "16")
-            or not re.fullmatch("[A-Fa-f0-9]{6}", args["COLOR"])
+            not isinstance(args, dict)
+            or set(args) != {"slot", "color", "vendor", "filament"}
+            or type(args["slot"]) not in (str, int)
+            or str(args["slot"]) not in ("0", "1", "2", "3", "16")
+            or not all(isinstance(args[k], str) for k in ("vendor", "filament", "color"))
+            or not re.fullmatch("#?[A-Fa-f0-9]{6}", args["color"])
         ):
-            raise Failure(400, "Invalid Box label")
-        vendor = args["VENDOR"]
-        name = args["FILAMENT"]
+            raise Failure(400, "Invalid material label")
+        vendor = args["vendor"]
+        name = args["filament"]
         if not name.startswith(vendor + " "):
             name = vendor + " " + name
         row = self.rows.get(name)
         if not row or vendor != row["filament_vendor"]:
             raise Failure(400, "Unknown material")
-        return int(args["SLOT"]), {
+        return int(args["slot"]), {
             "filament_id": row["filament_id"],
             "filament_str": name,
             "filament_type": row["type"],
             "vendor_str": vendor,
-            "color_rgb_str": ["#" + args["COLOR"].upper()],
+            "color_rgb_str": ["#" + args["color"][-6:].upper()],
             "min_temp": row["nozzle_temperature"][0],
             "max_temp": row["nozzle_temperature"][1],
             "box_min_temp": int(row["box_temperature_range_low"][0]),
@@ -288,7 +296,7 @@ class BoxView:
                 for lane, (counter, info) in self.labels.items()
             }
 
-    def observe(self, report, script=None, *, monitor=False):
+    def observe(self, report, material=None, *, monitor=False):
         status = report["status"]
         service = status["plus4_handover"]
         box = status.get(MONITOR, {})
@@ -327,10 +335,14 @@ class BoxView:
                         del self.labels[lane]
             if monitor:
                 return None
-            if script is not None:
+            if material is not None:
                 if not self.presets:
                     raise Failure(409, "Load material presets first")
-                lane, info = self.presets.parse(script)
+                lane, info = (
+                    self.presets.parse(material)
+                    if isinstance(material, str)
+                    else self.presets.resolve(material)
+                )
                 sd = status.get("virtual_sdcard", {})
                 if (
                     not ready

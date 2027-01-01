@@ -27,6 +27,7 @@ device web views, cloud connections and real printing remain unverified.
 | `DELETE /server/files/delete_batch_file` | Send `path` as one `gcodes/` path or a JSON array of up to 256 distinct job paths. Also available as `server.files.delete_batch_file`. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
 | `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. An explicit `plateindex` must match the stored selection. |
+| `POST /printer/multi_color_controller/set_filament_info` | Assign a [display label](#import-and-label-a-spool) using a local preset. Requires control mode. |
 | `POST /printer/multi_color_controller/flow_stop` | Request interruption of an active Box feed or colour operation. No parameters. |
 | `POST /printer/print/pause`, `resume`, `cancel` | The corresponding local controls. The script equivalents are `PAUSE`, `RESUME` and `CANCEL_PRINT`. Manual change confirmation stays local. |
 
@@ -428,6 +429,22 @@ For example, with a matching local entry named `Example Sample PLA` use
 ```text
 UPDATE_FILAMENT_INFORMATION SLOT=1 VENDOR=Example FILAMENT="Sample PLA" COLOR=123ABC
 ```
+
+The equivalent `POST /printer/multi_color_controller/set_filament_info`
+or `printer.multi_color_controller.set_filament_info` JSON-RPC request
+takes these fields and returns `"ok"` on success.
+
+```json
+{"slot": 1, "vendor": "Example", "filament": "Sample PLA", "color": "#123ABC"}
+```
+
+Use a numeric slot or its decimal string. The colour can include a leading
+`#`. Both forms use the same local preset lookup and sensor checks.
+The bridge lists the setter only with control mode and installed presets.
+It accepts writes by POST and JSON-RPC only. The stock endpoint's scalar
+handling is [inconsistent](../../docs/firmware/FIRMWARE-2.1.3-CONTROLLER.md#material-update-request).
+This interface implements the intended arguments. Live vendor client
+interoperability has not been verified.
 
 Box slot numbers are zero-based. Supply six hexadecimal digits and the exact
 vendor and filament names. A vendor prefix on the filament name is optional.

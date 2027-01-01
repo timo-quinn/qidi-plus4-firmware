@@ -1123,7 +1123,9 @@ class Server(ThreadingHTTPServer):
                     "objects/subscribe",
                 ]
                 if self.control:
-                    endpoints.append("emergency_stop")
+                    endpoints.extend(("emergency_stop", "multi_color_controller/flow_stop"))
+                    if self.box_view.presets:
+                        endpoints.append(box_view.ENDPOINT)
                 return {"endpoints": endpoints}
             if path == "/printer/info":
                 state = report["status"]["webhooks"]
@@ -1369,7 +1371,9 @@ class Server(ThreadingHTTPServer):
             return self.history.totals(reset=True)
         if path.startswith(QUEUE):
             return self.queue_request(path[len(QUEUE) :], params)
-        if path == "/printer/multi_color_controller/flow_stop":
+        if path == "/printer/" + box_view.ENDPOINT:
+            self.box_view.observe(report, params)
+        elif path == "/printer/multi_color_controller/flow_stop":
             require(not params)
             self.stop_flow(report)
         elif path == "/printer/print/start":

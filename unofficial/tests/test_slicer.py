@@ -2901,3 +2901,89 @@ def test_external_spool_on_passively_monitored_box_expires_on_path_change(materi
     status["plus4_box box1"]["path_occupied"] = False
     assert "PLA01" not in json.dumps(request(BOX_QUERY)[1])
     assert not calls
+
+
+MATERIAL_PATH = "/printer/multi_color_controller/set_filament_info"
+MATERIAL_RPC = "printer.multi_color_controller.set_filament_info"
+MATERIAL_FIELDS = {"slot": 1, "vendor": "Example", "filament": "Sample PLA", "color": "#123abc"}
+
+
+@pytest.mark.parametrize("channel", ["post", "rpc", "websocket"])
+def test_material_endpoint_notifies_subscribers_without_sending_gcode(material_client, channel):
+    request, calls, _, server = material_client
+    endpoints = request("/printer/list_endpoints")[1]["result"]["endpoints"]
+    assert "multi_color_controller/set_filament_info" in endpoints
+    assert "multi_color_controller/flow_stop" in endpoints
+    session = slicer.bridge_rpc.Session(server, live=True)
+    fields = {"objects": {"multi_color_controller": ["box"], "box_extras": ["boxes"]}}
+    session.call("printer.objects.subscribe", fields)
+    if channel == "post":
+        assert request(MATERIAL_PATH, MATERIAL_FIELDS) == (200, {"result": "ok"})
+    elif channel == "rpc":
+        params = dict(MATERIAL_FIELDS, slot="1", filament="Example Sample PLA")
+        assert request("/server/jsonrpc", rpc(MATERIAL_RPC, params))[1]["result"] == "ok"
+    else:
+        msg = rpc(MATERIAL_RPC, dict(MATERIAL_FIELDS, color="123ABC"))
+        assert session.message(json.dumps(msg).encode())["result"] == "ok"
+    update = session.update()["params"][0]
+    assert update["multi_color_controller"]["box"]["box0_filament_info_1_filament_id"] == "PLA01"
+    assert update["box_extras"]["boxes"][0]["filament_info"][1]["color_rgb_str"] == ["#123ABC"]
+    assert session.update() is None and not calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"slot": True},
+        {"slot": 1.0},
+        {"slot": {}},
+        {"slot": "01"},
+        {"slot": 4},
+        {"vendor": None},
+        {"filament": ["Sample PLA"]},
+        {"color": 123456},
+        {"color": "##FF0000"},
+        {"color": "#12345"},
+        {"filament": "Sample PLA\nM112"},
+        {"extra": "M112"},
+        {"slot": ""},
+        {"vendor": "Unknown"},
+    ],
+)
+def test_material_endpoint_rejects_invalid_values_on_both_transports(material_client, change):
+    request, calls, _, _ = material_client
+    fields = dict(MATERIAL_FIELDS, **change)
+    assert request(MATERIAL_PATH, fields)[0] == 400
+    assert request("/server/jsonrpc", rpc(MATERIAL_RPC, fields))[1]["error"]["code"] == -32602
+    assert "PLA01" not in json.dumps(request(BOX_QUERY)[1])
+    assert not calls
+
+
+def test_material_endpoint_checks_access_and_observed_supply(material_client):
+    request, calls, status, server = material_client
+    assert request(MATERIAL_PATH, MATERIAL_FIELDS, key="wrong")[0] == 401
+    assert request(MATERIAL_PATH + "?slot=1", MATERIAL_FIELDS)[0] == 400
+    assert (
+        request(MATERIAL_PATH + "?slot=1&vendor=Example&filament=Sample+PLA&color=123ABC")[0] == 404
+    )
+    assert request(MATERIAL_PATH, {"slot": 1})[0] == 400
+    status["plus4_box box1"]["path_occupied"] = True
+    assert request(MATERIAL_PATH, MATERIAL_FIELDS)[0] == 409
+    status["plus4_box box1"]["path_occupied"] = False
+    server.control = False
+    assert request(MATERIAL_PATH, MATERIAL_FIELDS)[0] == 403
+    assert (
+        "multi_color_controller/set_filament_info"
+        not in request("/printer/list_endpoints")[1]["result"]["endpoints"]
+    )
+    assert "PLA01" not in json.dumps(request(BOX_QUERY)[1]) and not calls
+
+
+def test_material_endpoint_requires_presets(client):
+    request, calls, _, _ = client
+    assert (
+        "multi_color_controller/set_filament_info"
+        not in request("/printer/list_endpoints")[1]["result"]["endpoints"]
+    )
+    assert request(MATERIAL_PATH, MATERIAL_FIELDS)[0] == 409
+    assert not calls

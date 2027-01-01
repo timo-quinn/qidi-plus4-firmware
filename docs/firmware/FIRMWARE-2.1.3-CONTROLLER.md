@@ -40,6 +40,36 @@ commands. The [2.1.1 live review](FIRMWARE-2.1.1-LIVE-REVIEW.md#exact-live-box-s
 also explains why `operation.active_slot` and `box_extras.loaded_slot`
 can disagree even after startup.
 
+## Material update request
+
+The 2.1.3 Klipper endpoint `multi_color_controller/set_filament_info`
+has a type mismatch. The [controller wrapper](../../analysis/firmware/2.1.3/controller-wrappers.csv)
+`MultiColorController._handle_set_filament_info` at ELF `0x66b50` calls
+`web_request.get_dict` four times. The native initialiser at
+`0x1024c–0x102a8` calls `PyTuple_Pack` with these arguments, resolved
+using the module state offsets in the ELF debug information.
+
+| Cached tuple | Name offset | Arguments |
+| --- | --- | --- |
+| 35 | `0x17d0` | `slot`, `None` |
+| 36 | `0xea0` | `color`, `None` |
+| 37 | `0x1990` | `vendor`, `None` |
+| 38 | `0x10f8` | `filament`, `None` |
+
+In the same package, `klippy/webhooks.py` lines 62–81 require any supplied
+argument to `get_dict` to be a dictionary. Yet the handler compares the
+slot with integer 16 to select the external spool, processes colour as
+text and looks up a preset by vendor and filament. A scalar slot would
+fail the initial type check. A JSON object cannot equal integer 16.
+The G-code command has its own argument parser.
+
+Moonraker's `components/klippy_connection.py` lines 388–396 register
+non-reserved Klippy endpoints dynamically. A callback that sends no result
+defaults to an empty object in Klipper and Moonraker normalises it to
+`"ok"`. This static analysis does not establish that a stock request
+succeeded. No printer request was made. The [independent client bridge](../../unofficial/handover/SLICER.md#import-and-label-a-spool)
+uses validated scalars and updates display labels only.
+
 ## Evidence in the two binaries
 
 The 30 December 2026 comparison used the official USB controllers.

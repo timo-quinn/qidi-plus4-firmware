@@ -1122,10 +1122,8 @@ def exercise(work, process, guarded):
                 assert (
                     bridge.invoke(
                         "POST",
-                        "/printer/gcode/script",
-                        {
-                            "script": "UPDATE_FILAMENT_INFORMATION SLOT=16 VENDOR=Example FILAMENT=PLA COLOR=123ABC"
-                        },
+                        "/printer/multi_color_controller/set_filament_info",
+                        {"slot": 16, "vendor": "Example", "filament": "PLA", "color": "#123ABC"},
                     )
                     == "ok"
                 )
