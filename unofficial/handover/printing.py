@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import re
 import socket
 import struct
@@ -374,7 +375,7 @@ def query(c, record, seal):
     )
 
 
-def idle(printer):
+def idle(printer, *, preparing=False, probing=False):
     if printer.get_state_message()[1] != "ready":
         return False
     now = printer.get_reactor().monotonic()
@@ -385,11 +386,13 @@ def idle(printer):
     sd = status("virtual_sdcard")
     end, clock, empty = printer.lookup_object("toolhead").check_busy(now)
     if (
-        not (empty is True and end <= clock)
+        (not probing and not (empty is True and end <= clock))
         or sd["is_active"] is not False
         or sd["file_path"] is not None
         or status("print_stats")["state"] not in ("standby", "complete", "cancelled")
-        or status("idle_timeout")["state"] not in ("Idle", "Ready")
+        # Klipper reports Printing while our own moves hold the command lock.
+        or status("idle_timeout")["state"]
+        not in (("Idle", "Ready", "Printing") if preparing else ("Idle", "Ready"))
         or status("pause_resume")["is_paused"] is not False
         or status("gcode_macro M600")["pending"] is not False
     ):
@@ -414,6 +417,130 @@ def cold(printer, now):
         ):
             return False
     return True
+
+
+def valid_mesh(matrix, size):
+    return len(matrix) == size and all(
+        len(row) == size
+        and all(type(value) in (int, float) and math.isfinite(value) for value in row)
+        for row in matrix
+    )
+
+
+class Preparation:
+    """One attended cycle on a commissioned stock probe, without heating or SD start."""
+
+    steps = (
+        ("clear", "BED_MESH_CLEAR"),
+        ("home", "G28"),
+        ("tram", "Z_TILT_ADJUST"),
+        ("home-z", "G28 Z"),
+        ("mesh", "BED_MESH_CALIBRATE"),
+    )
+
+    def __init__(self, printer):
+        self.printer = printer
+        self.last = -1
+        self.started = None
+        self.cancel = False
+        self.client = None
+        printer.register_event_handler("probe:update_results", self.probe)
+
+    def probe(self, results):
+        if self.client is None:
+            return
+        try:
+            self.check(self.printer.lookup_object("plus4_handover"), self.client, probing=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise self.printer.command_error("Preparation interrupted while probing") from exc
+
+    def handle(self, req):
+        lookup = self.printer.lookup_object
+        device = lookup("plus4_handover")
+        now = self.printer.get_reactor().monotonic()
+        stamp = req.get_float("sample")
+        action = req.get_str("action")
+        if (
+            req.get_str("instance") != device.instance
+            or not self.last < stamp <= now
+            or now - stamp >= 2
+        ):
+            raise req.error("Stale or unrelated preparation request")
+        self.last = stamp
+        if action == "abort-prepare":
+            if self.started is None or stamp < self.started:
+                raise req.error("No matching preparation")
+            self.cancel = True
+            req.send({"phase": "stopping", "step": device.preparation["step"]})
+            return
+        gcode = lookup("gcode")
+        mutex = gcode.get_mutex()
+        if action != "prepare" or mutex.test() or lookup("beacon", None) is not None:
+            raise req.error("Expected an idle stock probe profile")
+        mutex.lock()
+        try:
+            client = req.get_client_connection()
+            self.started, self.cancel = now, False
+            self.check(device, client)
+            self.client = client
+            state = device.preparation
+            state.update(phase="running", step=None)
+            try:
+                for step, command in self.steps:
+                    state["step"] = step
+                    gcode.run_script_from_command(command)
+                    lookup("toolhead").wait_moves()
+                    self.check(device, client, step)
+            except Exception:
+                state["phase"] = "fault"
+                # A rejected or interrupted last sample must not enable print start.
+                if state["step"] == "mesh" and self.printer.get_state_message()[1] == "ready":
+                    gcode.run_script_from_command("BED_MESH_CLEAR")
+                raise
+            state.update(phase="complete", step=None)
+            req.send(state.copy())
+        except (ValueError, TypeError, KeyError) as exc:
+            raise req.error("Preparation refused or interrupted") from exc
+        finally:
+            self.started = self.client = None
+            mutex.unlock(None, None, None)
+
+    def check(self, device, client, step=None, *, probing=False):
+        lookup = self.printer.lookup_object
+        now = self.printer.get_reactor().monotonic()
+        require(
+            not self.cancel
+            and not client.is_closed()
+            and 0 <= now - self.started < 1800
+            and idle(self.printer, preparing=probing or step is not None, probing=probing)
+            and lookup("pause_resume").pause_command_sent is False,
+            "Preparation interrupted",
+        )
+        if device.slot:
+            guard = lookup("plus4_box_guard").get_status(now)
+            require(
+                guard["state"] == "disarmed"
+                and guard["latched"] is False
+                and (not device.colours or device.colours.phase in ("idle", "ended"))
+                and (not device.loader or device.loader.phase == "idle"),
+                "Check Box state",
+            )
+        if step is None:
+            return
+        mesh = lookup("bed_mesh").get_status(now)
+        if step == "mesh":
+            require(
+                # The pinned profile takes 9 points per axis, with two interpolated
+                # points in each interval of the resulting bicubic surface.
+                valid_mesh(mesh["probed_matrix"], 9) and valid_mesh(mesh["mesh_matrix"], 25),
+                "Invalid bed mesh",
+            )
+        else:
+            require(mesh["mesh_matrix"] == [[]], "Mesh still active")
+        if step != "clear":
+            require(lookup("toolhead").get_status(now)["homed_axes"] == "xyz", "Homing incomplete")
+        if step in ("tram", "home-z", "mesh"):
+            require(lookup("z_tilt").get_status(now)["applied"] is True, "Tram incomplete")
 
 
 def register(printer, profile):
@@ -452,3 +579,6 @@ def register(printer, profile):
 
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
+    printer.lookup_object("webhooks").register_endpoint(
+        "plus4/prepare", Preparation(printer).handle
+    )

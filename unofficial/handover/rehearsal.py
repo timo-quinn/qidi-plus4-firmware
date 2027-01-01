@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import accessories, candidate, printctl, printing
@@ -165,15 +166,56 @@ def load_config(config):
         for _, board in printer.lookup_objects("mcu"):
             board.estimated_print_time = lambda eventtime: eventtime - epoch
         tool = printer.lookup_object("toolhead")
-        tool.set_position([10, 10, 1, 0], homing_axes="xyz")
+        preparing = (Path.cwd() / "prepare").exists()
+        if preparing:
+            # Replace only the missing endstop inputs. Exercise the real safe
+            # Z home, probe sessions, dual Z adjustment and mesh interpolation.
+            kin = tool.get_kinematics()
+            home = kin.home
+
+            def home_axes(state):
+                if state.get_axes() == [2]:
+                    return home(state)
+                assert state.get_axes() == [0, 1]
+                tool.set_position([10, 10, *tool.get_position()[2:]], homing_axes="xy")
+
+            kin.home = home_axes
+
+            def trigger(mcu, pos, speed, check_movement=True):
+                pos[2] = 1.0
+                tool.set_position(pos)
+                if devices.preparation["step"] == "mesh" and not Path("first-probe").exists():
+                    Path("first-probe").touch()
+                    reactor = printer.get_reactor()
+                    deadline = reactor.monotonic() + 5
+                    while not Path("release-probe").exists() and reactor.monotonic() < deadline:
+                        reactor.pause(reactor.monotonic() + 0.05)
+                    tool.wait_moves()
+                return pos
+
+            printer.lookup_object("homing").probing_move = trigger
+
+            wait_moves = tool.wait_moves
+
+            def drain():
+                nonlocal epoch
+                wait_moves()
+                now = printer.get_reactor().monotonic()
+                end, clock, _ = tool.check_busy(now)
+                epoch -= max(0, end - clock + 0.01)
+
+            tool.wait_moves = drain
+        else:
+            tool.set_position([10, 10, 1, 0], homing_axes="xyz")
 
         def status(name, **extra):
             obj = printer.lookup_object(name)
             original = obj.get_status
             obj.get_status = lambda t: dict(original(t), **extra)
 
-        status("z_tilt", applied=True)
-        status("bed_mesh", mesh_matrix=[[0.0, 0.0], [0.0, 0.0]])
+        if not preparing:
+            status("z_tilt", applied=True)
+            status("bed_mesh", mesh_matrix=[[0.0, 0.0], [0.0, 0.0]])
         if devices.colours:
             auto = devices.colours.automatic
             box = printer.lookup_object(MONITOR)
@@ -531,6 +573,36 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "prepare").exists():
+        assert status()["toolhead"]["homed_axes"] == ""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(printctl.operate, work, "prepare")
+            wait(lambda: (work / "first-probe").exists())
+            assert not api(work, "plus4/ownership", action="seal")["sealed"]
+            assert printctl.operate(work, "abort-prepare") == {"phase": "stopping", "step": "mesh"}
+            (work / "release-probe").touch()
+            try:
+                task.result()
+            except RuntimeError as error:
+                assert "Klippy rejected" in str(error)
+            else:
+                raise AssertionError("Preparation continued after cancellation")
+        stopped = status()
+        assert stopped["plus4_handover"]["preparation"] == {"phase": "fault", "step": "mesh"}
+        assert stopped["bed_mesh"]["mesh_matrix"] == [[]]
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        print("Verified cold probe cancellation and cleared mesh", flush=True)
+        assert printctl.operate(work, "prepare")["phase"] == "complete"
+        prepared = status()
+        assert prepared["z_tilt"]["applied"] and prepared["toolhead"]["homed_axes"] == "xyz"
+        assert len(prepared["bed_mesh"]["probed_matrix"]) == 9
+        assert len(prepared["bed_mesh"]["mesh_matrix"]) == 25
+        assert prepared["heater_bed"]["target"] == prepared["extruder"]["target"] == 0
+        assert prepared["virtual_sdcard"]["file_path"] is None
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        assert api(work, "plus4/ownership", action="seal")["sealed"]
+        print("Verified cold setup, Z adjustment and full mesh from synthetic triggers", flush=True)
+        return
     if guarded in AUTOMATIC:
         time.sleep(2.5)
         if guarded == "cascade":
@@ -842,7 +914,6 @@ def exercise(work, process, guarded):
         else:
             raise AssertionError("Started without an armed Box")
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
-        from concurrent.futures import ThreadPoolExecutor
 
         from unofficial.box.transport import Transport
 
@@ -1036,6 +1107,9 @@ def exercise(work, process, guarded):
 
 
 def simulate(payload, work, guarded):
+    if guarded == "prepare":
+        (work / "prepare").touch()
+        guarded = False
     profile = {
         "stage": "commission",
         "probe": "stock",
@@ -1308,6 +1382,6 @@ def simulate(payload, work, guarded):
 
 
 if __name__ == "__main__":
-    for guarded in (*AUTOMATIC, "colour", False, "cancel", "recover"):
+    for guarded in (*AUTOMATIC, "colour", False, "cancel", "recover", "prepare"):
         with tempfile.TemporaryDirectory() as tmp:
             simulate(Path(sys.argv[1]).resolve(), Path(tmp), guarded)

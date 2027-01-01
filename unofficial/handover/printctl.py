@@ -167,12 +167,32 @@ def colour_request(work, action, filename=None):
 
 
 def operate(work, action, source=None, *, staged=None):
+    if action in ("prepare", "abort-prepare"):
+        current = request(work, "objects/query", objects={"plus4_handover": None}, timeout=3)
+        return request(
+            work,
+            "plus4/prepare",
+            action=action,
+            instance=current["status"]["plus4_handover"]["instance"],
+            sample=current["eventtime"],
+            timeout=1810 if action == "prepare" else 3,
+        )
     if action in ("cancel", "cooldown"):
         # The G-code mutex may belong to a long-running exchange. Interrupt
         # the private operation first instead of waiting behind all moves.
         try:
             result = request(work, "objects/query", objects={"plus4_handover": None}, timeout=1)
-            colour = result["status"].get("plus4_handover", {}).get("colour")
+            service = result["status"].get("plus4_handover", {})
+            if service.get("preparation", {}).get("phase") == "running":
+                return request(
+                    work,
+                    "plus4/prepare",
+                    action="abort-prepare",
+                    instance=service["instance"],
+                    sample=result["eventtime"],
+                    timeout=3,
+                )
+            colour = service.get("colour")
             if colour and colour["phase"] in MOVING:
                 return colour_request(work, "abort-change")
         except (KeyError, OSError, ValueError, RuntimeError):
@@ -212,6 +232,7 @@ def operate(work, action, source=None, *, staged=None):
         state = operate(work, "status")
         if (
             state["webhooks"]["state"] != "ready"
+            or state.get("plus4_handover", {}).get("preparation", {}).get("phase") == "running"
             or state["print_stats"]["state"] not in ("standby", "cancelled", "complete")
             or state["pause_resume"]["is_paused"] is not False
             or state["virtual_sdcard"]["file_path"] is not None
@@ -345,6 +366,8 @@ def main():
         choices=[
             "status",
             "trace-load",
+            "prepare",
+            "abort-prepare",
             *START,
             "confirm-loaded",
             "permit-resume",

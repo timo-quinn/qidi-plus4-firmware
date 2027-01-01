@@ -307,6 +307,8 @@ They accept raw Klipper commands beyond this helper's checks.
 
 | Command | Purpose |
 | --- | --- |
+| `prepare` | Run the [attended cold preparation](#attended-cold-preparation) cycle using the commissioned stock probe. |
+| `abort-prepare` | Request a stop at a probe sample or command boundary from a second local session. |
 | `home`, `tram`, `home-z`, `mesh` | Separate attended preparation steps. Verify each result before continuing. |
 | `trace-load` | Record manual loading as JSONL, without arming or moving anything. |
 | `feed` | Begin a calibrated, cold feed to the inlet. Keep this client connected. |
@@ -332,6 +334,38 @@ of `PRINT_START` with the required targets, and a final `PRINT_END` or
 Use only reviewed G-code. Preflight is not a sandbox. Keep the original
 file outside the runtime directory. An accepted command is not evidence
 of print completion. Check status after every transition.
+
+### Attended cold preparation
+
+Use `printctl.py prepare --yes` only after individually qualifying homing,
+both Z drives, the probe offset and the whole probing area on the bench.
+Clear the bed and travel area and check the nozzle and probe. Start idle
+and cold with no selected file, pending filament change or pause. Disarm
+the Box first and resolve any loading or colour fault. This cycle uses the
+commissioned stock probe. Use the separate steps for a Beacon profile.
+
+Keep the client connected. The private `plus4/prepare` endpoint checks
+the service instance and sample time, then holds the Klipper command lock
+through mesh clearing, full homing, Z tilt adjustment, Z homing and mesh
+measurement. It waits for movement to finish between commands. Successful
+completion requires all axes homed, applied Z tilt, 9×9 finite measurements
+and a 25×25 interpolated surface. It leaves the mesh active in memory.
+It never requests `SAVE_CONFIG`, heating, filament handling or print start.
+
+Monitor `plus4_handover.preparation` in `status` from another local session.
+`abort-prepare --yes`, `cancel --yes` and `cooldown --yes` request interruption
+during preparation. A `stopping` response acknowledges the request only.
+The controller checks interruption, connection loss, the 30-minute deadline
+and cold job conditions at probe samples and command boundaries. An active
+move can still finish. This is not an emergency stop. A fault records the
+step and a failed mesh run clears the surface while Klipper is ready.
+Inspect the machine before retrying. There is no automatic retry.
+
+After `complete`, verify the mesh and clearance and wait for idle status.
+The last cycle result does not certify the current machine position.
+An automatic colour job still needs the measured service entry position
+and all of its usual start checks. Cold preparation does not compensate
+for thermal expansion. Qualify the result at the intended print conditions.
 
 ### Inspect a manual load
 
@@ -898,7 +932,11 @@ packaged Klippy tree. Real Unix socket requests and virtual SD playback
 exercise the local operator tool, a manual filament change, resume,
 completion, cancellation and final command lock. The fixture supplies
 homing, tramming, mesh, filament, sensor and clock inputs. All three
-MCU streams go to files. A second job fixture uses two synthetic
+MCU streams go to files. A separate cold preparation replay starts unhomed
+and supplies synthetic XY endpoints, Z probe triggers and MCU time. It runs
+Klipper's safe homing, tilt and mesh routines, interrupts a probe from a
+second socket, checks the cleared mesh, repeats the cycle and verifies the
+interpolated surface with heater targets off. A second job fixture uses two synthetic
 quarter-millimetre increments, verifies the resulting 118 steps on PC14,
 replays the recorded switches, confirms the loaded lane and simulates
 runout before another extrusion. It checks the actual pause, touchscreen

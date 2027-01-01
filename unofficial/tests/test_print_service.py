@@ -91,11 +91,20 @@ def gate():
     )
     tool = SimpleNamespace(check_busy=lambda t: (0.0, 1.0, True))
 
-    def lookup(name):
+    gcode = SimpleNamespace(get_mutex=lambda: mutex, register_command=handlers.__setitem__)
+    device = SimpleNamespace(instance=MACHINE, slot=None, preparation={"phase": "idle"})
+
+    def lookup(name, default=None):
+        if name == "plus4_handover":
+            return device
+        if name == "beacon":
+            return default
+        if name == "pause_resume":
+            return SimpleNamespace(pause_command_sent=False, get_status=lambda t: obj[name])
         if name == "webhooks":
             return SimpleNamespace(register_endpoint=handlers.__setitem__)
         if name == "gcode":
-            return SimpleNamespace(get_mutex=lambda: mutex, register_command=handlers.__setitem__)
+            return gcode
         if name == "toolhead":
             return tool
         return SimpleNamespace(get_status=lambda t: obj[name])
@@ -104,6 +113,8 @@ def gate():
         get_reactor=lambda: SimpleNamespace(monotonic=lambda: 1),
         get_state_message=lambda: ("ok", "ready"),
         lookup_object=lookup,
+        register_event_handler=handlers.__setitem__,
+        command_error=ValueError,
     )
     printing.register(klippy, HOST)
 
@@ -112,7 +123,16 @@ def gate():
         handlers["plus4/ownership"](SimpleNamespace(send=replies.append, get_str=lambda _: action))
         return replies[0]
 
-    return SimpleNamespace(call=call, locked=locked, obj=obj, tool=tool, printer=klippy)
+    return SimpleNamespace(
+        call=call,
+        locked=locked,
+        obj=obj,
+        tool=tool,
+        printer=klippy,
+        handlers=handlers,
+        gcode=gcode,
+        device=device,
+    )
 
 
 def test_refuse_inflight_and_keep_lock_through_final_stop(gate):
@@ -891,3 +911,189 @@ def test_staging_refusal_removes_unsent_private_copy(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="expired"):
         printctl.operate(tmp_path, "start", src, staged=reject)
     assert not list(folder.iterdir())
+
+
+@pytest.fixture
+def preparation(gate, monkeypatch, tmp_path):
+    gate.obj["bed_mesh"] = {"mesh_matrix": [[42]]}
+    gate.obj["z_tilt"] = {"applied": False}
+    axes = {"homed_axes": ""}
+    gate.tool.get_status = lambda t: axes
+    gate.tool.wait_moves = lambda: None
+    gate.commands = []
+    gate.closed = False
+    gate.after = lambda command: None
+    gate.sample = 0.5
+
+    def execute(command):
+        assert gate.locked
+        gate.commands.append(command)
+        if command == "BED_MESH_CLEAR":
+            gate.obj["bed_mesh"] = {"mesh_matrix": [[]], "probed_matrix": [[]]}
+        if command == "G28":
+            axes["homed_axes"] = "xyz"
+            gate.obj["idle_timeout"]["state"] = "Printing"
+        if command == "Z_TILT_ADJUST":
+            gate.obj["z_tilt"]["applied"] = True
+        if command == "BED_MESH_CALIBRATE":
+            mesh = [[0.0] * 9 for _ in range(9)]
+            gate.obj["bed_mesh"] = {
+                "mesh_matrix": [[0.0] * 25 for _ in range(25)],
+                "probed_matrix": mesh,
+            }
+        gate.after(command)
+
+    gate.gcode.run_script_from_command = execute
+
+    def request(work, method, **params):
+        if method == "objects/query":
+            return {
+                "eventtime": gate.sample,
+                "status": {
+                    "plus4_handover": {"instance": MACHINE, "preparation": gate.device.preparation}
+                },
+            }
+        assert method == "plus4/prepare"
+        replies = []
+        gate.handlers[method](
+            SimpleNamespace(
+                get_str=params.__getitem__,
+                get_float=params.__getitem__,
+                error=ValueError,
+                send=replies.append,
+                get_client_connection=lambda: SimpleNamespace(is_closed=lambda: gate.closed),
+            )
+        )
+        return replies[0]
+
+    monkeypatch.setattr(printctl, "request", request)
+    gate.run = lambda action="prepare": printctl.operate(tmp_path, action)
+    return gate
+
+
+def test_cold_preparation_runs_under_one_lock_and_consumes_request(preparation):
+    gate = preparation
+    assert gate.run()["phase"] == "complete"
+    assert gate.commands == [
+        "BED_MESH_CLEAR",
+        "G28",
+        "Z_TILT_ADJUST",
+        "G28 Z",
+        "BED_MESH_CALIBRATE",
+    ]
+    assert not gate.locked
+    gate.obj["idle_timeout"]["state"] = "Ready"
+    with pytest.raises(ValueError):
+        gate.run()
+    assert len(gate.commands) == 5
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "busy",
+        "seal",
+        "heated",
+        "motion",
+        "paused",
+        "armed",
+        "latched",
+        "beacon",
+        "stale",
+        "different",
+        "selected",
+    ],
+)
+def test_prepare_refuses_before_any_command(preparation, fault):
+    gate = preparation
+    if fault == "busy":
+        gate.locked.append(True)
+    elif fault == "seal":
+        assert gate.call("seal")["sealed"]
+    elif fault == "heated":
+        gate.obj["heater_bed"]["target"] = 60
+    elif fault == "motion":
+        gate.tool.check_busy = lambda t: (5, 0, False)
+    elif fault == "paused":
+        gate.obj["pause_resume"]["is_paused"] = True
+    elif fault in ("armed", "latched"):
+        gate.device.slot = "slot0"
+        gate.obj["plus4_box_guard"] = {
+            "state": "armed" if fault == "armed" else "disarmed",
+            "latched": fault == "latched",
+        }
+    elif fault == "beacon":
+        lookup = gate.printer.lookup_object
+        gate.printer.lookup_object = lambda name, *args: (
+            object() if name == "beacon" else lookup(name, *args)
+        )
+    elif fault == "stale":
+        gate.sample = -10
+    elif fault == "different":
+        gate.device.instance = "another"
+    elif fault == "selected":
+        gate.obj["virtual_sdcard"]["file_path"] = "test.gcode"
+    with pytest.raises(ValueError):
+        gate.run()
+    assert not gate.commands
+    assert bool(gate.locked) == (fault in ("seal", "busy"))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "abort-prepare",
+        "cancel",
+        "cooldown",
+        "disconnect",
+        "target",
+        "timeout",
+        "tram",
+        "home",
+        "mesh",
+        "invalid",
+        "exception",
+    ],
+)
+def test_interruption_stops_preparation_and_never_leaves_a_new_mesh(preparation, fault):
+    gate = preparation
+
+    def disturb(command):
+        if command == "G28" and fault == "home":
+            gate.tool.get_status = lambda t: {"homed_axes": "xy"}
+        if command == "Z_TILT_ADJUST":
+            if fault == "tram":
+                gate.obj["z_tilt"]["applied"] = False
+            if fault == "exception":
+                raise ValueError("Probe error")
+        if command != "BED_MESH_CALIBRATE":
+            return
+        if fault == "mesh":
+            gate.obj["bed_mesh"]["probed_matrix"] = [[0.0]]
+        elif fault == "invalid":
+            gate.obj["bed_mesh"]["mesh_matrix"][1][1] = float("nan")
+        else:
+            if fault == "disconnect":
+                gate.closed = True
+            elif fault == "target":
+                gate.obj["extruder"]["target"] = 200
+            elif fault == "timeout":
+                gate.printer.get_reactor = lambda: SimpleNamespace(monotonic=lambda: 1801)
+            else:
+                gate.sample = 1
+                assert gate.run(fault)["phase"] == "stopping"
+            with pytest.raises(ValueError):
+                gate.handlers["probe:update_results"]([])
+            raise ValueError("Probe stopped")
+
+    gate.after = disturb
+    with pytest.raises(ValueError):
+        gate.run()
+    assert not gate.locked and gate.device.preparation["phase"] == "fault"
+    assert gate.commands[-1] == {
+        "home": "G28",
+        "tram": "Z_TILT_ADJUST",
+        "exception": "Z_TILT_ADJUST",
+    }.get(fault, "BED_MESH_CLEAR")
+    assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+    gate.handlers["probe:update_results"]([])
