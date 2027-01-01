@@ -4,6 +4,7 @@ import base64
 import binascii
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import struct
 import tempfile
 import time
 import uuid
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -95,14 +97,29 @@ def preview_size(data):
 def inspect_job(path):
     """Read bounded slicer comments before translation strips them."""
     with path.open("rb") as stream:
-        data = stream.read(2 * 1024**2)
+        window = 2 * 1024**2
+        size = os.fstat(stream.fileno()).st_size
+        if size <= 2 * window:
+            data = stream.read(2 * window)
+        else:
+            # The QIDI presets put some statistics and thumbnails after
+            # the model. Never turn a partial line into a field or splice
+            # thumbnail fragments across the omitted middle.
+            head = stream.read(window).rpartition(b"\n")[0]
+            stream.seek(size - window - 1)
+            tail = stream.read(window + 1).partition(b"\n")[2]
+            data = head + b"\n\n" + tail
     details = {}
     seconds = estimate(data)
     if seconds:
         details["estimated_time"] = seconds
-    weight = re.search(rb"(?m)^; total filament weight \[g\] = (\d{1,6}(?:\.\d{1,6})?)\r?$", data)
+    weight = re.search(
+        rb"(?m)^; total filament (?:weight|used) \[g\] [=:] ([0-9., ]{1,256})\r?$", data
+    )
     if weight:
-        details["filament_weight_total"] = float(weight[1])
+        grams = [v.strip() for v in weight[1].split(b",")]
+        if len(grams) <= 16 and all(re.fullmatch(rb"\d{1,6}(?:\.\d{1,6})?", v) for v in grams):
+            details["filament_weight_total"] = float(sum(Decimal(v.decode()) for v in grams))
     for key in ("used_extruders", "filament_colour", "filament_type", "curr_bed_type"):
         field = re.search(
             rb"(?m)^; " + key.encode() + rb" = ([a-zA-Z0-9 _.,;#()+/-]{1,256})\r?$", data
@@ -124,7 +141,7 @@ def inspect_job(path):
     # Index bounded images without decoding pixels or trusting embedded names.
     # Only the optional panel renderer decodes an image on selection.
     encoded = None
-    for line in data.splitlines():
+    for line in io.BytesIO(data):
         if len(images) >= 4:
             break
         if not line.startswith(b";"):

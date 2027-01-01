@@ -1031,6 +1031,14 @@ rejection of an old cancellation on the next local job. The third checks
 automatic changes and decoded Box packets using the requested primary
 lanes. The replay requires OpenSSL.
 
+A [slicer import](SLICER.md#import-a-plus4-preset) replay uploads a
+synthetic two-colour job over HTTP. It checks the native tool change and
+extrusion after the slicer flush was removed, final withdrawal and return
+to the slicer park, heater shutdown, both drives’ packet counts and the
+idle seal. The file-output clock advances at motion waits for the long
+round trip. Other replays verify object geometry, progress, pause and
+cancellation through the Moonraker and OctoPrint interfaces.
+
 Five cases use file-first HTTP uploads. They check native start, status,
 selected settings, temperature queries, live history and job controls.
 Clearing a cancelled job must preserve its saved file and history.

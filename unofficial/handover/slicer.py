@@ -1731,7 +1731,7 @@ def main():
     parser.add_argument(
         "--studio-profile",
         action="store_true",
-        help="Require and translate the supported Plus4 0.4 mm machine sequence",
+        help="Translate supported Plus4 machine and tool-change sequences on every upload",
     )
     parser.add_argument("--library", type=Path, help="Retain jobs in a dedicated private directory")
     parser.add_argument(

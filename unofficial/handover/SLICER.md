@@ -654,9 +654,13 @@ original profile and byte checks. An explicit folder persists when empty.
 Other folders are inferred from child paths. Each library holds up to 256
 explicit folders and 256 local jobs. Mounted media uses a separate cache.
 
-The scanner reads up to 2 MiB of the selected G-code before Studio conversion. It
-recognises selected slicer, diameter and layer comments, printing time estimates
-and up to four PNG or JPEG previews. Supported block names are
+Before conversion, the scanner reads the first and last 2 MiB of the
+selected G-code, or all of a smaller file. It ignores incomplete lines at
+the gap. This includes footer estimates, material comments, diameter and
+layer details and up to four PNG or JPEG previews. The first recognised
+total filament weight or usage in grams can contain up to 16 comma-separated
+values. The scanner sums these once, even when the slicer writes both
+a header and a footer total. Supported block names are
 `thumbnail`, `thumbnail_PNG` and `thumbnail_JPG`. Each image is limited to
 1024 by 1024 pixels and 512 KiB of base64. The scanner checks the header
 and dimensions without decoding pixels. For local and USB 3MFs it gives
@@ -944,9 +948,14 @@ and use a fresh private directory. Interrupted exports can leave hidden
 
 ## Import a Plus4 preset
 
-The opt-in `--studio-profile` flag requires the recognised
-[0.4 mm Plus4 sequence](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/resources/profiles/X%204%20Series/machine/Qidi%20X-Plus%204%200.4%20nozzle.json)
-on every upload. Preview a plain job offline first. Use a new output path.
+The opt-in `--studio-profile` flag requires a recognised Plus4 sequence
+on every upload. It handles the early tool selection in
+[QIDIStudio](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/resources/profiles/X%204%20Series/machine/Qidi%20X-Plus%204%200.4%20nozzle.json)
+and the later selection after `G4 P3000` in
+[QIDISlicer](https://github.com/QIDITECH/QIDISlicer/blob/988f4198021ce0b5907636a146f83481aa7daf89/resources/profiles/QIDITechnology.ini#L7522-L7542)
+and the OrcaSlicer Qidi profile bundle 2.4.0.24. The checks cover the
+command sequences only. Confirm nozzle size, hardware, material and
+geometry separately. Preview a plain job offline first. Use a new output path.
 
 ```sh
 python3 -m unofficial.handover.studio start-auto sliced.gcode review.gcode
@@ -954,10 +963,28 @@ python3 -m unofficial.handover.studio start-auto sliced.gcode review.gcode
 
 Use `start` for a single spool with initial tool 0. In `start-auto` the
 preset can begin on any mapped tool from `T0` to `T3`. The `EXTRUDER`
-index in `PRINT_START` must match the initial tool selection. A bare
-`M0` becomes a native `PAUSE` that requires a regular resume. Timed
-variants are rejected. The importer requires relative extrusion and
-the complete recognised shutdown block. It
+index in `PRINT_START` must match the initial tool selection. The importer
+sets absolute XYZ and relative extrusion before the first model move.
+A bare `M0` waits for buffered moves with `M400` before `PAUSE` and needs
+a regular resume. Timed variants are rejected.
+
+Both [Studio](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/libslic3r/GCode.cpp#L2776-L2783)
+and [QIDISlicer](https://github.com/QIDITECH/QIDISlicer/blob/988f4198021ce0b5907636a146f83481aa7daf89/src/libslic3r/GCode.cpp#L1230-L1249)
+can generate commands outside the machine preset. These rules apply.
+
+- Object definitions with a centre and polygon and initial fan settings
+  follow the native start and tool selection. Fan P1 maps to the part fan.
+- A leading `DISABLE_BOX_HEATER` and `BOX_TEMP_SET VT0=0 VT1=0` are
+  consumed during translation. Only zero targets are accepted. If a
+  tool table is supplied it must list each selected tool exactly once.
+- The latest `M73 P` progress and optional `R` minutes survive each block,
+  including a tool change. Silent mode, next stop and remaining change
+  counters are recognised but unavailable on the independent display.
+- For late tool selection the repeated bed, hotend and chamber targets must
+  match `PRINT_START`. QIDISlicer's three flush segments and two fan
+  restores must match its own cutter sequence and final X-only park line.
+
+The importer requires the complete recognised shutdown block. It
 preserves model commands and final clearance moves, omits vendor sensor
 overrides and vendor unload commands, and ends with `PRINT_END`. The
 commissioned controller can perform [automatic final unloading](README.md#automatic-unloading-at-print-end)

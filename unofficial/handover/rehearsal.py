@@ -30,6 +30,7 @@ END_UNLOAD = (
 )
 AUTOMATIC = (
     *END_UNLOAD,
+    "studio-auto",
     "outside",
     "relative",
     "slow-sd",
@@ -251,7 +252,12 @@ def load_config(config):
                 return pos
 
             printer.lookup_object("homing").probing_move = trigger
+        else:
+            tool.set_position([10, 10, 1, 0], homing_axes="xyz")
 
+        if preparing or (Path.cwd() / "studio-auto").exists():
+            # Advance only the file-output clock for acknowledged motion.
+            # The Studio final park has a long round trip to the cutter.
             wait_moves = tool.wait_moves
 
             def drain():
@@ -262,8 +268,6 @@ def load_config(config):
                 epoch -= max(0, end - clock + 0.01)
 
             tool.wait_moves = drain
-        else:
-            tool.set_position([10, 10, 1, 0], homing_axes="xyz")
 
         def status(name, **extra):
             obj = printer.lookup_object(name)
@@ -637,8 +641,31 @@ def slicer_cancel(work):
             worker.join()
 
 
-def slicer_start(work, *, studio=False, octo=False):
-    job = (work / "test.gcode").read_bytes()
+def studio_pair():
+    # Synthetic geometry with a complete station block. None of the
+    # slicer's station extrusion may reach the native job.
+    return (
+        b"M73 P0 R8\nM106 S0\nM106 P2 S0\nDISABLE_BOX_HEATER\nBOX_TEMP_SET VT0=0 VT1=0\n"
+        b"PRINT_START BED=50 HOTEND=205 CHAMBER=0 EXTRUDER=0\n"
+        b"SET_PRINT_STATS_INFO TOTAL_LAYER=2\nM83\nT0\nG90\nG21\nM83\n"
+        b"G1 X20 Y20 Z1.5 E0.1 F600\nG1 Z15 F1200\n"
+        b"TOOL_CHANGE_START F=0 T=1\nDISABLE_ALL_SENSOR\nG1 E-5 F300\n"
+        b"CUT_FILAMENT T=0\nMOVE_TO_TRASH\nM400\nM104 S220\nM106 S0\nM106 P2 S0\n"
+        b"UNLOAD_T0\nG92 E0\nM83\nG1 E2 F50\nT1\n"
+        b"SET_HEATER_TEMPERATURE HEATER=extruder TARGET=220 WAIT=1\nM400\nM106 S60\n"
+        b"G1 E1 F50\nG1 E38 F300\nM73 P50 R4\nG1 E-2 F1800\n"
+        b"M104 S205\nM400\nM106 S255\nG91\nG1 X-5 F60\nG1 X5 F60\nG90\n"
+        b"M109 S205\nG92 E0\nM400\nCLEAR_FLUSH\nCLEAR_OOZE\nM400\nM106 S0\n"
+        b"TOOL_CHANGE_END\nG1 Y305 F9000\nENABLE_ALL_SENSOR\n"
+        b"G1 Z1.5 F600\nSIMULATE_CHECK X=20 E=0 RAW_E=2.85 LANE=1\nG1 X24 E0.2 F600\n"
+        b"DISABLE_BOX_HEATER\nM141 S0\nM140 S0\nDISABLE_ALL_SENSOR\n"
+        b"G1 E-3 F1800\nG0 Z5 F600\nUNLOAD_FILAMENT T=1\nG0 Y290 F12000\n"
+        b"G0 X90 Y290 F12000\nG1 Z10 F600\nM104 S0\nM73 P100 R0\n"
+    )
+
+
+def slicer_start(work, *, studio=False, octo=False, pair=False):
+    job = studio_pair() if pair else (work / "test.gcode").read_bytes()
     if studio:
         job = job.replace(b"M600\n", b"TIMELAPSE_TAKE_FRAME\nM0\n")
         job = job.replace(
@@ -650,6 +677,16 @@ def slicer_start(work, *, studio=False, octo=False):
             b"G1 E-3 F1800\nG0 Z5 F600\nUNLOAD_FILAMENT T=0\nG0 Y290 F12000\n"
             b"G0 X90 Y290 F12000\nG1 Z10 F600\nM104 S0\n",
         )
+        if not octo:
+            job = job.replace(
+                b"M83\nT0\n", b"M83\nM140 S50\nM104 S205\nM141 S0\nG4 P3000\nT0\n"
+            ).replace(b"G0 X90 Y290 F12000", b"G0 X90 F12000")
+        job = (
+            b"EXCLUDE_OBJECT_DEFINE NAME=Part CENTER=20,20 POLYGON=[[18,18],[20,23],[22,18]]\n"
+            b"M73 P0 R4\nM106 S0\nM106 P2 S0\nDISABLE_BOX_HEATER\nBOX_TEMP_SET VT0=0\n"
+            + job.replace(b"TIMELAPSE_TAKE_FRAME\n", b"TIMELAPSE_TAKE_FRAME\nM73 P37 R3\n")
+            + b"M73 P100 R0\n"
+        )
     body = (
         b'--example\r\nContent-Disposition: form-data; name="root"\r\n\r\ngcodes\r\n'
         b'--example\r\nContent-Disposition: form-data; name="print"\r\n\r\ntrue\r\n'
@@ -657,7 +694,9 @@ def slicer_start(work, *, studio=False, octo=False):
         + job
         + b"\r\n--example--\r\n"
     )
-    if studio:
+    if pair:
+        assert slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
+    elif studio:
         body = body.replace(b"\r\ntrue\r\n", b"\r\nfalse\r\n")
         if octo:
             receipt = slicer_request(work, "/api/files/local", body, studio=True)
@@ -1087,6 +1126,8 @@ def exercise(work, process, guarded):
             print("Verified cold mesh, entry travel and automatic feed", flush=True)
         elif (work / "remote").exists():
             remote_start(work, [0, 1])
+        elif guarded == "studio-auto":
+            slicer_start(work, pair=True)
         elif guarded == "cascade":
             slicer_start(work)
         else:
@@ -1169,11 +1210,17 @@ def exercise(work, process, guarded):
                 return data["print_stats"]["state"] == "cancelled"
             return data["print_stats"]["state"] == "complete"
 
-        wait(done, 260 if guarded in ("cascade", "change-loss") else 90)
+        wait(done, 260 if guarded in ("cascade", "change-loss", "studio-auto") else 90)
         result = status()
         assert result["heater_bed"]["target"] == result["extruder"]["target"] == 0
         change = result["plus4_handover"]["colour"]
-        if guarded in END_UNLOAD:
+        if guarded == "studio-auto":
+            assert change["changes"] == 1 and change["unloaded_slot"] == "slot1", change
+            assert result["plus4_box_guard"]["state"] == "disarmed"
+            assert result["toolhead"]["position"][:3] == [90, 290, 10]
+            assert not result[MONITOR]["path_occupied"] and not result[SWITCH]["filament_detected"]
+            print("Verified translated two-colour print, final unload and slicer park", flush=True)
+        elif guarded in END_UNLOAD:
             if guarded in ("end-normal", "end-spare", "start-spare"):
                 slot = "slot0" if guarded == "end-normal" else "slot2"
                 if guarded == "start-spare":
@@ -1626,13 +1673,14 @@ def exercise(work, process, guarded):
             }
             print("Verified native timelapse marker on the selected Studio SD file", flush=True)
             result = slicer_request(
-                work, "/printer/objects/query?print_stats=state&display_status=progress"
+                work,
+                "/printer/objects/query?print_stats=state&display_status=progress&exclude_object",
             )
             view = result["result"]["status"]
-            assert (
-                view["print_stats"]["state"] == "paused"
-                and 0 <= view["display_status"]["progress"] <= 1
-            )
+            assert view["print_stats"]["state"] == "paused"
+            assert view["display_status"]["progress"] == 0.37, view
+            assert view["exclude_object"]["objects"][0]["name"] == "PART"
+            print("Verified translated object definitions and native progress", flush=True)
             reporting_check(work)
             if (work / "remote").exists():
                 remote_control("cancel", False)
@@ -1812,6 +1860,12 @@ def simulate(payload, work, guarded):
                 )
                 for slot in ("slot2", "slot3"):
                     lanes[slot] = dict(lanes["slot0"], slot=slot)
+            if guarded == "studio-auto":
+                (work / guarded).touch()
+                options["colours"]["automatic"].update(
+                    transit={"area": [8, 8, 25, 25], "travel_z": 17},
+                    end_unload={"area": [8, 8, 100, 292], "travel_z": 17},
+                )
             if guarded in END_UNLOAD:
                 options["colours"]["automatic"]["end_unload"] = {
                     "area": [8, 8, 25, 25],
@@ -1999,6 +2053,8 @@ def simulate(payload, work, guarded):
                 expected[("PC14", 0)] = 118
         if guarded == "park-loss":
             expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PC12", 1): 236}
+        if guarded == "studio-auto":
+            expected[("PB9", 0)] = 176
         if guarded == "auto":
             expected.update({("PC14", 1): 472, ("PB9", 0): 176})
         if guarded == "spare":
