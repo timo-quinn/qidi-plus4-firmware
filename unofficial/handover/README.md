@@ -279,6 +279,12 @@ pause, file position, job and guard arming only. It expires after one
 attempt. Manual M600 changes still require `resume-filament`. A lost
 response may mean the action took effect. Check status before retrying.
 
+### Status reporting
+
+[Read-only reporting](REPORTING.md) accepts Klippy samples and an external
+MQTT transport. The companion includes the library. No network connection
+or cloud reporting is enabled by provisioning it.
+
 ### Slicer connections
 
 The optional [slicer bridge](SLICER.md) provides a loopback API for

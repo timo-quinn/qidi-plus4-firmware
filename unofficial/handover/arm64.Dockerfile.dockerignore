@@ -13,6 +13,7 @@
 !unofficial/handover/printing.py
 !unofficial/handover/printctl.py
 !unofficial/handover/slicer.py
+!unofficial/handover/reporting.py
 !unofficial/handover/studio.py
 !unofficial/handover/resident.py
 !unofficial/handover/premount.sh

@@ -369,6 +369,37 @@ def slicer_start(work, *, studio=False):
     assert slicer_request(work, "/server/files/upload", body, studio=studio)["print_started"]
 
 
+def reporting_check(work):
+    import json
+
+    from .reporting import Session
+
+    sent = []
+
+    class Broker:
+        def publish(self, topic, payload, *, qos, retain):
+            sent.append((topic, json.loads(payload), qos, retain))
+            return self
+
+        def is_published(self):
+            return True
+
+    session = Session(Broker(), serial="example", version="sim", ver="test", clock=lambda: 100)
+    session.connect(shard="test", user="viewer")
+    session.focus("focus.start", {"expireAt": 110000, "objects": {"print_stats": ["state"]}})
+    for now in (0, 1, 1.1):
+        status = api(work, "objects/query", objects=dict.fromkeys(printctl.OBJECTS))
+        session.observe(now, status, {"paused": ("jobState", "paused")}, bound=True)
+    session.close()
+    assert len(sent) == 4
+    assert sent[1][0] == "u/viewer" and sent[1][1]["data"]["status"] == {
+        "print_stats": {"state": "paused"}
+    }
+    assert sent[2][0] == "up/test" and sent[2][1]["data"]["job"]["uid"] == "" and sent[2][2] == 1
+    assert sent[3] == ("up/test", {"server": "offline"}, 0, True)
+    print("Verified focused status and paused job summary without UID", flush=True)
+
+
 def exercise(work, process, guarded):
     def wait(predicate, timeout=20):
         deadline = time.monotonic() + timeout
@@ -734,6 +765,7 @@ def exercise(work, process, guarded):
                 view["print_stats"]["state"] == "paused"
                 and 0 <= view["display_status"]["progress"] <= 1
             )
+            reporting_check(work)
             assert slicer_request(work, "/printer/print/cancel", b"")["result"] == "ok"
             print("Verified slicer upload, paused progress and cancellation", flush=True)
         else:

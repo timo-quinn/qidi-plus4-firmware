@@ -158,6 +158,7 @@ def prepare(
             "printing.py",
             "printctl.py",
             "slicer.py",
+            "reporting.py",
             "studio.py",
             "premount.sh",
             "initramfs-hook.sh",

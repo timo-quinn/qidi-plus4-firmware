@@ -15,7 +15,7 @@ No row here certifies physical operation or endorsement by QIDI.
 | Touchscreen | [2.1.3 session replay](screen/README.md), status, controls, change prompts and cancellation | Requires the existing panel resource. File browser, complete settings, onboarding, network, calibration and accessory screens lack end-to-end coverage |
 | Desktop slicers | [Slicer bridge](handover/SLICER.md) probes, HTTP job and plate uploads, status, pause, resume and cancel. Selected 0.4 mm preset sequences can be translated offline | Desktop application verification, additional preset variants, LAN discovery and direct device integration, printer-side thumbnails, persistent library, queue and history |
 | Web and camera | [Read-only Moonraker queries](moonraker.py) and a limited commissioned HTTP bridge | Full Moonraker WebSocket and Fluidd sessions, camera, timelapse, Wi-Fi and network setup |
-| Mobile and remote services | [MQTT observations](../docs/firmware/FIRMWARE-2.1.3-MQTT.md) and [display daemon research](../docs/firmware/FIRMWARE-2.1.3-XINDI.md) document the stock stack | Account pairing, device registration, broker reporting, cloud jobs, notifications, P2P video, remote control and update service interoperability |
+| Mobile and remote services | [Read-only reporting](handover/REPORTING.md) from simulated Klippy through an in-memory MQTT test double | Account pairing, device registration, live broker interoperability, cloud jobs, notifications, P2P video, remote control and update service interoperability |
 
 ## Verification boundaries
 

@@ -7,7 +7,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /src
 COPY --from=archive / /zip/
-COPY handover/runout.py handover/colours.py handover/feed.py handover/feed_rehearsal.py handover/accessories.py handover/provision.py handover/control.py handover/resident.py handover/candidate.py handover/printing.py handover/printctl.py handover/slicer.py handover/studio.py handover/*.service handover/*.sh handover/rehearsal.py ./unofficial/handover/
+COPY handover/runout.py handover/colours.py handover/feed.py handover/feed_rehearsal.py handover/accessories.py handover/provision.py handover/control.py handover/resident.py handover/candidate.py handover/printing.py handover/printctl.py handover/slicer.py handover/reporting.py handover/studio.py handover/*.service handover/*.sh handover/rehearsal.py ./unofficial/handover/
 COPY remote_agent.py ./unofficial/
 RUN --network=none <<'SH'
 set -eu

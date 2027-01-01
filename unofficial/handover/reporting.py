@@ -1,0 +1,243 @@
+"""Read-only 2.1.3 reporting for an externally provisioned MQTT transport.
+
+The caller owns authentication, routing records and the mapping of local
+states to the service's workState vocabulary. All calls run on one event
+loop. No client is created and no account or identity is read from disk.
+"""
+
+import json
+import re
+import time
+
+# Restrict even an all-fields subscription to public process values.
+PUBLIC = {
+    "print_stats": ("state", "total_duration", "print_duration", "filament_used", "info"),
+    "virtual_sdcard": ("progress", "is_active", "file_position", "file_size"),
+    "display_status": ("progress",),
+    "pause_resume": ("is_paused",),
+    "webhooks": ("state",),
+    "toolhead": ("position", "homed_axes"),
+    "plus4_box_guard": ("slot", "state", "latched", "lost_slot"),
+    "plus4_box box1": ("online", "present", "path_occupied", "motion_edges"),
+    "filament_switch_sensor filament": ("enabled", "filament_detected"),
+    **{
+        k: ("temperature", "target", "power")
+        for k in ("extruder", "heater_bed", "heater_generic chamber")
+    },
+}
+
+
+def route(prefix, value):
+    if not value:
+        return ""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        raise ValueError("Invalid report destination")
+    return prefix + value
+
+
+def number(params, name, default):
+    value = params.get(name, default)
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
+        raise ValueError("Invalid report timing")
+    return value
+
+
+def selection(objects):
+    if not isinstance(objects, dict) or not objects:
+        raise ValueError("Missing focus objects")
+    result = {}
+    for key, fields in objects.items():
+        if (
+            key not in PUBLIC
+            or not isinstance(fields, list)
+            or len(fields) > len(PUBLIC[key])
+            or any(f not in PUBLIC[key] for f in fields)
+        ):
+            raise ValueError("Unsupported focus selection")
+        result[key] = tuple(fields) or PUBLIC[key]
+    return result
+
+
+class Session:
+    def __init__(self, client, *, serial, version, ver, clock=time.time):
+        self.client = client
+        self.identity = {"v": 1, "serialNumber": serial, "version": version, "ver": ver}
+        self.clock = clock
+        self.reset()
+
+    def reset(self):
+        self.up = self.user = ""
+        self.last = self.current = self.pending = self.due = self.deadline = None
+        self.instance = self.observed = None
+        self.token = None
+        self.objects = {}
+        self.previous = {}
+
+    def publish(self, topic, data, *, qos=0, retain=False):
+        result = self.client.publish(
+            topic, json.dumps(data, allow_nan=False), qos=qos, retain=retain
+        )
+        if getattr(result, "rc", 0) != 0:
+            raise OSError("MQTT publish rejected")
+        return result
+
+    def connect(self, *, shard, user):
+        self.reset()
+        self.up, self.user = route("up/", shard), route("u/", user)
+        if self.up:
+            self.publish(self.up, {"server": "online"}, retain=True)
+
+    def close(self):
+        try:
+            if self.up:
+                self.publish(self.up, {"server": "offline"}, retain=True)
+        finally:
+            self.reset()
+
+    def envelope(self, event, data):
+        return dict(self.identity, event=event, ts=int(self.clock() * 1000), data=data)
+
+    def changed(self, now, event, state, *, online=True, bound=False, uid="", fail_cause=""):
+        """Call on transitions. Repeated triggers restart the quiet second."""
+        if event not in ("summary", "jobState", "klipper"):
+            raise ValueError("Invalid summary event")
+        data = {"online": online, "workState": state}
+        if event == "summary":
+            data["bind"] = bound
+        elif event == "jobState":
+            data["job"] = {"uid": uid or "", "failCause": fail_cause or ""}
+        self.current = ((event, state, online, bound if event == "summary" else None), data)
+        self.due = now + 1
+        self.deadline = None
+
+    def failure(self, now):
+        if self.due is not None:
+            return
+        if self.deadline is None:
+            self.deadline = now + 300
+        if now < self.deadline:
+            self.due = now + 5
+        else:
+            self.deadline = None
+
+    def poll(self, now):
+        """Nonblocking PUBACK and summary timer. Time is monotonic seconds."""
+        if self.pending:
+            result, key, expires = self.pending
+            try:
+                if result.is_published():
+                    self.last = key
+                    self.deadline = None
+                elif now < expires:
+                    return
+                else:
+                    self.failure(now)
+            except (OSError, ValueError, RuntimeError):
+                self.failure(now)
+            self.pending = None
+        if self.due is None or now < self.due:
+            return
+        self.due = None
+        key, data = self.current
+        if not self.up or key == self.last:
+            return
+        try:
+            result = self.publish(self.up, self.envelope(key[0], data), qos=1)
+            self.pending = (result, key, now + 5)
+        except (OSError, ValueError, RuntimeError):
+            self.failure(now)
+
+    def observe(self, now, sample, mapping, *, bound):
+        """Drive one tick from a commissioned Klippy objects/query result."""
+        status = sample["status"]
+        instance = status.get("plus4_handover", {}).get("instance")
+        if not instance or self.instance not in (None, instance):
+            self.reset()
+            raise ValueError("Print service changed. Reconnect reporting.")
+        self.instance = instance
+        stats = status.get("print_stats", {})
+        state = status["webhooks"]["state"]
+        if state == "ready":
+            state = stats.get("state", "standby")
+        if state not in mapping:
+            self.reset()
+            raise ValueError("Missing work state mapping")
+        event, work = mapping[state]
+        transition = (event, work, bound, stats.get("uid"), stats.get("failCause"))
+        if transition != self.observed:
+            self.changed(
+                now,
+                event,
+                work,
+                bound=bound,
+                uid=stats.get("uid"),
+                fail_cause=stats.get("failCause"),
+            )
+            self.observed = transition
+        self.poll(now)
+        if "display_status" not in status and "virtual_sdcard" in status:
+            progress = status["virtual_sdcard"].get("progress", 0)
+            sample = dict(sample, status=dict(status, display_status={"progress": progress}))
+        return self.report(self.token, now, sample)
+
+    def focus(self, action, params):
+        if not isinstance(params, dict):
+            raise TypeError("Invalid focus request")
+        now_ms = int(self.clock() * 1000)
+        if action == "focus.start":
+            objects = selection(params.get("objects"))
+            expires = number(params, "expireAt", 0)
+            interval = number(params, "intervalMs", 0)
+            period = number(params, "fullSyncIntervalSec", 0)
+            if expires <= now_ms:
+                raise ValueError("Expired focus subscription")
+            self.token = object()
+            self.expires, self.interval, self.period = expires, interval / 1000, period
+            self.objects = objects
+            self.previous = {}
+            self.full = True
+            self.last_report = self.last_full = None
+        elif self.token is None or self.expires <= now_ms:
+            return None
+        elif action == "focus.full":
+            self.full = True
+        elif action == "focus.renew":
+            self.expires = number(params, "expireAt", self.expires)
+        else:
+            raise ValueError("Unsupported focus action")
+        return self.token
+
+    def report(self, token, now, sample):
+        """Publish only the latest authorised selection, including on a quiet printer."""
+        if token is None or token is not self.token or not self.user:
+            return False
+        if self.clock() * 1000 >= self.expires:
+            self.token = None
+            self.objects = {}
+            self.previous = {}
+            return False
+        if not self.full and now - self.last_report < self.interval:
+            return False
+        full = self.full or (self.period and now - self.last_full >= self.period)
+        current = {}
+        for name, fields in self.objects.items():
+            values = sample["status"].get(name, {})
+            chosen = {k: values[k] for k in fields if k in values}
+            if chosen:
+                current[name] = chosen
+        status = {}
+        for name, values in current.items():
+            old = self.previous.get(name, {})
+            changed = {k: v for k, v in values.items() if full or k not in old or old[k] != v}
+            if changed:
+                status[name] = changed
+        if not status:
+            return False
+        data = {"eventtime": sample["eventtime"], "status": status}
+        self.publish(self.user, self.envelope("printer_subscribe_status", data))
+        self.previous = current
+        self.last_report = now
+        if full:
+            self.last_full = now
+            self.full = False
+        return True
