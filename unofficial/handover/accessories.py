@@ -485,6 +485,8 @@ def cycle(session, port, work, stop):
                 if session.gestures not in ([button], [button, dict(button, type_id=0)]):
                     continue
                 catalog = panel_files.read(work, current["status"])
+                if page == 29 and catalog and not catalog.diagnostics_route:
+                    page = 32
                 if catalog and (catalog.diagnostics_route if page == 29 else catalog.network):
                     return panel_files.browse(
                         session,

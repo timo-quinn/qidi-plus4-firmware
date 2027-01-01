@@ -1094,3 +1094,69 @@ def test_network_and_diagnostic_tabs_require_their_own_gestures(replay, monkeypa
     assert tick(29, 1, 62)[0] == 62
     assert tick(62, 33, 3)[0] == 3
     assert not server.panel_response
+
+
+def test_read_only_settings_tabs_and_navigation(replay, monkeypatch):
+    from unofficial.handover import control, dashboard
+
+    tick, server, status = replay
+    status["extruder"]["target"] = status["heater_bed"]["target"] = 0
+    for fan in ("fan", "fan_generic auxiliary_cooling_fan", "fan_generic chamber_circulation_fan"):
+        status[fan] = {"speed": 0}
+    server.host = dashboard.Host(["eth0"])
+    server.panel_network = True
+    monkeypatch.setattr(dashboard, "ip_snapshot", lambda: "[]")
+    server.refresh_panel()
+    assert tick(3, 1, 62)[0] == 62
+    page, frames = tick(62, 4, 32)
+    assert page == 32 and f't6.txt="Base {control.VERSION}"'.encode() in frames
+    assert b"vis b7,0" in frames and b"vis b6,0" in frames
+    assert tick(32, bytes([101, 62, 4, 0]) + END)[0] == 32
+    for widget in (2, 6, 7):
+        assert tick(32, widget)[0] == 32
+    assert tick(32, 3, 31)[0] == 31
+    assert tick(31, 0, 21)[0] == 21
+    assert tick(21, 1, 62)[0] == 62
+    assert tick(62, 34, 35)[0] == 35
+    assert tick(35, 33, 3)[0] == 3
+    assert tick(3, 37, 32)[0] == 32
+    page, frames = tick(32, 35, 4)
+    assert page == 4 and b't0.txt="jobs"' in frames
+    assert tick(4, 33, 3)[0] == 3
+    assert not server.panel_response
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["logs"], indirect=True)
+def test_settings_tab_changes_do_not_dispatch_or_abandon_export(replay, monkeypatch):
+    tick, server, status = replay
+    status["plus4_handover"]["panel"] = "connected"
+    sent = []
+    monkeypatch.setattr(accessories.panel_files, "send_box", lambda *args: sent.append(args[-1]))
+    assert tick(3, 37, 29)[0] == 29
+    assert tick(29, 4, 32)[0] == 32
+    assert tick(32, 6)[0] == 32 and not sent
+    assert tick(32, 2, 29)[0] == 29
+    assert tick(29, 6)[0] == 29
+    for widget in (0, 3, 4, 34, 35):
+        assert tick(29, widget)[0] == 29
+    assert len(sent) == 1
+    server.panel_response = [sent[0][0], "accepted"]
+    server.refresh_panel()
+    assert tick(29, 4, 51)[0] == 51
+    assert tick(51, 4)[0] == 51
+    assert tick(51, 0, 3)[0] == 3
+
+
+def test_settings_lost_permission_returns_home_instead_of_controls(replay, monkeypatch):
+    from unofficial.handover import dashboard
+
+    tick, server, _ = replay
+    server.host = dashboard.Host(["eth0"])
+    server.panel_network = True
+    monkeypatch.setattr(dashboard, "ip_snapshot", lambda: "[]")
+    server.refresh_panel()
+    assert tick(3, 37, 32)[0] == 32
+    server.panel_network = False
+    server.refresh_panel()
+    assert tick(32, 34, 3)[0] == 3

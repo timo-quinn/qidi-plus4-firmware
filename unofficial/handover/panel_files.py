@@ -666,6 +666,39 @@ def box_lines(status, materials, notice=None):
     return lines
 
 
+SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32}
+SETTINGS_PAGES = (*SETTINGS_TABS.values(), 51, 52)
+
+
+# Origin, widget and confirmed destination of a delayed release.
+NAV_RELEASES = {
+    (3, 1, 62),
+    (3, 37, 29),
+    (3, 37, 32),
+    (29, 6, 51),
+    (29, 6, 52),
+    (35, 13, 113),
+    (35, 13, 114),
+    (114, 20, 133),
+    (133, 2, 114),
+} | {
+    (source, key, target)
+    for source in SETTINGS_TABS.values()
+    for key, target in (*SETTINGS_TABS.items(), (35, 4))
+    if source != target
+}
+
+
+def settings_lines(page, browser, catalog, widget):
+    if page == 32:
+        # The base package and the paired HMI have different version numbers.
+        yield "vis b6,0"
+        yield "vis b7,0"
+        yield f't6.txt="Base {printing.BASE_VERSION}"'
+    elif page == 62:
+        yield from network_lines(browser, catalog.network, widget)
+
+
 def network_lines(browser, addresses, widget):
     # Buttons select a view only. Never change the active Linux interface.
     selected = {6: "wlan0", 7: "eth0"}.get(widget, getattr(browser, "interface", None))
@@ -730,24 +763,29 @@ def browse(
     else:
         source = 5 if session.browser.selection else 4
     confirm(source)
+    widget = report.get("widget")
+    settings_valid = bool(
+        settings_page
+        and catalog
+        and (catalog.diagnostics_route or catalog.network)
+        and catalog.diagnostics_route == session.browser.route
+        and (source != 62 or catalog.network)
+        and session.browser.panel == status["plus4_panel"]["instance"]
+    )
+    tab = settings_valid and source in SETTINGS_TABS.values() and not session.browser.request
+    controls = tab and widget == 34
     if (
         not catalog
-        or report.get("widget") == 33
-        or settings_page
-        and (
-            catalog.diagnostics_route != session.browser.route
-            or source == 62
-            and not catalog.network
-            or session.browser.panel != status["plus4_panel"]["instance"]
-            or source in (51, 52)
-            and report.get("widget") == 0
-        )
+        or widget == 33
+        or controls
+        or (settings_page and not settings_valid)
+        or (source in (51, 52) and widget == 0)
         or box_page
-        and (report.get("widget") == 1 or materials_page != (114 if source == 133 else source))
+        and (widget == 1 or materials_page != (114 if source == 133 else source))
     ):
         # Reuse the home page's paired idle-to-print checks before leaving the browser.
         destination = actions.follow_job(session.confirmed, 3, status) or (
-            35 if box_page and catalog and report.get("widget") == 1 else 3
+            35 if catalog and ((box_page and widget == 1) or controls) else 3
         )
         # A runout can pause the SD worker before the first printing sample.
         panel = status["plus4_panel"]
@@ -774,14 +812,23 @@ def browse(
             navigate=destination,
         )
         session.browser = None
+    elif tab and widget == 35:
+        session.browser = Browser()
+        page = 4
+        write(b"page 4" + END)
+        confirm(page)
+        lines = session.browser.render(catalog, None)
+        for line in lines:
+            write(line.encode("ascii") + END)
+        session.page = page
+        count = len(lines)
     elif settings_page:
         page = source
         browser = session.browser
-        widget = report.get("widget")
-        if source == 62 and widget == 2 and catalog.diagnostics_route:
-            page = 29
-        elif source == 29 and widget == 1 and catalog.network and not browser.request:
-            page = 62
+        if tab and widget in SETTINGS_TABS:
+            target = SETTINGS_TABS[widget]
+            if (target != 29 or catalog.diagnostics_route) and (target != 62 or catalog.network):
+                page = target
         elif source == 29:
             if browser.request:
                 if catalog.response[:1] == [browser.request]:
@@ -806,11 +853,10 @@ def browse(
             write(f"page {page}".encode("ascii") + END)
             confirm(page)
         session.page = page
-        count = 0
-        if page == 62:
-            for line in network_lines(browser, catalog.network, widget):
-                write(line.encode("ascii") + END)
-                count += 1
+        lines = list(settings_lines(page, browser, catalog, widget))
+        for line in lines:
+            write(line.encode("ascii") + END)
+        count = len(lines)
     elif box_page:
         page = source
         widget = report.get("widget")
@@ -907,19 +953,10 @@ def refresh(session, port, work, stop, sample):
         packet = port.read(7)
         # A release can arrive on the next poll after the confirmed page change.
         if (
-            (session.page, packet)
-            in (
-                (62, bytes([101, 3, 1, 0]) + END),
-                (62, bytes([101, 29, 1, 0]) + END),
-                (29, bytes([101, 62, 2, 0]) + END),
-                (29, bytes([101, 3, 37, 0]) + END),
-                (51, bytes([101, 29, 6, 0]) + END),
-                (52, bytes([101, 29, 6, 0]) + END),
-                (113, bytes([101, 35, 13, 0]) + END),
-                (114, bytes([101, 35, 13, 0]) + END),
-                (133, bytes([101, 114, 20, 0]) + END),
-                (114, bytes([101, 133, 2, 0]) + END),
-            )
+            len(packet) == 7
+            and packet[0] == 101
+            and packet[3:] == b"\x00" + END
+            and (packet[1], packet[2], session.page) in NAV_RELEASES
             and not touches
             and not port.in_waiting
         ):
@@ -928,7 +965,7 @@ def refresh(session, port, work, stop, sample):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page not in (29, 51, 52, 62, 113, 114, 133)
+                session.page not in (*SETTINGS_PAGES, 113, 114, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
@@ -977,5 +1014,5 @@ def refresh(session, port, work, stop, sample):
         False,
         work,
         box_page=session.page in (113, 114, 133),
-        settings_page=session.page if session.page in (29, 51, 52, 62) else None,
+        settings_page=session.page if session.page in SETTINGS_PAGES else None,
     )

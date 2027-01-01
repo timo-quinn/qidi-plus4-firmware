@@ -36,7 +36,7 @@ MOONRAKER = "moonraker.service"
 SCREEN = "makerbase-client.service"
 LINK = "QIDILink-client.service"
 STOCK = (KLIPPER, MOONRAKER, SCREEN, LINK)
-VERSION = "0.1.0-alpha.17"
+VERSION = printing.BASE_VERSION
 SOCKET_PORT = 7125
 
 

@@ -1507,6 +1507,27 @@ channel. No stock encoder or conversion script is distributed.
 replay check host output. Physical rendering, transfer timing and panel
 buffer capacity remain unverified.
 
+### Settings tabs on the 2.1.3 panel
+
+Enable the network view or USB diagnostics below to open Settings from
+idle Home. With diagnostics enabled this opens System. With only the
+network view enabled it opens the version display. From these tabs you
+can return Home, open Controls or browse Files. Only an enabled feature
+opens its corresponding Network or System tab. Wait for an outstanding
+export to finish before changing tabs.
+
+The Update tab shows the independent base package version. It does
+not report a companion revision, identify the installed panel resource
+or check for releases. The stock `refresh_page_update` at ELF address
+`0x642da8` writes the host version to `t6` on page 32. The companion
+hides both update actions and ignores presses on widgets 6 and 7 there.
+It cannot install firmware from this screen.
+
+The 2.1.3 click handler maps tabs 0 and 3 to pages 21 and 31. The
+companion leaves those pages to the existing panel resource, as the
+stock page refresh loop does. No language setting is written to the
+host. Check the artwork and language behaviour on a dedicated bench.
+
 ### Network view on the 2.1.3 panel
 
 Add `--panel-network` and [choose interfaces](#network-interface-reporting)
@@ -1549,8 +1570,7 @@ aggregate job outcomes, storage, Box, recording and MQTT status, local
 notice titles and any enabled network counters. Review reports before
 sharing them. The export excludes filenames, raw logs, account data,
 network addresses and credentials. It performs no external network test.
-The stock reset, restart and other settings buttons on that page remain
-inactive. This export does not require `--panel-start` or `--manual`.
+The stock reset and restart buttons on that page remain inactive. This export does not require `--panel-start` or `--manual`.
 
 The 2.1.3 `xindi` click handler dispatches widget 6 on pages 29 and 30
 to `print_log` and widget 0 on pages 51 and 52 to Home.

@@ -9,6 +9,7 @@ import struct
 from decimal import Decimal
 from pathlib import Path
 
+BASE_VERSION = "0.1.0-alpha.17"
 SOCKET = "/run/plus4-diagnostics/klippy.sock"
 MANIFEST = "commission.json"
 
