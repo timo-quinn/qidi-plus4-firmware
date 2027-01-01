@@ -2513,3 +2513,76 @@ def test_quiet_gate_rechecks_job_and_speed_inside_gcode_mutex(change):
         assert calls == ["M220 S50", "M220 S100"]
     else:
         assert calls == ["M220 S50"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ok",
+        "motion",
+        "panel",
+        "late-loss",
+        "cancel",
+        "wrong-ticket",
+        "invalid-ticket",
+        "hot",
+        "wrong-panel",
+        "duplicate",
+    ],
+)
+def test_adjust_panel_runs_only_one_attended_cold_mesh(preparation, change):
+    gate = preparation
+    gate.device.panel = "2.1.3"
+    gate.device.state = "connected"
+    gate.obj["plus4_panel"] = {"profile": "2.1.3", "job": 0, "instance": "c" * 32}
+    fields = {
+        "instance": MACHINE,
+        "panel": "c" * 32,
+        "sample": 0.5,
+        "print_time": 0.0,
+        "ticket": "e" * 32,
+    }
+
+    def adjust(action="panel-prepare", **kw):
+        return printctl.request(None, "plus4/prepare", action=action, **dict(fields, **kw))
+
+    if change == "motion":
+        fields["print_time"] = 0.1
+    if change == "panel":
+        fields["panel"] = ""
+    if change == "wrong-panel":
+        fields["panel"] = "f" * 32
+    if change == "invalid-ticket":
+        fields["ticket"] = ""
+    if change == "hot":
+        gate.obj["heater_bed"]["target"] = 55
+    if change in ("motion", "panel", "wrong-panel", "invalid-ticket", "hot"):
+        with pytest.raises(ValueError):
+            adjust()
+        assert not gate.commands
+        return
+
+    def intercept(command):
+        if command != "BED_MESH_CALIBRATE":
+            return
+        if change == "late-loss":
+            gate.device.state = "fault"
+        elif change == "cancel":
+            assert adjust("panel-abort", sample=1) == {"phase": "stopping", "step": "mesh"}
+        elif change == "wrong-ticket":
+            with pytest.raises(ValueError):
+                adjust("panel-abort", sample=1, ticket="d" * 32)
+
+    gate.after = intercept
+    if change in ("late-loss", "cancel"):
+        with pytest.raises(ValueError):
+            adjust()
+        assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+    else:
+        assert adjust() == {"phase": "complete", "step": None}
+        if change == "duplicate":
+            with pytest.raises(ValueError):
+                adjust()
+        assert gate.commands.count("G28") == 1
+    assert not any(cmd.startswith(("M23", "M24", "M104", "M140", "M190")) for cmd in gate.commands)
+    assert not gate.locked

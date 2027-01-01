@@ -522,6 +522,7 @@ class Server(ThreadingHTTPServer):
         panel_diagnostics=None,
         panel_network=False,
         panel_manual=False,
+        panel_adjust=False,
         usb_directory=None,
         job_origin=None,
         job_ca=None,
@@ -581,8 +582,10 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Expected a dedicated diagnostic mount")
         self.panel_diagnostics = panel_diagnostics
         self.panel_manual = panel_manual
+        self.panel_adjust = panel_adjust
         self.panel_socket = (
-            panel_manual
+            panel_adjust
+            or panel_manual
             or panel_start
             or panel_box_service
             or panel_reload
@@ -755,6 +758,7 @@ class Server(ThreadingHTTPServer):
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
                 network=addresses,
                 manual_route=Path(self.inbox.name).name if self.panel_manual else "",
+                adjust_route=Path(self.inbox.name).name if self.panel_adjust else "",
             )
             if self.pictures:
                 self.pictures.refresh(self.library, self.usb)
@@ -808,6 +812,27 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action == "panel-prepare":
+            (motion,) = args
+            require(type(motion) in (float, int))
+            with self.exclusive():
+                require(stamp > self.panel_stamp)
+                self.check_panel(panel, stamp, permission=self.panel_adjust)
+                self.panel_stamp = stamp
+                self.panel_response = [request, "preparing"]
+                result = printctl.request(
+                    self.work,
+                    "plus4/prepare",
+                    action=action,
+                    sample=stamp,
+                    instance=self.instance,
+                    panel=panel,
+                    print_time=motion,
+                    ticket=request,
+                    timeout=2110,
+                )
+                require(result["phase"] == "complete")
+            return
         if action == "panel-manual":
             gesture, print_time = args
             require(isinstance(gesture, dict) and type(print_time) in (int, float))
@@ -2581,6 +2606,11 @@ def main():
         help="Allow commissioned Box service and tag reads on the paired panel with --control --manual",
     )
     parser.add_argument(
+        "--panel-adjust",
+        action="store_true",
+        help="Allow attended standalone cold levelling on the paired panel with --control",
+    )
+    parser.add_argument(
         "--panel-levelling",
         action="store_true",
         help="Allow attended cold preparation from the paired preview with --panel-start",
@@ -2686,6 +2716,8 @@ def main():
         parser.error("--manual requires --control")
     if args.panel_levelling and not args.panel_start:
         parser.error("--panel-levelling requires --panel-start")
+    if args.panel_adjust and not args.control:
+        parser.error("--panel-adjust requires --control")
     if args.panel_start and not args.control:
         parser.error("--panel-start requires --control")
     work = printctl.WORK
@@ -2711,6 +2743,7 @@ def main():
         panel_network=args.panel_network,
         panel_manual=args.panel_manual,
         panel_levelling=args.panel_levelling,
+        panel_adjust=args.panel_adjust,
         usb_directory=args.usb,
         job_origin=args.job_origin,
         job_ca=args.job_ca,

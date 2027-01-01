@@ -565,6 +565,9 @@ move can still finish. This is not an emergency stop. A fault records the
 step and a failed mesh run clears the surface while Klipper is ready.
 Inspect the machine before retrying. There is no automatic retry.
 
+The [standalone Adjust option](SLICER.md#standalone-levelling-from-adjust)
+requests this cold cycle from the paired touchscreen without a print file.
+
 After `complete`, verify the mesh and clearance and wait for idle status.
 The last cycle result does not certify the current machine position.
 An automatic colour job still needs the measured service entry position

@@ -21,6 +21,7 @@ class Accessories:
         self.remote_job = None
         self.printer = config.get_printer()
         self.preparation = {"phase": "idle", "step": None}
+        self.panel_mesh = None
         self.timelapse = {"filename": None, "frame": 0}
         self.slot = config.get("slot", None)
         self.uart_only = config.get("uart_only", "False") == "True"
@@ -137,6 +138,7 @@ class Accessories:
             "instance": self.instance,
             "timelapse": self.timelapse.copy(),
             "preparation": self.preparation.copy(),
+            "panel_mesh": self.panel_mesh,
             "thermal_wait": self.thermal_wait,
             "feed": feed,
             "colour": colour,
@@ -404,7 +406,7 @@ def panel_session():
                         self.page == 35
                         and prefix[:2] == bytes([101, 35])
                         and len(prefix) == 7
-                        and prefix[2] in (3, 6, 7, 8, 9, 13, 35, 37)
+                        and prefix[2] in (3, 6, 7, 8, 9, 13, 35, 36, 37)
                         and prefix[3:4] in (b"\x00", b"\x01")
                         and prefix[4:] == END
                     ):
@@ -418,6 +420,7 @@ def panel_session():
                                     3: "heater.edit",
                                     13: "box.open",
                                     35: "files.open",
+                                    36: "adjust.open",
                                     37: "settings.open",
                                 }.get(prefix[2], "distance.select"),
                             }
@@ -562,7 +565,9 @@ def fan_events(port):
             or not data.endswith(END)
         ):
             raise ValueError("Invalid fan page event")
-        intent = {35: "files.open", 37: "settings.open"}.get(data[2], "fan.touch")
+        intent = {35: "files.open", 36: "adjust.open", 37: "settings.open"}.get(
+            data[2], "fan.touch"
+        )
         events.append(
             {"kind": "touch", "page": 58, "widget": data[2], "type_id": data[3], "intent": intent}
         )
@@ -1164,7 +1169,24 @@ def cycle(session, port, work, stop):
     session.release = None
     before = session.stamp
     if getattr(session, "browser", None) is not None:
-        return panel_files.refresh(session, display, work, stop, sample)
+        report = panel_files.refresh(session, display, work, stop, sample)
+        ticket = report.pop("abort_mesh", None)
+        if ticket and data.get("preparation", {}).get("phase") == "running":
+            try:
+                printctl.request(
+                    work,
+                    "plus4/prepare",
+                    action="panel-abort",
+                    instance=data["instance"],
+                    panel=session.confirmed["instance"],
+                    sample=session.stamp,
+                    ticket=ticket,
+                    timeout=1.5,
+                )
+            except (RuntimeError, OSError):
+                # Completion can race cancellation. Wait for the terminal response.
+                pass
+        return report
     confirmed = session.confirmed
     if getattr(session, "keypad", None):
         return keypad_cycle(session, display, work, stop, current, sample, dispatch)
@@ -1212,16 +1234,20 @@ def cycle(session, port, work, stop):
         box = report["page"] == 35 and pressed(13, "box.open")
         network = report["page"] == 3 and pressed(1, "network.open")
         settings = pressed(37, "settings.open")
-        if box or network or settings or pressed(35, "files.open"):
+        adjust = pressed(36, "adjust.open")
+        if box or network or settings or adjust or pressed(35, "files.open"):
             catalog = panel_files.read(work, current["status"])
             if (
                 catalog
                 and (not box or panel_files.material_page(current["status"]))
                 and (not network or catalog.network)
+                and (not adjust or catalog.adjust_route)
                 and (not settings or catalog.diagnostics_route or catalog.network)
             ):
                 page = None
-                if network:
+                if adjust:
+                    page = 95
+                elif network:
                     page = 62
                 elif settings:
                     page = 29 if catalog.diagnostics_route else 32

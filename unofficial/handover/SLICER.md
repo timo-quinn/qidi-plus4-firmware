@@ -1615,6 +1615,41 @@ Back, Print, bed levelling, recording and Box selection.
 replay verify the host frames. The physical panel layout and UART timing
 still need a bench check.
 
+### Standalone levelling from Adjust
+
+**Simulation only.** Use `--control --panel-adjust` for the paired 2.1.3
+screen. This permission includes the local file list. It does not grant
+print start, manual motion commands, heater controls or automatic feeding.
+The separate [preview option](#panel-levelling) can start a job.
+
+Follow the [attended cold preparation requirements](README.md#attended-cold-preparation)
+including a clear bed and commissioned stock probe. Stay with the printer.
+With the printer idle and heaters cold, open **Adjust** from Home, Controls
+or Fans. Select **Auto level** and inspect the machine before pressing
+Start within 30 seconds. **Start can immediately home, tram and probe.**
+A changed position, panel, heater state or expired selection requires
+a new review. The companion keeps the bed target at zero. The stock
+heated workflow, manual screw calibration and resonance controls remain
+outside this mode.
+
+Back during review leaves without moving. During a running cycle the
+back gesture on page 15 requests cancellation of that specific operation.
+The request can race completion. An interrupted move can finish before
+the next check. Monitor `plus4_handover.preparation` locally and keep
+`printctl.py abort-prepare --yes` available. A lost panel, a missing
+acknowledgement or a return to the menu never proves motion has stopped.
+Check the result and mesh before using the machine. There is no automatic
+retry. The finish page requires both the bridge acknowledgement and the
+matching completed Klipper operation.
+
+The 2.1.3 `xindi` export identifies Adjust as page 95 (47382–47389),
+Auto level as page 14 (160460–160467), Start and Back as widgets 3
+and 6 (157767–157785), motion as page 15 (41759–41769) and the return
+from page 61 at 159362–159373. The `panel-adjust` packaged replay checks
+cancellation during a synthetic probe, an empty mesh after interruption
+and a new completed cycle with no selected file. The displayed stages
+and physical button behaviour still need bench verification.
+
 ### Panel levelling
 
 **Simulation only.** Add `--panel-levelling` to `--control --panel-start`

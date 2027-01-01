@@ -36,6 +36,7 @@ class Catalog(NamedTuple):
     diagnostics_route: str = ""
     network: object = None
     manual_route: str = ""
+    adjust_route: str = ""
 
 
 def publish(
@@ -54,6 +55,7 @@ def publish(
     diagnostics_route="",
     network=None,
     manual_route="",
+    adjust_route="",
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -94,6 +96,7 @@ def publish(
                 diagnostics_route,
                 network,
                 manual_route,
+                adjust_route,
             ),
         ],
         ensure_ascii=False,
@@ -150,6 +153,7 @@ def read(work, status):
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.reload_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.diagnostics_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.manual_route)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.adjust_route)
             or catalog.network is not None
             and (
                 not isinstance(catalog.network, dict)
@@ -672,11 +676,21 @@ def box_lines(status, materials, notice=None):
 
 SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32}
 SETTINGS_PAGES = (*SETTINGS_TABS.values(), 51, 52)
+ADJUST_PAGES = (95, 14, 15, 61)
 
 
 # Origin, widget and confirmed destination of a delayed release.
 NAV_RELEASES = {
     (3, 35, 4),
+    (3, 36, 95),
+    (35, 36, 95),
+    (58, 36, 95),
+    (95, 1, 14),
+    (14, 3, 15),
+    (14, 6, 95),
+    (61, 3, 95),
+    (14, 3, 95),
+    (14, 3, 61),
     (35, 35, 4),
     (35, 37, 29),
     (35, 37, 32),
@@ -730,6 +744,86 @@ def network_lines(browser, addresses, widget):
         yield f"b{index}.picc2={245 if selected == name else 249}"
 
 
+def cold_clock(status):
+    service = status["plus4_handover"]
+    motion = status.get("toolhead", {}).get("print_time")
+    if (
+        service.get("panel") != "connected"
+        or service.get("thermal_wait") is not None
+        or service.get("preparation", {}).get("phase") == "running"
+        or type(motion) not in (int, float)
+        or not 0 <= motion < float("inf")
+    ):
+        return None
+    for key in ("extruder", "heater_bed", "heater_generic chamber"):
+        if key == "heater_generic chamber" and key not in status:
+            continue
+        heater = status.get(key, {})
+        value = heater.get("temperature")
+        if type(value) not in (int, float) or not 0 < value < 45 or heater.get("target") != 0:
+            return None
+    return motion
+
+
+def adjust(browser, source, widget, status, catalog, stamp):
+    # Bind the Start button to the same idle position the operator inspected.
+    phase = status["plus4_handover"].get("preparation", {})
+    page = source
+    message = None
+    if source == 95 and widget == 1:
+        browser.motion = cold_clock(status)
+        if browser.motion is not None:
+            browser.until = stamp + 30
+            page = 14
+    elif source == 14:
+        if cold_clock(status) != browser.motion or stamp >= browser.until:
+            browser.motion = None
+        if widget == 6 or (widget == 3 and browser.motion is None):
+            page = 95
+        elif widget == 3:
+            browser.request = uuid.uuid4().hex
+            browser.until = stamp + 10
+            browser.stopping = False
+            message = [browser.request, stamp, browser.panel, "panel-prepare", browser.motion]
+            page = 15
+    elif source == 15:
+        answer = catalog.response
+        same = status["plus4_handover"].get("panel_mesh") == browser.request
+        if answer == [browser.request, "accepted"] and phase.get("phase") == "complete":
+            page = 61 if same else 95
+        elif same and phase.get("phase") == "running":
+            # Keep waiting only while this specific operation is still live.
+            browser.until = stamp + 10
+            if widget == 6 and not browser.stopping:
+                browser.stopping = True
+                return page, None, True
+        elif answer == [browser.request, "declined"] or stamp >= browser.until:
+            page = 95
+    elif source == 61 and widget == 3:
+        page = 95
+    return page, message, False
+
+
+def adjust_lines(page, status, browser):
+    if page == 14:
+        bed = status.get("heater_bed", {}).get("temperature")
+        if type(bed) in (int, float) and 0 <= bed < 999:
+            yield f't0.txt="{int(bed)}/"'
+        yield "n0.val=0"
+        yield f"vis b3,{int(browser.motion is not None)}"
+    if page == 15:
+        nozzle = status.get("extruder", {})
+        for name, field in (("t6", "temperature"), ("t7", "target")):
+            value = nozzle.get(field)
+            if type(value) in (float, int) and 0 <= value < 999:
+                yield f'{name}.txt="{int(value)}"'
+        phase = status["plus4_handover"].get("preparation", {})
+        step = phase.get("step") if phase.get("phase") == "running" else None
+        pictures = {"clear": 59, "home": 59, "tram": 60, "home-z": 61, "mesh": 62}
+        if step in pictures and status["plus4_handover"].get("panel_mesh") == browser.request:
+            yield f"q1.picc={pictures[step]}"
+
+
 def browse(
     session,
     port,
@@ -754,10 +848,11 @@ def browse(
             raise OSError("Short library refresh")
 
     materials_page = material_page(status) if box_page else None
+    adjusting = settings_page in ADJUST_PAGES
     if opening:
         session.browser = Browser()
         if settings_page:
-            session.browser.route = catalog.diagnostics_route
+            session.browser.route = catalog.adjust_route if adjusting else catalog.diagnostics_route
             session.browser.panel = status["plus4_panel"]["instance"]
         destination = settings_page or (materials_page if box_page else 4)
         write(f"page {destination}".encode("ascii") + END)
@@ -778,12 +873,26 @@ def browse(
     settings_valid = bool(
         settings_page
         and catalog
-        and (catalog.diagnostics_route or catalog.network)
-        and catalog.diagnostics_route == session.browser.route
-        and (source != 62 or catalog.network)
+        and (
+            (catalog.adjust_route and catalog.adjust_route == session.browser.route)
+            if adjusting
+            else (
+                (catalog.diagnostics_route or catalog.network)
+                and catalog.diagnostics_route == session.browser.route
+                and (source != 62 or catalog.network)
+            )
+        )
         and session.browser.panel == status["plus4_panel"]["instance"]
     )
-    tab = settings_valid and source in SETTINGS_TABS.values() and not session.browser.request
+    if source == 15:
+        if not settings_valid:
+            report["abort_mesh"] = session.browser.request
+        elif widget != 6:
+            widget = None
+    tab = settings_valid and (
+        (adjusting and source != 15)
+        or (source in SETTINGS_TABS.values() and not session.browser.request)
+    )
     controls = tab and widget == 34
     if (
         not catalog
@@ -833,6 +942,23 @@ def browse(
             write(line.encode("ascii") + END)
         session.page = page
         count = len(lines)
+    elif adjusting:
+        browser = session.browser
+        page, message, abort = adjust(browser, source, widget, status, catalog, session.stamp)
+        if page != source:
+            write(f"page {page}".encode("ascii") + END)
+            confirm(page)
+        session.page = page
+        lines = list(adjust_lines(page, status, browser))
+        for line in lines:
+            write(line.encode("ascii") + END)
+        count = len(lines)
+        if abort:
+            report["abort_mesh"] = browser.request
+        if message:
+            if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
+                raise ValueError("Interrupted levelling request")
+            send_box(work, browser.route, message)
     elif settings_page:
         page = source
         browser = session.browser
@@ -976,7 +1102,7 @@ def refresh(session, port, work, stop, sample):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page not in (*SETTINGS_PAGES, 113, 114, 133)
+                session.page not in (*SETTINGS_PAGES, *ADJUST_PAGES, 113, 114, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
@@ -995,6 +1121,8 @@ def refresh(session, port, work, stop, sample):
         "box": None,
         "initialized": False,
     }
+    if session.page == 14 and not 0 < session.stamp - previous <= 2:
+        session.browser.motion = None
     if (
         touches
         and touches[0][1] == 1
@@ -1025,5 +1153,5 @@ def refresh(session, port, work, stop, sample):
         False,
         work,
         box_page=session.page in (113, 114, 133),
-        settings_page=session.page if session.page in SETTINGS_PAGES else None,
+        settings_page=session.page if session.page in (*SETTINGS_PAGES, *ADJUST_PAGES) else None,
     )

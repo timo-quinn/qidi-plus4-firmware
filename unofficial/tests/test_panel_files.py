@@ -69,6 +69,7 @@ def replay(tmp_path, monkeypatch, request):
         assert report["action"] == action
         return report["page"], frames
 
+    adjust = getattr(request, "param", False) == "adjust"
     manual = getattr(request, "param", False) == "manual"
     logs = getattr(request, "param", False) == "logs"
     level = getattr(request, "param", False) == "level"
@@ -84,7 +85,8 @@ def replay(tmp_path, monkeypatch, request):
         port=0,
         panel_files=True,
         panel_thumbnails=pictures,
-        control=control or box or reload_control or logs or manual,
+        control=control or box or reload_control or logs or manual or adjust,
+        panel_adjust=adjust,
         panel_manual=manual,
         panel_diagnostics=tmp_path / "media" if logs else None,
         panel_reload=reload_control,
@@ -1589,3 +1591,132 @@ def test_print_keypad_sleep_abandons_edit_until_reconfirmed(tuning):
     assert tick(18, bytes([135]) + END, 17)[0] == 17
     tick(17, bytes([113, 17, 3, 91, 0]) + END)
     assert not calls
+
+
+def test_panel_adjust_is_a_separate_permission(tmp_path, replay):
+    tick, _, _ = replay
+    assert tick(3, 36)[0] == 3
+    with pytest.raises(ValueError, match="control"):
+        slicer.Server(tmp_path, "c" * 64, port=0, panel_adjust=True)
+
+
+@pytest.mark.parametrize("replay", ["adjust"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="local socket")
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ok",
+        "hot",
+        "moved",
+        "lost",
+        "back",
+        "wrong",
+        "abort",
+        "timeout",
+        "denied",
+        "stale",
+        "missing",
+        "replaced",
+        "lost-running",
+    ],
+)
+def test_panel_adjust_standalone_mesh_without_start_permission(replay, monkeypatch, change):
+    tick, server, status = replay
+    controls_status(status)
+    assert not server.panel_start and not server.panel_manual
+    calls = []
+    original = printctl.request
+
+    def request(work, method, **kwargs):
+        if method != "plus4/prepare":
+            return original(work, method, **kwargs)
+        calls.append(kwargs)
+        if kwargs["action"] == "panel-abort":
+            return {"phase": "stopping", "step": "mesh"}
+        assert kwargs["action"] == "panel-prepare" and "filename" not in kwargs
+        if change == "denied":
+            raise RuntimeError("rejected")
+        return {"phase": "complete", "step": None}
+
+    monkeypatch.setattr(printctl, "request", request)
+    assert tick(3, 36, 95)[0] == 95
+    tick(95, bytes([101, 3, 36, 0]) + END)
+    assert tick(95, 1, 14)[0] == 14
+    if change == "back":
+        assert tick(14, 6, 95)[0] == 95
+        assert tick(95, 33, 3)[0] == 3
+        assert not calls
+        return
+    if change == "lost":
+        server.panel_adjust = False
+        server.refresh_panel()
+        assert tick(14, 3, 3)[0] == 3
+        assert not calls
+        return
+    if change == "hot":
+        status["heater_bed"]["target"] = 60
+    if change == "moved":
+        status["toolhead"]["print_time"] += 1
+    if change in ("hot", "moved"):
+        assert tick(14, 3, 95)[0] == 95
+        assert not calls
+        return
+    if change == "wrong":
+        with pytest.raises(ValueError, match="Unconfirmed"):
+            tick(14, 3, 61)
+        assert not calls
+        return
+    if change == "timeout":
+        for _ in range(30):
+            tick(14)
+        assert tick(14, 3, 95)[0] == 95
+        assert not calls
+        return
+    if change == "missing":
+        monkeypatch.setattr(accessories.panel_files, "send_box", lambda *a: None)
+    assert tick(14, 3, 15)[0] == 15
+    if change == "missing":
+        for _ in range(9):
+            assert tick(15)[0] == 15
+        assert tick(15, None, 95)[0] == 95 and not calls
+        return
+    for _ in range(100):
+        if server.panel_response[1:] in (["accepted"], ["declined"]):
+            break
+        time.sleep(0.01)
+    [fields] = calls
+    assert fields["print_time"] == 17 and fields["panel"] == "c" * 32
+    assert server.panel_response[0] == fields["ticket"]
+    status["plus4_handover"]["panel_mesh"] = fields["ticket"]
+    if change in ("abort", "lost-running"):
+        status["plus4_handover"]["preparation"] = {"phase": "running", "step": "mesh"}
+        if change == "lost-running":
+            server.panel_adjust = False
+            server.refresh_panel()
+            assert tick(15, None, 3)[0] == 3
+            assert calls[-1]["action"] == "panel-abort"
+            return
+        assert tick(15, 6)[0] == 15
+        assert calls[-1]["action"] == "panel-abort" and calls[-1]["ticket"] == fields["ticket"]
+        tick(15, 6)
+        assert len(calls) == 2
+        return
+    server.refresh_panel()
+    if change == "denied":
+        assert tick(15, None, 95)[0] == 95
+    else:
+        status["plus4_handover"]["preparation"] = {"phase": "complete", "step": None}
+        if change == "replaced":
+            status["plus4_handover"]["panel_mesh"] = None
+            assert tick(15, None, 95)[0] == 95
+            return
+        if change == "stale":
+            accepted = server.panel_response
+            server.panel_response = ["b" * 32, "accepted"]
+            server.refresh_panel()
+            assert tick(15)[0] == 15
+            server.panel_response = accepted
+            server.refresh_panel()
+        assert tick(15, None, 61)[0] == 61
+        assert tick(61, 3, 95)[0] == 95
+    assert len(calls) == 1

@@ -978,7 +978,7 @@ class Preparation:
         self.started = None
         self.cancel = False
         self.client = None
-        self.selection = self.supply = self.panel = None
+        self.selection = self.supply = self.panel = self.ticket = None
         printer.register_event_handler("probe:update_results", self.probe)
 
     def probe(self, results):
@@ -1002,7 +1002,13 @@ class Preparation:
         ):
             raise req.error("Stale or unrelated preparation request")
         self.last = stamp
-        if action == "abort-prepare":
+        if action in ("abort-prepare", "panel-abort"):
+            if action == "panel-abort" and (
+                not self.ticket
+                or self.ticket != req.get_str("ticket")
+                or self.panel != req.get_str("panel")
+            ):
+                raise req.error("Different panel preparation")
             if self.started is None or stamp < self.started:
                 raise req.error("No matching preparation")
             self.cancel = True
@@ -1027,7 +1033,7 @@ class Preparation:
             elif device.slot or device.colours:
                 raise req.error("Expected a staged external-spool job")
         if (
-            action not in ("prepare", "prepare-start", "prepare-auto")
+            action not in ("prepare", "prepare-start", "prepare-auto", "panel-prepare")
             or mutex.test()
             or lookup("beacon", None) is not None
         ):
@@ -1036,10 +1042,21 @@ class Preparation:
         try:
             client = req.get_client_connection()
             self.started, self.cancel = now, False
-            self.panel = req.get_str("panel", "") if start else ""
+            self.panel = req.get_str("panel", "") if start or action == "panel-prepare" else ""
+            if action == "panel-prepare":
+                self.ticket = req.get_str("ticket")
+                movement = req.get_float("print_time")
+                require(
+                    re.fullmatch("[a-f0-9]{32}", self.panel)
+                    and re.fullmatch("[a-f0-9]{32}", self.ticket)
+                    and math.isfinite(movement)
+                    and lookup("toolhead").check_busy(now)[0] == movement,
+                    "Changed panel or position before preparation",
+                )
             self.check(device, client)
             self.client = client
             state = device.preparation
+            device.panel_mesh = self.ticket
             state.update(phase="running", step=None)
             try:
                 if start:
@@ -1118,7 +1135,8 @@ class Preparation:
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise req.error("Preparation refused or interrupted") from exc
         finally:
-            self.started = self.client = self.selection = self.supply = self.panel = None
+            self.started = self.client = self.selection = self.supply = None
+            self.panel = self.ticket = None
             mutex.unlock(None, None, None)
 
     def check(self, device, client, step=None, *, probing=False, selecting=False):

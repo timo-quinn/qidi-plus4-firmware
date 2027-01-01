@@ -1556,6 +1556,42 @@ def exercise(work, process, guarded):
         )
         print("Verified panel levelling", "cancel" if cancel else "start", flush=True)
 
+    def adjust(cancel):
+        with PanelBridge(work, "b" * 64, control=True, port=0, panel_adjust=True) as bridge:
+            assert not bridge.panel_start and not bridge.panel_manual
+            bridge.refresh_panel()
+            session = accessories.panel_session()
+            panel_cycle(work, session, 3)
+            assert panel_cycle(work, session, 3, 36, 95)["page"] == 95
+            review = panel_cycle(work, session, 95, 1, 14)
+            assert review["page"] == 14 and b"n0.val=0" + bytes([255]) * 3 in review["frames"], (
+                review
+            )
+            assert panel_cycle(work, session, 14, 3, 15)["page"] == 15
+            if cancel:
+                wait(
+                    lambda: (
+                        (work / "first-probe").exists() or bridge.panel_response[1:] == ["declined"]
+                    )
+                )
+                assert bridge.panel_response[1:] == ["preparing"], bridge.panel_response
+                bridge.refresh_panel()
+                pending = panel_cycle(work, session, 15, 6)
+                assert b"q1.picc=62" + bytes([255]) * 3 in pending["frames"], pending
+                (work / "release-probe").touch()
+            wait(lambda: bridge.panel_response and bridge.panel_response[1] != "preparing", 40)
+            assert bridge.panel_response[1] == ("declined" if cancel else "accepted"), (
+                bridge.panel_response
+            )
+            bridge.refresh_panel()
+            end = 95 if cancel else 61
+            assert panel_cycle(work, session, 15, destination=end)["page"] == end
+            if not cancel:
+                assert panel_cycle(work, session, 61, 3, 95)["page"] == 95
+            assert status()["virtual_sdcard"]["file_path"] is None
+            print("Verified standalone panel mesh", "abort" if cancel else "complete", flush=True)
+
+    panel_adjust = (work / "panel-adjust").exists()
     panel_level = (work / "panel-level").exists()
     if panel_level:
         from .slicer import Server as PanelBridge
@@ -1584,7 +1620,9 @@ def exercise(work, process, guarded):
         assert refused["toolhead"]["homed_axes"] == ""
         assert refused["virtual_sdcard"]["file_path"] is None
         print("Verified cold rejection of unmapped tool before homing", flush=True)
-        if panel_level:
+        if panel_adjust:
+            adjust(True)
+        elif panel_level:
             with PanelBridge(
                 work, "b" * 64, control=True, port=0, panel_start=True, panel_levelling=True
             ) as bridge:
@@ -1613,7 +1651,10 @@ def exercise(work, process, guarded):
         assert stopped["virtual_sdcard"]["file_path"] is None
         assert stopped["extruder"]["target"] == stopped["heater_bed"]["target"] == 0
         print("Verified cold probe cancellation and cleared mesh", flush=True)
-        assert printctl.operate(work, "prepare")["phase"] == "complete"
+        if panel_adjust:
+            adjust(False)
+        else:
+            assert printctl.operate(work, "prepare")["phase"] == "complete"
         prepared = status()
         assert prepared["z_tilt"]["applied"] and prepared["toolhead"]["homed_axes"] == "xyz"
         assert len(prepared["bed_mesh"]["probed_matrix"]) == 9
@@ -2986,6 +3027,9 @@ def simulate(payload, work, guarded):
     if guarded in ("remote", "remote-auto"):
         (work / "remote").touch()
         guarded = "auto" if guarded == "remote-auto" else False
+    if guarded == "panel-adjust":
+        (work / "panel-adjust").touch()
+        guarded = "panel-level"
     if guarded in ("panel-level", "panel-level-auto"):
         (work / "panel-level").touch()
         guarded = "prepare-auto" if guarded == "panel-level-auto" else "prepare"
@@ -3431,6 +3475,7 @@ if __name__ == "__main__":
         "recover",
         "prepare",
         "prepare-auto",
+        "panel-adjust",
         "panel-level",
         "panel-level-auto",
         "remote",
