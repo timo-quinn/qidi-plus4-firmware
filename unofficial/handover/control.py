@@ -1,0 +1,509 @@
+"""Privileged host coordinator. Only operate on the fixed system service set."""
+
+import configparser
+import hashlib
+import json
+import os
+import platform
+import re
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+if __package__:
+    from .. import remote_agent as agent
+else:
+    # Installed under a root-owned administrator directory. Never import from HOME.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import remote_agent as agent
+
+BASE = Path("/usr/local/lib/plus4-handover")
+INSTALLED = Path("/etc/systemd/system")
+STATE = Path("/run/plus4-recovery")
+UNITS = Path("/run/systemd/system")
+UNIT = "plus4-handover.service"
+KLIPPER = "klipper.service"
+MOONRAKER = "moonraker.service"
+SCREEN = "makerbase-client.service"
+LINK = "QIDILink-client.service"
+STOCK = (KLIPPER, MOONRAKER, SCREEN, LINK)
+VERSION = "0.1.0-alpha.17"
+SOCKET_PORT = 7125
+
+
+def ensure(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def save(name, value):
+    with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as handle:
+        handle.write(json.dumps(value, sort_keys=True).encode())
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(handle.name, STATE / name)
+
+
+def read(name):
+    return json.loads((STATE / name).read_bytes())
+
+
+def systemctl(*args, timeout=12):
+    return subprocess.run(
+        ["/usr/bin/systemctl", "--system", *args],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def properties(name):
+    ensure(name in (*STOCK, UNIT), "unknown service")
+    result = systemctl(
+        "show",
+        "--property=ActiveState,SubState,LoadState,MainPID,User,InvocationID,FragmentPath,DropInPaths,NeedDaemonReload",
+        name,
+    )
+    fields = dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
+    if (
+        result.returncode in (0, 4)
+        and name in (SCREEN, LINK)
+        and fields.get("LoadState") == "not-found"
+    ):
+        return {"ActiveState": "inactive"}
+    ensure(result.returncode == 0 and fields.get("LoadState") == "loaded", "service unavailable")
+    if name == UNIT:
+        ensure(
+            fields.get("FragmentPath") == "/etc/systemd/system/" + UNIT
+            and not fields.get("DropInPaths")
+            and fields.get("NeedDaemonReload") == "no"
+            and fields.get("User") == "mks",
+            "unexpected handover unit",
+        )
+    return fields
+
+
+def snapshot(retrying=()):
+    active = []
+    for name in STOCK:
+        fields = properties(name)
+        state = fields["ActiveState"]
+        if state == "failed" and name in retrying:
+            continue
+        ensure(state in ("active", "inactive"), "stock service not settled")
+        if state == "active":
+            if name in (KLIPPER, MOONRAKER):
+                ensure(
+                    fields["SubState"] == "running" and int(fields["MainPID"]) > 1,
+                    "missing stock process",
+                )
+            active.append(name)
+    return active
+
+
+def change(action, name):
+    ensure(action in ("start", "stop") and name in STOCK, "invalid stock operation")
+    ensure(systemctl(action, name, timeout=16).returncode == 0, "stock service transition failed")
+
+
+def check_platform():
+    ensure(
+        platform.machine() == "aarch64"
+        and Path("/dev_info.txt").read_text().strip() == "QIDI@x-plus_4",
+        "unexpected platform",
+    )
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.read("/root/xindi/version")
+    ensure(cfg.get("version", "soc").strip().lstrip("Vv") == "2.1.3", "expected stock SOC 2.1.3")
+
+
+def stock_pid():
+    service = properties(KLIPPER)
+    pid = int(service["MainPID"])
+    ensure(
+        pid > 1 and service.get("User") == "mks" and service["ActiveState"] == "active",
+        "unknown Klippy owner",
+    )
+    return pid
+
+
+def check_ports(box, stock, candidate_pid=None):
+    ensure(agent.BOX.fullmatch(box), "unknown Box path")
+    devices = {}
+    for path in ("/dev/ttyS0", "/dev/ttyS2", box):
+        info = os.stat(path)
+        ensure(stat.S_ISCHR(info.st_mode), "expected controller device")
+        devices[info.st_rdev] = set()
+    ensure(len(devices) == 3, "overlapping devices")
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            for fd in (proc / "fd").iterdir():
+                try:
+                    info = fd.stat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISCHR(info.st_mode) and info.st_rdev in devices:
+                    devices[info.st_rdev].add(int(proc.name))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    expected = {stock_pid()} if stock else ({candidate_pid} if candidate_pid else set())
+    ensure(all(owners == expected for owners in devices.values()), "controller ownership mismatch")
+
+
+def cool(status):
+    agent.validate(status)
+    for name in status["heaters"]["available_heaters"]:
+        temp = status[name].get("temperature")
+        ensure(type(temp) in (float, int) and 0 < temp < 45, "missing or elevated temperature")
+    settings = {k.lower(): v for k, v in status["configfile"]["settings"].items()}
+    return settings["mcu mcu_box1"]["serial"]
+
+
+def objects(heaters):
+    return [
+        "webhooks",
+        "idle_timeout",
+        "print_stats",
+        "virtual_sdcard",
+        "pause_resume",
+        "heaters",
+        *heaters,
+        *agent.BOARDS,
+    ]
+
+
+def health():
+    heaters = agent.query(SOCKET_PORT, ["heaters"])["heaters"]["available_heaters"]
+    ensure(isinstance(heaters, list) and 3 <= len(heaters) <= 32, "invalid heater list")
+    return cool(agent.query(SOCKET_PORT, [*objects(heaters), "configfile=settings"]))
+
+
+def last_idle(box):
+    # Re-query the running Klippy directly after the API and display are stopped.
+    pid = stock_pid()
+    argv = Path("/proc", str(pid), "cmdline").read_bytes().split(b"\0")
+    path = argv[argv.index(b"-a") + 1]
+    ensure(path.startswith(b"/"), "expected an absolute Klippy socket")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(3)
+        conn.connect(path)
+        peer = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        ensure(peer == pid, "unexpected Klippy socket owner")
+
+        def query(names, seq):
+            request = {"id": seq, "method": "objects/query", "params": {"objects": names}}
+            conn.sendall(json.dumps(request).encode() + b"\x03")
+            data = bytearray()
+            while b"\x03" not in data:
+                chunk = conn.recv(65536)
+                ensure(chunk and len(data) < 4194304, "invalid Klippy response")
+                data.extend(chunk)
+            result = json.loads(data.split(b"\x03")[0])
+            ensure(result["id"] == seq, "unexpected Klippy response")
+            return result["result"]["status"]
+
+        heaters = query({"heaters": None}, 1)["heaters"]["available_heaters"]
+        names = dict.fromkeys(objects(heaters))
+        names["configfile"] = ["settings"]
+        ensure(cool(query(names, 2)) == box, "Box changed before takeover")
+
+
+def trusted(path):
+    info = path.lstat()
+    ensure(
+        info.st_uid == 0
+        and not info.st_mode & 0o022
+        and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
+        "untrusted service path",
+    )
+
+
+def verify_release(sha):
+    ensure(re.fullmatch("[0-9a-f]{64}", sha), "missing release digest")
+    for path in (
+        BASE,
+        BASE / "host.zip",
+        BASE / "candidate.py",
+        BASE / "payload",
+        BASE / UNIT,
+        INSTALLED / UNIT,
+    ):
+        trusted(path)
+    ensure(
+        (BASE / UNIT).read_bytes() == (INSTALLED / UNIT).read_bytes(),
+        "installed handover unit differs from the provisioned copy",
+    )
+    archive = BASE / "host.zip"
+    ensure(
+        archive.stat().st_size <= agent.MAX_BYTES
+        and hashlib.sha256(archive.read_bytes()).hexdigest() == sha,
+        "host ZIP hash mismatch",
+    )
+    tree = BASE / "payload"
+    extra = "host/klipper/klippy/extras/plus4_handover.py"
+    with zipfile.ZipFile(archive) as z:
+        expected = agent.members(z, VERSION) | {extra}
+        for path in tree.rglob("*"):
+            trusted(path)
+            if path.is_dir():
+                continue
+            name = path.relative_to(tree).as_posix()
+            ensure(name in expected, "unexpected host file")
+            body = (BASE / "candidate.py").read_bytes() if name == extra else z.read(name)
+            ensure(path.read_bytes() == body, "changed host file")
+            expected.remove(name)
+        ensure(not expected, "incomplete host tree")
+
+
+def candidate_config(box):
+    # RuntimeDirectory is owned by the unprivileged candidate. Never follow a
+    # path inside it as root. Pass a read-only, validated device name instead.
+    save("device", {"box": box})
+    (STATE / "device").chmod(0o644)
+
+
+def invocation():
+    token = os.environ["INVOCATION_ID"]
+    ensure(re.fullmatch("[0-9a-f]{32}", token), "missing service invocation")
+    return token
+
+
+def interlock(token, enable):
+    # Runtime-only guards keep a second client from restarting stock during
+    # takeover. Unique names let a partial prepare unwind its own files.
+    ensure(re.fullmatch("[0-9a-f]{32}", token), "invalid interlock token")
+    content = b"[Unit]\nConditionPathExists=!/run/plus4-recovery/ledger\n"
+    paths = {}
+    for name in STOCK:
+        directory = UNITS / (name + ".d")
+        path = directory / ("95-plus4-" + token + ".conf")
+        if enable:
+            if "FragmentPath" not in properties(name):
+                continue
+            directory.mkdir(mode=0o755, exist_ok=True)
+            trusted(directory)
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
+                f.write(content)
+            os.chmod(f.name, 0o644)
+            os.link(f.name, path)
+            os.unlink(f.name)
+            paths[name] = path
+        elif path.exists():
+            trusted(directory)
+            trusted(path)
+            ensure(path.read_bytes() == content, "modified runtime guard")
+            path.unlink()
+    ensure(systemctl("daemon-reload", timeout=25).returncode == 0, "cannot reload runtime guards")
+    for name, path in paths.items():
+        ensure(str(path) in properties(name)["DropInPaths"].split(), "guard not loaded")
+
+
+def prepare():
+    token = invocation()
+    ensure(not (STATE / "ledger").exists(), "pending stock recovery")
+    request = read("request")
+    (STATE / "request").unlink()
+    check_platform()
+    verify_release(request["sha256"])
+    active = snapshot()
+    ensure(active[:2] == [KLIPPER, MOONRAKER], "stock services required")
+    box = health()
+    check_ports(box, True)
+    candidate_config(box)
+    # ExecStopPost can now compensate even if this process never returns.
+    save("ledger", {"token": token, "active": active, "box": box})
+    interlock(token, True)
+    ensure(snapshot() == active and health() == box, "stock changed while arming")
+    for name in reversed(active):
+        if name == KLIPPER:
+            last_idle(box)
+        change("stop", name)
+    ensure(not snapshot(), "stock service still running")
+    check_ports(box, False)
+
+
+def restored(box):
+    for _ in range(15):
+        try:
+            if health() == box:
+                check_ports(box, True)
+                return
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            pass
+        time.sleep(1)
+    raise ValueError("stock health unconfirmed")
+
+
+def recover_with_deadline(token):
+    # Leave a margin inside TimeoutStopSec. The ledger survives a timeout.
+    import signal
+
+    def expired(*_):
+        raise RuntimeError("stock recovery deadline exceeded")
+
+    signal.signal(signal.SIGALRM, expired)
+    signal.alarm(165)
+    try:
+        recover(token)
+    finally:
+        signal.alarm(0)
+
+
+def recover(token):
+    if not (STATE / "ledger").exists():
+        return
+    ledger = read("ledger")
+    active = ledger["active"]
+    ensure(
+        ledger["token"] == token and re.fullmatch("[0-9a-f]{32}", token),
+        "different handover invocation",
+    )
+    ensure(
+        active == [name for name in STOCK if name in active] and active[:2] == [KLIPPER, MOONRAKER],
+        "invalid stock service record",
+    )
+    box = ledger["box"]
+    ensure(agent.BOX.fullmatch(box), "invalid Box in ledger")
+    # A timed-out stop client does not cancel a pending job in PID 1.
+    settle_until = time.monotonic() + 25
+    while True:
+        try:
+            current = snapshot(active)
+            break
+        except (ValueError, subprocess.TimeoutExpired):
+            if time.monotonic() >= settle_until:
+                raise
+            time.sleep(0.5)
+    ensure(set(current) <= set(active), "unexpected service activation")
+    if KLIPPER not in current:
+        check_ports(box, False)
+    interlock(token, False)
+    for name in active:
+        if name not in current:
+            change("start", name)
+    ensure(snapshot() == active, "stock service mismatch")
+    restored(box)
+    ensure(snapshot() == active, "stock services changed during recovery")
+    (STATE / "ledger").unlink()
+
+
+def session_state():
+    service = properties(UNIT)
+    state = service["ActiveState"]
+    if state == "active":
+        ensure(
+            service["SubState"] == "running" and service["InvocationID"] == read("ledger")["token"],
+            "unconfirmed candidate",
+        )
+        pid = int(service["MainPID"])
+        ensure(pid > 1 and not snapshot(), "unexpected candidate ownership")
+        check_ports(read("ledger")["box"], False, pid)
+        latest = properties(UNIT)
+        ensure(
+            all(
+                service[key] == latest[key]
+                for key in ("SubState", "ActiveState", "InvocationID", "MainPID")
+            ),
+            "candidate changed",
+        )
+        return "diagnostics"
+    ensure(state in ("failed", "inactive"), "handover transitioning")
+    if (STATE / "ledger").exists():
+        return "recovery-required"
+    ensure(snapshot()[:2] == [KLIPPER, MOONRAKER], "stock unavailable")
+    check_ports(health(), True)
+    ensure(properties(UNIT)["ActiveState"] in ("failed", "inactive"), "candidate transitioning")
+    return "stock"
+
+
+def operate(action, sha):
+    if action == "handover":
+        ensure(session_state() == "stock", "handover already active or recovery outstanding")
+        ensure(re.fullmatch("[a-f0-9]{64}", sha), "trusted ZIP digest required")
+        save("request", {"sha256": sha})
+        try:
+            result = systemctl("start", UNIT, timeout=275)
+            ensure(
+                result.returncode == 0 and session_state() == "diagnostics", "handover unconfirmed"
+            )
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            # A READY signal alone cannot prove exclusive controller ownership.
+            if (STATE / "ledger").exists():
+                service = properties(UNIT)
+                if (
+                    service["ActiveState"] == "active"
+                    and service["InvocationID"] == read("ledger")["token"]
+                ):
+                    systemctl("stop", UNIT, timeout=190)
+            raise
+        finally:
+            if (STATE / "request").exists():
+                (STATE / "request").unlink()
+        return "diagnostics"
+    if action == "restore":
+        service = properties(UNIT)
+        ensure(
+            service["ActiveState"] in ("active", "inactive", "failed"),
+            "wait for service transition",
+        )
+        if service["ActiveState"] == "active":
+            ensure(service["InvocationID"] == read("ledger")["token"], "foreign invocation")
+            systemctl("stop", UNIT, timeout=190)
+        elif (STATE / "ledger").exists():
+            ensure(
+                properties(UNIT)["ActiveState"] in ("inactive", "failed"), "candidate still active"
+            )
+            recover_with_deadline(read("ledger")["token"])
+        ensure(session_state() == "stock", "stock recovery unconfirmed")
+        return "stock"
+    ensure(action == "handover-status", "unknown operation")
+    return session_state()
+
+
+def main(args):
+    import fcntl
+
+    ensure(os.geteuid() == 0, "requires administrator provisioning")
+    os.umask(0o077)
+    STATE.mkdir(exist_ok=True)
+    trusted(STATE)
+    STATE.chmod(0o711)
+    if args == ["prepare"]:
+        service = properties(UNIT)
+        ensure(
+            service["ActiveState"] == "activating" and service["InvocationID"] == invocation(),
+            "unauthorized preparation",
+        )
+        prepare()
+        return
+    if args == ["recover"]:
+        recover_with_deadline(invocation())
+        return
+    ensure(len(args) == (2 if args and args[0] == "handover" else 1), "unexpected arguments")
+    with (STATE / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sha = args[1] if len(args) == 2 else ""
+        state = operate(args[0], sha)
+        print(
+            json.dumps(
+                {
+                    "state": state,
+                    "active": state == "diagnostics",
+                    "sha256": sha,
+                    "version": VERSION,
+                }
+            )
+        )
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

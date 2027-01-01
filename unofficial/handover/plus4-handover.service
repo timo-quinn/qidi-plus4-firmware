@@ -1,0 +1,29 @@
+[Unit]
+Description=Plus4 supervised diagnostic handover
+After=local-fs.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=mks
+UMask=0077
+RuntimeDirectory=plus4-diagnostics
+RuntimeDirectoryMode=0700
+WorkingDirectory=/run/plus4-diagnostics
+Environment=HOME=/run/plus4-diagnostics
+Environment=PYTHONHOME=/usr/local/lib/plus4-handover/payload/runtime/usr
+Environment=PYTHONPATH=/usr/local/lib/plus4-handover/payload/runtime/usr/lib/python3/dist-packages:/usr/local/lib/plus4-handover/payload/recipe:/usr/local/lib/plus4-handover/payload/host/klipper/klippy
+ExecStartPre=+/usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py prepare
+ExecStart=/usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 --library-path /usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu:/usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu/blas:/usr/local/lib/plus4-handover/payload/runtime/usr/lib/aarch64-linux-gnu/lapack /usr/local/lib/plus4-handover/payload/runtime/usr/bin/python3.12 -s -B -S -P /usr/local/lib/plus4-handover/candidate.py
+ExecStopPost=+/usr/bin/python3 -I -B /usr/local/lib/plus4-handover/control.py recover
+TimeoutStartSec=90
+RuntimeMaxSec=120
+WatchdogSec=15
+TimeoutStopSec=180
+KillMode=control-group
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX

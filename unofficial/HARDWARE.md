@@ -5,6 +5,10 @@ device identities, captures, profiles and measurements outside Git. The
 package is for development. It has no OS, automatic flasher or rollback
 service. Keep the working stock installation intact.
 
+The separate [supervised handover](handover/README.md) prototype tests
+host recovery with disposable services. It is outside the alpha.17 package
+and requires separate review before any attended hardware trial.
+
 ## Reproduce the ARM64 check
 
 First [build and verify the package](README.md#build-and-simulate). Run

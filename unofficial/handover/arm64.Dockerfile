@@ -1,0 +1,56 @@
+# Intercept the first serial connect inside an isolated ARM64 user-mode emulator.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS build
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates qemu-user
+RUN apt-get update && apt-get install -y --no-install-recommends python3
+WORKDIR /src
+COPY unofficial/remote_agent.py unofficial/
+COPY unofficial/handover/*.py unofficial/handover/*.service unofficial/handover/
+COPY --from=archive / /zip/
+RUN --network=none <<'SH'
+set -eu
+cd /zip
+sha256sum -c SHA256SUMS
+set -- $(cat SHA256SUMS)
+cd /src
+python3 -B -m unofficial.handover.provision --bundle /zip/$2 --sha256 $1 --out /usr/local/lib/plus4-handover
+mkdir -p /etc/systemd/system
+cp /usr/local/lib/plus4-handover/plus4-handover.service /etc/systemd/system/
+python3 -IB - "$1" <<'PY'
+import sys
+sys.path.insert(0, "/usr/local/lib/plus4-handover")
+import control
+control.verify_release(sys.argv[1])
+PY
+mkdir -p /run/plus4-diagnostics /run/plus4-recovery
+chown nobody /run/plus4-diagnostics
+echo '{"box":"/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SYNTHETIC-if00"}' > /run/plus4-recovery/device
+SH
+USER nobody
+WORKDIR /run/plus4-diagnostics
+RUN --network=none <<'SH'
+set -eu
+base=/usr/local/lib/plus4-handover
+cd "$base/payload"
+export HOME=/run/plus4-diagnostics NOTIFY_SOCKET=/nonexistent PYTHONHOME=$PWD/runtime/usr
+export PYTHONPATH=$PYTHONHOME/lib/python3/dist-packages:$PWD/recipe:$PWD/host/klipper/klippy
+libs=$PYTHONHOME/lib/aarch64-linux-gnu
+timeout 320 qemu-aarch64 -L "$PWD/runtime" "$libs/ld-linux-aarch64.so.1" --library-path "$libs:$libs/blas:$libs/lapack" "$PYTHONHOME/bin/python3.12" -s -B -S -P - <<'PY'
+import sys,os,runpy,faulthandler
+from pathlib import Path
+faulthandler.dump_traceback_later(115,repeat=True)
+import klippy,serialhdl
+def stop(self,port,baud,*args):
+    assert port in ("/dev/ttyS0","/dev/ttyS2","/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SYNTHETIC-if00")
+    if port.startswith("/dev/ttyS"):
+        assert baud == 500000
+    assert "extras.plus4_handover" in sys.modules
+    print("Reached retained transport in packaged ARM64 Klippy",port,baud,flush=True)
+    Path("/run/plus4-diagnostics/intercepted").touch()
+    os._exit(0)
+serialhdl.SerialReader.connect_uart=stop
+runpy.run_path("/usr/local/lib/plus4-handover/candidate.py",run_name="__main__")
+raise RuntimeError("missing transport")
+PY
+test -f /run/plus4-diagnostics/intercepted
+SH

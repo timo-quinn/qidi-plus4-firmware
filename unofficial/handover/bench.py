@@ -1,0 +1,149 @@
+"""Guest-only systemd test. Uses synthetic stock services in an isolated VM."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BASE = Path("/usr/local/lib/plus4-handover")
+sys.path.insert(0, str(BASE))
+import control as ctl
+
+CASE = Path("/run/case")
+ZIP_SHA = "a" * 64
+
+
+def candidate():
+    assert os.geteuid() != 0
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
+            raise AssertionError("candidate network access")
+    except OSError:
+        pass
+    mode = CASE.read_text()
+    if mode == "startup-timeout":
+        time.sleep(45)
+    if mode == "startup-failure":
+        raise SystemExit(1)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.connect(os.environ["NOTIFY_SOCKET"])
+        sock.send(b"READY=1")
+        while True:
+            time.sleep(0.25)
+            if mode != "watchdog":
+                sock.send(b"WATCHDOG=1")
+
+
+def shim():
+    # Exercise the coordinator unchanged except for hardware and archive checks.
+    def platform():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
+            pass
+
+    ctl.check_platform = platform
+    ctl.verify_release = lambda digest: ctl.ensure(digest == ZIP_SHA, "digest")
+    ctl.check_ports = lambda *args: None
+    ctl.last_idle = lambda box: ctl.ensure(CASE.read_text() != "partial-stop", "late print")
+
+    def health():
+        assert ctl.snapshot()[:2] == [ctl.KLIPPER, ctl.MOONRAKER]
+        return "/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SYNTHETIC-if00"
+
+    ctl.health = health
+    ctl.main(sys.argv[1:])
+
+
+def suite():
+    for name in ctl.STOCK[:-1]:
+        ctl.change("start", name)
+    baseline = ctl.snapshot()
+    assert baseline == list(ctl.STOCK[:-1])
+
+    def call(*args):
+        return json.loads(subprocess.check_output(["/usr/bin/python3", "-IB", __file__, *args]))[
+            "state"
+        ]
+
+    def inactive():
+        return ctl.properties(ctl.UNIT)["ActiveState"] in ("inactive", "failed")
+
+    def wait(predicate):
+        until = time.monotonic() + 25
+        while not predicate():
+            if time.monotonic() > until:
+                raise RuntimeError("service transition timed out")
+            time.sleep(0.2)
+
+    for case in (
+        "manual",
+        "retry",
+        "partial-stop",
+        "startup-failure",
+        "startup-timeout",
+        "watchdog",
+        "expired",
+        "disconnect",
+    ):
+        print("Testing", case, flush=True)
+        CASE.write_text(case)
+        CASE.chmod(0o644)
+        if case == "disconnect":
+            client = subprocess.Popen(["/usr/bin/python3", "-IB", __file__, "handover", ZIP_SHA])
+            wait(lambda: (ctl.STATE / "ledger").exists())
+            client.kill()
+            client.wait()
+        elif case in ("startup-failure", "partial-stop", "startup-timeout"):
+            try:
+                call("handover", ZIP_SHA)
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError("unsafe acceptance")
+        else:
+            assert call("handover", ZIP_SHA) == "diagnostics"
+            assert ctl.snapshot() == []
+            if case == "retry":
+                Path("/run/fail-screen").touch()
+                ctl.systemctl("stop", ctl.UNIT, timeout=25)
+                assert call("handover-status") == "recovery-required"
+                (Path("/run/fail-screen")).unlink()
+                assert call("restore") == "stock"
+            if case == "manual":
+                ctl.systemctl("start", ctl.KLIPPER)
+                assert ctl.snapshot() == []
+                assert call("restore") == "stock"
+                assert call("restore") == "stock"
+        wait(inactive)
+        assert ctl.snapshot() == baseline
+        assert not (ctl.STATE / "ledger").exists()
+        assert call("handover-status") == "stock"
+        expected = {"watchdog": "watchdog", "expired": "timeout", "startup-timeout": "timeout"}.get(
+            case
+        )
+        if expected:
+            result = ctl.systemctl("show", "--property=Result", "--value", ctl.UNIT)
+            assert result.stdout.decode().strip() == expected, result.stdout
+        print("Restored", case, flush=True)
+    print("HANDOVER_PASS", flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "candidate":
+        candidate()
+    elif sys.argv[1] == "suite":
+        try:
+            suite()
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            time.sleep(0.25)
+            raise
+        finally:
+            subprocess.run(["journalctl", "-u", ctl.UNIT, "-n", "20", "--no-pager"], check=False)
+            subprocess.run(["systemctl", "--force", "poweroff"], check=False)
+    else:
+        shim()

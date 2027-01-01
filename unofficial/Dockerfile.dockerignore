@@ -6,6 +6,8 @@ unofficial/**
 !unofficial/*.py
 !unofficial/README.md
 !unofficial/REMOTE.md
+!unofficial/handover/*.py
+!unofficial/handover/*.service
 !unofficial/configs/
 !unofficial/configs/README.md
 !unofficial/configs/smoke-test-printer.cfg
