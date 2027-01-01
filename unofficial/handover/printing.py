@@ -1573,9 +1573,10 @@ def register(printer, profile):
     # observation until process exit. Never wait behind an in-flight command.
     mutex = printer.lookup_object("gcode").get_mutex()
     sealed = False
+    power_ticket = None
 
     def ownership(req):
-        nonlocal sealed
+        nonlocal sealed, power_ticket
         action = req.get_str("action")
         ok = False
         if action in ("inspect", "seal") and (sealed or not mutex.test()):
@@ -1589,6 +1590,8 @@ def register(printer, profile):
                 ok = getattr(colour, "station", None) is None and idle(printer)
                 if ok and action == "seal":
                     sealed = True
+                    # The supervisor now owns the lock through process exit.
+                    power_ticket = None
             except (KeyError, TypeError, ValueError, AttributeError):
                 ok = False
             finally:
@@ -1635,6 +1638,73 @@ def register(printer, profile):
             req.send({"cleared": True})
         finally:
             mutex.unlock(None, None, None)
+
+    def restart_status(req):
+        args = printer.get_start_args()
+        req.send(
+            {
+                "instance": printer.lookup_object("plus4_handover").instance,
+                "profile": profile,
+                "previous": args.get("plus4_previous"),
+                "reason": args.get("start_reason"),
+            }
+        )
+
+    def restart(req, *, power=False):
+        # Re-enter Klippy's own main loop. Exiting the service would invoke
+        # the resident supervisor's rollback path.
+        nonlocal sealed, power_ticket
+        if sealed or mutex.test():
+            raise req.error("Printer busy")
+        mutex.lock()
+        try:
+            device = printer.lookup_object("plus4_handover")
+            colour = getattr(device, "colours", None)
+            loader = getattr(device, "loader", None)
+            reason = "hold" if power else req.get_str("reason")
+            if (
+                (not power and reason not in ("restart", "firmware_restart"))
+                or req.get_str("instance") != device.instance
+                or req.get_str("profile") != profile
+                or not 0 <= printer.get_reactor().monotonic() - req.get_float("sample") < 2
+                or req.get_client_connection().is_closed()
+                or device.thermal_wait is not None
+                or device.preparation["phase"] not in ("idle", "complete")
+                or getattr(colour, "station", None) is not None
+                or getattr(colour, "phase", "idle") not in ("idle", "ended")
+                or getattr(loader, "phase", "idle") != "idle"
+                or not idle(printer)
+            ):
+                raise req.error("Restart requires the same cold idle service")
+            if power:
+                ticket = req.get_str("ticket")
+                if not re.fullmatch("[a-f0-9]{32}", ticket):
+                    raise req.error("Invalid power request")
+                power_ticket = ticket
+                sealed = True
+                req.send({"held": ticket})
+                return
+            printer.get_start_args()["plus4_previous"] = device.instance
+            printer.lookup_object("gcode").request_restart(reason)
+            sealed = True
+            req.send({"accepted": reason})
+        finally:
+            if not sealed:
+                mutex.unlock(None, None, None)
+
+    def reject_power(req):
+        nonlocal sealed, power_ticket
+        if not (
+            sealed
+            and power_ticket
+            and req.get_str("ticket") == power_ticket
+            and req.get_str("instance") == printer.lookup_object("plus4_handover").instance
+        ):
+            raise req.error("Power reservation unavailable")
+        power_ticket = None
+        sealed = False
+        mutex.unlock(None, None, None)
+        req.send({"released": True})
 
     def emergency_stop(req):
         # Mirror Klipper's emergency_stop webhook, with an additional
@@ -1778,6 +1848,12 @@ def register(printer, profile):
 
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
+    printer.lookup_object("webhooks").register_endpoint("plus4/restart", restart)
+    printer.lookup_object("webhooks").register_endpoint(
+        "plus4/hold_power", lambda req: restart(req, power=True)
+    )
+    printer.lookup_object("webhooks").register_endpoint("plus4/reject_power", reject_power)
+    printer.lookup_object("webhooks").register_endpoint("plus4/restart_status", restart_status)
     manual = Manual(printer)
     printer.lookup_object("webhooks").register_endpoint("plus4/manual", manual.handle)
     printer.lookup_object("webhooks").register_endpoint("plus4/panel_manual", manual.panel)

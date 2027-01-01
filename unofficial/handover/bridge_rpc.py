@@ -75,7 +75,17 @@ MQTT_CONTROL = {
     "server.mqtt.disconnect",
     "server.mqtt.server_change",
 }
+RESTARTS = {"printer.restart", "printer.firmware_restart", "server.restart"}
+MAINTENANCE = RESTARTS | {
+    "machine.reboot",
+    "machine.shutdown",
+    "machine.services.start",
+    "machine.services.stop",
+    "machine.services.restart",
+}
+MAINTENANCE_PATHS = {"/" + name.replace(".", "/") for name in MAINTENANCE}
 CONTROL = {
+    *MAINTENANCE,
     "machine.device_power.on",
     "machine.device_power.off",
     "machine.wled.on",
@@ -611,7 +621,11 @@ class Session:
                 self.failed_mesh_save = True
             elif self.failed_mesh_save and instruction.split() == ["BED_MESH_PROFILE", "REMOVE"]:
                 raise Failure(409, "Profile save failed. Check the existing mesh before removal.")
-        if method.startswith("access.") or (self.live and method == "server.extensions.request"):
+        if (
+            method in MAINTENANCE
+            or method.startswith("access.")
+            or (self.live and method == "server.extensions.request")
+        ):
             return self.server.invoke(verb, path, args, caller=self)
         result = self.server.invoke(verb, path, args)
         if saving:

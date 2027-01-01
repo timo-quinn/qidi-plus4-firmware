@@ -152,6 +152,106 @@ def gate():
     )
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "restart",
+        "firmware_restart",
+        "heater",
+        "moving",
+        "paused",
+        "selected",
+        "busy",
+        "stale",
+        "other",
+        "unknown",
+        "station",
+        "recovery",
+        "closed",
+    ],
+)
+def test_client_restart_checks_machine_under_lock(gate, case):
+    calls = []
+    args = {}
+    gate.printer.get_start_args = lambda: args
+    gate.gcode.request_restart = lambda reason: calls.append((reason, list(gate.locked)))
+    request = {"instance": MACHINE, "reason": "restart", "sample": 0.8, "profile": HOST}
+    if case == "heater":
+        gate.obj["extruder"]["target"] = 200
+    elif case == "selected":
+        gate.obj["virtual_sdcard"]["file_path"] = "job"
+    elif case == "moving":
+        gate.tool.check_busy = lambda now: (7, 1, False)
+    elif case == "paused":
+        gate.obj["pause_resume"]["is_paused"] = True
+    elif case == "busy":
+        gate.locked.append(True)
+    elif case == "stale":
+        request["sample"] = -1
+    elif case == "other":
+        request["instance"] = "other"
+    elif case == "station":
+        gate.device.colours = SimpleNamespace(station=object(), phase="idle")
+    elif case == "recovery":
+        gate.device.colours = SimpleNamespace(station=None, phase="fault")
+    elif case in ("unknown", "firmware_restart"):
+        request["reason"] = case
+    replies = []
+    req = SimpleNamespace(
+        get_str=request.__getitem__,
+        get_float=request.__getitem__,
+        error=ValueError,
+        get_client_connection=lambda: SimpleNamespace(is_closed=lambda: case == "closed"),
+        send=replies.append,
+    )
+    invoke = gate.handlers["plus4/restart"]
+    if case in ("restart", "firmware_restart"):
+        invoke(req)
+        assert calls == [(case, [True])] and gate.locked and replies == [{"accepted": case}]
+        assert args["plus4_previous"] == MACHINE
+        with pytest.raises(ValueError):
+            invoke(req)
+        assert len(calls) == 1
+    else:
+        with pytest.raises(ValueError):
+            invoke(req)
+        assert not calls and not replies and not args and bool(gate.locked) == (case == "busy")
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+def test_host_power_reservation_survives_supervisor_seal(gate, sealed):
+    params = {"instance": MACHINE, "profile": HOST, "sample": 0.8, "ticket": "a" * 32}
+    replies = []
+    req = SimpleNamespace(
+        get_str=params.__getitem__,
+        get_float=params.__getitem__,
+        error=ValueError,
+        get_client_connection=lambda: SimpleNamespace(is_closed=lambda: False),
+        send=replies.append,
+    )
+    hold = gate.handlers["plus4/hold_power"]
+    release = gate.handlers["plus4/reject_power"]
+    gate.obj["heater_bed"]["temperature"] = 65
+    with pytest.raises(ValueError):
+        hold(req)
+    assert not gate.locked
+    gate.obj["heater_bed"]["temperature"] = 25
+    hold(req)
+    assert gate.locked and replies == [{"held": "a" * 32}]
+    params["ticket"] = "b" * 32
+    with pytest.raises(ValueError):
+        release(req)
+    params["ticket"] = "a" * 32
+    if sealed:
+        assert gate.call("seal")["sealed"]
+        with pytest.raises(ValueError):
+            release(req)
+        assert gate.locked
+    else:
+        release(req)
+        assert not gate.locked
+
+
 def test_refuse_inflight_and_keep_lock_through_final_stop(gate):
     gate.locked.append(True)
     assert not gate.call("seal")["sealed"]

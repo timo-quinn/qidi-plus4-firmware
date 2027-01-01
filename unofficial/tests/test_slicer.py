@@ -617,6 +617,143 @@ def test_device_power_uses_only_the_existing_case_light(client, monkeypatch):
     server.events.disconnect(stream)
 
 
+def test_client_service_and_host_controls_are_closed_by_default(client, monkeypatch):
+    monkeypatch.setattr(slicer, "power_available", lambda reboot: False)
+    request, calls, status, server = client
+    system = []
+
+    def run(*args):
+        system.append(args)
+        return "ActiveState=active\nSubState=running\n"
+
+    monkeypatch.setattr(slicer, "systemctl", run)
+    keypath = "/machine/services/"
+    for action in ("start", "restart", "stop"):
+        assert request(keypath + action, {"service": "webcam"})[0] == 403
+    for action in ("reboot", "shutdown"):
+        assert request("/machine/" + action, {})[0] == 403
+    server.user_services = {"webcam"}
+    server.host_power = True
+    assert request("/machine/reboot", {})[0] == 409
+    assert request(keypath + "stop", {"service": "webcam"})[0] == 409
+    assert not system
+    status["print_stats"].update(state="standby", filename="")
+    for invalid in ("webcam.service", "--all", "klipper", "moonraker", "webcam;id", "../webcam"):
+        assert request(keypath + "stop", {"service": invalid})[0] == 403
+    assert not system
+    original = printctl.request
+
+    def endpoint(work, method, **params):
+        if method == "plus4/ownership":
+            return {"profile": "0" * 64, "idle": True, "sealed": False}
+        if method == "plus4/hold_power":
+            calls.append(params)
+            return {"held": params["ticket"]}
+        return original(work, method, **params)
+
+    monkeypatch.setattr(printctl, "request", endpoint)
+    for action in ("start", "restart", "stop"):
+        assert (
+            request("/server/jsonrpc", rpc("machine.services." + action, {"service": "webcam"}))[1][
+                "result"
+            ]
+            == "ok"
+        )
+        assert system[-1] == ("--user", action, "webcam.service")
+    systems = request("/machine/system_info")[1]["result"]["system_info"]
+    assert systems["available_services"] == ["webcam"]
+    assert systems["service_state"]["webcam"] == {"active_state": "active", "sub_state": "running"}
+    assert request("/machine/shutdown", {})[0] == 403 and not calls
+    monkeypatch.setattr(slicer, "power_available", lambda reboot: not reboot)
+    assert request("/machine/shutdown", {})[1]["result"] == "ok"
+    assert system[-1] == ("--no-block", "poweroff") and len(calls) == 1
+    assert request("/machine/reboot", {})[0] == 409
+
+
+@pytest.mark.parametrize("denied", [True, False])
+def test_power_rejection_and_uncertain_dispatch(client, monkeypatch, denied):
+    import subprocess
+
+    monkeypatch.setattr(slicer, "power_available", lambda reboot: reboot)
+
+    request, calls, status, server = client
+    server.host_power = True
+    status["print_stats"].update(state="standby", filename="")
+    original = printctl.request
+
+    def endpoint(work, method, **params):
+        if method == "plus4/ownership":
+            return {"profile": "0" * 64, "idle": True, "sealed": False}
+        if method == "plus4/hold_power":
+            calls.append(params["ticket"])
+            return {"held": params["ticket"]}
+        if method == "plus4/reject_power":
+            assert calls.pop() == params["ticket"]
+            return {"released": True}
+        return original(work, method, **params)
+
+    monkeypatch.setattr(printctl, "request", endpoint)
+
+    def run(*args):
+        assert args == ("--no-block", "reboot")
+        if denied:
+            raise PermissionError
+        raise subprocess.TimeoutExpired("fixture", 6)
+
+    monkeypatch.setattr(slicer, "systemctl", run)
+    assert request("/machine/reboot", {})[0] == 503
+    assert server.power_pending is (not denied) and bool(calls) == (not denied)
+    if not denied:
+        assert request("/printer/print/resume", {})[0] == 409
+
+
+def test_restart_refuses_unrelated_service(monkeypatch):
+    monkeypatch.setattr(
+        printctl,
+        "request",
+        lambda *a, **kw: {
+            "profile": "p",
+            "instance": "new",
+            "previous": "other",
+            "reason": "restart",
+        },
+    )
+    with pytest.raises(ValueError, match="Unrelated"):
+        slicer.wait_restart(None, "old", "p", "restart")
+
+
+def test_client_restart_permissions_and_fresh_service(client, monkeypatch):
+    request, calls, status, server = client
+    for path in ("/printer/restart", "/printer/firmware_restart", "/server/restart"):
+        assert request(path, {})[0] == 403
+    server.client_restarts = True
+    assert request("/server/restart", {"force": True})[0] == 400
+    assert request("/printer/restart", {})[0] == 409
+    status["print_stats"].update(state="standby", filename="")
+    original = printctl.request
+
+    def endpoint(work, method, **kwargs):
+        if method == "plus4/ownership":
+            return {"idle": True, "sealed": False, "profile": "0" * 64}
+        if method == "plus4/restart":
+            calls.append(kwargs)
+            return {"accepted": kwargs["reason"]}
+        return original(work, method, **kwargs)
+
+    monkeypatch.setattr(printctl, "request", endpoint)
+    assert request("/server/jsonrpc", rpc("printer.firmware_restart"))[1]["result"] == "ok"
+    assert calls == [
+        {
+            "instance": "session",
+            "reason": "firmware_restart",
+            "sample": 42,
+            "profile": "0" * 64,
+            "timeout": 5,
+        }
+    ]
+    assert request("/printer/restart", {})[0] == 409
+
+
 def test_account_routes_require_explicit_enablement(client):
     request, calls, _, _ = client
     assert request("/access/info")[0] == 403

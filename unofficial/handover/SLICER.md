@@ -1141,6 +1141,56 @@ inverts the current value (111732–111745). The renderer (105569–105608)
 uses `b5.picc` and `b5.picc2` with picture 403 for enabled and 402 for
 disabled. Only the existing panel resources supply these images.
 
+### Service and host maintenance
+
+These operations require `--control`, the bridge API key and the
+individual options below. They start disabled. Keep the key private.
+The bridge checks for a cold, idle printer with no active remote
+transfer. The [native checks](printing.py) include actual heater
+readings, targets, motion, SD selection and pause state. A printer
+restart or power request also checks the service instance, profile,
+sample age and Box activity under the Klipper command lock.
+
+| Option | POST route | JSON-RPC | Effect |
+| --- | --- | --- | --- |
+| `--client-restarts` with `--library` | `/server/restart` | `server.restart` | Reopen the bridge against the same Klippy instance. |
+| Same | `/printer/restart` | `printer.restart` | Reload Klippy inside the supervised process and reopen the bridge. |
+| Same | `/printer/firmware_restart` | `printer.firmware_restart` | Request Klipper's controller restart sequence. This does not install firmware. |
+| `--user-service webcam` | `/machine/services/start`, `stop` or `restart` | `machine.services.start`, `.stop`, `.restart` | Pass `{"service":"webcam"}` for the configured auxiliary user unit. |
+| `--host-power` | `/machine/reboot`, `/machine/shutdown` | `machine.reboot`, `machine.shutdown` | Ask the host to reboot or power off. Requires pre-existing non-interactive permissions. |
+
+Restarts and host power take no parameters. The service restart names
+`klipper` and `moonraker` use the first two restart paths with their
+usual permissions. The bridge cannot start or stop the core units.
+Repeat `--user-service` for up to eight auxiliary systemd user services
+without the `.service` suffix. Choose only independent services safe
+for an operator to switch. The bridge reports their states through
+`machine.system_info`.
+
+After restart acceptance, reconnect using the original API key.
+Named sessions, one-use tickets and the temporary Basic login expire.
+The bridge waits up to 30 seconds for an idle instance with the matching
+profile, previous instance identifier and Klippy startup reason. An
+unexpected instance requires local inspection. Restarting the resident
+systemd unit directly would trigger the service recovery path.
+
+Host power has **no interactive confirmation**. Leave it disabled
+until clean shutdown, independent recovery and local access have been
+tested on the target machine. The bridge queries
+[login1](https://manpages.debian.org/bookworm/systemd/org.freedesktop.login1.5.en.html)
+before reserving the printer, then requests power through
+[systemctl](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html)
+without prompting. A successful response indicates submission.
+The printer remains locked through supervisor shutdown. Failure to
+launch the tool can release a reservation before the supervisor takes
+ownership. An uncertain command result leaves the printer locked.
+Check the actual host and supervisor state locally before recovery.
+
+The [replay](rehearsal.py) uses packaged Klippy with simulated devices.
+[Bridge tests](../tests/test_slicer.py) replace host commands with
+test doubles. Physical MCU reconnect timing, systemd authorisation and
+clean power cycles require separate bench validation.
+
 ### Case light and WLED
 
 The optional [Moonraker device interfaces](https://moonraker.readthedocs.io/en/latest/external_api/devices/)

@@ -153,7 +153,11 @@ def test_users_require_control(tmp_path):
         slicer.Server(tmp_path, KEY, port=0, accounts=True)
 
 
-def test_only_direct_key_can_manage_accounts(accounts):
+def test_only_direct_key_can_manage_accounts(accounts, monkeypatch):
+    monkeypatch.setattr(
+        slicer, "power_available", lambda *args: pytest.fail("Unexpected permission query")
+    )
+    monkeypatch.setattr(slicer, "systemctl", lambda *args: pytest.fail("Unexpected host command"))
     visit, rpc, server = accounts
     ticket = visit("/access/oneshot_token", token=KEY)
     connect = pytest.importorskip("websockets.sync.client").connect
@@ -166,6 +170,15 @@ def test_only_direct_key_can_manage_accounts(accounts):
     assert visit("/access/login?username=demo", {}) == 400
     assert visit("/access/user", dict(USER, source="external"), KEY) == 400
     assert visit("/access/user", {"username": "demo"}, KEY, "DELETE") == 404
+    token = rpc("post_user", USER)["token"]
+    server.host_power = server.client_restarts = True
+    server.user_services = {"fixture"}
+    for path, params in (
+        ("/server/restart", {}),
+        ("/machine/shutdown", {}),
+        ("/machine/services/stop", {"service": "fixture"}),
+    ):
+        assert visit(path, params, token) == 403
 
 
 def test_login_throttle_does_not_disable_key_or_token(accounts, monkeypatch):

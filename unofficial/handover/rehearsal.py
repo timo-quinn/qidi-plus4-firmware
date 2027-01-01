@@ -1123,6 +1123,49 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "client-restarts").exists():
+        import http.client
+
+        from .slicer import Server, wait_restart
+
+        library = work / "library"
+        library.mkdir(mode=0o700)
+        expected = None
+        for endpoint in ("server/restart", "printer/restart", "printer/firmware_restart", None):
+            with Server(
+                work,
+                "e" * 64,
+                control=True,
+                port=0,
+                library=library,
+                client_restarts=True,
+                expected_instance=expected,
+            ) as server:
+                if not endpoint:
+                    assert server.snapshot()["status"]["webhooks"]["state"] == "ready"
+                    print("Verified cold bridge, Klippy and firmware restart sequence", flush=True)
+                    return
+                thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+                thread.start()
+                conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+                try:
+                    conn.request(
+                        "POST",
+                        "/" + endpoint,
+                        b"{}",
+                        {"X-Api-Key": "e" * 64, "Content-Type": "application/json"},
+                    )
+                    response = conn.getresponse()
+                    body = response.read()
+                    assert response.status == 200, (endpoint, body)
+                    thread.join(3)
+                    assert not thread.is_alive()
+                finally:
+                    conn.close()
+                    server.shutdown()
+                    thread.join()
+            expected = wait_restart(work, *server.restarting)
+            assert (server.instance == expected) == endpoint.startswith("server/")
     if (work / "box-recovery").exists():
 
         def inspect_box():
@@ -3330,6 +3373,9 @@ def simulate(payload, work, guarded):
             "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
         },
     }
+    if guarded == "client-restarts":
+        (work / guarded).touch()
+        guarded = False
     if guarded == "dashboard-tune":
         (work / guarded).touch()
         guarded = False
@@ -3792,6 +3838,7 @@ if __name__ == "__main__":
         "dashboard-break",
         "dashboard-cancel",
         "dashboard-manual",
+        "client-restarts",
         "dashboard-level",
         "dashboard-tune",
         "panel-warmup",

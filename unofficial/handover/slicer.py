@@ -9,9 +9,11 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -515,6 +517,42 @@ class Temperatures:
             }
 
 
+def power_available(reboot):
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/busctl",
+                "--system",
+                "call",
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "CanReboot" if reboot else "CanPowerOff",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=True,
+            text=True,
+        )
+        return result.stdout.strip() == 's "yes"'
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def systemctl(*args):
+    return subprocess.run(
+        ["/usr/bin/systemctl", "--no-ask-password", "--no-pager", *args],
+        check=True,
+        timeout=6,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).stdout
+
+
 class Server(ThreadingHTTPServer):
     """A temporary or persistent inbox. Only opaque private paths reach printctl."""
 
@@ -558,6 +596,10 @@ class Server(ThreadingHTTPServer):
         mqtt_agent_events=(),
         agent_requests=(),
         accounts=False,
+        client_restarts=False,
+        host_power=False,
+        user_services=(),
+        expected_instance=None,
         announcement_origin=None,
         announcement_ca=None,
         mqtt_control=False,
@@ -579,6 +621,31 @@ class Server(ThreadingHTTPServer):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
         self.agent_requests = set()
+        if client_restarts and not (control and library):
+            raise ValueError("Client restarts require control and a persistent library")
+        self.client_restarts = client_restarts
+        if (user_services or host_power) and not control:
+            raise ValueError("Host controls require control mode")
+        self.user_services = set(user_services)
+        if len(self.user_services) > 8 or any(
+            not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name)
+            or name.lower()
+            in (
+                "klipper",
+                "moonraker",
+                "makerbase-client",
+                "qidilink-client",
+                "plus4-boot",
+                "plus4-resident",
+                "plus4-handover",
+                "plus4-bridge",
+            )
+            for name in self.user_services
+        ):
+            raise ValueError("Use up to eight auxiliary user service names")
+        self.host_power = host_power
+        self.power_pending = False
+        self.restarting = None
         if accounts and not control:
             raise ValueError("Local accounts require control")
         if announcement_ca and not announcement_origin:
@@ -701,6 +768,8 @@ class Server(ThreadingHTTPServer):
         self.events = bridge_rpc.Notifications()
         self.status_queries = itertools.count()
         initial = self.snapshot(history=True)
+        if expected_instance and self.instance != expected_instance:
+            raise ValueError("Print service changed during bridge startup")
         self.notifier = None
         if notifier_profile:
             if os.name != "posix":
@@ -1748,9 +1817,119 @@ class Server(ThreadingHTTPServer):
             "klippy_state": state,
         }
 
+    def service_info(self):
+        report = self.host.system_info()
+        info = report["system_info"]
+        info["available_services"] = sorted(self.user_services)
+        for service in self.user_services:
+            try:
+                output = systemctl(
+                    "--user", "show", "--property=ActiveState,SubState", service + ".service"
+                )
+                values = dict(line.split("=", 1) for line in output.splitlines())
+                info["service_state"][service] = {
+                    "active_state": values["ActiveState"],
+                    "sub_state": values["SubState"],
+                }
+            except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+                info["service_state"][service] = {"active_state": "unknown", "sub_state": "unknown"}
+        return report
+
+    def power_request(self, path, profile, sample):
+        if not power_available(path == "/machine/reboot"):
+            raise Failure(403, "Host power action requires existing non-interactive authorisation")
+        ticket = secrets.token_hex(16)
+        held = printctl.request(
+            self.work,
+            "plus4/hold_power",
+            instance=self.instance,
+            profile=profile,
+            sample=sample,
+            ticket=ticket,
+            timeout=3,
+        )
+        if held != {"held": ticket}:
+            raise Failure(503, "Check host power reservation")
+        self.power_pending = True
+        try:
+            systemctl("--no-block", "reboot" if path == "/machine/reboot" else "poweroff")
+        except (FileNotFoundError, PermissionError):
+            released = printctl.request(
+                self.work, "plus4/reject_power", instance=self.instance, ticket=ticket, timeout=3
+            )
+            if released == {"released": True}:
+                self.power_pending = False
+            raise Failure(503, "Host power request rejected") from None
+        except (OSError, subprocess.SubprocessError):
+            raise Failure(503, "Unknown host power state. Check supervisor locally") from None
+        return "ok"
+
+    def maintenance(self, path, params, caller):
+        if not (self.control and caller and caller.admin):
+            raise Failure(403, "Operator API key required")
+        service = None
+        if path.startswith("/machine/services/"):
+            require(set(params) == {"service"} and isinstance(params["service"], str))
+            service = params["service"]
+            if path.endswith("/restart") and service in ("klipper", "moonraker"):
+                path = "/printer/restart" if service == "klipper" else "/server/restart"
+                service = None
+            elif service not in self.user_services:
+                raise Failure(403, "Service unavailable")
+        else:
+            require(not params)
+        power = path in ("/machine/reboot", "/machine/shutdown")
+        if not service and not (self.host_power if power else self.client_restarts):
+            raise Failure(403, "Maintenance operation disabled")
+        with self.exclusive():
+            if self.restarting or self.power_pending or self.closing.is_set():
+                raise Failure(409, "Restart already requested")
+            report = self.snapshot()
+            if report["status"]["print_stats"]["state"] not in ("standby", "complete", "cancelled"):
+                raise Failure(409, "Print job active")
+            info = printctl.request(self.work, "plus4/ownership", action="inspect", timeout=3)
+            if info.get("idle") is not True or info.get("sealed") is not False:
+                raise Failure(409, "Expected a cold idle print service")
+            if service:
+                try:
+                    systemctl("--user", path.rsplit("/", 1)[1], service + ".service")
+                except (OSError, subprocess.SubprocessError):
+                    raise Failure(503, "Check user service state") from None
+                return "ok"
+            if power:
+                return self.power_request(path, info["profile"], report["eventtime"])
+            reason = None
+            if path != "/server/restart":
+                reason = path.rsplit("/", 1)[1]
+                result = printctl.request(
+                    self.work,
+                    "plus4/restart",
+                    instance=self.instance,
+                    reason=reason,
+                    sample=report["eventtime"],
+                    profile=info["profile"],
+                    timeout=5,
+                )
+                if result != {"accepted": reason}:
+                    raise Failure(503, "Verify printer state before retrying")
+            self.restarting = (self.instance, info["profile"], reason)
+            # Give the HTTP or WebSocket caller time to receive acceptance.
+            timer = threading.Timer(0.5, self.shutdown)
+            timer.daemon = True
+            timer.start()
+            return "ok"
+
     def invoke(self, method, path, params, *, studio=False, caller=None):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
+        if method == "POST" and path in bridge_rpc.MAINTENANCE_PATHS:
+            return self.maintenance(path, params, caller)
+        if (
+            (self.restarting or self.power_pending)
+            and method != "GET"
+            and path != "/printer/emergency_stop"
+        ):
+            raise Failure(409, "Maintenance in progress")
         if path.startswith(("/machine/device_power/", "/machine/wled/")):
             return self.lights.request(method, path, params)
         if path.startswith("/access/") and path != "/access/oneshot_token":
@@ -1955,7 +2134,7 @@ class Server(ThreadingHTTPServer):
         if method == "GET":
             if path == "/machine/system_info":
                 require(not params)
-                return self.host.system_info()
+                return self.service_info()
             if path == "/machine/proc_stats":
                 require(not params)
                 return self.host.stats(self.events.count())
@@ -2817,7 +2996,7 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, octoprint.probe(server, path, params, VERSION)
             if path == "/api/printer/command" or path.startswith(octoprint.RESOURCE):
                 return 200, octoprint.control(server, path, params)
-        if path.startswith("/access/"):
+        if path.startswith("/access/") or path in bridge_rpc.MAINTENANCE_PATHS:
             caller = bridge_rpc.Session(server, admin=admin, token=token)
             return 200, {"result": server.invoke(self.command, path, params, caller=caller)}
         return 200, {"result": server.invoke(self.command, path, params)}
@@ -3011,6 +3190,22 @@ def main():
     )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
+        "--user-service",
+        action="append",
+        default=[],
+        help="Auxiliary systemd user service name, without suffix",
+    )
+    parser.add_argument(
+        "--host-power",
+        action="store_true",
+        help="Allow API-key clients to power off or reboot a cold idle host",
+    )
+    parser.add_argument(
+        "--client-restarts",
+        action="store_true",
+        help="Allow API-key clients to restart this bridge and cold idle Klippy",
+    )
+    parser.add_argument(
         "--power-caselight",
         action="store_true",
         help="Expose the case light as a Klipper power device",
@@ -3117,12 +3312,46 @@ def main():
     work = printctl.WORK
     if os.geteuid() == 0 or work.stat().st_uid != os.geteuid() or work.stat().st_mode & 0o077:
         parser.error("Run as print service owner with private runtime directory")
-    import secrets
-
     key = secrets.token_hex(32)
+    expected = None
+    while True:
+        restart = serve(args, work, key, expected)
+        if not restart:
+            return
+        expected = wait_restart(work, *restart)
+
+
+def wait_restart(work, instance, profile, reason):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            current = printctl.request(work, "plus4/restart_status", timeout=2)
+            if reason and current["instance"] == instance:
+                time.sleep(0.2)
+                continue
+            if (
+                current["profile"] != profile
+                or (reason is None and current["instance"] != instance)
+                or (reason and (current["previous"] != instance or current["reason"] != reason))
+            ):
+                raise ValueError("Unrelated print service after restart")
+            state = printctl.request(work, "plus4/ownership", action="inspect", timeout=2)
+            if state == {"profile": profile, "idle": True, "sealed": False}:
+                return current["instance"]
+        except (OSError, RuntimeError):
+            pass
+        time.sleep(0.2)
+    raise TimeoutError("Check print service after restart")
+
+
+def serve(args, work, key, expected):
     with Server(
         work,
         key,
+        client_restarts=args.client_restarts,
+        user_services=args.user_service,
+        host_power=args.host_power,
+        expected_instance=expected,
         control=args.control,
         studio_profile=args.studio_profile,
         studio_box_status=args.studio_box_status,
@@ -3182,7 +3411,8 @@ def main():
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            pass
+            return None
+        return server.restarting
 
 
 if __name__ == "__main__":

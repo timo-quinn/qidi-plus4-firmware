@@ -157,12 +157,15 @@ def test_mqtt_session_rejects_cross_binding_and_commands_from_broker(monkeypatch
     assert exc.value.status == 503 and broker.stop.is_set()
 
 
-def test_timeout_cannot_replay_unsent_publish_or_late_message():
+def test_timeout_cannot_replay_unsent_publish_or_late_message(monkeypatch):
+    from unofficial.handover import mqtt_controls
     from unofficial.handover.job_library import Failure
     from unofficial.handover.mqtt_controls import Exchange, Request
 
     broker = SimpleNamespace(lock=threading.Lock(), online=True, stopping=lambda: False)
     exchange = Exchange(broker, ["test"], ["test"])
+    # Simulate a timed wait returning before the next monotonic clock tick.
+    monkeypatch.setattr(mqtt_controls, "time", SimpleNamespace(monotonic=lambda: 100.0))
     with pytest.raises(Failure) as exc:
         exchange.request("publish", {"topic": "test", "timeout": 0.001})
     assert exc.value.status == 504

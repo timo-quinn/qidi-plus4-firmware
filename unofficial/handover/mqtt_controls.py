@@ -92,7 +92,17 @@ class Exchange:
             ):
                 raise Failure(409, "MQTT request in progress")
             self.pending.append(req)
-        if not req.done.wait(req.expires - time.monotonic()) or req.status == 504:
+        if not req.done.wait(req.expires - time.monotonic()):
+            with self.broker.lock:
+                # A timed wait can expire between clock ticks. Cancel unsent
+                # work before returning and leave wire cleanup to the worker.
+                if req in self.pending:
+                    if req.mid is None:
+                        self.pending.remove(req)
+                    else:
+                        req.expires = 0
+            raise Failure(504, "MQTT request timed out")
+        if req.status == 504:
             raise Failure(504, "MQTT request timed out")
         if req.status != 200:
             raise Failure(req.status, "MQTT request failed")
