@@ -1070,9 +1070,13 @@ Use `start-auto` only for automatic changes with an independently measured
 [parking area and station](README.md#automatic-parking-for-slicer-changes).
 The converter checks source and destination, cutter, unload, flush and
 return sequence. Each verified exchange becomes one native tool selection.
-The independent service controls travel and purge distances. All materials
-must share the commissioned print temperature. Mixed temperatures,
-unrecognised profile variants, timelapse parking moves, relative XYZ movement and
-supervised changes are outside this importer. Conversion alone does not
+The independent service controls travel and purge distances. By default
+the importer requires one print temperature. With a commissioned
+[material table](README.md#commissioned-materials), the bridge checks the
+opening target and the paired `M104` and `M109` return commands against
+the respective tool targets. The slicer's temporary flush target is
+discarded. The standalone converter still expects one temperature.
+Unrecognised profile variants, timelapse parking moves, relative XYZ
+movement and supervised changes are outside this importer. Conversion alone does not
 establish printability. Review the complete output including all geometry,
 temperatures, travel clearances and any custom G-code before use.

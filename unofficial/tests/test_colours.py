@@ -1185,3 +1185,188 @@ def test_start_on_nonzero_tool_before_motion(scan):
     ) == ["slot0", "slot2"]
     with pytest.raises(ValueError):
         scan("PRINT_START BED=50 HOTEND=205\nG1 X50 E2 F60\nT1\nPRINT_END\n")
+
+
+def materials():
+    return {
+        "T0": {
+            "filament_id": "PLA01",
+            "hotend": 205,
+            "min_temp": 190,
+            "max_temp": 220,
+            "purge_mm": 1.25,
+        },
+        "T1": {
+            "filament_id": "PLA02",
+            "hotend": 215,
+            "min_temp": 200,
+            "max_temp": 230,
+            "purge_mm": 2.75,
+        },
+    }
+
+
+def test_commissioned_materials_keep_spare_identity_and_purge_priority(reserve):
+    doc = json.loads(reserve.read_text())
+    doc["automatic"].update(materials=materials(), purge_by_tool_mm={"T0": {"T1": 3.5}})
+    reserve.write_text(json.dumps(doc))
+    c = colours.Colours.__new__(colours.Colours)
+    c.profile = read(reserve)
+    c.automatic = c.profile["automatic"]
+    assert c.automatic["materials"] == materials()
+    c.origin, c.dest = "slot1", "slot3"
+    assert c.purge_length(2.5) == 3.5
+    assert c.temperature(c.origin) == 205 and c.temperature(c.dest) == 215
+    c.origin, c.dest = "slot0", "slot3"
+    assert c.purge_length(2.5) == 2.75
+    c.origin, c.dest = "slot0", "slot2"
+    assert c.purge_length(2.5) == 1.25
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"min_temp": 201},
+        {"max_temp": 219},
+        {"min_temp": False},
+        {"hotend": 215.1},
+        {"hotend": 301},
+        {"hotend": 170},
+        {"purge_mm": 0.9},
+        {"purge_mm": True},
+        {"purge_mm": 101},
+        {"filament_id": ""},
+        {"filament_id": "PL A1"},
+        {"extra": 0},
+    ],
+)
+def test_material_table_refuses_unqualified_transitions(reserve, bad):
+    p = read(reserve)
+    p["automatic"]["materials"] = materials()
+    p["automatic"]["materials"]["T1"].update(bad)
+    with pytest.raises(ValueError, match="material"):
+        printing.check_colours(p, MACHINE, BOX, "slot2")
+
+
+def test_material_table_requires_all_tools_primary_match_and_spare_gap(reserve):
+    p = read(reserve)
+    m = materials()
+    for table in (
+        None,
+        {},
+        {"T0": m["T0"]},
+        dict(m, T2=m["T1"]),
+        dict(m, T0=dict(m["T0"], hotend=204)),
+    ):
+        p["automatic"]["materials"] = table
+        with pytest.raises(ValueError, match="material"):
+            printing.check_colours(p, MACHINE, BOX, "slot2")
+    p["automatic"].update(materials=m, engage_mm=1)
+    for lane in p["lanes"].values():
+        lane["total_max_mm"] = 4
+    p["lanes"]["slot1"]["gap_mm"] = 1
+    with pytest.raises(ValueError, match="material"):
+        printing.check_colours(p, MACHINE, BOX, "slot2")
+
+
+@pytest.mark.parametrize(
+    "body,valid",
+    [
+        ("T1\nM109 S215\nT0\nM104S205", True),
+        ("T1\nSET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=55", True),
+        ("T1\nM104 S205", False),
+        ("T1\nM109S210", False),
+        ("T1\nT0\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=215", False),
+        ("T1\nTURN_OFF_HEATERS", False),
+        ("T0", False),
+    ],
+)
+def test_material_scan_binds_temperatures_before_feed(scan, body, valid):
+    def run():
+        lines = ("PRINT_START BED=55 HOTEND=215\n" + body + "\nPRINT_END\n").splitlines(True)
+        return colours.automatic_job(lines, {"T0": "slot2", "T1": "slot0"}, False, 205, materials())
+
+    if valid:
+        assert run()[0][0] == "T1"
+    else:
+        with pytest.raises(ValueError):
+            run()
+
+
+@pytest.mark.parametrize("source,dest", [("slot2", "slot0"), ("slot3", "slot1")])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "interrupted",
+        "target",
+        "overshoot",
+        "cold",
+        "timeout",
+        "stale",
+        "movement",
+        "guard",
+        "gap",
+    ],
+)
+def test_material_wait_holds_station_and_guard_through_ramp(reserve, source, dest, fault):
+    c = colours.Colours.__new__(colours.Colours)
+    c.profile = read(reserve)
+    c.automatic = c.profile["automatic"]
+    c.automatic["materials"] = materials()
+    c.origin, c.dest = source, dest
+    initial = c.temperature(source)
+    target = c.temperature(dest)
+    clock = [0.0]
+    h = {"target": initial, "temperature": initial, "can_extrude": True}
+    c.lookup = lambda name: SimpleNamespace(get_status=lambda t: h)
+    c.tool = SimpleNamespace(get_status=lambda t: {"homed_axes": "xyz"})
+    c.tools = SimpleNamespace(get_status=lambda t: {"change_stage": "confirm"})
+    events = []
+
+    def set_heat(script):
+        assert events == ["armed"] and script == "M104 S" + str(target)
+        h["target"] = target
+        events.append("target")
+
+    c.gcode = SimpleNamespace(run_script_from_command=set_heat)
+    c.guard = SimpleNamespace(last=0, epoch=object())
+    c.arm = lambda: events.append("armed")
+    c.stroke = lambda stage: events.append((stage, clock[0]))
+
+    def pause(end):
+        assert events == ["armed", "target"]
+        clock[0] = end + (2 if fault == "stale" else 0)
+        if fault != "gap":
+            c.guard.last = clock[0]
+        if fault == "guard":
+            c.guard.epoch = object()
+        if fault == "target":
+            h["target"] = initial
+        elif fault == "overshoot":
+            h["temperature"] = 230
+        elif fault == "cold":
+            h["can_extrude"] = False
+        elif fault == "interrupted":
+            raise ValueError("interrupted")
+        elif clock[0] >= 1 and fault != "timeout":
+            h["temperature"] = target
+        assert clock[0] < 250
+
+    c.reactor = SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    c.phase = "stabilizing"
+
+    def check_station():
+        c.check_temperature(clock[0])
+        return True, True, 7 + int(fault == "movement" and clock[0] > 0)
+
+    c.check_station = check_station
+    if fault:
+        with pytest.raises(ValueError):
+            c.purge()
+        assert events == ["armed", "target"]
+    else:
+        c.purge()
+        assert events[:2] == ["armed", "target"]
+        assert len(events) == 3 and events[2][0] == "purge" and events[2][1] >= 3
+        assert c.phase == "returning"

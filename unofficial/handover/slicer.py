@@ -931,7 +931,12 @@ class Server(ThreadingHTTPServer):
             translated = path.with_suffix(".translated")
             if shutil.disk_usage(path.parent).free < path.stat().st_size + RESERVE:
                 raise Failure(507, "Insufficient runtime storage")
-            studio.translate(path, translated, mode)
+            hotends = None
+            if mode == "start-auto":
+                colour = self.snapshot()["status"]["plus4_handover"]["colour"] or {}
+                if colour.get("materials"):
+                    hotends = {tool: row["hotend"] for tool, row in colour["materials"].items()}
+            studio.translate(path, translated, mode, hotends=hotends)
             path = translated
         return path, metadata
 

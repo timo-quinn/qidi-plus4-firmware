@@ -263,3 +263,13 @@ def test_generated_preamble_rejects_unreviewed_actions(old, new):
 def test_qidislicer_refuses_broken_or_spliced_exchange(old, new):
     with pytest.raises(ValueError):
         convert(slicer_pair().replace(old, new, 1), "start-auto")
+
+
+def test_studio_change_preserves_only_commissioned_material_target():
+    mixed = MULTI.replace("M104 S205\nM400", "M104 S215\nM400").replace("M109 S205", "M109 S215")
+    targets = {"T0": 205, "T1": 215}
+    out = "".join(studio.convert(io.StringIO(mixed), "start-auto", hotends=targets))
+    assert "T1\nM109 S215\n" in out and "M104 S220" not in out
+    for plan in ({"T0": 205, "T1": 214}, {"T0": 204, "T1": 215}, {"T0": 205}, None):
+        with pytest.raises(ValueError):
+            list(studio.convert(io.StringIO(mixed), "start-auto", hotends=plan))

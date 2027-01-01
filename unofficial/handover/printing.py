@@ -179,6 +179,7 @@ def check_colours(profile, machine, box, slot):
                 "end_unload",
                 "prepare",
                 "purge_by_tool_mm",
+                "materials",
             }
             == {"engage_mm", "release_mm"}
             and all(
@@ -236,6 +237,39 @@ def check_colours(profile, machine, box, slot):
 
     if "purge_by_tool_mm" in profile.get("automatic", {}):
         check_purges(profile)
+    if "materials" in profile.get("automatic", {}):
+        check_materials(profile)
+
+
+def check_materials(profile):
+    table = profile["automatic"]["materials"]
+    tools = profile["tools"]
+    require(
+        isinstance(table, dict) and table and set(table) == set(tools),
+        "Expected one material per tool",
+    )
+    for tool, row in table.items():
+        gap = max(profile["lanes"][slot]["gap_mm"] for slot in lane_order(profile, tool))
+        require(
+            isinstance(row, dict)
+            and set(row) == {"filament_id", "hotend", "min_temp", "max_temp", "purge_mm"}
+            and isinstance(row["filament_id"], str)
+            and re.fullmatch("[A-Z0-9]{5}", row["filament_id"])
+            and all(type(row[k]) is int for k in ("min_temp", "max_temp", "hotend"))
+            and 175 <= row["min_temp"] <= row["hotend"] <= row["max_temp"] <= 300
+            and type(row["purge_mm"]) in (int, float)
+            and 2 * gap <= row["purge_mm"] <= 100,
+            "Invalid material or purge budget",
+        )
+    # The old strand remains in the hotend until the new one pushes it out.
+    # Require a common window across every possible direction and its tolerance.
+    low = max(row["min_temp"] for row in table.values())
+    high = min(row["max_temp"] for row in table.values())
+    require(
+        table["T0"]["hotend"] == profile["hotend"]
+        and all(low + 5 <= row["hotend"] <= high - 5 for row in table.values()),
+        "Incompatible material targets or T0 temperature",
+    )
 
 
 def check_purges(profile):

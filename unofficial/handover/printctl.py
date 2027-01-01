@@ -29,6 +29,7 @@ MOVING = (
     "cutting",
     "unloading",
     "loading",
+    "material_wait",
     "purging",
 )
 COLOUR = ("transfer", "purge", "abort-change", "reset-colour")

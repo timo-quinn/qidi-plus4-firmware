@@ -533,7 +533,7 @@ Supply one JSON object with exactly these fields.
 | --- | --- |
 | `tools` | Map two to four consecutive names starting at `T0` to distinct `slot0` through `slot3` on Box 1. `T0` must match `--box-slot`. |
 | `service` | The [service path](../printer/service.py) with XY pairs `entry`, `approach`, `cut`, `chute`, `brush_start`, `brush_end`, one `z`, a clear rectangle `clearance` ordered as min X, min Y, max X, max Y, `purge_mm` and `wipes`. |
-| `hotend` | One integer change temperature in °C for all materials. The profile accepts 170–300. Klipper heater and extrusion limits still apply. |
+| `hotend` | Default integer change temperature in °C, also the T0 target for [per-tool materials](#commissioned-materials). The profile accepts 170–300. Klipper heater and extrusion limits still apply. |
 | `park_mm` | Measured additional reverse travel after clearing the shared switch, common to all lanes, 0.25–30 mm. Include this in each total travel budget. The encoder may no longer see this segment. |
 
 Place a matching calibration and manual trace beside the plan for every
@@ -614,7 +614,7 @@ and purge separately. Include both in the waste and clearance assessment.
    inputs to settle for two seconds. An occupied path cannot establish
    which lane supplied it.
 2. Use `start-auto --job FILE --yes` for a reviewed job. The opening
-   `PRINT_START` hotend target must match the profile. Select the first
+   `PRINT_START` hotend target must match the first tool's commissioned target. Select the first
    mapped tool before motion and omit `M600`. A nonzero initial selection
    may follow only `PRINT_START`, layer statistics, `M73`, `G90`, `M82`
    or `M83`. An explicit `PAUSE` still needs an operator to resume.
@@ -691,6 +691,57 @@ ambiguous path for inspection. No automatic second cut, automatic reload
 or blind return move follows a failure. See
 [recovery](#recover-from-a-colour-fault).
 
+### Commissioned materials
+
+**Simulation only.** The optional `automatic.materials` table binds a
+material, nozzle target and default purge length to each logical tool.
+Supply the entire table when commissioning the profile. Each spare must
+carry the same material as its primary lane. Confirm every spool manually.
+Neither a presence switch nor a label entered by a client proves what is
+on a spool. Client labels and RFID reports cannot change the table.
+
+This two-tool example uses synthetic values for the packaged replay.
+Do not use these temperatures or distances to commission a printer.
+
+```json
+{
+  "materials": {
+    "T0": {"filament_id": "PLA01", "hotend": 205, "min_temp": 190, "max_temp": 220, "purge_mm": 1},
+    "T1": {"filament_id": "PLA02", "hotend": 215, "min_temp": 200, "max_temp": 230, "purge_mm": 1.5}
+  }
+}
+```
+
+- Use five uppercase letters or digits for each preset ID. All temperatures
+  are integer °C between 175 and 300. T0 must agree with the profile's
+  `hotend`. Each target and its ±5 °C tolerance must fit **every** material
+  range because the previous material remains in the nozzle during a change.
+  These limits cannot establish chemical compatibility, flow or print quality.
+- The purge length is in mm of filament, excluding engagement. It must
+  cover twice the largest encoder gap of the primary and spare lanes
+  for that tool and cannot exceed 100 mm. A measured
+  [directional entry](#purge-length-by-colour-transition) takes precedence.
+- Before feeding, the service checks the opening target against the first
+  tool, including a nonzero initial selection. Explicit `M104`, `M109`
+  and `SET_HEATER_TEMPERATURE` extruder settings must match the selected
+  tool. A shutdown inside the job is refused. Use the native print end.
+  These checks cover supported job syntax. Review all custom macros.
+- The outgoing target stays in effect through withdrawal and loading.
+  After arming the new lane the controller sets the destination target
+  through Klipper. A change in temperature holds the paused job at the
+  service entry in `material_wait`. The screen shows `Auto Nozzle temp`.
+  The controller requires two continuous seconds within ±5 °C before
+  travelling to the chute. The time limit is 180 seconds.
+- During this wait the encoder must remain still, the same guard must
+  remain armed and the SD pause, switches and nozzle must pass
+  supervision. A fault cancels the job. Use `cancel --yes` to interrupt
+  the wait and verify shutdown before handling the printer.
+
+`plus4_handover.colour.materials` reports the configured IDs and targets.
+Omitting the table keeps the single-temperature behaviour. The same
+profile, preflight and transition checks apply to starts from the
+command line, panel and client bridge.
+
 ### Purge length by colour transition
 
 For different purge lengths in each direction, add a `purge_by_tool_mm`
@@ -712,8 +763,9 @@ The values are millimetres of filament, excluding the paired engagement
 stroke. An entry must cover at least twice the largest encoder gap among
 all primary and spare lanes of its destination and cannot exceed 100 mm.
 The controller rejects unknown tools, empty rows and same-tool entries.
-Use `service.purge_mm` for initial priming, same-colour runout recovery
-and any omitted direction. Spares inherit the logical tool's colour.
+Initial priming, same-colour runout recovery and omitted directions use
+the destination material's `purge_mm` when configured, otherwise
+`service.purge_mm`. Spares inherit the logical tool's colour.
 A runout during a pending colour change uses the requested direction.
 
 The feeder tracks calibrated travel and encoder gaps in decimal
@@ -1093,6 +1145,14 @@ after different purge lengths in each direction, then verifies the
 step packets for `T1` and the subsequent `T0` spare. The `change-blocked`
 case holds the inlet occupied during the same pause. Only the original
 cold feed may produce Box steps, and the heater targets must return to zero.
+
+The `material-studio` replay checks the incoming target, adjusted
+physical extrusion, panel wait and final unload after a Studio upload.
+`material-recovery` changes temperature in both directions across a runout
+and a spare. `material-first` starts on the nonzero tool's spare.
+`material-abort` cancels during the wait. `material-slip` injects an
+encoder edge there. Both must stop before engagement, with no replacement
+purge or resume. Temperature observations are synthetic.
 
 The `start-spare` replay requests `T1` with both primary lanes empty.
 Only the assigned `T1` spare may produce forward or reverse packets.

@@ -123,6 +123,15 @@ def load_config(config):
                 )
             assert devices.colours.phase == "printing"
             assert devices.slot == "slot" + gcmd.get("LANE")
+            if (Path.cwd() / "materials").exists():
+                expected = 215 if devices.slot == "slot1" else 205
+                assert (
+                    printer.lookup_object("extruder").get_status(printer.get_reactor().monotonic())[
+                        "target"
+                    ]
+                    == expected
+                )
+                print("Verified material target on resume", expected, flush=True)
             print("Verified return after service", devices.slot, tool.get_position(), flush=True)
 
         gcode.register_command("SIMULATE_CHECK", verify_return)
@@ -305,6 +314,16 @@ def load_config(config):
                     return now + 0.1
 
                 c.reactor.register_timer(late_pulse, c.reactor.NOW)
+            if (Path.cwd() / "material-slip").exists():
+                c = devices.colours
+
+                def slip(now):
+                    if c.phase == "material_wait":
+                        box.on_sample(now, box.sample ^ 0x20)
+                        return c.reactor.NEVER
+                    return now + 0.1
+
+                c.reactor.register_timer(slip, c.reactor.NOW)
             if (Path.cwd() / "spare-loss").exists():
                 c = devices.colours
                 bounce = (Path.cwd() / "spare-bounce").exists()
@@ -668,6 +687,12 @@ def studio_pair():
 
 def slicer_start(work, *, studio=False, octo=False, pair=False):
     job = studio_pair() if pair else (work / "test.gcode").read_bytes()
+    if pair and (work / "materials").exists():
+        job = (
+            job.replace(b"M104 S205", b"M104 S215")
+            .replace(b"M109 S205", b"M109 S215")
+            .replace(b"RAW_E=2.85", b"RAW_E=3.35")
+        )
     if studio:
         job = job.replace(b"M600\n", b"TIMELAPSE_TAKE_FRAME\nM0\n")
         job = job.replace(
@@ -1244,6 +1269,17 @@ def exercise(work, process, guarded):
             if phase not in phases:
                 print("Verified automatic phase", phase, state["reason"], flush=True)
                 phases.add(phase)
+                if phase == "material_wait" and not (work / "material-slip").exists():
+                    assert data["extruder"]["target"] == 215
+                    assert data["print_stats"]["state"] == "paused"
+                    report = panel_cycle(work, session, 17)
+                    assert any(
+                        frame.startswith(b't5.txt="Auto Nozzle temp - T1"')
+                        for frame in report["frames"]
+                    ), report
+                    print("Verified material wait on panel", flush=True)
+                    if (work / "material-abort").exists():
+                        assert slicer_request(work, "/printer/print/cancel", {})["result"] == "ok"
                 if phase == "end_parking" and guarded == "end-abort":
                     stopped = slicer_request(work, "/printer/multi_color_controller/flow_stop", {})
                     assert stopped["result"] == "ok"
@@ -1295,7 +1331,17 @@ def exercise(work, process, guarded):
                     "change-blocked": "Tail did not clear",
                     "spare-bounce": "Unexpected lane change",
                 }
-                assert guarded in reasons and reasons[guarded] in state["reason"], state
+                if (work / "material-slip").exists():
+                    assert (
+                        state["fault_phase"] == "material_wait"
+                        and "Filament moved" in state["reason"]
+                    ), state
+                elif (work / "material-abort").exists():
+                    assert (
+                        state["fault_phase"] == "material_wait" and "Interrupted" in state["reason"]
+                    ), state
+                else:
+                    assert guarded in reasons and reasons[guarded] in state["reason"], state
                 if guarded in END_UNLOAD and data["print_stats"]["state"] == "error":
                     raise AssertionError("Failed to cancel end operation")
                 return data["print_stats"]["state"] == "cancelled"
@@ -1305,7 +1351,15 @@ def exercise(work, process, guarded):
         result = status()
         assert result["heater_bed"]["target"] == result["extruder"]["target"] == 0
         change = result["plus4_handover"]["colour"]
-        if guarded == "studio-auto":
+        if (work / "materials").exists():
+            assert change["materials"]["T1"] == {"filament_id": "PLA02", "hotend": 215}
+            if not (work / "material-slip").exists():
+                assert ("material_wait" in phases) == (guarded != "start-spare")
+        if (work / "material-abort").exists() or (work / "material-slip").exists():
+            assert change["phase"] == "fault" and change["changes"] == 0 and "purging" not in phases
+            assert not result["virtual_sdcard"]["is_active"]
+            print("Verified material cancellation before replacement extrusion", flush=True)
+        elif guarded == "studio-auto":
             assert change["changes"] == 1 and change["unloaded_slot"] == "slot1", change
             assert result["plus4_box_guard"]["state"] == "disarmed"
             assert result["toolhead"]["position"][:3] == [90, 290, 10]
@@ -1845,7 +1899,20 @@ def exercise(work, process, guarded):
     print("Verified final idle seal", flush=True)
 
 
+MATERIAL_CASES = {
+    "material-studio": "studio-auto",
+    "material-recovery": "change-loss",
+    "material-abort": "auto",
+    "material-slip": "auto",
+    "material-first": "start-spare",
+}
+
+
 def simulate(payload, work, guarded):
+    if guarded in MATERIAL_CASES:
+        (work / "materials").touch()
+        (work / guarded).touch()
+        guarded = MATERIAL_CASES[guarded]
     if guarded in ("dashboard-cancel", "panel-warmup"):
         (work / guarded).touch()
         guarded = "dashboard-break"
@@ -1941,6 +2008,23 @@ def simulate(payload, work, guarded):
         }
         if guarded != "colour":
             options["colours"]["automatic"] = {"release_mm": 0.5, "engage_mm": 0.5}
+            if (work / "materials").exists():
+                options["colours"]["automatic"]["materials"] = {
+                    "T0": {
+                        "filament_id": "PLA01",
+                        "hotend": 205,
+                        "min_temp": 190,
+                        "max_temp": 220,
+                        "purge_mm": 1,
+                    },
+                    "T1": {
+                        "filament_id": "PLA02",
+                        "hotend": 215,
+                        "min_temp": 200,
+                        "max_temp": 230,
+                        "purge_mm": 1.5,
+                    },
+                }
             if (work / "prepare").exists():
                 options["colours"]["automatic"]["prepare"] = {
                     "area": [8, 8, 292, 292],
@@ -2091,6 +2175,8 @@ def simulate(payload, work, guarded):
         if guarded in ("spare", "active-loss"):
             lane = 1 if guarded == "spare" else 0
             job.write_text(job.read_text().replace("T1\nT1", f"SIMULATE_LOSS LANE={lane}\nT1\nT1"))
+    if (work / "material-first").exists():
+        job.write_text(job.read_text().replace("HOTEND=205", "HOTEND=215"))
     host = work / "klippy"
     shutil.copytree(
         payload / "host/klipper/klippy", host, ignore=shutil.ignore_patterns("*.so", "*.pyc")
@@ -2149,7 +2235,9 @@ def simulate(payload, work, guarded):
             expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PC12", 1): 236}
         if guarded == "studio-auto":
             expected[("PB9", 0)] = 176
-        if guarded == "auto":
+        if (work / "material-abort").exists() or (work / "material-slip").exists():
+            expected[("PB9", 1)] = 118
+        elif guarded == "auto":
             expected.update({("PC14", 1): 472, ("PB9", 0): 176})
         if guarded == "spare":
             expected = {("PC12", 1): 472, ("PC12", 0): 176, ("PC8", 1): 236, ("PC8", 0): 176}
@@ -2178,6 +2266,7 @@ def simulate(payload, work, guarded):
 if __name__ == "__main__":
     for guarded in (
         *AUTOMATIC,
+        *MATERIAL_CASES,
         "colour",
         False,
         "cancel",

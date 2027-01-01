@@ -145,7 +145,24 @@ def expected_withdrawal(helper):
         helper.runout_gcode = callback
 
 
-def automatic_job(lines, mapping, chamber, hotend):
+def check_material_command(code, target):
+    from extras.plus4_job_check import _params
+
+    upper = code.upper()
+    if re.match(r"M10[49](?![0-9])", upper):
+        value = _params(upper[:4], code[4:]).get("S")
+    elif upper.startswith("SET_HEATER_TEMPERATURE"):
+        params = _params("SET_HEATER_TEMPERATURE", code[len("SET_HEATER_TEMPERATURE") :])
+        if params.get("HEATER") != "extruder":
+            return
+        value = params.get("TARGET")
+    else:
+        require(not upper.startswith("TURN_OFF_HEATERS"), "Unexpected material heater shutdown")
+        return
+    require(value is not None and float(value) == target, "Unexpected material target")
+
+
+def automatic_job(lines, mapping, chamber, hotend, materials=None):
     from extras.plus4_job_check import _params, inspect_job
 
     terminal = None
@@ -156,6 +173,7 @@ def automatic_job(lines, mapping, chamber, hotend):
         offset = 0
         tool = None
         before_motion = True
+        opening = None
         for line in lines:
             start = offset
             offset += len(line.encode("utf-8"))
@@ -166,15 +184,25 @@ def automatic_job(lines, mapping, chamber, hotend):
                 if first:
                     require(name == "PRINT_START", "Missing print start")
                     params = _params(name, code[len(name) :])
-                    require(float(params.get("HOTEND", -1)) == hotend, "Check change temperature")
+                    opening = float(params.get("HOTEND", -1))
+                    if materials is None:
+                        require(opening == hotend, "Check change temperature")
                     first = False
                 else:
                     require(name != "PRINT_START", "Repeated print start")
+                    if materials is not None:
+                        check_material_command(code, materials[tool]["hotend"] if tool else opening)
                 if re.fullmatch(r"T[0-3]", name):
                     require(
                         tool or name == "T0" or before_motion,
                         "Select the initial nonzero tool before motion",
                     )
+                    if materials is not None:
+                        require(
+                            name in materials
+                            and (tool is not None or opening == materials[name]["hotend"]),
+                            "Check initial tool material and temperature",
+                        )
                     tool = name
                 elif tool is None and name not in (
                     "PRINT_START",
@@ -254,6 +282,9 @@ class Colours:
         if self.automatic and "purge_by_tool_mm" in self.automatic:
             printing.colour_lanes(self.profile)
             printing.check_purges(self.profile)
+        if self.automatic and "materials" in self.automatic:
+            printing.colour_lanes(self.profile)
+            printing.check_materials(self.profile)
         self.printer = config.get_printer()
         self.lookup = self.printer.lookup_object
         self.reactor = self.printer.get_reactor()
@@ -312,6 +343,7 @@ class Colours:
             "loading",
             "stabilizing",
             "check_load",
+            "material_wait",
             "purging",
         ):
             return self.dest
@@ -322,6 +354,10 @@ class Colours:
             "phase": self.phase,
             "operation_slot": self.operation_slot(),
             "automatic": bool(self.automatic),
+            "materials": {
+                tool: {"filament_id": row["filament_id"], "hotend": row["hotend"]}
+                for tool, row in (self.automatic or {}).get("materials", {}).items()
+            },
             "ticket": self.ticket,
             "changes": self.completed,
             "end_unload": bool(self.automatic and "end_unload" in self.automatic),
@@ -448,6 +484,7 @@ class Colours:
                 self.profile["tools"],
                 self.job.chamber,
                 self.profile["hotend"],
+                self.automatic.get("materials"),
             )
         finally:
             selected.seek(0)
@@ -1030,6 +1067,7 @@ class Colours:
             if self.recovery and self.recovery.commanded:
                 self.recovery.verify_request(now)
             if self.recovery and self.phase not in (
+                "material_wait",
                 "purging",
                 "returning",
                 "restoring",
@@ -1041,15 +1079,7 @@ class Colours:
                     and g.lost_slot == self.origin,
                     "Runout ownership changed",
                 )
-        heater = self.lookup("extruder").get_status(now)
-        target = self.profile["hotend"]
-        require(
-            self.tool.get_status(now)["homed_axes"] == "xyz"
-            and heater["can_extrude"] is True
-            and heater["target"] == target
-            and abs(heater["temperature"] - target) <= 5,
-            "Check homing and hotend temperature",
-        )
+        self.check_temperature(now)
         box, path, inlet, changes = self.inputs(now)
         if self.phase == "priming":
             require(
@@ -1119,7 +1149,7 @@ class Colours:
             require(changes == 2 and path and inlet, "Replacement path lost")
             if self.phase in ("stabilizing", "check_load", "returning"):
                 self.at(self.path.points["entry"])
-            if self.phase in ("purging", "returning", "restoring", "restored"):
+            if self.phase in ("material_wait", "purging", "returning", "restoring", "restored"):
                 require(
                     self.guard.slot == self.dest and not self.guard.reason, "Replacement guard lost"
                 )
@@ -1178,8 +1208,9 @@ class Colours:
         self.transit.rerouted = True
 
     def check_station(self):
-        self.check()
+        sample = self.check()
         self.at(self.path.points["entry"])
+        return sample
 
     def at(self, xy):
         pos = self.tool.get_position()
@@ -1188,17 +1219,80 @@ class Colours:
             "Expected the measured service position",
         )
 
+    def owner(self, slot):
+        # Spares keep their logical material even after a remap.
+        for tool in self.profile["tools"]:
+            if slot in printing.lane_order(self.profile, tool):
+                return tool
+        raise ValueError("Unknown material lane")
+
+    def temperature(self, slot):
+        if self.automatic and "materials" in self.automatic:
+            return self.automatic["materials"][self.owner(slot)]["hotend"]
+        return self.profile["hotend"]
+
+    def check_temperature(self, now):
+        heater = self.lookup("extruder").get_status(now)
+        replacement = self.phase in (
+            "material_wait",
+            "purging",
+            "returning",
+            "restoring",
+            "restored",
+        )
+        target = self.temperature(self.dest if replacement else self.origin)
+        other = self.temperature(self.origin) if self.phase == "material_wait" else target
+        require(
+            self.tool.get_status(now)["homed_axes"] == "xyz"
+            and heater["can_extrude"] is True
+            and heater["target"] == target
+            and type(heater["temperature"]) in (int, float)
+            and min(other, target) - 5 <= heater["temperature"] <= max(other, target) + 5,
+            "Check homing and hotend temperature",
+        )
+
+    def wait_for_material(self, edges):
+        target = self.temperature(self.dest)
+        if target == self.temperature(self.origin):
+            return
+        self.phase = "material_wait"
+        epoch = self.guard.epoch
+        previous = self.reactor.monotonic()
+        self.deadline = previous + 180
+        self.gcode.run_script_from_command("M104 S" + str(target))
+        stable = None
+        while True:
+            # Recheck pause ownership, file, guard, switches and station
+            # throughout both heating and cooling. The strand must stay still.
+            require(self.check_station()[2] == edges, "Filament moved during material wait")
+            now = self.reactor.monotonic()
+            require(
+                self.guard.epoch is epoch
+                and self.guard.last is not None
+                and 0 <= now - self.guard.last <= 1
+                and 0 <= now - previous <= 1
+                and now < self.deadline,
+                "Material wait interrupted or expired",
+            )
+            temperature = self.lookup("extruder").get_status(now)["temperature"]
+            if abs(temperature - target) <= 5:
+                if stable is None:
+                    stable = now
+                elif now - stable >= 2:
+                    return
+            else:
+                stable = None
+            previous = now
+            self.reactor.pause(now + 0.2)
+
     def purge_length(self, default):
         table = self.automatic.get("purge_by_tool_mm")
+        materials = self.automatic.get("materials")
+        if materials:
+            default = materials[self.owner(self.dest)]["purge_mm"]
         if not table:
             return default
-        # A spent source may already have been remapped to its replacement.
-        owners = {
-            slot: tool
-            for tool in self.profile["tools"]
-            for slot in printing.lane_order(self.profile, tool)
-        }
-        return table.get(owners[self.origin], {}).get(owners[self.dest], default)
+        return table.get(self.owner(self.origin), {}).get(self.owner(self.dest), default)
 
     def stroke(self, stage):
         previous = self.path.points["entry"]
@@ -1296,7 +1390,7 @@ class Colours:
         self.deadline = self.reactor.monotonic() + 30
 
     def purge(self):
-        self.check_station()
+        sample = self.check_station()
         require(
             self.tools.get_status(self.reactor.monotonic())["change_stage"] == "confirm",
             "Unstable replacement",
@@ -1305,6 +1399,8 @@ class Colours:
         if self.trip:
             # The verified replacement is the only permitted guard change.
             self.trip.epoch = self.guard.epoch
+        if self.automatic and "materials" in self.automatic:
+            self.wait_for_material(sample[2])
         self.phase = "purging"
         self.deadline = self.reactor.monotonic() + 240
         self.stroke("purge")

@@ -289,6 +289,7 @@ class AutomaticTitle:
         "unloading": "Unloading",
         "loading": "Loading",
         "stabilizing": "Checking path",
+        "material_wait": "Nozzle temp",
         "purging": "Purging",
         "returning": "Returning",
         "fault": "Stopped",

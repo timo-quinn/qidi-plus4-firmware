@@ -125,7 +125,7 @@ def prelude(reader):
     return deferred, None
 
 
-def exchange(reader, source, hotend, late):
+def exchange(reader, source, hotend, late, hotends):
     """Verify the whole service sequence before replacing it with a single Tn."""
     (target,) = reader.take(r"TOOL_CHANGE_START F=" + source + r" T=([0-3])")
     require(target != source)
@@ -172,8 +172,12 @@ def exchange(reader, source, hotend, late):
         reader.take(RETRACT)
         if reader.code != "M400":
             break
+    if hotends is not None:
+        (hotend,) = reader.take(rf"M104 S({NUMBER})")
+        require(float(hotend) == hotends.get("T" + target) and float(hotend) <= float(high))
+    else:
+        reader.expect("M104 S" + hotend)
     reader.expect(
-        "M104 S" + hotend,
         *FLICK,
         "M109 S" + hotend,
         "G92 E0",
@@ -195,10 +199,10 @@ def exchange(reader, source, hotend, late):
         "G1 Y305 F9000",
         "ENABLE_ALL_SENSOR",
     )
-    return target, slicer, part, auxiliary
+    return target, slicer, part, auxiliary, hotend
 
 
-def convert(lines, mode):
+def convert(lines, mode, *, hotends=None):
     """Consume one complete profile. Fully materialise the result before use."""
     require(mode in ("start", "start-auto"))
     reader = Reader(lines)
@@ -206,6 +210,12 @@ def convert(lines, mode):
     bed, hotend, chamber, tool = reader.take(
         rf"PRINT_START BED=({NUMBER}) HOTEND=({NUMBER}) CHAMBER=({NUMBER}) EXTRUDER=([0-3])"
     )
+    if hotends is not None:
+        require(
+            mode == "start-auto"
+            and isinstance(hotends, dict)
+            and hotends.get("T" + tool) == float(hotend)
+        )
     yield f"PRINT_START BED={bed} HOTEND={hotend} CHAMBER={chamber}\n"
     (layers,) = reader.take(r"SET_PRINT_STATS_INFO TOTAL_LAYER=([1-9][0-9]*)")
     yield "SET_PRINT_STATS_INFO TOTAL_LAYER=" + layers + "\n"
@@ -238,7 +248,7 @@ def convert(lines, mode):
             yield code + "\n"
         elif code.startswith("TOOL_CHANGE_START "):
             require(mode == "start-auto")
-            tool, variant, part, auxiliary = exchange(reader, tool, hotend, late)
+            tool, variant, part, auxiliary, hotend = exchange(reader, tool, hotend, late, hotends)
             require(tools is None or tool in tools)
             require(slicer is None or slicer == variant)
             slicer = variant
@@ -289,12 +299,12 @@ def convert(lines, mode):
     yield "PRINT_END\n"
 
 
-def translate(source, destination, mode):
+def translate(source, destination, mode, *, hotends=None):
     with source.open("r", encoding="utf-8", newline="") as src:
         lines = iter(lambda: src.readline(65537), "")
         with destination.open("x", encoding="utf-8", newline="\n") as out:
             try:
-                out.writelines(convert(lines, mode))
+                out.writelines(convert(lines, mode, hotends=hotends))
             except Exception:
                 out.close()
                 destination.unlink()
