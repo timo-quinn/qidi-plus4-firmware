@@ -33,6 +33,8 @@ READ = {
 }
 CONTROL = {
     "printer.print.start",
+    "server.files.move",
+    "server.files.copy",
     "machine.timelapse.render",
     "machine.timelapse.saveframes",
     "printer.print.pause",
@@ -49,6 +51,8 @@ SPECIAL = {
     "machine.timelapse.post_settings": ("POST", "/machine/timelapse/settings"),
     "server.webcams.get_item": ("GET", "/server/webcams/item"),
     "server.webcams.test": ("POST", "/server/webcams/test"),
+    "server.files.post_directory": ("POST", "/server/files/directory"),
+    "server.files.delete_directory": ("DELETE", "/server/files/directory"),
     "server.files.get_directory": ("GET", "/server/files/directory"),
     "server.history.get_job": ("GET", "/server/history/job"),
     "server.history.delete_job": ("DELETE", "/server/history/job"),

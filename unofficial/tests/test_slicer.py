@@ -805,6 +805,9 @@ def test_timelapse_settings_and_recorded_files(client, tmp_path):
     )
     machine = "/machine/timelapse/"
     assert request(machine + "settings")[1]["result"]["mode"] == "layermacro"
+    for value in (False, True):
+        assert request(machine + "settings?enabled=" + str(value), method="POST")[0] == 200
+        assert request(machine + "settings")[1]["result"]["enabled"] is value
     assert (
         request(machine + "settings", {"mode": "hyperlapse", "autorender": False})[1]["result"][
             "mode"
@@ -899,3 +902,115 @@ def test_recorder_isolated_from_control_and_recovers_after_camera_failure(
             resume.set()
             server.shutdown()
             worker.join()
+
+
+def test_stock_browser_paths_and_directory_lifecycle(client):
+    request, calls, _, server = client
+    route = "/server/files/directory"
+    root = route + "?path=gcodes/"
+    assert request(root)[1]["result"]["dirs"] == []
+    assert request(root + "/.cache")[1]["result"]["files"] == []
+    assert request(root + "..")[0] == 404
+    directory = {"path": "gcodes/models"}
+    assert request(route, directory)[1]["result"]["action"] == "create_dir"
+    assert request(route, directory)[0] == 409
+    assert request(root)[1]["result"]["dirs"][0]["dirname"] == "models"
+    assert request(root + "/models")[1]["result"]["files"] == []
+    request("/server/files/upload", upload(path="models"))
+    assert request(root + "models", method="DELETE")[0] == 409
+    assert request(root + "models&force=true", method="DELETE")[0] == 400
+    assert request("/server/files/gcodes/models/Cube%201.gcode", method="DELETE")[0] == 200
+    assert request(root + "models")[0] == 200
+    server.control = False
+    assert request(root + "models", method="DELETE")[0] == 403
+    server.control = True
+    response = request(
+        "/server/jsonrpc", rpc("server.files.delete_directory", dict(directory, force=False))
+    )
+    assert response[1]["result"]["action"] == "delete_dir"
+    assert request(root + "models")[0] == 404
+    assert not calls
+
+
+def test_rename_and_copy_with_pinned_profile_and_locked_queue(client):
+    request, calls, state, server = client
+    files = "/server/files/"
+    assert request(files + "upload", upload(name="test.gcode"))[0] == 201
+    before = server.library.metadata("test.gcode")
+    params = {"source": "gcodes/test.gcode", "dest": "gcodes/new.gcode"}
+    server.control = False
+    assert request(files + "move", params)[0] == 403
+    server.control = True
+    for dest in (
+        "config/a.gcode",
+        "gcodes/../outside.gcode",
+        "gcodes/new.3mf",
+        "gcodes/.thumbs/a.gcode",
+        "gcodes/b.txt",
+        "gcodes//a.gcode",
+    ):
+        assert request(files + "copy", dict(params, dest=dest))[0] == 400
+    server.queue.enqueue(["test.gcode"], False)
+    assert request(files + "move", params)[0] == 409
+    copy = request("/server/jsonrpc", rpc("server.files.copy", params))[1]["result"]
+    assert copy["action"] == "create_file" and copy["item"]["path"] == "new.gcode"
+    assert before["uuid"] != server.library.metadata("new.gcode")["uuid"]
+    assert request(files + "gcodes/new.gcode") == (200, JOB)
+    assert request(files + "copy", params)[0] == 409
+    server.queue.remove(None)
+    assert request(files + "move", params)[0] == 409
+    server.invoke("POST", files + "directory", {"path": "gcodes/parts"})
+    result = request(files + "move", dict(params, dest="gcodes/parts"))[1]["result"]
+    assert result["action"] == "move_file" and result["source_item"]["path"] == "test.gcode"
+    assert result["item"]["path"] == "parts/test.gcode"
+    assert request(files + "gcodes/test.gcode")[0] == 404
+    assert server.library.metadata("parts/test.gcode")["uuid"] == before["uuid"]
+    state["profile"] = "f" * 64
+    for name in ("parts/test.gcode", "new.gcode"):
+        assert request("/printer/print/start", {"filename": name})[0] == 409
+    assert not calls
+
+
+def test_directory_changes_preserve_previews_and_rollback_in_one_transaction(client):
+    request, calls, state, server = client
+    files = "/server/files/"
+    png = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    job = b"; thumbnail begin 1x1 %d\n; " % len(png) + png + b"\n; thumbnail end\n" + JOB
+    for name in ("a.gcode", "b.gcode"):
+        assert request(files + "upload", upload(job, name, path="shelf/jobs"))[0] == 201
+    assert request(files + "directory", {"path": "gcodes/shelf/empty"})[0] == 200
+    paths = {"source": "gcodes/shelf", "dest": "gcodes/archive"}
+    state["print_stats"]["filename"] = "shelf/jobs/b.gcode"
+    assert request(files + "move", paths)[0] == 409
+    state["print_stats"]["state"] = "standby"
+    assert request(files + "copy", dict(paths, dest="gcodes/shelf/jobs"))[0] == 409
+    with server.library.connect() as db:
+        db.execute("""CREATE TRIGGER storage_error BEFORE UPDATE OF name ON jobs
+                WHEN NEW.name='archive/jobs/b.gcode' BEGIN SELECT RAISE(ABORT,'disk'); END;""")
+    assert request(files + "move", paths)[0] == 503
+    assert request(files + "directory?path=gcodes/archive")[0] == 404
+
+    def preview(folder):
+        name = folder + "/jobs/a.gcode"
+        path = server.library.metadata(name, thumbnails=True)[0]["thumbnail_path"]
+        assert path.startswith(folder + "/jobs/.thumbs/")
+        assert request(files + "gcodes/" + path) == (200, base64.b64decode(png))
+        return path
+
+    original = preview("shelf")
+    with server.library.connect() as db:
+        db.execute("DROP TRIGGER storage_error")
+    assert request(files + "move", paths)[1]["result"]["action"] == "move_dir"
+    assert request(files + "gcodes/" + original)[0] == 404
+    assert preview("archive").split("/")[-1] == original.split("/")[-1]
+    assert request(files + "directory?path=gcodes/archive/empty")[0] == 200
+    assert (
+        request(files + "copy", {"source": "gcodes/archive", "dest": "gcodes/shelf"})[1]["result"][
+            "action"
+        ]
+        == "create_dir"
+    )
+    assert preview("shelf") != original
+    assert request(files + "directory?path=gcodes/shelf/empty")[0] == 200
+    assert request(files + "gcodes/shelf/jobs/b.gcode") == (200, job)
+    assert not calls

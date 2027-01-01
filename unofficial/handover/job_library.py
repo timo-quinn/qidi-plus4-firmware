@@ -78,6 +78,31 @@ def inspect_job(path):
     return details, images
 
 
+def validate_parts(parts):
+    if not 1 <= len(parts) <= 16 or not all(
+        0 < len(p) <= 255
+        and p.strip() == p
+        and p not in (".", "..", ".thumbs")
+        and p.isprintable()
+        and "/" not in p
+        and "\\" not in p
+        for p in parts
+    ):
+        raise Failure(400, "Invalid library path")
+
+
+def relative(value, allow_root=False):
+    if not isinstance(value, str):
+        raise Failure(400, "Expected a library path")
+    if allow_root and value in ("gcodes", "gcodes/"):
+        return ""
+    if not value.startswith("gcodes/"):
+        raise Failure(400, "Expected the gcodes root")
+    name = value[7:]
+    validate_parts(name.split("/"))
+    return name
+
+
 class Library:
     def __init__(self, runtime, directory=None):
         self.runtime = runtime
@@ -104,6 +129,7 @@ class Library:
                     raise ValueError("Expected a dedicated library directory")
         with self.connect() as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY, modified REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS jobs (
                     name TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, mode TEXT NOT NULL,
                     modified REAL NOT NULL, size INTEGER NOT NULL, digest BLOB NOT NULL,
@@ -202,6 +228,8 @@ class Library:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             names = {row[0] for row in db.execute("SELECT name FROM jobs")}
+            if name in self._folders(db, names):
+                raise Failure(409, "Name conflicts with directory")
             if name not in names and len(names) >= 256:
                 raise Failure(507, "Inbox full")
             if any(other.startswith(name + "/") or name.startswith(other + "/") for other in names):
@@ -282,15 +310,155 @@ class Library:
     def root_info(writable):
         return {"name": "gcodes", "path": "/gcodes", "permissions": "rw" if writable else "r"}
 
+    @staticmethod
+    def _folders(db, names):
+        folders = dict(db.execute("SELECT name,modified FROM folders"))
+        for name in (*names, *folders):
+            parent = name.rpartition("/")[0]
+            while parent:
+                folders.setdefault(parent, 0)
+                parent = parent.rpartition("/")[0]
+        return folders
+
+    def folder(self, path, create):
+        name = relative(path)
+        stamp = time.time() if create else 0
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            jobs = self._items(db, True)
+            folders = self._folders(db, jobs)
+            if create:
+                if name in folders or any(name == f or name.startswith(f + "/") for f in jobs):
+                    raise Failure(409, "Name already occupied")
+                if db.execute("SELECT COUNT(*) FROM folders").fetchone()[0] >= 256:
+                    raise Failure(507, "Too many folders")
+                db.execute("INSERT INTO folders VALUES (?,?)", (name, stamp))
+            else:
+                if any(f.startswith(name + "/") for f in (*jobs, *folders)):
+                    raise Failure(409, "Directory is not empty")
+                if not db.execute("DELETE FROM folders WHERE name=?", (name,)).rowcount:
+                    raise Failure(404, "Unknown directory")
+        return {
+            "action": "create_dir" if create else "delete_dir",
+            "item": {
+                "root": "gcodes",
+                "path": name,
+                "modified": stamp,
+                "size": 0,
+                "permissions": "rw" if create else "",
+            },
+        }
+
+    def transfer(self, source, dest, move, active):
+        source, dest = relative(source), relative(dest, True)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            jobs = self._items(db, True)
+            folders = self._folders(db, jobs)
+            if source not in jobs and source not in folders:
+                raise Failure(404, "Unknown source")
+            if not dest or dest in folders:
+                dest = (dest + "/" if dest else "") + source.rsplit("/", 1)[-1]
+            if (
+                dest in folders
+                or any(dest == f or dest.startswith(f + "/") for f in jobs)
+                or dest.startswith(source + "/")
+            ):
+                raise Failure(409, "Destination overlaps an existing item")
+            directory = source in folders
+            if not directory and source.lower().endswith(".3mf") != dest.lower().endswith(".3mf"):
+                raise Failure(400, "Cannot change upload format")
+            if not directory and not dest.lower().endswith((".3mf", ".gcode")):
+                raise Failure(400, "Invalid job suffix")
+            selected = [f for f in jobs if f == source or f.startswith(source + "/")]
+            explicit = [
+                f
+                for (f,) in db.execute("SELECT name FROM folders")
+                if f == source or f.startswith(source + "/")
+            ]
+            for name in (source, *explicit, *selected):
+                validate_parts((dest + name[len(source) :]).split("/"))
+            if move:
+                if active in selected:
+                    raise Failure(409, "Currently printing")
+                for name in selected:
+                    self._unlocked(db, name)
+            else:
+                count = db.execute("SELECT COUNT(*) FROM folders").fetchone()[0]
+                if len(jobs) + len(selected) > 256 or count + len(explicit) > 256:
+                    raise Failure(507, "Inbox full")
+                needed = sum(jobs[f]["size"] + 2 * 1024**2 for f in selected)
+                if shutil.disk_usage(self.root).free < RESERVE + needed:
+                    raise Failure(507, "Insufficient library storage")
+            for name in explicit:
+                db.execute(
+                    "INSERT INTO folders SELECT ?,modified FROM folders WHERE name=?",
+                    (dest + name[len(source) :], name),
+                )
+                if move:
+                    db.execute("DELETE FROM folders WHERE name=?", (name,))
+            for name in selected:
+                self._transfer_job(db, name, dest + name[len(source) :], move)
+            if directory:
+                item = {"path": dest, "size": 0, "modified": folders[source], "permissions": "rw"}
+            else:
+                item = dict(jobs[source], path=dest)
+            change = {
+                "action": ("move_" if move else "create_") + ("dir" if directory else "file"),
+                "item": dict(item, root="gcodes"),
+            }
+            if move:
+                change["source_item"] = {"path": source, "root": "gcodes"}
+            return change
+
+    @staticmethod
+    def _transfer_job(db, source, dest, move):
+        old = db.execute("SELECT id FROM jobs WHERE name=?", (source,)).fetchone()[0]
+        new = old if move else uuid.uuid4().hex
+        if move:
+            db.execute("UPDATE jobs SET name=? WHERE id=?", (dest, old))
+        else:
+            db.execute(
+                "INSERT INTO jobs SELECT ?,?,mode,modified,size,digest,details FROM jobs WHERE id=?",
+                (dest, new, old),
+            )
+            db.execute(
+                "INSERT INTO chunks SELECT ?,position,data FROM chunks WHERE job=?", (new, old)
+            )
+        folder, slash, _ = dest.rpartition("/")
+        previews = db.execute(
+            "SELECT path FROM previews WHERE job=? ORDER BY path", (old,)
+        ).fetchall()
+        for index, (path,) in enumerate(previews):
+            target = f"{folder}{slash}.thumbs/{new}-{index}.png"
+            if move:
+                db.execute("UPDATE previews SET path=? WHERE path=?", (target, path))
+            else:
+                db.execute(
+                    "INSERT INTO previews SELECT ?,?,width,height,image FROM previews WHERE path=?",
+                    (new, target, path),
+                )
+
     def directory(self, root, writable, extended=False):
         with self.connect() as db:
             db.execute("BEGIN")
             return self._directory(db, root, writable, extended)
 
     def _directory(self, db, root, writable, extended):
+        if root.startswith("gcodes//"):
+            root = "gcodes/" + root[len("gcodes//") :]
+        root = root.rstrip("/")
         prefix = root + "/"
         dirs, files = {}, []
         permissions = "rw" if writable else "r"
+        exists = root in ("gcodes", "gcodes/.cache")
+        for name, modified in db.execute("SELECT name,modified FROM folders"):
+            full = "gcodes/" + name
+            if full == root:
+                exists = True
+            if full.startswith(prefix):
+                child = full[len(prefix) :].partition("/")[0]
+                dirs[child] = max(dirs.get(child, 0), modified)
         for name, item in self._items(db, writable).items():
             full = "gcodes/" + name
             if not full.startswith(prefix):
@@ -303,7 +471,7 @@ class Library:
                     item.update(self._metadata(db, name, False))
                 item.pop("path")
                 files.append(dict(item, filename=label))
-        if root != "gcodes" and not dirs and not files:
+        if not exists and not dirs and not files:
             raise Failure(404, "Unknown directory")
         return {
             "dirs": [

@@ -45,8 +45,8 @@ def checked(values):
         if name not in DEFAULTS:
             raise ValueError("Unsupported setting")
         if type(DEFAULTS[name]) is bool:
-            if value in ("true", "false"):
-                value = value == "true"
+            if value in ("true", "false", "True", "False"):
+                value = value.lower() == "true"
             if type(value) is not bool:
                 raise ValueError("Expected a switch")
         elif name == "mode":

@@ -19,7 +19,9 @@ device web views, cloud connections and real printing remain unverified.
 | `GET /api/version`, `GET /server/info` | OctoPrint compatibility probe and Moonraker version probe. The bridge identifies itself as `plus4-independent`. |
 | `GET /printer/objects/list`, `GET /printer/objects/query` | One Klippy sample per request. Select fields with `?print_stats=state&display_status=progress`. If display status is absent the progress comes from virtual SD. |
 | `POST /server/files/upload` | Multipart `root=gcodes`, optional `path`, `print=true` or `false`, optional `plateindex` for 3MF, then the `file` part last. Accepts a fixed content length and up to 256 MiB per file, subject to runtime free space. |
-| `GET /server/files/roots`, `GET /server/files/list?root=gcodes`, `GET /server/files/directory?path=gcodes` | Inspect the virtual root, list the whole library or browse one logical folder. Add `extended=true` to directory queries for metadata. Folders exist while they contain jobs. |
+| `GET /server/files/roots`, `GET /server/files/list?root=gcodes`, `GET /server/files/directory?path=gcodes` | Inspect the virtual root, list the whole library or browse one logical folder. Add `extended=true` to directory queries for metadata. Both `gcodes/` and the display client's `gcodes//.cache` lookup are accepted. |
+| `POST /server/files/directory`, `DELETE /server/files/directory` | Create a logical folder or remove an empty one. Supply `path` including the `gcodes/` prefix. |
+| `POST /server/files/move`, `POST /server/files/copy` | Move, rename or copy a job or folder. Supply `source` and `dest` including the `gcodes/` prefix. |
 | `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG previews. |
 | `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview. For 3MF entries this returns only the selected plate's G-code. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
@@ -175,6 +177,21 @@ The routes follow the [Moonraker file API](https://moonraker.readthedocs.io/en/l
 for a single virtual `gcodes` root. Percent-encode names in URLs. Job
 downloads, uploads, starts and deletion share a lock and can return HTTP
 409 during another file operation. Cancellation bypasses this lock.
+With `--control`, use `server.files.post_directory`, `server.files.delete_directory`,
+`server.files.move` and `server.files.copy` over RPC or their HTTP equivalents.
+For example, POST `{"source":"gcodes/cube.gcode","dest":"gcodes/tests/part.gcode"}`
+to `/server/files/move`. An existing destination folder receives the source
+under its current basename. The bridge refuses overwrites, recursive deletes,
+moves into a source subtree and changes of upload format. A queued or
+currently printing job can be copied. Remove it from the queue and wait
+for printing to finish before moving it or a containing folder.
+
+One SQLite transaction covers all jobs, explicitly created folders and
+preview paths in a transfer. Copies have independent identities and retain the
+original profile and byte checks. An explicit folder persists when empty.
+Other folders are inferred from child paths. Each library holds up to 256
+explicit folders and 256 jobs. None of these operations access USB media.
+
 The scanner reads up to 2 MiB of the selected G-code before Studio conversion. It
 recognises selected slicer, diameter and layer comments and up to four
 `thumbnail begin` PNG blocks, each up to 1024 by 1024 pixels and 512 KiB
@@ -294,7 +311,9 @@ camera latency and verify framing independently.
   errors. The corresponding RPC calls are `machine.timelapse.get_settings`
   and `machine.timelapse.lastframeinfo`.
 - With `--control`, POST a JSON object to the settings endpoint or call
-  `machine.timelapse.post_settings`. Settings persist. Set `mode` to
+  `machine.timelapse.post_settings`. The bridge also accepts the 2.1.3
+  display client's empty POST with `?enabled=True` or `?enabled=False`.
+  All requests still require authentication. Settings persist. Set `mode` to
   `layermacro` (default) or `hyperlapse` for timed capture. The latter uses
   `hyperlapse_cycle` in seconds (1–3600, default 30). `enabled` and
   `autorender` default to true. `saveframes` additionally exports a ZIP and

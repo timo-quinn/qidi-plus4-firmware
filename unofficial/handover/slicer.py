@@ -22,7 +22,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 if __package__:
     from . import bridge_rpc, camera, printctl, studio, timelapse
     from .job_history import History
-    from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
+    from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job, validate_parts
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bridge_rpc
@@ -31,7 +31,7 @@ else:
     import studio
     import timelapse
     from job_history import History
-    from job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
+    from job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job, validate_parts
 
 CHUNK = 65536
 MAX_FIELDS = 8192
@@ -141,18 +141,7 @@ def receive(stream, size, boundary, directory):
             name = info["file"]
             folder = info.get("path", "")
             parts = (folder.split("/") if folder else []) + [name]
-            require(
-                all(
-                    0 < len(p) <= 255
-                    and p.strip() == p
-                    and p not in (".", "..", ".thumbs")
-                    and p.isprintable()
-                    and "/" not in p
-                    and "\\" not in p
-                    for p in parts
-                )
-            )
-            require(len(parts) <= 16)
+            validate_parts(parts)
             f.close()
             if name.lower().endswith(".3mf"):
                 selected = path.with_suffix(".gcode")
@@ -532,6 +521,31 @@ class Server(ThreadingHTTPServer):
             raise Failure(404, "Unknown endpoint")
         if not self.control:
             raise Failure(403, "Read-only bridge")
+        if path in ("/server/files/directory", "/server/files/move", "/server/files/copy"):
+            with self.exclusive():
+                if path.endswith("/directory"):
+                    require(
+                        set(params) == {"path"}
+                        or (
+                            method == "DELETE"
+                            and set(params) == {"path", "force"}
+                            and params["force"] in ("false", "False", False)
+                        )
+                    )
+                    change = self.library.folder(params["path"], method == "POST")
+                else:
+                    require(method == "POST" and set(params) == {"source", "dest"})
+                    stats = self.snapshot()["status"]["print_stats"]
+                    active = (
+                        self.history.label(stats.get("filename", ""))
+                        if stats["state"] in ("printing", "paused")
+                        else None
+                    )
+                    change = self.library.transfer(
+                        params["source"], params["dest"], path.endswith("/move"), active
+                    )
+                self.events.publish("notify_filelist_changed", change)
+                return change
         if method == "DELETE":
             if path == "/server/history/job":
                 self.history.observe(report, force=True)
