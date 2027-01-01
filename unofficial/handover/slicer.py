@@ -611,6 +611,7 @@ class Server(ThreadingHTTPServer):
         self.panel_stamp = -1
         self.studio_profile = studio_profile
         self.instance = None
+        self.endstop_lock = threading.Lock()
         self.config_view = None
         self.catalog = dashboard.Catalog(filament_catalog) if filament_catalog else None
         self.box_view = box_view.BoxView(filament_presets)
@@ -1202,6 +1203,32 @@ class Server(ThreadingHTTPServer):
             self.instance = instance
         return report
 
+    def endstops(self, status):
+        if status["webhooks"]["state"] != "ready":
+            raise Failure(409, "Endstops require a ready print service")
+        if not self.endstop_lock.acquire(blocking=False):
+            raise Failure(409, "Endstop query in progress")
+        try:
+            try:
+                result = printctl.request(self.work, "query_endstops/status", timeout=3)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise Failure(503, "Endstop readings unavailable") from exc
+            names = ("stepper_x", "stepper_y", "stepper_z")
+            if (
+                not isinstance(result, dict)
+                or set(result) != set(names)
+                or any(value not in ("open", "TRIGGERED") for value in result.values())
+            ):
+                raise Failure(503, "Invalid endstop readings")
+            # The native webhook has no instance parameter. Check service
+            # ownership again after waiting for the G-code mutex and MCUs.
+            after = self.read_status({"webhooks": ["state"], "plus4_handover": ["instance"]})
+            if after["status"]["webhooks"]["state"] != "ready":
+                raise Failure(409, "Print service no longer ready")
+            return {name: result[name] for name in names}
+        finally:
+            self.endstop_lock.release()
+
     def snapshot(self, *, history=False):
         objects = dict.fromkeys(OBJECTS)
         if not self.config_view:
@@ -1658,7 +1685,7 @@ class Server(ThreadingHTTPServer):
         ):
             command = params["script"].strip().upper()
             if command in self.console.queries:
-                self.console.query(command, report["status"], self.control)
+                self.console.query(command, report["status"], self.control, self.endstops)
                 return "ok"
         if path == "/server/database/list" and method == "GET":
             require(not params)
@@ -1718,6 +1745,9 @@ class Server(ThreadingHTTPServer):
                 return self.host.stats(self.events.count())
             if path == "/server/gcode_store":
                 return self.console.history(params)
+            if path == "/printer/query_endstops/status":
+                require(not params)
+                return self.endstops(report["status"])
             if path == "/printer/gcode/help":
                 require(not params)
                 commands = self.console.help(self.control)
@@ -1763,6 +1793,7 @@ class Server(ThreadingHTTPServer):
                     "list_endpoints",
                     "info",
                     "gcode/help",
+                    "query_endstops/status",
                     "gcode/script",
                     "objects/list",
                     "objects/query",

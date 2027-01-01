@@ -5118,3 +5118,72 @@ def test_studio_incidents_reconcile_on_connect_change_and_clear(client):
     stream.call("server.announcements.update", {})
     assert changes(stream) == {"PLUS4-STORAGE": "remove", "PLUS4-INTERRUPTED": "remove"}
     assert not calls
+
+
+def test_live_endstops_through_read_only_dashboard_and_console(client, monkeypatch):
+    request, calls, state, server = client
+    server.control = False
+    path = "/printer/query_endstops/status"
+    readings = {"stepper_x": "open", "stepper_y": "TRIGGERED", "stepper_z": "open"}
+    original = printctl.request
+    queried = []
+
+    def native(work, method, **params):
+        if method != "query_endstops/status":
+            return original(work, method, **params)
+        assert params == {"timeout": 3}
+        queried.append(method)
+        return dict(readings)
+
+    monkeypatch.setattr(printctl, "request", native)
+    assert request(path, key="wrong")[0] == 401
+    assert request(path + "?axis=x")[0] == 400
+    with server.endstop_lock:
+        assert request(path)[0] == 409
+    assert not queried
+    assert "query_endstops/status" in request("/printer/list_endpoints")[1]["result"]["endpoints"]
+    assert request(path)[1]["result"] == readings
+    readings.update(stepper_x="TRIGGERED", stepper_y="open")
+    assert request("/server/jsonrpc", rpc("printer.query_endstops.status"))[1]["result"] == readings
+    for command in ("M119", "QUERY_ENDSTOPS"):
+        assert command in request("/printer/gcode/help")[1]["result"]
+        assert request("/printer/gcode/script", {"script": command.lower()})[1]["result"] == "ok"
+        assert (
+            request("/server/gcode_store?count=1")[1]["result"]["gcode_store"][0]["message"]
+            == "stepper_x:TRIGGERED stepper_y:open stepper_z:open"
+        )
+    assert request("/printer/gcode/script", {"script": "M119\nG28"})[0] == 403
+    state["webhooks"]["state"] = "shutdown"
+    assert request(path)[0] == 409
+    assert len(queried) == 4
+    assert not calls
+
+
+def test_endstops_reject_stale_partial_or_unavailable_readings(client, monkeypatch):
+    request, calls, state, _ = client
+    original = printctl.request
+    path = "/printer/query_endstops/status"
+
+    def native(work, method, **params):
+        if method != "query_endstops/status":
+            return original(work, method, **params)
+        if mode == "offline":
+            raise TimeoutError("private")
+        if mode == "restart":
+            state["plus4_handover"]["instance"] = "other"
+            return {"stepper_x": "open", "stepper_y": "open", "stepper_z": "open"}
+        return mode
+
+    monkeypatch.setattr(printctl, "request", native)
+    for mode in (
+        "offline",
+        None,
+        {"stepper_x": "open"},
+        {"stepper_x": "open", "stepper_y": True, "stepper_z": "open"},
+        {"stepper_x": "open", "stepper_y": "open", "stepper_z": "open", "private": "open"},
+    ):
+        code, body = request(path)
+        assert code == 503 and "private" not in str(body)
+    mode = "restart"
+    assert request(path)[0] == 409
+    assert not calls

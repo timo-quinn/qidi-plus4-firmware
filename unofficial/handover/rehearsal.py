@@ -1344,6 +1344,15 @@ def exercise(work, process, guarded):
         wait(ready)
         assert view()["toolhead"]["homed_axes"] == "xyz"
         print("Verified dashboard cold home", flush=True)
+        switches = slicer_request(work, "/printer/query_endstops/status")["result"]
+        assert set(switches) == {"stepper_x", "stepper_y", "stepper_z"}
+        assert switches == api(work, "query_endstops/status")
+        gesture("M119")
+        last = api(work, "objects/query", objects={"query_endstops": ["last_query"]})
+        assert last["status"]["query_endstops"]["last_query"] == {
+            name: value == "TRIGGERED" for name, value in switches.items()
+        }
+        print("Verified dashboard native endstops", switches, flush=True)
         gesture("G90\nG1 X12 F7800")
         wait(ready)
         assert view()["toolhead"]["position"][0] == 12

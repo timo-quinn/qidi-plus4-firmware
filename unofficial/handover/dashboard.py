@@ -655,6 +655,8 @@ class Console:
     queries: ClassVar = {
         "M105": "Report heater temperatures",
         "M114": "Report G-code position",
+        "M119": "Query endstop states",
+        "QUERY_ENDSTOPS": "Query endstop states",
         "STATUS": "Report Klipper state",
         "HELP": "List available commands",
     }
@@ -682,7 +684,7 @@ class Console:
                 self.entries.append({"type": "response", "message": response, "time": time.time()})
                 self.events.publish("notify_gcode_response", response)
 
-    def query(self, command, status, control):
+    def query(self, command, status, control, endstops):
         if command == "M105":
             readings = []
             for name, label in (
@@ -699,6 +701,8 @@ class Console:
             if not readings:
                 raise Failure(409, "No heater samples")
             response = " ".join(readings)
+        elif command in ("M119", "QUERY_ENDSTOPS"):
+            response = " ".join(f"{name}:{state}" for name, state in endstops(status).items())
         elif command == "M114":
             position = status.get("gcode_move", {}).get("gcode_position")
             if not position or len(position) < 4:

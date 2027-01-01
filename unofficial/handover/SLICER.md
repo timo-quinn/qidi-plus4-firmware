@@ -1056,6 +1056,23 @@ Add `--control` only for an attended, commissioned bench.
   to 1,000 recent bridge entries in memory, with live responses via
   `notify_gcode_response`. The console cannot run arbitrary scripts.
 
+### Live endstops
+
+On **Tune → Endstops**, use the refresh button for a new sample. The
+authenticated `GET /printer/query_endstops/status` and JSON-RPC
+`printer.query_endstops.status` take no arguments. The console commands
+`M119` and `QUERY_ENDSTOPS` use the same read-only path. No motion or
+heater permission is required.
+
+The bridge calls [Klippy's endstop webhook](https://github.com/Klipper3d/klipper/blob/214fdb2877ff4640e9316a663c1b8b2e232c86fd/klippy/extras/query_endstops.py)
+and checks for `open` or `TRIGGERED` on `stepper_x`, `stepper_y` and
+`stepper_z`. The Plus4 uses virtual endstops. These readings cannot
+establish a homed position or confirm probe calibration. A busy query,
+a service change or a missing reading returns an error. The bridge
+does not return a cached reading on failure.
+
+### Dashboard verification
+
 In an offline Chromium session, the unmodified QIDI Tech Fluidd
 `v1.30.4-0e2802f` from Plus4 2.1.3 opened the dashboard, uploaded a job
 with **Upload & Print**, displayed progress and sent pause, resume,

@@ -28,6 +28,7 @@ READ = {
     "machine.system_info",
     "server.gcode_store",
     "printer.gcode.help",
+    "printer.query_endstops.status",
     "server.database.list",
     "server.cloud.job",
     "server.mqtt.mqtt_status",
