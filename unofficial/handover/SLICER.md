@@ -46,11 +46,71 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:10088:127.0.0.1:17125 plus4-benc
 
 Select the HTTP print host at `127.0.0.1:10088`. Use the contents of the
 private temporary key file named at startup as the slicer's API key.
-Every request requires `X-Api-Key`. A client that omits that header cannot
-use this bridge. Never forward the Klippy socket or expose this HTTP
+Send `X-Api-Key` with every HTTP request. A WebSocket can also authenticate
+using the identification message below. Never forward the Klippy socket or expose this HTTP
 listener on a public interface. Stop with Ctrl+C. By default the inbox
 and key expire on normal exit. Restart after a service change and
 configure the new key.
+
+### JSON-RPC and live status
+
+The bridge accepts [Moonraker JSON-RPC](https://moonraker.readthedocs.io/en/latest/external_api/introduction/)
+at `POST /server/jsonrpc` with the API key header and JSON content type.
+HTTP and live sessions use the same file, queue, history, printer control
+and object query handlers. File contents still use HTTP uploads and
+downloads. Messages accept named parameters, up to 64 KiB and batches
+of up to 16 calls. A batch executes in order without rollback. Send a
+request ID for each command so its outcome is visible.
+
+The optional `/websocket` transport uses the Python
+[websockets protocol layer](https://websockets.readthedocs.io/en/stable/howto/sansio.html).
+The bridge loads it only on upgrade. Tests cover version 16.0 with Python
+3.12 and an isolated Python 3.7.17 replay with version 11.0.3. The library
+is separate from the firmware. For a recent bench Python, create a
+dedicated environment on the host before running the bridge.
+
+```sh
+python3.12 -m venv "$HOME/plus4-bridge"
+"$HOME/plus4-bridge/bin/python" -m pip install websockets==16.0
+"$HOME/plus4-bridge/bin/python" -I -B /usr/local/lib/plus4-handover/slicer.py
+```
+
+Connect to `ws://127.0.0.1:10088/websocket` over the same tunnel. Use
+`127.0.0.1` or `localhost` as the host. Browser origins must match that
+host and port. Send the key in the upgrade header or authenticate within
+ten seconds using `server.connection.identify` with `client_name`,
+`version`, `type`, `url` and `api_key`. No URL credential is accepted.
+Never store a key in client source or a shared log.
+
+For example, send this after authentication to request an initial snapshot
+and [subscribe to status](https://moonraker.readthedocs.io/en/latest/external_api/printer/).
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "printer.objects.subscribe",
+  "params": {
+    "objects": {
+      "print_stats": ["filename", "state"],
+      "display_status": ["progress"],
+      "extruder": ["temperature", "target"]
+    }
+  },
+  "id": 1
+}
+```
+
+A new subscription replaces the previous one. Use an empty `objects`
+map to unsubscribe. The bridge samples every half second, sends changed
+fields through `notify_status_update` and publishes
+[notifications](https://moonraker.readthedocs.io/en/latest/external_api/jsonrpc_notifications/)
+for file and queue changes. Refresh the catalog and resubscribe after
+a disconnect. Four live connections may run at once. A slow consumer
+can be disconnected when its notification buffer fills.
+
+Only the documented subset is available. There is no raw Klippy bridge,
+unrestricted script execution, access-token service or hosted dashboard.
+The bridge does not offer full Fluidd or QIDIStudio device sessions.
 
 ### Retaining jobs across sessions
 

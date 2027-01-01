@@ -1,0 +1,339 @@
+"""Moonraker JSON-RPC subset shared by HTTP and live status sessions."""
+
+import hmac
+import json
+import secrets
+import sqlite3
+import threading
+from collections import deque
+from urllib.parse import quote
+
+if __package__:
+    from .job_library import Failure
+else:
+    from job_library import Failure
+
+LIMIT = 64 * 1024
+READ = {
+    "server.info",
+    "server.config",
+    "printer.info",
+    "printer.objects.list",
+    "printer.objects.query",
+    "server.files.list",
+    "server.files.roots",
+    "server.files.metadata",
+    "server.files.thumbnails",
+    "server.history.list",
+    "server.history.totals",
+    "server.job_queue.status",
+}
+CONTROL = {
+    "printer.print.start",
+    "printer.print.pause",
+    "printer.print.resume",
+    "printer.print.cancel",
+    "printer.gcode.script",
+    "server.history.reset_totals",
+    "server.job_queue.pause",
+    "server.job_queue.start",
+    "server.job_queue.jump",
+}
+SPECIAL = {
+    "server.files.get_directory": ("GET", "/server/files/directory"),
+    "server.history.get_job": ("GET", "/server/history/job"),
+    "server.history.delete_job": ("DELETE", "/server/history/job"),
+    "server.job_queue.post_job": ("POST", "/server/job_queue/job"),
+    "server.job_queue.delete_job": ("DELETE", "/server/job_queue/job"),
+}
+
+
+def require(value):
+    if not value:
+        raise ValueError("Invalid parameters")
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def error(code, message, number=None):
+    return {"jsonrpc": "2.0", "error": {"code": code, "message": message}, "id": number}
+
+
+def select_fields(params):
+    require(
+        set(params) == {"objects"}
+        and isinstance(params["objects"], dict)
+        and len(params["objects"]) <= 64
+    )
+    result = {}
+    for name, fields in params["objects"].items():
+        if fields is None:
+            result[name] = ""
+        else:
+            require(
+                isinstance(fields, list)
+                and len(fields) <= 128
+                and all(isinstance(x, str) and x and "," not in x for x in fields)
+            )
+            result[name] = ",".join(fields) if fields else ","
+    return result
+
+
+class Notifications:
+    """Never let a slow browser stall a file operation or print command."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.listeners = {}
+
+    def count(self):
+        with self.lock:
+            return len(self.listeners)
+
+    def connect(self, session):
+        with self.lock:
+            self.listeners[session] = deque(maxlen=16)
+
+    def disconnect(self, session):
+        with self.lock:
+            self.listeners.pop(session, None)
+
+    def publish(self, method, detail):
+        with self.lock:
+            for session, outbox in self.listeners.items():
+                if session.authorized and outbox is not None:
+                    if len(outbox) == outbox.maxlen:
+                        self.listeners[session] = None
+                    else:
+                        outbox.append({"jsonrpc": "2.0", "method": method, "params": [detail]})
+
+    def pending(self, session):
+        with self.lock:
+            outbox = self.listeners[session]
+            if outbox is None:
+                raise Failure(503, "Reconnect and reload state")
+            events = list(outbox)
+            outbox.clear()
+            return events
+
+
+class Session:
+    def __init__(self, server, *, live=False, authorized=True):
+        self.server = server
+        self.live = live
+        self.authorized = authorized
+        self.identity = secrets.randbits(52)
+        self.subscription = {}
+        self.previous = {}
+
+    def message(self, data):
+        try:
+            payload = json.loads(
+                data, object_pairs_hook=unique, parse_constant=lambda _: require(False)
+            )
+        except (ValueError, RecursionError):
+            return error(-32700, "Parse error")
+        if isinstance(payload, list):
+            if not 1 <= len(payload) <= 16:
+                return error(-32600, "Invalid batch")
+            replies = [self.respond(item) for item in payload]
+            return [r for r in replies if r is not None] or None
+        return self.respond(payload)
+
+    def respond(self, item):
+        if (
+            not isinstance(item, dict)
+            or item.get("jsonrpc") != "2.0"
+            or not isinstance(item.get("method"), str)
+            or type(item.get("id")) not in (int, str, type(None))
+        ):
+            return error(-32600, "Invalid request")
+        number = item.get("id")
+        try:
+            args = item.get("params", {})
+            require(isinstance(args, dict))
+            result = self.call(item["method"], args)
+            reply = {"jsonrpc": "2.0", "id": number, "result": result}
+        except Failure as exc:
+            reply = error(-32602 if exc.status == 400 else exc.status, exc.message, number)
+        except (ValueError, TypeError, OverflowError):
+            reply = error(-32602, "Invalid parameters", number)
+        except (OSError, RuntimeError, KeyError, sqlite3.Error):
+            reply = error(-32603, "Check printer before retrying", number)
+        return reply if "id" in item else None
+
+    def call(self, method, args):
+        if self.live and method == "server.connection.identify":
+            require(
+                all(
+                    isinstance(args.get(k), str) and args[k]
+                    for k in ("client_name", "version", "type", "url")
+                )
+            )
+            if not self.authorized or "api_key" in args:
+                key = args.get("api_key")
+                if not isinstance(key, str) or not hmac.compare_digest(
+                    key.encode(), self.server.key.encode()
+                ):
+                    raise Failure(401, "API key required")
+                self.authorized = True
+            return {"connection_id": self.identity}
+        if not self.authorized:
+            raise Failure(401, "API key required")
+        if self.live and method == "server.websocket.id":
+            return {"websocket_id": self.identity}
+        if self.live and method == "printer.objects.subscribe":
+            fields = select_fields(args)
+            if fields:
+                initial = self.server.invoke("GET", "/printer/objects/query", fields)
+            else:
+                initial = {"eventtime": self.server.snapshot()["eventtime"], "status": {}}
+            self.subscription = fields
+            self.previous = initial["status"]
+            return initial
+        if method == "printer.objects.query":
+            args = select_fields(args)
+        elif method == "server.files.delete_file":
+            require(
+                set(args) == {"path"}
+                and isinstance(args["path"], str)
+                and args["path"].startswith("gcodes/")
+            )
+            return self.server.invoke("DELETE", "/server/files/" + quote(args["path"]), {})
+        elif method == "server.job_queue.delete_job" and isinstance(args.get("job_ids"), list):
+            require(
+                all(isinstance(ticket, str) and "," not in ticket for ticket in args["job_ids"])
+            )
+            args = dict(args, job_ids=",".join(args["job_ids"]))
+        if method in READ or method in CONTROL:
+            verb, path = ("GET" if method in READ else "POST"), "/" + method.replace(".", "/")
+        elif method in SPECIAL:
+            verb, path = SPECIAL[method]
+        else:
+            raise Failure(-32601, "Method not found")
+        if method != "server.job_queue.post_job":
+            require(all(type(value) in (str, int, float, bool) for value in args.values()))
+            args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}
+        return self.server.invoke(verb, path, args)
+
+    def update(self):
+        if not self.authorized or not self.subscription:
+            return None
+        result = self.server.invoke("GET", "/printer/objects/query", self.subscription)
+        changes = {}
+        for name, values in result["status"].items():
+            before = self.previous.get(name, {})
+            changed = {k: v for k, v in values.items() if k not in before or v != before[k]}
+            if changed:
+                changes[name] = changed
+        self.previous = result["status"]
+        if changes:
+            return {
+                "jsonrpc": "2.0",
+                "method": "notify_status_update",
+                "params": [changes, result["eventtime"]],
+            }
+        return None
+
+
+def websocket(handler, authorized):
+    """Upgrade a loopback connection. Websockets is optional for HTTP hosts."""
+    import select
+    import time
+
+    try:
+        from websockets.frames import Opcode
+        from websockets.server import ServerProtocol
+    except ImportError as exc:
+        raise Failure(503, "Install the optional WebSocket dependency") from exc
+
+    server = handler.server
+    client = None
+    upgraded = False
+    if not server.sockets.acquire(False):
+        raise Failure(503, "Too many live sessions")
+    try:
+        # Give the protocol parser the original upgrade headers. Exclude
+        # credentials and unrelated HTTP headers from the handshake.
+        handshake = bytearray(handler.raw_requestline)
+        for key, value in handler.headers.raw_items():
+            if key.lower() in (
+                "connection",
+                "host",
+                "upgrade",
+                "sec-websocket-key",
+                "sec-websocket-version",
+            ):
+                handshake.extend(f"{key}: {value}\r\n".encode("latin1"))
+        protocol = ServerProtocol(max_size=LIMIT)
+        protocol.receive_data(bytes(handshake) + b"\r\n")
+        requests = protocol.events_received()
+        if len(requests) != 1:
+            raise Failure(400, "Invalid WebSocket handshake")
+        response = protocol.accept(requests[0])
+        protocol.send_response(response)
+        for data in protocol.data_to_send():
+            handler.wfile.write(data)
+        if response.status_code != 101:
+            return
+
+        upgraded = True
+        client = Session(server, live=True, authorized=authorized)
+        server.events.connect(client)
+        deadline = time.monotonic() + 10
+        refresh = time.monotonic() + 0.5
+        message = bytearray()
+        while not server.closing.is_set():
+            now = time.monotonic()
+            if not client.authorized and now >= deadline:
+                protocol.send_close(1008, "Authentication required")
+                break
+            if now >= refresh:
+                refresh = now + 0.5
+                for notice in server.events.pending(client):
+                    protocol.send_text(json.dumps(notice, allow_nan=False).encode())
+                event = client.update()
+                if event:
+                    protocol.send_text(json.dumps(event, allow_nan=False).encode())
+            for data in protocol.data_to_send():
+                if not data:
+                    return
+                handler.wfile.write(data)
+            ready, _, _ = select.select(
+                [handler.connection], [], [], max(0, refresh - time.monotonic())
+            )
+            if not ready:
+                continue
+            incoming = handler.rfile.read1(16384)
+            if not incoming:
+                return
+            protocol.receive_data(incoming)
+            for frame in protocol.events_received():
+                if frame.opcode == Opcode.BINARY:
+                    protocol.send_close(1003, "Text messages required")
+                    break
+                if frame.opcode not in (Opcode.TEXT, Opcode.CONT):
+                    continue
+                message.extend(frame.data)
+                if frame.fin:
+                    reply = client.message(message.decode("utf-8"))
+                    message.clear()
+                    if reply is not None:
+                        protocol.send_text(json.dumps(reply, allow_nan=False).encode())
+            if protocol.close_sent is not None or protocol.parser_exc is not None:
+                break
+        for data in protocol.data_to_send():
+            if data:
+                handler.wfile.write(data)
+    except (Failure, OSError, ValueError, RuntimeError, KeyError, sqlite3.Error):
+        if not upgraded:
+            raise
+        # Once upgraded, never append an HTTP error or retry a command.
+    finally:
+        if client is not None:
+            server.events.disconnect(client)
+        server.sockets.release()

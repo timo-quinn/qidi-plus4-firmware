@@ -160,6 +160,7 @@ def prepare(
             "slicer.py",
             "job_library.py",
             "job_history.py",
+            "bridge_rpc.py",
             "reporting.py",
             "studio.py",
             "premount.sh",

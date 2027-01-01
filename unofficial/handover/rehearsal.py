@@ -375,7 +375,10 @@ def slicer_request(work, path, body=None, *, studio=False):
         thread.start()
         conn = http.client.HTTPConnection(*server.server_address, timeout=30)
         headers = {"X-Api-Key": key}
-        if body:
+        if isinstance(body, dict):
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode()
+        elif body:
             headers["Content-Type"] = "multipart/form-data; boundary=example"
         try:
             conn.request("GET" if body is None else "POST", path, body, headers)
@@ -386,6 +389,55 @@ def slicer_request(work, path, body=None, *, studio=False):
         finally:
             conn.close()
             thread.join()
+
+
+def slicer_cancel(work):
+    """Exercise the live path when the optional host dependency is present."""
+    import json
+
+    from .slicer import Server
+
+    try:
+        from websockets.sync.client import connect
+    except ImportError:
+        assert slicer_request(work, "/printer/print/cancel", b"")["result"] == "ok"
+        return
+
+    key = "1" * 64
+    with Server(
+        work, key, port=0, control=True, studio_profile=True, library=work / "library"
+    ) as server:
+        worker = threading.Thread(target=server.serve_forever, args=(0.05,))
+        worker.start()
+        try:
+            with connect(
+                f"ws://127.0.0.1:{server.server_port}/websocket",
+                additional_headers={"X-Api-Key": key},
+            ) as ws:
+                ws.send(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "printer.objects.subscribe",
+                            "params": {"objects": {"print_stats": ["filename", "state"]}},
+                        }
+                    )
+                )
+                initial = json.loads(ws.recv(timeout=5))
+                assert initial["result"]["status"]["print_stats"] == {
+                    "filename": "test.gcode",
+                    "state": "paused",
+                }
+                ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "printer.print.cancel"}))
+                assert json.loads(ws.recv(timeout=5))["result"] == "ok"
+                update = json.loads(ws.recv(timeout=5))
+                assert update["method"] == "notify_status_update"
+                assert update["params"][0] == {"print_stats": {"state": "cancelled"}}
+                print("Verified live WebSocket cancellation and changed fields", flush=True)
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def slicer_start(work, *, studio=False):
@@ -880,7 +932,18 @@ def exercise(work, process, guarded):
             assert (
                 len(active) == 1 and active[0]["filename"] == "test.gcode" and active[0]["exists"]
             )
-            assert slicer_request(work, "/printer/print/cancel", b"")["result"] == "ok"
+            result = slicer_request(
+                work,
+                "/server/jsonrpc",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "printer.objects.query",
+                    "params": {"objects": {"print_stats": ["state"]}},
+                },
+            )
+            assert result["result"]["status"]["print_stats"] == {"state": "paused"}
+            slicer_cancel(work)
             print("Verified slicer upload, paused progress and cancellation", flush=True)
         else:
             printctl.operate(work, "resume-filament")

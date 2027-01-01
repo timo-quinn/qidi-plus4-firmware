@@ -534,3 +534,189 @@ def test_history_reconnect_and_service_change(client, tmp_path):
         [lost] = [j for j in jobs if j["job_id"] == record["job_id"]]
         assert lost["status"] == "interrupted" and lost["end_time"] is None
         assert server.history.totals()["job_totals"]["total_jobs"] == 1
+
+
+def rpc(method, params=None, number=1):
+    return {"jsonrpc": "2.0", "method": method, "id": number, "params": params or {}}
+
+
+def test_moonraker_rpc_uses_same_permissions_and_jobs(client):
+    request, calls, _, server = client
+    path = "/server/jsonrpc"
+    assert request(path, rpc("server.info"), key="wrong")[0] == 401
+    assert request(path, rpc("server.info"))[1]["result"]["klippy_connected"]
+    assert request("/server/files/upload", upload())[0] == 201
+    batch = [
+        rpc("server.files.list", {"root": "gcodes"}, 3),
+        rpc(
+            "printer.objects.query",
+            {"objects": {"print_stats": ["state"], "virtual_sdcard": None, "plus4_handover": None}},
+            4,
+        ),
+    ]
+    listing, query = request(path, batch)[1]
+    assert listing["id"] == 3 and listing["result"][0]["path"] == "Cube 1.gcode"
+    assert query == {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+            "eventtime": 42,
+            "status": {"print_stats": {"state": "printing"}, "virtual_sdcard": {"progress": 0.35}},
+        },
+    }
+    assert (
+        request(path, rpc("printer.objects.query", {"objects": {"print_stats": "state"}}))[1][
+            "error"
+        ]["code"]
+        == -32602
+    )
+    assert (
+        request(path, rpc("printer.objects.subscribe", {"objects": {}}))[1]["error"]["code"]
+        == -32601
+    )
+    assert request(path, rpc("printer.gcode.script", {"script": "G28"}))[1].get("error")
+    assert (
+        request(path, rpc("printer.print.start", {"filename": "Cube 1.gcode"}))[1]["result"] == "ok"
+    )
+    assert request(path, rpc("printer.gcode.script", {"script": "PAUSE"}))[1]["result"] == "ok"
+    assert request(path, rpc("server.job_queue.post_job", {"filenames": ["Cube 1.gcode"]}))[1][
+        "result"
+    ]["queued_jobs"]
+    server.control = False
+    assert request(path, rpc("server.job_queue.status"))[1]["result"]["queue_state"] == "paused"
+    assert request(path, rpc("printer.print.resume"))[1]["error"]["code"] == 403
+    assert (
+        request(path, rpc("server.files.delete_file", {"path": "gcodes/Cube 1.gcode"}))[1]["error"][
+            "code"
+        ]
+        == 403
+    )
+    assert request(path, rpc("server.history.list"))[1]["result"]["count"] == 0
+    assert calls == [("start", JOB), ("pause", None)]
+
+
+def test_websocket_identity_filters_and_live_pause(client):
+    connect = pytest.importorskip("websockets.sync.client").connect
+    _, calls, state, server = client
+    address = "127.0.0.1:" + str(server.server_port)
+    with connect(
+        "ws://" + address + "/websocket",
+        origin="http://" + address,
+        proxy=None,
+        open_timeout=3,
+        close_timeout=2,
+    ) as ws:
+
+        def call(method, params=None):
+            ws.send(json.dumps(rpc(method, params)))
+            return json.loads(ws.recv(timeout=3))
+
+        assert call("printer.print.cancel")["error"]["code"] == 401
+        info = {
+            "client_name": "fixture",
+            "type": "web",
+            "version": "1",
+            "url": "http://localhost",
+            "api_key": KEY,
+        }
+        identity = call("server.connection.identify", info)["result"]["connection_id"]
+        assert call("server.websocket.id")["result"]["websocket_id"] == identity
+        state["print_stats"]["state"] = "printing"
+        params = {"objects": {"print_stats": ["state"], "virtual_sdcard": None}}
+        sub = call("printer.objects.subscribe", params)["result"]
+        assert sub["status"] == {
+            "print_stats": {"state": "printing"},
+            "virtual_sdcard": {"progress": 0.35},
+        }
+        state["print_stats"]["state"] = "paused"
+        event = json.loads(ws.recv(timeout=3))
+        assert event == {
+            "jsonrpc": "2.0",
+            "method": "notify_status_update",
+            "params": [{"print_stats": {"state": "paused"}}, 42],
+        }
+        assert call("printer.objects.subscribe", {"objects": {}})["result"]["status"] == {}
+        assert call("printer.print.resume")["result"] == "ok"
+        assert calls == [("resume", None)]
+        assert ws.ping().wait(3)
+
+
+def test_websocket_header_auth_fragmentation_and_origin(client):
+    connect = pytest.importorskip("websockets.sync.client").connect
+    from websockets.exceptions import InvalidStatus
+
+    _, calls, state, server = client
+    url = "ws://127.0.0.1:" + str(server.server_port) + "/websocket"
+    opts = {
+        "additional_headers": {"X-Api-Key": KEY},
+        "proxy": None,
+        "open_timeout": 3,
+        "close_timeout": 2,
+    }
+    with pytest.raises(InvalidStatus):
+        connect(url, origin="https://other.example", **opts)
+    with connect(url, **opts) as ws:
+        payload = json.dumps(rpc("printer.objects.query", {"objects": {"print_stats": ["state"]}}))
+        ws.send([payload[:12], payload[12:]])
+        assert (
+            json.loads(ws.recv(timeout=3))["result"]["status"]["print_stats"]["state"] == "printing"
+        )
+        ws.send("{")
+        assert json.loads(ws.recv(timeout=3))["error"]["code"] == -32700
+        state["plus4_handover"]["instance"] = "different"
+        ws.send(json.dumps(rpc("printer.print.cancel")))
+        assert json.loads(ws.recv(timeout=3))["error"]["code"] == 409
+        assert not calls
+
+
+def test_live_file_and_queue_changes_from_http(client):
+    connect = pytest.importorskip("websockets.sync.client").connect
+    request, _, _, server = client
+    with connect(
+        "ws://127.0.0.1:" + str(server.server_port) + "/websocket",
+        additional_headers={"X-Api-Key": KEY},
+        proxy=None,
+        open_timeout=3,
+        close_timeout=2,
+    ) as ws:
+        ws.send(json.dumps(rpc("server.info")))
+        status = json.loads(ws.recv(timeout=3))["result"]
+        assert status["websocket_count"] == 1 and "job_queue" in status["components"]
+        assert request("/server/files/upload", upload())[0] == 201
+        event = json.loads(ws.recv(timeout=3))
+        assert event["method"] == "notify_filelist_changed"
+        assert event["params"][0]["action"] == "create_file"
+        assert event["params"][0]["item"]["path"] == "Cube 1.gcode"
+        assert request("/server/job_queue/job", {"filenames": ["Cube 1.gcode"]})[0] == 200
+        event = json.loads(ws.recv(timeout=3))
+        assert event["method"] == "notify_job_queue_changed"
+        assert event["params"][0]["updated_queue"][0]["filename"] == "Cube 1.gcode"
+        ws.send(json.dumps(rpc("server.job_queue.delete_job", {"all": True})))
+        assert json.loads(ws.recv(timeout=3))["result"]["queued_jobs"] == []
+        assert json.loads(ws.recv(timeout=3))["params"][0]["action"] == "jobs_removed"
+        assert request("/server/files/gcodes/Cube%201.gcode", method="DELETE")[0] == 200
+        assert json.loads(ws.recv(timeout=3))["params"][0]["action"] == "delete_file"
+
+
+def test_browser_posts_require_matching_loopback_origin_and_key(client):
+    _, calls, _, server = client
+    host = "127.0.0.1:" + str(server.server_port)
+
+    def post(origin, key=KEY):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        try:
+            conn.request(
+                "POST",
+                "/server/jsonrpc",
+                json.dumps(rpc("printer.print.pause")),
+                {"Content-Type": "application/json", "Origin": origin, "X-Api-Key": key},
+            )
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    assert post("http://" + host) == 200
+    assert post("http://" + host, "wrong") == 401
+    assert post("http://localhost:12345") == 403
+    assert post("null") == 403
+    assert calls == [("pause", None)]

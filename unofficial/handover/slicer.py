@@ -20,11 +20,12 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import printctl, studio
+    from . import bridge_rpc, printctl, studio
     from .job_history import History
     from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import bridge_rpc
     import printctl
     import studio
     from job_history import History
@@ -36,6 +37,14 @@ VERSION = "plus4-independent"
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
 QUEUE = "/server/job_queue/"
+OBJECTS = printctl.OBJECTS + (
+    "display_status",
+    "gcode_move",
+    "fan",
+    "heaters",
+    "motion_report",
+    "exclude_object",
+)
 
 
 def require(condition):
@@ -174,6 +183,9 @@ class Server(ThreadingHTTPServer):
         initial = self.snapshot()
         self.lock = threading.Lock()
         self.connections = threading.BoundedSemaphore(12)
+        self.sockets = threading.BoundedSemaphore(4)
+        self.events = bridge_rpc.Notifications()
+        self.closing = threading.Event()
         self.resources = contextlib.ExitStack()
         try:
             self.inbox = tempfile.TemporaryDirectory(dir=work)
@@ -226,6 +238,7 @@ class Server(ThreadingHTTPServer):
             monitor.join()
 
     def server_close(self):
+        self.closing.set()
         super().server_close()
         self.resources.close()
 
@@ -247,7 +260,7 @@ class Server(ThreadingHTTPServer):
             self.work,
             "objects/query",
             timeout=3,
-            objects=dict.fromkeys(printctl.OBJECTS + ("display_status",)),
+            objects=dict.fromkeys(OBJECTS),
         )
         status = report["status"]
         instance = status.get("plus4_handover", {}).get("instance")
@@ -314,7 +327,25 @@ class Server(ThreadingHTTPServer):
                 require(not params)  # Paused between jobs by design.
             else:
                 raise Failure(404, "Unknown queue operation")
-            return self.queue.status()
+            event = {
+                "job": "jobs_added",
+                "jump": "state_changed",
+                "start": "job_loaded",
+                "pause": "state_changed",
+            }
+            return self.queue_changed(event[action])
+
+    def queue_changed(self, action):
+        status = self.queue.status()
+        self.events.publish(
+            "notify_job_queue_changed",
+            {
+                "action": action,
+                "queue_state": status["queue_state"],
+                "updated_queue": status["queued_jobs"],
+            },
+        )
+        return status
 
     def item(self, name):
         item = self.library.items(self.control).get(name)
@@ -347,19 +378,134 @@ class Server(ThreadingHTTPServer):
                 path = translated
             old, identity = self.library.publish(name, path, self.profile(mode), metadata)
             path.unlink()
-            if start:
-                self.start(name, identity)
-            return {
+            change = {
                 "item": dict(self.item(name), root="gcodes"),
-                "print_started": start,
-                "print_queued": False,
                 "action": "modify_file" if old else "create_file",
             }
+            self.events.publish("notify_filelist_changed", change)
+            if start:
+                self.start(name, identity)
+            return dict(change, print_started=start, print_queued=False)
+
+    def invoke(self, method, path, params):
+        """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
+        report = self.snapshot()
+        if method == "GET":
+            if path == "/printer/info":
+                state = report["status"]["webhooks"]
+                return {
+                    "state": state["state"],
+                    "state_message": state.get("state_message", ""),
+                    "hostname": "plus4-independent",
+                    "software_version": VERSION,
+                }
+            if path == "/server/config":
+                return {
+                    "config": {
+                        "server": {"host": self.server_address[0], "port": self.server_port},
+                        "job_queue": {"automatic_transition": False},
+                    }
+                }
+            if path == "/server/info":
+                state = report["status"]["webhooks"]["state"]
+                return {
+                    "moonraker_version": VERSION,
+                    "components": ["klippy_apis", "file_manager", "history", "job_queue"],
+                    "failed_components": [],
+                    "registered_directories": ["gcodes"],
+                    "warnings": ["Independent Plus4 bridge with a limited command set"],
+                    "websocket_count": self.events.count(),
+                    "klippy_connected": True,
+                    "klippy_state": state,
+                }
+            if path in ("/printer/objects/list", "/printer/objects/query"):
+                result = query(report, params if path.endswith("/query") else None)
+                stats = result.get("status", {}).get("print_stats", {})
+                if stats.get("filename"):
+                    result["status"]["print_stats"] = dict(
+                        stats, filename=self.history.label(stats["filename"])
+                    )
+                return result
+            if path in ("/server/history/list", "/server/history/job", "/server/history/totals"):
+                self.history.observe(report, force=True)
+                if path.endswith("/totals"):
+                    require(not params)
+                    return self.history.totals()
+                return self.history.jobs(params, single=path.endswith("/job"))
+            if path in ("/server/files/metadata", "/server/files/thumbnails"):
+                require(set(params) == {"filename"})
+                return self.library.metadata(
+                    params["filename"], thumbnails=path.endswith("/thumbnails")
+                )
+            if path == QUEUE + "status":
+                require(not params)
+                return self.queue.status()
+            if path == "/server/files/roots":
+                require(not params)
+                return [self.library.root_info(self.control)]
+            if path == "/server/files/list":
+                require(params in ({}, {"root": "gcodes"}))
+                return list(self.library.items(self.control).values())
+            if path == "/server/files/directory":
+                require(
+                    params.keys() <= {"path", "extended"}
+                    and params.get("extended", "false") in ("true", "false")
+                )
+                return self.library.directory(
+                    params.get("path", "gcodes"),
+                    self.control,
+                    params.get("extended") == "true",
+                )
+            raise Failure(404, "Unknown endpoint")
+        if not self.control:
+            raise Failure(403, "Read-only bridge")
+        if method == "DELETE":
+            if path == "/server/history/job":
+                self.history.observe(report, force=True)
+                return self.history.delete(params)
+            if path == QUEUE + "job":
+                require(params == {"all": "true"} or set(params) == {"job_ids"})
+                tickets = None if "all" in params else params["job_ids"].split(",")
+                require(tickets is None or (len(tickets) <= 256 and all(tickets)))
+                with self.exclusive():
+                    self.queue.remove(tickets)
+                    return self.queue_changed("jobs_removed")
+            if not path.startswith(FILES):
+                raise Failure(404, "Unknown endpoint")
+            require(not params)
+            with self.exclusive():
+                deleted = self.library.delete(unquote(path[len(FILES) :], errors="strict"))
+                self.events.publish("notify_filelist_changed", deleted)
+                return deleted
+        require(method == "POST")
+        if path == "/server/history/reset_totals":
+            require(not params)
+            self.history.observe(report, force=True)
+            return self.history.totals(reset=True)
+        if path.startswith(QUEUE):
+            return self.queue_request(path[len(QUEUE) :], params)
+        if path == "/printer/print/start":
+            require(set(params) == {"filename"} and isinstance(params["filename"], str))
+            with self.exclusive():
+                self.start(params["filename"])
+        else:
+            if path == "/printer/gcode/script":
+                require(set(params) == {"script"} and isinstance(params["script"], str))
+                action = ACTIONS.get(params["script"].strip().upper())
+                require(action)
+            elif path in ("/printer/print/pause", "/printer/print/resume", "/printer/print/cancel"):
+                require(not params)
+                action = path.rsplit("/", 1)[1]
+            else:
+                raise Failure(404, "Unknown endpoint")
+            self.snapshot()
+            printctl.operate(self.work, action)
+        return "ok"
 
 
 def query(report, params):
     status = report["status"]
-    allowed = {k: status[k] for k in printctl.OBJECTS if k in status and k != "plus4_handover"}
+    allowed = {k: status[k] for k in OBJECTS if k in status and k != "plus4_handover"}
     sd = allowed.get("virtual_sdcard", {})
     allowed["virtual_sdcard"] = {k: v for k, v in sd.items() if k != "file_path"}
     allowed["display_status"] = status.get("display_status") or {"progress": sd.get("progress", 0)}
@@ -425,137 +571,77 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         server = self.server
         keys = self.headers.get_all("X-Api-Key", [])
-        if len(keys) != 1 or not hmac.compare_digest(keys[0].encode(), server.key.encode()):
+        authorized = len(keys) == 1 and hmac.compare_digest(keys[0].encode(), server.key.encode())
+        upgrade = self.command == "GET" and self.path == "/websocket"
+        if not authorized and (keys or not upgrade):
             raise Failure(401, "API key required")
-        if self.headers.get("Origin") or self.headers.get("Transfer-Encoding"):
-            raise Failure(403, "Direct slicer requests only")
+        hosts = self.headers.get_all("Host", [])
+        origins = self.headers.get_all("Origin", [])
+        if (upgrade or origins) and (
+            len(hosts) != 1
+            or not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", hosts[0])
+            or (origins and origins not in (["http://" + hosts[0]], ["https://" + hosts[0]]))
+        ):
+            raise Failure(403, "Matching loopback origin required")
+        if "Transfer-Encoding" in self.headers or (upgrade and "Content-Length" in self.headers):
+            raise Failure(403, "Unsupported transport")
+        if upgrade:
+            return bridge_rpc.websocket(self, authorized)
         url = urlsplit(self.path)
         require(not url.scheme and not url.netloc and not url.fragment)
         params = unique(parse_qsl(url.query, keep_blank_values=True, max_num_fields=64))
-        report = server.snapshot()
         path = url.path
         if self.command == "GET":
             if path == "/api/version":
+                server.snapshot()
                 return 200, {
                     "api": "0.1",
                     "server": VERSION,
                     "text": "OctoPrint compatibility / " + VERSION,
                 }
-            if path == "/server/info":
-                state = report["status"]["webhooks"]["state"]
-                return 200, {
-                    "result": {
-                        "moonraker_version": VERSION,
-                        "klippy_connected": True,
-                        "klippy_state": state,
-                    }
-                }
-            if path in ("/printer/objects/list", "/printer/objects/query"):
-                result = query(report, params if path.endswith("/query") else None)
-                stats = result.get("status", {}).get("print_stats", {})
-                if stats.get("filename"):
-                    result["status"]["print_stats"] = dict(
-                        stats, filename=server.history.label(stats["filename"])
-                    )
-                return 200, {"result": result}
-            if path in ("/server/history/list", "/server/history/job", "/server/history/totals"):
-                server.history.observe(report, force=True)
-                if path.endswith("/totals"):
-                    require(not params)
-                    return 200, {"result": server.history.totals()}
-                return 200, {"result": server.history.jobs(params, single=path.endswith("/job"))}
-            if path in ("/server/files/metadata", "/server/files/thumbnails"):
-                require(set(params) == {"filename"})
-                return 200, {
-                    "result": server.library.metadata(
-                        params["filename"], thumbnails=path.endswith("/thumbnails")
-                    )
-                }
             if path.startswith(FILES):
                 require(not params)
+                server.snapshot()
                 return self.download(unquote(path[len(FILES) :], errors="strict"))
-            if path == QUEUE + "status":
-                require(not params)
-                return 200, {"result": server.queue.status()}
-            if path == "/server/files/roots":
-                require(not params)
-                return 200, {"result": [server.library.root_info(server.control)]}
-            if path == "/server/files/list":
-                require(params in ({}, {"root": "gcodes"}))
-                return 200, {"result": list(server.library.items(server.control).values())}
-            if path == "/server/files/directory":
-                require(
-                    params.keys() <= {"path", "extended"}
-                    and params.get("extended", "false") in ("true", "false")
-                )
-                return 200, {
-                    "result": server.library.directory(
-                        params.get("path", "gcodes"),
-                        server.control,
-                        params.get("extended") == "true",
-                    )
-                }
-            raise Failure(404, "Unknown endpoint")
-        if not server.control:
-            raise Failure(403, "Read-only bridge")
         lengths = self.headers.get_all("Content-Length", [])
         require(len(lengths) <= 1)
         length = int(lengths[0]) if lengths else 0
         require(0 <= length <= MAX_JOB + MAX_FIELDS * 12)
-        if self.command == "DELETE":
-            if path == "/server/history/job":
-                require(not length)
-                server.history.observe(report, force=True)
-                return 200, {"result": server.history.delete(params)}
-            if path == QUEUE + "job":
-                require(not length and (params == {"all": "true"} or set(params) == {"job_ids"}))
-                tickets = None if "all" in params else params["job_ids"].split(",")
-                require(tickets is None or (len(tickets) <= 256 and all(tickets)))
-                with server.exclusive():
-                    server.queue.remove(tickets)
-                    return 200, {"result": server.queue.status()}
-            if not path.startswith(FILES):
-                raise Failure(404, "Unknown endpoint")
-            require(not length and not params)
-            with server.exclusive():
-                return 200, {
-                    "result": server.library.delete(unquote(path[len(FILES) :], errors="strict"))
-                }
-        if path == "/server/files/upload":
+        if self.command == "POST" and path == "/server/jsonrpc":
+            require(
+                not params
+                and 0 < length <= bridge_rpc.LIMIT
+                and self.headers.get_content_type() == "application/json"
+            )
+            data = self.rfile.read(length)
+            require(len(data) == length)
+            response = bridge_rpc.Session(server).message(data)
+            if response is None:
+                self.send_response(204)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return None
+            return 200, response
+        if self.command != "GET" and not server.control:
+            raise Failure(403, "Read-only bridge")
+        if self.command == "POST" and path == "/server/files/upload":
+            server.snapshot()
             require(
                 not params and length and self.headers.get_content_type() == "multipart/form-data"
             )
             return 201, server.store(self.rfile, length, self.headers.get_boundary())
         if length:
-            require(length <= MAX_FIELDS and self.headers.get_content_type() == "application/json")
+            require(
+                self.command == "POST"
+                and length <= MAX_FIELDS
+                and self.headers.get_content_type() == "application/json"
+            )
             data = self.rfile.read(length)
             require(len(data) == length)
             body = json.loads(data, object_pairs_hook=unique)
             require(isinstance(body, dict) and not params.keys() & body.keys())
             params.update(body)
-        if path == "/server/history/reset_totals":
-            require(not params)
-            server.history.observe(report, force=True)
-            return 200, {"result": server.history.totals(reset=True)}
-        if path.startswith(QUEUE):
-            return 200, {"result": server.queue_request(path[len(QUEUE) :], params)}
-        if path == "/printer/print/start":
-            require(set(params) == {"filename"} and isinstance(params["filename"], str))
-            with server.exclusive():
-                server.start(params["filename"])
-        else:
-            if path == "/printer/gcode/script":
-                require(set(params) == {"script"} and isinstance(params["script"], str))
-                action = ACTIONS.get(params["script"].strip().upper())
-                require(action)
-            elif path in ("/printer/print/pause", "/printer/print/resume", "/printer/print/cancel"):
-                require(not params)
-                action = path.rsplit("/", 1)[1]
-            else:
-                raise Failure(404, "Unknown endpoint")
-            server.snapshot()
-            printctl.operate(server.work, action)
-        return 200, {"result": "ok"}
+        return 200, {"result": server.invoke(self.command, path, params)}
 
     def do_GET(self):
         try:
