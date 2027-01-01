@@ -474,7 +474,7 @@ def cycle(session, port, work, stop):
         }
         if getattr(session, "gestures", []) in ([press], [press, dict(press, type_id=0)]):
             catalog = panel_files.read(work, current["status"])
-            if catalog and (not box_page or panel_files.box_available(current["status"])):
+            if catalog and (not box_page or panel_files.material_page(current["status"])):
                 return panel_files.browse(
                     session,
                     display,

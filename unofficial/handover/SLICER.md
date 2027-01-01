@@ -899,7 +899,17 @@ and marks present spools
 without a current label with `?`. It checks the label against fresh sensor
 counters independently of the bridge. Tap Back to return to Controls.
 A missing catalogue or lost Box ends the view. [Stationary tag reads](#read-a-stationary-spool)
-require separate commissioning. The external spool selector remains unsupported.
+require separate commissioning.
+
+An external-spool profile shows its inlet beside the four lanes on page
+114. Page 113 shows just the inlet in replays without a Box. The current
+installer still requires a retained Box. A clear inlet reads `Empty`.
+A detected spool shows its assigned type and colour, or `?` without a
+current label. If the panel observes removal, loss of switch evidence or
+an occupied Box path, it suppresses that assignment. Assign the spool again
+through the bridge after replacement. Swaps between samples can go
+undetected. The external field is read-only. It cannot load, heat or edit
+the spool.
 
 The read-only view also follows standalone service operations. During
 insertion the lane cycles through `Wait`, `Insert` and `Park`. A latched
@@ -938,7 +948,9 @@ identity throughout the operation. A lost acknowledgement is never retried.
 
 In the 2.1.3 display decompilation, Control page 35 widget 13 opens
 `SlotParamsSetConfirm` (lines 158648–158651). Lines 93440–93448 choose
-page 114 when a Box is present. Lines 99046–99061 and 103907–104475
+page 114 with a Box or 113 without one. `ShowZeroBoxPage`
+(93608–93679) and `RefreshSlot` (99046–99061, 103879–103929) use
+`t1` for external slot 16. Lines 99046–99061 and 103907–104475
 in `RefreshSlot` assign `t5`, `t6`, `t13` and `t14` to the four lanes
 after the external spool. Widget 1 goes back to page 35 (160986–160990).
 The page dispatcher (160991–161050) assigns selectors 11–14 to `p6`–`p9`.

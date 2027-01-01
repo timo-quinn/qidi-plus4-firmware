@@ -356,6 +356,29 @@ def box_available(status):
     )
 
 
+def external_profile(status):
+    service = status["plus4_handover"]
+    return "slot" in service and service["slot"] is None and service.get("colour") is None
+
+
+def material_page(status):
+    if box_available(status):
+        return 114
+    switch = status.get("filament_switch_sensor filament", {})
+    if (
+        external_profile(status)
+        and switch.get("enabled") is True
+        and type(switch.get("filament_detected")) is bool
+        and not any(
+            name.startswith("plus4_box ")
+            or name in ("box_extras", "multi_color_controller", "plus4_box_guard")
+            for name in status
+        )
+    ):
+        return 113
+    return None
+
+
 BOX_PROGRESS = {
     "box_start": "Start",
     "box_insert_wait": "Wait",
@@ -551,29 +574,61 @@ class BoxSelection:
         return [request, stamp, panel, action, f"slot{lane}", evidence]
 
 
+def material_style(value, revision):
+    if (
+        isinstance(value, list)
+        and len(value) == 3
+        and type(value[0]) is type(revision)
+        and value[0] == revision
+        and isinstance(value[1], str)
+        and re.fullmatch("[A-Za-z0-9][A-Za-z0-9 .+_/-]{0,15}", value[1])
+        and isinstance(value[2], str)
+        and re.fullmatch("#[0-9a-fA-F]{6}", value[2])
+    ):
+        r, g, b = bytes.fromhex(value[2][1:])
+        background = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+        foreground = 0 if 299 * r + 587 * g + 114 * b >= 128000 else 65535
+        return value[1], background, foreground
+    return "?", 16904, 65535
+
+
+def external_lines(session, status, materials):
+    switch = status.get("filament_switch_sensor filament", {})
+    box = status.get("plus4_box box1")
+    guard = status.get("plus4_box_guard")
+    clear = (box is None or box.get("path_occupied") is False) and (
+        not guard
+        or guard.get("state") == "disarmed"
+        and guard.get("latched") is False
+        and guard.get("slot") is None
+    )
+    detected = switch.get("filament_detected") if switch.get("enabled") is True and clear else None
+    value = materials.get("16") if isinstance(materials, dict) else None
+    revision = value[0] if isinstance(value, list) and value else None
+    label, background, foreground = "?", 16904, 65535
+    if isinstance(revision, str) and re.fullmatch("[0-9a-f]{32}", revision):
+        if detected is not True:
+            # The bridge can lag a panel sample. A return to present must
+            # wait for a new assignment, even across a page change.
+            session.lost_external = revision
+        elif revision != getattr(session, "lost_external", None):
+            label, background, foreground = material_style(value, revision)
+    if detected is False:
+        label = "Empty"
+    return [f"t1.bco={background}", f"t1.pco={foreground}", f't1.txt="{label}"', "vis t1,1"]
+
+
 def box_lines(status, materials, notice=None):
-    """Page 114. Only the four verified Box fields, excluding the external spool."""
+    """Page 114. The four Box fields are independent of the external spool."""
     box = status["plus4_box box1"]
     lines = []
     for lane, field in enumerate(("t5", "t6", "t13", "t14")):
-        label = "?"
-        background, foreground = 16904, 65535
-        value = materials.get(str(lane)) if isinstance(materials, dict) else None
-        if (
-            box["present"][lane]
-            and isinstance(value, list)
-            and len(value) == 3
-            and type(value[0]) is int
-            and value[0] == box["lane_changes"][lane]
-            and isinstance(value[1], str)
-            and re.fullmatch("[A-Za-z0-9][A-Za-z0-9 .+_/-]{0,15}", value[1])
-            and isinstance(value[2], str)
-            and re.fullmatch("#[0-9a-fA-F]{6}", value[2])
-        ):
-            label = value[1]
-            r, g, b = bytes.fromhex(value[2][1:])
-            background = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
-            foreground = 0 if 299 * r + 587 * g + 114 * b >= 128000 else 65535
+        value = (
+            materials.get(str(lane))
+            if box["present"][lane] and isinstance(materials, dict)
+            else None
+        )
+        label, background, foreground = material_style(value, box["lane_changes"][lane])
         visible = box["present"][lane]
         if notice and notice[0] in (None, lane):
             label = notice[1]
@@ -604,9 +659,10 @@ def browse(
         if port.write(frame) != len(frame):
             raise OSError("Short library refresh")
 
+    materials_page = material_page(status) if box_page else None
     if opening:
         session.browser = Browser()
-        write((b"page 114" if box_page else b"page 4") + END)
+        write(f"page {materials_page if box_page else 4}".encode("ascii") + END)
 
     def confirm(page):
         write(PAGE_QUERY)
@@ -614,7 +670,7 @@ def browse(
             raise ValueError("Unconfirmed library page")
 
     if box_page:
-        source = 114 if opening else session.page
+        source = materials_page if opening else session.page
     else:
         source = 5 if session.browser.selection else 4
     confirm(source)
@@ -622,7 +678,7 @@ def browse(
         not catalog
         or report.get("widget") == 33
         or box_page
-        and (report.get("widget") == 1 or not box_available(status))
+        and (report.get("widget") == 1 or materials_page != (114 if source == 133 else source))
     ):
         # Reuse the home page's paired idle-to-print checks before leaving the browser.
         destination = actions.follow_job(session.confirmed, 3, status) or (
@@ -663,7 +719,9 @@ def browse(
             session.browser = Browser()
             report.pop("widget", None)
         message = None
-        if page == 133:
+        if page == 113:
+            lines = external_lines(session, status, catalog.materials)
+        elif page == 133:
             lines, message = session.browser.settings.update(status, catalog, report, session.stamp)
             route = catalog.reload_route if widget == 6 else catalog.box_route
         else:
@@ -672,6 +730,8 @@ def browse(
             pending = selection.request
             notice = selection.update(status, catalog, report, session.stamp)
             lines = box_lines(status, catalog.materials, notice)
+            if external_profile(status):
+                lines.extend(external_lines(session, status, catalog.materials))
             if selection.request and not pending:
                 message = selection.message(session.stamp, widget)
         for line in lines:
@@ -747,6 +807,7 @@ def refresh(session, port, work, stop, sample):
         if (
             (session.page, packet)
             in (
+                (113, bytes([101, 35, 13, 0]) + END),
                 (114, bytes([101, 35, 13, 0]) + END),
                 (133, bytes([101, 114, 20, 0]) + END),
                 (114, bytes([101, 133, 2, 0]) + END),
@@ -759,7 +820,7 @@ def refresh(session, port, work, stop, sample):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page not in (114, 133)
+                session.page not in (113, 114, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
@@ -807,5 +868,5 @@ def refresh(session, port, work, stop, sample):
         catalog,
         False,
         work,
-        box_page=session.page in (114, 133),
+        box_page=session.page in (113, 114, 133),
     )

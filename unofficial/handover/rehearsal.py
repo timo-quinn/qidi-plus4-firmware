@@ -2334,6 +2334,35 @@ def exercise(work, process, guarded):
         elif (work / "remote").exists():
             remote_start(work, [])
         elif (work / "panel-resume").exists():
+            from .slicer import Server
+
+            presets = work / "external.json"
+            presets.write_text(
+                '{"Example PLA":{"type":"PLA","filament_id":"PLA01","filament_vendor":"Example","nozzle_temperature":[190,220],"box_temperature_range_low":["0"],"box_temperature_range_high":["40"]}}'
+            )
+            with Server(
+                work, "b" * 64, port=0, panel_files=True, control=True, filament_presets=presets
+            ) as view:
+                assert (
+                    view.invoke(
+                        "POST",
+                        "/printer/gcode/script",
+                        {
+                            "script": "UPDATE_FILAMENT_INFORMATION SLOT=16 FILAMENT=PLA COLOR=00ff00 VENDOR=Example"
+                        },
+                    )
+                    == "ok"
+                )
+                view.refresh_panel()
+                session = accessories.panel_session()
+                panel_cycle(work, session, 3)
+                panel_cycle(work, session, 3, 34, 35)
+                spool = panel_cycle(work, session, 35, 13, 114)
+                assert b't1.txt="PLA"\xff\xff\xff' in spool["frames"]
+                assert b"t1.bco=2016\xff\xff\xff" in spool["frames"]
+                assert panel_cycle(work, session, 114, 1, 35)["page"] == 35
+                assert not view.panel_response
+                print("Verified external spool label on passive Box page", flush=True)
             ordinary = work / "ordinary.gcode"
             ordinary.write_bytes((work / "test.gcode").read_bytes().replace(b"M600\n", b"PAUSE\n"))
             printctl.operate(work, "start", ordinary)

@@ -600,7 +600,7 @@ class Server(ThreadingHTTPServer):
                 self.panel_response,
                 self.usb,
                 self.pictures.folder.name if self.pictures else "",
-                self.box_view.panel_labels(),
+                self.box_view.panel_labels(include_external=True),
                 levelling=self.panel_levelling,
                 box_route=Path(self.inbox.name).name if self.panel_box_service else "",
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",

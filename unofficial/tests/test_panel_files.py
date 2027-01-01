@@ -890,3 +890,57 @@ def test_read_only_panel_shows_insert_and_keeps_fault_after_lane_loss(slots):
     assert b't13.txt="?"' in frames and b"vis t5,0" in frames
     colour.update(phase="idle", fault_slot=None, fault_phase=None)
     assert b"vis t6,0" in tick(114, 12)[1]
+
+
+@pytest.mark.parametrize("passive", [False, True])
+def test_external_spool_page_follows_assignment_and_rejects_stale_label(
+    slots, replay, passive, tmp_path
+):
+    tick, status = slots
+    _, server, _ = replay
+    status["plus4_handover"]["slot"] = None
+    if not passive:
+        del status["plus4_box box1"]
+        del status["plus4_box_guard"]
+        server.box_view = slicer.box_view.BoxView(tmp_path / "synthetic.json")
+    page = 114 if passive else 113
+    switch = status["filament_switch_sensor filament"]
+    switch["filament_detected"] = True
+    command = "UPDATE_FILAMENT_INFORMATION SLOT=16 FILAMENT=Green COLOR=ff0000 VENDOR=Example"
+
+    def assign():
+        assert server.invoke("POST", "/printer/gcode/script", {"script": command}) == "ok"
+        server.refresh_panel()
+
+    assign()
+    observed, frames = tick(35, 13, page)
+    assert observed == page and b't1.txt="PLA"' in frames and b"t1.bco=63488" in frames
+    for widget in (2, 3, 4, 6, 10):
+        assert tick(page, widget)[0] == page
+        assert not server.panel_response
+    switch["filament_detected"] = False
+    assert b't1.txt="Empty"' in tick(page)[1]
+    switch["filament_detected"] = True
+    assert b't1.txt="?"' in tick(page)[1]
+    assign()
+    assert b't1.txt="PLA"' in tick(page)[1]
+    if passive:
+        status["plus4_box box1"]["path_occupied"] = True
+        assert b't1.txt="?"' in tick(page)[1]
+    assert tick(page, 1, 35)[0] == 35
+
+
+def test_external_spool_page_requires_confirmed_topology_and_switch(slots):
+    tick, status = slots
+    del status["plus4_box box1"]
+    del status["plus4_box_guard"]
+    assert tick(35, 13)[0] == 35
+    status["plus4_handover"]["slot"] = None
+    switch = status["filament_switch_sensor filament"]
+    switch["enabled"] = False
+    assert tick(35, 13)[0] == 35
+    switch["enabled"] = True
+    assert tick(35, 13, 113)[0] == 113
+    assert b't1.txt="Empty"' in tick(113, bytes([101, 35, 13, 0]) + END)[1]
+    switch["enabled"] = False
+    assert tick(113, None, 3)[0] == 3

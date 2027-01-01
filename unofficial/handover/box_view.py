@@ -8,6 +8,7 @@ import shlex
 import stat
 import threading
 import time
+import uuid
 
 if __package__:
     from .job_library import Failure
@@ -333,12 +334,20 @@ class BoxView:
         self.last = -1
         self.seen = False
 
-    def panel_labels(self):
+    def panel_labels(self, *, include_external=False):
         with self.lock:
-            return {
+            labels = {
                 str(lane): [counter, info["filament_type"], info["color_rgb_str"][0]]
                 for lane, (counter, info) in self.labels.items()
             }
+
+            if include_external and self.external:
+                labels["16"] = [
+                    self.external_revision,
+                    self.external["filament_type"],
+                    self.external["color_rgb_str"][0],
+                ]
+            return labels
 
     def tag_label(self, catalog, lane, sample):
         # The retained Box protocol returns two indices. Vendor 1 is a
@@ -461,6 +470,7 @@ class BoxView:
                 if lane == 16:
                     if not supplied:
                         raise Failure(409, "Check external spool and inlet switch")
+                    self.external_revision = uuid.uuid4().hex
                     self.external = dict(info, filament_per=None)
                     return None
                 if (
