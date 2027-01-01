@@ -284,6 +284,7 @@ class Session:
         self.services = {}
         self.identified = False
         self.fluidd = False
+        self.studio_incidents = None
         self.flush_at = None
         self.previous = {}
 
@@ -364,6 +365,7 @@ class Session:
             if kind == "desktop" and args["client_name"].lower() == "qidistudio":
                 # Send the first available sample even without a machine.proc_stats request.
                 self.stats_sample = {}
+                self.studio_incidents = {}
             self.fluidd = kind == "web" and args["client_name"].lower() in (
                 "qidi tech",
                 "fluidd",
@@ -463,6 +465,14 @@ class Session:
                 "method": "notify_cloud_job_state",
                 "params": [{"data": data}],
             }
+
+        if self.authorized and self.studio_incidents is not None:
+            for data in self.server.announcements.studio_changes(self.studio_incidents):
+                yield {
+                    "jsonrpc": "2.0",
+                    "method": "notify_agent_event",
+                    "params": [{"agent": "plus4", "event": "error", "data": data}],
+                }
 
     def service_update(self):
         """Track service changes separately from Klipper object subscriptions."""

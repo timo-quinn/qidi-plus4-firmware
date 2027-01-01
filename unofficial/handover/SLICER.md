@@ -1128,6 +1128,22 @@ An interruption notice alone cannot establish that a recovery checkpoint
 exists or that continuation is possible. No job names, private service
 tickets or raw device errors are included.
 
+An authenticated `desktop` socket identifying as `QIDIStudio` also receives
+`notify_agent_event` with `agent` set to `plus4` and `event` set to `error`.
+The [desktop reader](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1412-L1469)
+uses `data.event` and [the fields in `data.results`](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.hpp#L89-L96).
+The bridge sends `update` for each active condition and `remove` for
+each inactive one at connection, then sends only changes. This clears
+old notices on reconnect. Dismissing a Fluidd notice leaves the desktop
+alert active until the condition clears.
+
+The independent codes are `PLUS4-BOX`, `PLUS4-STORAGE` and
+`PLUS4-INTERRUPTED`. Each message uses type and weight 1, no popup
+and a local description in `prossess_message`. These local messages
+stay off MQTT. Tests exercise the event format and state changes.
+The stock agent's full error catalogue, `GetAll` request and desktop
+rendering remain unverified.
+
 Use the Fluidd notification bell or `GET /server/announcements/list`.
 `include_dismissed=false` hides dismissed rows. The bridge observes the
 native status during its regular sample. An incident disappears when its

@@ -96,6 +96,29 @@ class Announcements:
             self.events.publish("notify_announcement_update", {"entries": self.entries()})
             return True
 
+    def studio_changes(self, previous):
+        # Reconcile our own three codes on connection, including stale errors
+        # that cleared while the desktop was offline. Dismissals are local to Fluidd.
+        with self.lock:
+            current = {kind: row["entry_id"] for kind, (_, row) in self.current.items()}
+        for kind, (title, description) in MESSAGES.items():
+            incident = current.get(kind)
+            if kind in previous and previous[kind] == incident:
+                continue
+            previous[kind] = incident
+            yield {
+                "event": "update" if incident else "remove",
+                "results": {
+                    "error_code": "PLUS4-" + kind.upper(),
+                    "error_message": title,
+                    "error_type": 1,
+                    "error_weight": 1,
+                    "error_popup": False,
+                    # The desktop reader uses this spelling.
+                    "prossess_message": description,
+                },
+            }
+
     def wake(self, now):
         with self.lock:
             for _, row in self.current.values():

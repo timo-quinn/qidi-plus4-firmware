@@ -4992,6 +4992,11 @@ def test_studio_desktop_live_config_tracks_updates_and_reset(client):
         ws.send(json.dumps(rpc("server.connection.identify", dict(args, api_key=KEY))))
         assert "connection_id" in json.loads(ws.recv(timeout=3))["result"]
 
+        for _ in range(3):
+            initial = json.loads(ws.recv(timeout=4))
+            assert initial["method"] == "notify_agent_event"
+            assert initial["params"][0]["data"]["event"] == "remove"
+
         def check(expected):
             for _ in range(4):
                 notice = json.loads(ws.recv(timeout=4))
@@ -5048,3 +5053,68 @@ def test_studio_transfer_notification_on_authenticated_socket(client, failure):
                 "method": "notify_cloud_job_state",
                 "params": [{"data": summary}],
             }
+
+
+def test_studio_incidents_reconcile_on_connect_change_and_clear(client):
+    _, calls, status, server = client
+
+    def desktop():
+        stream = slicer.bridge_rpc.Session(server, live=True)
+        server.events.connect(stream)
+        stream.call(
+            "server.connection.identify",
+            {
+                "type": "desktop",
+                "client_name": "QIDIStudio",
+                "version": "1",
+                "url": "https://example.org",
+            },
+        )
+        return stream
+
+    def changes(session):
+        result = {}
+        for notice in session.notifications():
+            if notice["method"] != "notify_agent_event":
+                continue
+            [detail] = notice["params"]
+            assert detail["event"] == "error" and detail["agent"] == "plus4"
+            data = detail["data"]
+            row = data["results"]
+            assert type(row["error_type"]) is int and row["error_type"] > 0
+            assert type(row["error_weight"]) is int and row["error_popup"] is False
+            assert row["error_message"] and row["prossess_message"]
+            assert "sensitive" not in json.dumps(row) and "tmpabcde" not in json.dumps(row)
+            result[row["error_code"]] = data["event"]
+        return result
+
+    other = slicer.bridge_rpc.Session(server, live=True)
+    server.events.connect(other)
+    status["plus4_handover"]["colour"] = {"phase": "fault", "fault_id": "sensitive"}
+    [box] = other.call("server.announcements.update", {})["entries"]
+    stream = desktop()
+    assert changes(stream) == {
+        "PLUS4-BOX": "update",
+        "PLUS4-STORAGE": "remove",
+        "PLUS4-INTERRUPTED": "remove",
+    }
+    assert not changes(stream) and not changes(other)
+    stream.call("server.announcements.dismiss", {"entry_id": box["entry_id"]})
+    assert not changes(stream)
+    status["plus4_handover"]["colour"] = None
+    status["plus4_run_log"] = {
+        "version": 1,
+        "storage": "fault",
+        "recent": [["a" * 32, "tmpabcde123.gcode", "interrupted", 1720000000, 15, 10, 22]],
+    }
+    stream.call("server.announcements.update", {})
+    assert changes(stream) == {
+        "PLUS4-BOX": "remove",
+        "PLUS4-STORAGE": "update",
+        "PLUS4-INTERRUPTED": "update",
+    }
+    assert changes(desktop())["PLUS4-BOX"] == "remove"
+    status["plus4_run_log"] = {"storage": "ready", "recent": []}
+    stream.call("server.announcements.update", {})
+    assert changes(stream) == {"PLUS4-STORAGE": "remove", "PLUS4-INTERRUPTED": "remove"}
+    assert not calls
