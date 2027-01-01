@@ -284,6 +284,8 @@ class Colours:
         self.profile = json.loads(config.get("colours"))
         self.path = ServicePath(self.profile["service"])
         self.automatic = self.profile.get("automatic")
+        if self.automatic and "eject_mm" in self.automatic:
+            printing.check_eject(self.profile)
         if self.automatic and "standalone" in self.automatic:
             printing.check_transit(self.automatic["standalone"], self.profile["service"])
         if self.automatic and "purge_by_tool_mm" in self.automatic:
@@ -408,6 +410,7 @@ class Colours:
             "phase": self.phase,
             "auto_reload": self.auto_reload,
             "standalone": "standalone" in (self.automatic or {}),
+            "eject_slots": sorted((self.automatic or {}).get("eject_mm", {})),
             "operation_slot": self.operation_slot(),
             "automatic": bool(self.automatic),
             "materials": {
@@ -455,7 +458,14 @@ class Colours:
         if mutex.test():
             raise req.error("Command in progress")
         with mutex:
-            if action in ("box-load", "box-unload", "panel-box-load", "panel-box-unload"):
+            if action in (
+                "box-load",
+                "box-unload",
+                "box-eject",
+                "panel-box-load",
+                "panel-box-unload",
+                "panel-box-eject",
+            ):
                 panel = action.startswith("panel-")
                 if req.get_client_connection().is_closed():
                     raise req.error("Box service client disconnected")
@@ -466,6 +476,7 @@ class Colours:
                         action in ("box-load", "panel-box-load"),
                         req.get_float("print_time"),
                         now,
+                        eject=action in ("box-eject", "panel-box-eject"),
                         panel=req.get_str("panel") if panel else None,
                         evidence=req.get_dict("evidence") if panel else None,
                     )

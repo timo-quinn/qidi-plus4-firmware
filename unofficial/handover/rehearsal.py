@@ -80,6 +80,12 @@ def load_config(config):
                 reactor = printer.get_reactor()
                 box = printer.lookup_object(MONITOR)
                 switch = printer.lookup_object(SWITCH).runout_helper
+                if devices.colours.phase == "box_eject":
+                    assert target < 0
+                    stuck = Path("standalone").read_text() == "standalone-eject-stuck"
+                    if not stuck and target <= -0.5:
+                        box.on_sample(reactor.monotonic(), box.sample | 2)
+                    return
                 # Remove from the inlet before releasing the shared path.
                 path = target > 0 or target == -0.25
                 if devices.colours.phase in ("end_withdrawing", "box_withdraw"):
@@ -1295,7 +1301,7 @@ def exercise(work, process, guarded):
             def service(command, lane=1):
                 script = command + "_FILAMENT_CONTROL SLOT=" + str(lane)
                 targets = []
-                if case == "standalone-panel":
+                if case in ("standalone-panel", "standalone-eject-panel"):
                     from .slicer import Server as PanelService
 
                     with PanelService(
@@ -1313,7 +1319,9 @@ def exercise(work, process, guarded):
                         assert panel_cycle(work, session, 35, 13, 114)["page"] == 114
                         frame = panel_cycle(work, session, 114, 11 + lane)
                         assert any(f.startswith(b't6.txt="Sel 2"') for f in frame["frames"]), frame
-                        panel_cycle(work, session, 114, 3 if command == "LOAD" else 4)
+                        panel_cycle(
+                            work, session, 114, {"LOAD": 3, "UNLOAD": 4, "EJECT": 2}[command]
+                        )
                         wait(lambda: bridge.panel_response, 3)
                         assert bridge.panel_response[1] == "accepted", bridge.panel_response
                         print("Verified page 114", command, flush=True)
@@ -1332,6 +1340,7 @@ def exercise(work, process, guarded):
                             "standalone-slip": "box_purge",
                             "standalone-blocked": "box_withdraw",
                             "standalone-loss": "box_heat",
+                            "standalone-eject-stuck": "box_eject",
                         }.get(case), colour
                         return True
                     if phase == "box_heat":
@@ -1353,9 +1362,25 @@ def exercise(work, process, guarded):
 
                 wait(done, 45)
                 data = status()
-                assert ("box_heat" in phases or (loss and lane == 0)) and data["extruder"][
-                    "target"
-                ] == 0
+                assert data["extruder"]["target"] == 0
+                if command == "EJECT":
+                    colour = data["plus4_handover"]["colour"]
+                    assert data["plus4_box_guard"]["state"] == "disarmed"
+                    if case == "standalone-eject-stuck":
+                        assert colour["phase"] == "fault" and "Eject limit" in colour["reason"], (
+                            colour
+                        )
+                        assert not targets and data[MONITOR]["present"][1]
+                    else:
+                        assert "box_eject_settle" in phases and colour["phase"] == "idle", colour
+                        assert not data[MONITOR]["present"][1] and data[MONITOR]["present"][0]
+                        loaded = case == "standalone-eject-panel"
+                        assert targets == ([215] if loaded else [])
+                        assert (work / "cut-visited").exists() is loaded
+                    assert data["toolhead"]["position"][:3] == [10, 10, 1]
+                    print("Verified standalone ejection", case, phases, flush=True)
+                    return
+                assert "box_heat" in phases or (loss and lane == 0)
                 assert data["virtual_sdcard"]["file_path"] is None
                 assert data["print_stats"]["state"] == "standby"
                 if abort or slip or (blocked and command == "UNLOAD") or (loss and lane == 0):
@@ -1393,6 +1418,12 @@ def exercise(work, process, guarded):
                 )
                 print("Verified standalone", command, phases, flush=True)
 
+            if case.startswith("standalone-eject"):
+                if case == "standalone-eject-panel":
+                    service("LOAD")
+                    time.sleep(2.5)
+                service("EJECT")
+                return
             service("LOAD")
             if not abort and not slip:
                 time.sleep(2.5)
@@ -2294,6 +2325,9 @@ def exercise(work, process, guarded):
 STATION_CASES = (
     "standalone",
     "standalone-panel",
+    "standalone-eject",
+    "standalone-eject-panel",
+    "standalone-eject-stuck",
     "standalone-abort",
     "standalone-slip",
     "standalone-blocked",
@@ -2444,6 +2478,8 @@ def simulate(payload, work, guarded):
             if (work / "standalone").exists():
                 if (work / "standalone").read_text() == "standalone-switch":
                     options["colours"]["automatic"]["purge_by_tool_mm"] = {"T1": {"T0": 2}}
+                if (work / "standalone").read_text().startswith("standalone-eject"):
+                    options["colours"]["automatic"]["eject_mm"] = {"slot1": 0.75}
                 options["colours"]["automatic"]["standalone"] = {
                     "area": [8, 8, 25, 25],
                     "travel_z": 4,
@@ -2678,6 +2714,9 @@ def simulate(payload, work, guarded):
             expected = {
                 "standalone": {("PB9", 1): 236, ("PB9", 0): 176},
                 "standalone-panel": {("PB9", 1): 236, ("PB9", 0): 176},
+                "standalone-eject": {("PB9", 0): 118},
+                "standalone-eject-stuck": {("PB9", 0): 176},
+                "standalone-eject-panel": {("PB9", 1): 236, ("PB9", 0): 294},
                 "standalone-abort": {("PB9", 1): 118},
                 "standalone-slip": {("PB9", 1): 236},
                 "standalone-blocked": {("PB9", 1): 236, ("PB9", 0): 118},

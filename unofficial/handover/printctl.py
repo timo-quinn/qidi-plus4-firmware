@@ -16,6 +16,8 @@ WORK = Path("/run/plus4-diagnostics")
 START = ("start", "start-colour", "start-auto")
 MOVING = (
     "box_start",
+    "box_eject",
+    "box_eject_settle",
     "box_feed",
     "box_settle",
     "box_heat",

@@ -358,6 +358,8 @@ def box_available(status):
 
 BOX_PROGRESS = {
     "box_start": "Start",
+    "box_eject": "Eject",
+    "box_eject_settle": "Wait",
     "box_feed": "Feed",
     "box_settle": "Wait",
     "box_heat": "Heat",
@@ -452,6 +454,7 @@ class BoxSelection:
             status["plus4_panel"]["instance"],
             printing.box_evidence(box, tool, loaded),
             catalog.materials,
+            tuple(colour.get("eject_slots", ())),
         )
 
     def update(self, status, catalog, report, stamp):
@@ -488,9 +491,13 @@ class BoxSelection:
             if 11 <= widget <= 14 and evidence["present"][widget - 11]:
                 self.selected = widget - 11
                 self.until = stamp + 10
-            elif widget in (3, 4) and lane is not None:
+            elif widget in (2, 3, 4) and lane is not None:
                 slot = f"slot{lane}"
-                if (widget == 4) == (slot == evidence["loaded"]):
+                if widget == 2:
+                    allowed = slot in view[4] and evidence["loaded"] in (None, slot)
+                else:
+                    allowed = (widget == 4) == (slot == evidence["loaded"])
+                if allowed:
                     self.request = (lane, uuid.uuid4().hex)
                     self.until = stamp + 5
                     return (lane, "Wait")
@@ -499,9 +506,9 @@ class BoxSelection:
         return None
 
     def message(self, stamp, widget):
-        _, panel, evidence, _ = self.view
+        _, panel, evidence, _, _ = self.view
         lane, request = self.request
-        action = "panel-box-load" if widget == 3 else "panel-box-unload"
+        action = {2: "panel-box-eject", 3: "panel-box-load", 4: "panel-box-unload"}[widget]
         return [request, stamp, panel, action, f"slot{lane}", evidence]
 
 

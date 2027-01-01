@@ -854,6 +854,36 @@ heater shutdown. No return move or retry runs after a fault. Inspect
 the tool position, both filament paths, cutter, guard and heater
 targets before [resetting the fault](#recover-from-a-colour-fault).
 
+#### Eject a Box spool
+
+Ejection is off by default. To commission it for attended testing, add
+`eject_mm` inside `automatic` alongside `standalone`. Map each eligible
+physical lane name (`slot0` through `slot3`) to its own measured maximum
+reverse travel in millimetres **from the parked position**. Omit lanes
+that have no measurement. The limit must cover at least one calibrated
+`step_mm` and cannot exceed either `total_max_mm` or 250 mm. These are
+software bounds. Establish physical limits, switch polarity and clearance
+on a bench before enabling the feature. The shared encoder cannot prove
+movement of the parked tip.
+
+Use the [QIDIStudio or panel command](SLICER.md#standalone-box-controls)
+only with the spool in its known parked position or guarded in the
+extruder. A lane switch alone cannot establish the tip position.
+A guarded spool goes through the complete heated unload, return and
+disarm first. A parked spool requires an empty path and inlet, and the
+controller leaves the head, nozzle and extruder alone. Another guarded
+lane blocks ejection. Only the selected motor reverses in the eject
+phase. The controller checks after every increment, disables the drive
+on exit and requires a single transition to absent followed by two
+stable seconds. A limit without release, an unexpected switch or encoder
+transition, a change of guard or a stop request latches a service fault.
+Inspect the spool by hand before retrying.
+
+The 2.1.3 controller routes `EJECT_FILAMENT_CONTROL` through
+`BoxAdapterV1.eject` to `button_box_unload`. The independent controller
+uses its own travel limits and retains switch supervision throughout.
+Physical release, spool winding and switch timing remain unverified.
+
 ### Automatic spare lanes
 
 With `T0` and `T1` on `slot0` and `slot1`, choose one of these assignments

@@ -219,19 +219,19 @@ def record(index, box, labels, climate):
         "hall_pulses": box.get("motion_edges"),
         "aht20_temp": None,
         "aht20_humidity": None,
-        # No buffer ADCs, per-lane 4-in-1 switches or heater telemetry in
-        # this profile. Never turn unavailable measurements into zeroes.
+        # Live heater telemetry is unavailable. The fixed legacy counters
+        # below belong only to the Box V1 client schema, never the guard.
         "box_target_temp": None,
         "dry_state": None,
         "end_time": None,
-        "limit_load_change_count": [None] * 4,
-        "limit_4in1_change_count": [None] * 4,
+        "limit_load_change_count": [0] * 4,
+        "limit_4in1_change_count": [0] * 4,
         # The spelling is part of the BoxExtras wire format.
         "test_date": {
-            "box_instert_state": None,
-            "filament_instert_state": None,
-            "box_instert_change_count": None,
-            "filament_instert_change_count": None,
+            "box_instert_state": "0000",
+            "filament_instert_state": "0000",
+            "box_instert_change_count": "00,00,00,00",
+            "filament_instert_change_count": "00,00,00,00",
         },
     }
     if connected:
@@ -249,7 +249,9 @@ def record(index, box, labels, climate):
             result["aht20_humidity"] = int(humidity)
     for lane in range(4):
         result[f"box_inserted_{lane}"] = int(box["present"][lane]) if connected else None
-        result[f"filament_inserted_{lane}"] = None
+        # V1 populates box_inserted from the lane switch. Its legacy
+        # filament_inserted value is independent of the shared path.
+        result[f"filament_inserted_{lane}"] = 0
         slot = 4 * index + lane
         shared = {"index": slot, "info_from_rfid": 0, "read_rfid_state": 0}
         info = dict(shared, **empty_material())
@@ -257,7 +259,9 @@ def record(index, box, labels, climate):
         if connected and lane in labels:
             info.update(labels[lane][1])
             rgb = int(info["color_rgb_str"][0][1:], 16)
-        result["slots"].append(dict(shared, color_rgb=rgb, vendor=None, type=None, temp=None))
+        # Stock numeric defaults are placeholders. Labels and temperatures
+        # come from filament_info, never from these compatibility values.
+        result["slots"].append(dict(shared, color_rgb=rgb, vendor=1, type=1, temp=1))
         result["filament_info"].append(info)
     return result
 
@@ -444,7 +448,13 @@ class BoxView:
         boxes.extend(record(i, {}, {}, {}) for i in range(1, 4))
         extras = {
             "boxes": boxes,
-            "buffer": dict.fromkeys(("hall0_adc", "hall1_adc", "photo0", "photo1", "version")),
+            "buffer": {
+                "hall0_adc": 0,
+                "hall1_adc": 0,
+                "photo0": False,
+                "photo1": False,
+                "version": "",
+            },
             "loaded_slot": loaded,
             "last_load_slot": self.last_load,
             "box_button_state": moving,

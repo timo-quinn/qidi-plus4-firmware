@@ -27,7 +27,7 @@ def check_panel(c, panel, now):
 class Station:
     """An explicitly requested lane, never an automatically chosen spare."""
 
-    def __init__(self, c, slot, loading, stamp, now, *, panel=None, evidence=None):
+    def __init__(self, c, slot, loading, stamp, now, *, panel=None, evidence=None, eject=False):
         require(
             c.automatic
             and "standalone" in c.automatic
@@ -40,6 +40,14 @@ class Station:
             and printing.idle(c.printer),
             "Expected a commissioned lane and a cold idle printer",
         )
+        self.eject = eject
+        self.parked = eject and c.guard.slot is None
+        if eject:
+            require(
+                not loading and slot in c.automatic.get("eject_mm", {}), "Uncommissioned eject lane"
+            )
+            printing.check_eject(c.profile)
+            require(self.parked or c.guard.slot == slot, "Unload the guarded lane first")
         self.requested = slot
         self.previous = c.guard.slot if loading else None
         if self.previous:
@@ -57,7 +65,7 @@ class Station:
             (*c.path.points["entry"], c.path.z),
         )
         self.check_start(now)
-        if loading:
+        if loading or self.parked:
             c.clear_supply(now)
         else:
             tokens, _ = c.guard._read(now)
@@ -89,7 +97,7 @@ class Station:
         self.present = list(data["present"])
         self.edges = data["motion_edges"]
         self.epoch = c.guard.epoch
-        self.armed = not loading
+        self.armed = not (loading or self.parked)
         self.clear = False
         self.target = 0
         self.hot = False
@@ -168,6 +176,8 @@ class Station:
                 type(temp) in (float, int) and 0 < temp <= high + 5,
                 "Unexpected nozzle temperature",
             )
+        if self.parked:
+            return self.check_parked(now)
         box, path, inlet, changes = c.inputs(now)
         edges = box["motion_edges"]
         require(box["present"] == self.present, "Spool changed during Box service")
@@ -201,6 +211,63 @@ class Station:
         else:
             require(guard.slot is None and guard.reason is None, "Unexpected Box guard")
         return path, inlet, edges
+
+    def check_parked(self, now):
+        c = self.c
+        runout.at(c.tool, self.points[0])
+        # The disarmed guard still validates the polling configuration,
+        # sample freshness and all four counters. No shared-path travel.
+        _, paths, changes, _ = c.guard._observe(now, require_filament=False)
+        data = c.lookup(BOX).get_status(now)
+        lane = int(self.slot[-1])
+        released = data["present"][lane] is False
+        present, counters = self.present.copy(), c.counters.copy()
+        if released:
+            present[lane] = False
+            counters[lane] += 1
+        require(
+            c.guard.slot is None
+            and c.guard.reason is None
+            and not paths
+            and changes == [c.before]
+            and c.lookup("filament_switch_sensor filament").get_status(now)["filament_detected"]
+            is False
+            and data["motion_edges"] == self.edges
+            and data["present"] == present
+            and data["lane_changes"] == counters
+            and (not released or c.phase in ("box_eject", "box_eject_settle")),
+            "Unexpected movement or spool change during ejection",
+        )
+        return released
+
+    def eject_parked(self):
+        c = self.c
+        motor = c.lookup("plus4_handover plus4_lane" + self.slot[-1])
+        step = printing.mm(c.profile["lanes"][self.slot]["step_mm"])
+        limit = printing.mm(c.automatic["eject_mm"][self.slot])
+        travel = 0
+        previous = c.reactor.monotonic()
+        self.deadline = previous + 1200
+        c.phase = "box_eject"
+        try:
+            motor.do_set_position(0)
+            require(not self.check(), "Spool removed before ejection")
+            while True:
+                require(travel < limit, "Eject limit reached without lane release")
+                travel = min(travel + step, limit)
+                motor.do_move(-float(travel), speed=4.0, accel=20.0, sync=True)
+                c.tool.wait_moves()
+                c.reactor.pause(c.reactor.monotonic() + 0.15)
+                now = c.reactor.monotonic()
+                require(0 <= now - previous < 2, "Lost supervision during ejection")
+                previous = now
+                if self.check():
+                    break
+        finally:
+            motor.do_enable(False)
+        c.phase = "box_eject_settle"
+        self.arrived = c.reactor.monotonic()
+        self.deadline = self.arrived + 30
 
     def pull(self, point, amount):
         self.pulling = True
@@ -288,11 +355,19 @@ class Station:
 
     def advance(self):
         c = self.c
-        self.check()
+        observed = self.check()
         now = c.reactor.monotonic()
-        if c.phase == "box_start":
+        if c.phase == "box_eject_settle":
+            require(observed, "Spool reinserted after ejection")
+            if now - self.arrived >= 2:
+                c.phase = "idle"
+                c.station = None
+        elif c.phase == "box_start":
             self.check_start(now)
             require(printing.idle(c.printer), "Printer started moving")
+            if self.parked:
+                self.eject_parked()
+                return
             c.gcode.run_script_from_command("SAVE_GCODE_STATE NAME=PLUS4_BOX_SERVICE")
             self.saved = True
             self.deadline = now + 300
@@ -341,5 +416,12 @@ class Station:
             if not self.loading:
                 self.disarm()
                 c.unloaded_slot = self.slot
+                if self.eject:
+                    c.guard._refresh(c.reactor.monotonic())
+                    self.epoch = c.guard.epoch
+                    self.armed, self.parked = False, True
+                    c.before += 1
+                    self.eject_parked()
+                    return
             c.phase = "idle"
             c.station = None

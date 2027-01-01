@@ -1444,3 +1444,27 @@ def test_reload_setting_refused_without_cold_clear_idle_and_fresh_sample(recover
     with pytest.raises(ValueError):
         change.handle(req)
     assert change.reload_override is None and not evidence.commands
+
+
+def test_only_measured_standalone_lanes_can_eject(reserve):
+    p = read(reserve)
+    auto = p["automatic"]
+    step = p["lanes"]["slot2"]["step_mm"]
+    auto["eject_mm"] = {"slot2": step}
+    with pytest.raises(ValueError, match="eject"):
+        printing.check_colours(p, MACHINE, BOX, "slot2")
+    auto["standalone"] = {"area": [8, 8, 20, 20], "travel_z": 6}
+    printing.check_colours(p, MACHINE, BOX, "slot2")
+    for bad in (
+        None,
+        {},
+        True,
+        {"slot16": step},
+        {"slot2": True},
+        {"slot2": step / 2},
+        {"slot2": 1000},
+        {"slot2": float("nan")},
+    ):
+        auto["eject_mm"] = bad
+        with pytest.raises(ValueError, match="eject"):
+            printing.check_colours(p, MACHINE, BOX, "slot2")

@@ -2821,7 +2821,7 @@ def test_malformed_material_lists_have_no_partial_total(tmp_path, weight):
     assert "filament_weight_total" not in slicer.inspect_job(path)[0]
 
 
-def test_box_adapter_preserves_stock_schema_and_unknown_measurements(material_client):
+def test_box_adapter_separates_stock_compatibility_defaults_from_measurements(material_client):
     request, _, status, _ = material_client
     for online in (True, False):
         status["plus4_box box1"]["online"] = online
@@ -2831,23 +2831,37 @@ def test_box_adapter_preserves_stock_schema_and_unknown_measurements(material_cl
         assert len(flat) == 441
         assert flat["identity"] == "box_v1" and flat["box_count"] == int(online)
         assert flat["auto_refill"] == []
-        assert set(extras["buffer"]) == {"hall0_adc", "hall1_adc", "photo0", "photo1", "version"}
+        assert extras["buffer"] == {
+            "hall0_adc": 0,
+            "hall1_adc": 0,
+            "photo0": False,
+            "photo1": False,
+            "version": "",
+        }
         for key, value in extras["buffer"].items():
-            assert flat["buffer_" + key] is value is None
+            assert flat["buffer_" + key] == value
+            assert type(flat["buffer_" + key]) is (
+                bool if key.startswith("photo") else str if key == "version" else int
+            )
+        assert view["multi_color_controller"]["box_warning_info"] == []
         for i, box in enumerate(extras["boxes"]):
             prefix = f"box{i}_"
             assert len([k for k in flat if k.startswith(prefix)]) == 107
             assert flat[prefix + "is_online"] == int(i == 0 and online)
-            assert flat[prefix + "test_date_box_instert_change_count"] is None
+            for signal in ("box", "filament"):
+                assert (
+                    flat[prefix + "test_date_" + signal + "_instert_change_count"] == "00,00,00,00"
+                )
+                assert flat[prefix + "test_date_" + signal + "_instert_state"] == "0000"
             assert flat[prefix + "box_target_temp"] is None
             for lane in range(4):
-                assert box["limit_4in1_change_count"][lane] is None
-                assert flat[prefix + f"limit_4in1_change_count_{lane}"] is None
-                assert flat[prefix + f"filament_inserted_{lane}"] is None
+                for key in ("limit_4in1_change_count", "limit_load_change_count"):
+                    assert box[key][lane] == flat[prefix + f"{key}_{lane}"] == 0
+                assert flat[prefix + f"filament_inserted_{lane}"] == 0
                 assert flat[prefix + f"slots_{lane}_index"] == 4 * i + lane
-                assert flat[prefix + f"slots_{lane}_vendor"] is None
-                assert flat[prefix + f"slots_{lane}_type"] is None
-                assert flat[prefix + f"slots_{lane}_temp"] is None
+                assert flat[prefix + f"slots_{lane}_vendor"] == 1
+                assert flat[prefix + f"slots_{lane}_type"] == 1
+                assert flat[prefix + f"slots_{lane}_temp"] == 1
                 assert flat[prefix + f"filament_info_{lane}_color_rgb_str"] == [""]
                 assert box["filament_info"][lane]["color_rgb_str"] == []
         assert flat["box0_box_inserted_1"] == (1 if online else None)
@@ -3285,7 +3299,9 @@ def test_stock_auto_reload_rejects_extra_code_and_missing_commission(material_cl
     assert not calls
 
 
-@pytest.mark.parametrize("command,action", [("LOAD", "box-load"), ("UNLOAD", "box-unload")])
+@pytest.mark.parametrize(
+    "command,action", [("LOAD", "box-load"), ("UNLOAD", "box-unload"), ("EJECT", "box-eject")]
+)
 def test_qidistudio_standalone_box_requests_require_manual_and_route(
     material_client, monkeypatch, command, action
 ):
@@ -3314,6 +3330,11 @@ def test_qidistudio_standalone_box_requests_require_manual_and_route(
     colour["standalone"] = False
     assert request(path, script)[0] == 409
     colour["standalone"] = True
+    if command == "EJECT":
+        assert name not in request("/printer/gcode/help")[1]["result"]
+        assert request(path, script)[0] == 409
+        colour["eject_slots"] = ["slot1"]
+        assert request(path, {"script": name + " SLOT=0"})[0] == 409
     assert request(path, script, key="wrong")[0] == 401
     assert name in request("/printer/gcode/help")[1]["result"]
     for extra in ("16", "01", "-1", "4", "1\nM112", "1 SLOT=0", "1;G1 E1", ""):

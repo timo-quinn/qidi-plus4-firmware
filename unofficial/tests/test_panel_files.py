@@ -608,10 +608,13 @@ def box_requests(slots, replay, monkeypatch):
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
 @pytest.mark.parametrize("replay", ["box"], indirect=True)
-@pytest.mark.parametrize("widget,lane", [(3, 1), (3, 2), (4, 1)])
+@pytest.mark.parametrize("widget,lane", [(2, 1), (3, 1), (3, 2), (4, 1)])
 def test_panel_box_two_distinct_presses(box_requests, widget, lane):
     tick, server, status, requests = box_requests
     assert not server.panel_start
+    if widget == 2:
+        status["plus4_handover"]["colour"]["eject_slots"] = ["slot1"]
+        tick(114)
     if widget == 4:
         status["plus4_box_guard"].update(state="armed", slot="slot1")
         tick(114)
@@ -628,7 +631,9 @@ def test_panel_box_two_distinct_presses(box_requests, widget, lane):
     assert len(requests) == 1
     req = requests[0]
     assert req["instance"] == "a" * 32 and req["panel"] == "c" * 32
-    assert req["action"] == ("panel-box-load" if widget == 3 else "panel-box-unload")
+    assert (
+        req["action"] == {2: "panel-box-eject", 3: "panel-box-load", 4: "panel-box-unload"}[widget]
+    )
     assert req["slot"] == f"slot{lane}" and req["print_time"] == 15
     assert req["evidence"]["lane_changes"] == [0, 1, 3, 0]
 

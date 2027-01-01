@@ -164,6 +164,24 @@ def check_runout(auto, service):
     )
 
 
+def check_eject(profile):
+    auto = profile["automatic"]
+    limits = auto["eject_mm"]
+    require(
+        "standalone" in auto and isinstance(limits, dict) and limits,
+        "Expected measured standalone eject limits",
+    )
+    for slot, distance in limits.items():
+        lane = profile["lanes"].get(slot)
+        require(
+            lane
+            and type(distance) in (int, float)
+            and 0.25 <= lane["step_mm"] <= 1
+            and lane["step_mm"] <= distance <= min(250, lane["total_max_mm"]),
+            "Invalid lane eject limit",
+        )
+
+
 def check_colours(profile, machine, box, slot):
     require(
         isinstance(profile, dict)
@@ -190,6 +208,7 @@ def check_colours(profile, machine, box, slot):
                 "transit",
                 "end_unload",
                 "standalone",
+                "eject_mm",
                 "prepare",
                 "purge_by_tool_mm",
                 "materials",
@@ -252,6 +271,8 @@ def check_colours(profile, machine, box, slot):
             "insufficient travel for two switches and parking",
         )
 
+    if "eject_mm" in profile.get("automatic", {}):
+        check_eject(profile)
     if "purge_by_tool_mm" in profile.get("automatic", {}):
         check_purges(profile)
     if "materials" in profile.get("automatic", {}):

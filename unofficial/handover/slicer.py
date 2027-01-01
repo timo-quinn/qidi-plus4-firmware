@@ -86,7 +86,11 @@ else:
 CHUNK = 65536
 MAX_FIELDS = 8192
 VERSION = "plus4-independent"
-BOX_SERVICE = {"LOAD_FILAMENT_CONTROL": "box-load", "UNLOAD_FILAMENT_CONTROL": "box-unload"}
+BOX_SERVICE = {
+    "LOAD_FILAMENT_CONTROL": "box-load",
+    "UNLOAD_FILAMENT_CONTROL": "box-unload",
+    "EJECT_FILAMENT_CONTROL": "box-eject",
+}
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
 ACTIVE_PLATE = re.compile(r"/server/files/\.temp/plate_([1-9][0-9]{0,3}|)\.png")
@@ -668,7 +672,7 @@ class Server(ThreadingHTTPServer):
         require(
             self.panel_box_service
             and self.manual_controls
-            and action in ("panel-box-load", "panel-box-unload")
+            and action in ("panel-box-load", "panel-box-unload", "panel-box-eject")
             and isinstance(slot, str)
             and re.fullmatch("slot[0-3]", slot)
             and isinstance(evidence, dict)
@@ -1292,6 +1296,10 @@ class Server(ThreadingHTTPServer):
                         "Feed, heat, purge and wipe a commissioned lane"
                     )
                     commands["UNLOAD_FILAMENT_CONTROL"] = "Heat, cut and withdraw the guarded lane"
+                    if colour.get("eject_slots"):
+                        commands["EJECT_FILAMENT_CONTROL"] = (
+                            "Unload if guarded and eject a commissioned spool"
+                        )
                 if self.control and type(box_view.reload_setting(report["status"])) is bool:
                     commands[box_view.RELOAD] = "Allow commissioned spare lanes for this profile"
                 if self.control and self.box_view.presets:
@@ -1576,7 +1584,7 @@ class Server(ThreadingHTTPServer):
                     if not self.manual_controls:
                         raise Failure(403, "Manual Box service is disabled")
                     match = re.fullmatch(
-                        r"(LOAD_FILAMENT_CONTROL|UNLOAD_FILAMENT_CONTROL)[ \t]+SLOT=([0-3])",
+                        r"(LOAD_FILAMENT_CONTROL|UNLOAD_FILAMENT_CONTROL|EJECT_FILAMENT_CONTROL)[ \t]+SLOT=([0-3])",
                         params["script"].upper(),
                         re.ASCII,
                     )
@@ -1585,6 +1593,10 @@ class Server(ThreadingHTTPServer):
                     if colour.get("standalone") is not True:
                         raise Failure(409, "No commissioned manual Box route")
                     slot = "slot" + match[2]
+                    if match[1] == "EJECT_FILAMENT_CONTROL" and slot not in colour.get(
+                        "eject_slots", ()
+                    ):
+                        raise Failure(409, "No commissioned eject limit")
                     with self.exclusive():
                         accepted = printctl.request(
                             self.work,

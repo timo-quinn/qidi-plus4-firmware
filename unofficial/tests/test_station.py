@@ -323,3 +323,127 @@ def test_panel_evidence_and_disconnect(change, cause):
     with pytest.raises(ValueError, match="panel"):
         c.station.advance()
     assert not c.commands
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "ok",
+        "no_edge",
+        "bounce",
+        "wrong_lane",
+        "other_replaced",
+        "encoder",
+        "path",
+        "abort",
+        "delay",
+        "lost",
+        "heater",
+        "stop_settle",
+        "reinsert",
+        "motor",
+    ],
+)
+def test_eject_requires_one_release_and_no_shared_motion(change, cause):
+    c = change
+    c.automatic["eject_mm"] = {"slot1": 0.75}
+    c.profile["lanes"]["slot1"] = {"step_mm": 0.25, "total_max_mm": 2}
+    box = c.lookup(colours.BOX).data
+    c.guard._observe = lambda *a, **k: ({}, [], [box["path_changes"]], [])
+    c.tool.wait_moves = lambda: None
+    c.reactor.pause = lambda t: None
+    moves = []
+    power = []
+
+    def move(target, **kwargs):
+        moves.append(target)
+        if cause == "motor":
+            raise RuntimeError("stopped")
+        if cause == "abort":
+            c.abort = True
+        if cause == "delay":
+            c.reactor.monotonic = lambda: 12
+        if cause == "lost":
+            c.guard.epoch = object()
+        if cause == "heater":
+            c.lookup("heater_bed").data["target"] = 30
+        if cause == "encoder":
+            box["motion_edges"] += 1
+        if cause == "path":
+            box["path_changes"] += 2
+        if cause == "other_replaced":
+            box["lane_changes"][0] += 2
+        if cause == "wrong_lane":
+            box["present"][0] = False
+            box["lane_changes"][0] += 1
+        if cause == "bounce":
+            box["lane_changes"][1] += 2
+        if target == -0.5 and cause in ("ok", "reinsert", "stop_settle"):
+            box["present"][1] = False
+            box["lane_changes"][1] += 1
+
+    c.hardware["plus4_handover plus4_lane1"] = SimpleNamespace(
+        do_move=move, do_enable=power.append, do_set_position=lambda n: None
+    )
+    task = c.station = station.Station(c, "slot1", False, 7, 10, eject=True)
+    if cause in ("ok", "reinsert", "stop_settle"):
+        task.advance()
+        assert c.phase == "box_eject_settle"
+        task.advance()
+        assert c.station is task
+        c.reactor.monotonic = lambda: 12.5
+        c.guard.last = 12.5
+        if cause == "ok":
+            task.advance()
+            assert c.phase == "idle" and c.station is None
+        else:
+            if cause == "reinsert":
+                box["present"][1] = True
+                box["lane_changes"][1] += 1
+            else:
+                c.abort = True
+            with pytest.raises(ValueError):
+                task.advance()
+        assert moves == [-0.25, -0.5]
+    else:
+        with pytest.raises(RuntimeError if cause == "motor" else ValueError):
+            task.advance()
+        assert moves == ([-0.25, -0.5, -0.75] if cause == "no_edge" else [-0.25])
+    assert power == [False] and not c.commands
+
+
+@pytest.mark.parametrize(
+    "cause",
+    ["missing", "unmeasured", "loaded_elsewhere", "empty", "busy", "occupied", "stale_panel"],
+)
+def test_eject_invalid_request_never_starts(change, cause):
+    c = change
+    c.profile["lanes"]["slot1"] = {"step_mm": 0.25, "total_max_mm": 2}
+    if cause != "missing":
+        c.automatic["eject_mm"] = {"slot1": 0.5}
+    if cause == "loaded_elsewhere":
+        c.guard.slot = "slot0"
+    if cause == "empty":
+        c.lookup(colours.BOX).data["present"][1] = False
+    if cause == "busy":
+        c.sd.current_file = object()
+    if cause == "occupied":
+        c.lookup(colours.SWITCH).data["filament_detected"] = True
+    panel = None
+    if cause == "stale_panel":
+        panel = "a" * 32
+        c.devices.panel = "2.1.3"
+        c.devices.state = "connected"
+        c.hardware["plus4_panel"] = status(profile="2.1.3", instance=panel, job=0)
+    with pytest.raises(ValueError):
+        station.Station(
+            c,
+            "slot0" if cause == "unmeasured" else "slot1",
+            False,
+            7,
+            10,
+            eject=True,
+            panel=panel,
+            evidence={},
+        )
+    assert c.phase == "idle" and not c.commands

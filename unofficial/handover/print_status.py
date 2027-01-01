@@ -39,6 +39,8 @@ PREPARING = {
 }
 CHANGING = {
     "box_start": ("ready", "Service travel"),
+    "box_eject": ("filament_unload", "Ejecting"),
+    "box_eject_settle": ("completing", "Checking release"),
     "box_feed": ("filament_load", "Loading"),
     "box_settle": ("filament_load", "Checking path"),
     "box_heat": ("extruder_heating", "Nozzle temp"),

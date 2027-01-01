@@ -592,14 +592,27 @@ The layout follows the
 and the 2.1.3 `BoxAdapterV1.get_status`, `_flatten_boxes_and_buffer`
 and `_flatten_into` routines.
 
-Field coverage does not mean all measurements exist. Buffer readings,
-per-lane secondary switches, vendor counters, numerical slot presets,
-diagnostic strings, dryer targets and timers are null. The shared path
-switch cannot identify an individual lane. Native `lane_changes` remain
-available from `plus4_box box1`. Missing or invalid input never counts
-as an online Box. Warning codes, live RFID data and the stock scheduler
-are incomplete. Use `plus4_box_guard` for faults and the local service
-status for recovery.
+Some values are fixed compatibility fields in the stock V1 adapter.
+The 2.1.3 `box_extras.so` module initialiser sets `_COMPAT_BUFFER_STATUS`,
+`_COMPAT_TEST_DATE` and `_COMPAT_ZERO_COUNTS`. Its `BoxExtras.__init__`
+slot generator sets the numeric vendor, type and temperature to 1.
+`_build_empty_box_status` initialises `filament_inserted_N` to zero.
+`_build_boxes_status` updates `box_inserted_N` from the lane switch.
+The bridge mirrors these defaults in both client views.
+
+| Field | Interpretation |
+| --- | --- |
+| `buffer` | Zero ADCs, false photo flags and an empty version are placeholders. |
+| `limit_load_change_count`, `limit_4in1_change_count`, `test_date` | Zero arrays and fixed diagnostic strings. Read `plus4_box box1.lane_changes` for live spool changes. |
+| `filament_inserted_N` | Fixed zero. Check `is_online` and `box_inserted_N` for actual lane presence. The shared path switch cannot identify a lane. |
+| `slots[].vendor`, `type`, `temp` | Fixed legacy values. Read `filament_info` for assigned material labels and display temperatures. |
+
+These fields cannot authorise motion, heating or a recovery. Missing or
+invalid input never counts as an online Box. Dryer targets and timers
+remain null. The controller returns an empty `box_warning_info` list as
+in the stock V1 status constructor. Use `plus4_box_guard` for faults and
+the local service status for recovery. Live RFID data and the stock
+scheduler remain incomplete.
 
 #### Automatic reload
 
@@ -634,10 +647,12 @@ Check for stable Box inputs. The following examples use lane B.
 | --- | --- |
 | `LOAD_FILAMENT_CONTROL SLOT=1` | Load the commissioned lane. If another lane is guarded, this also authorises cutting and withdrawing that strand first. |
 | `UNLOAD_FILAMENT_CONTROL SLOT=1` | Cut and withdraw the guarded lane. The spool remains in the Box. |
+| `EJECT_FILAMENT_CONTROL SLOT=1` | With a [measured eject limit](README.md#eject-a-box-spool), reverse a parked lane until the lane switch clears. **If this lane is guarded, this first authorises the full heated unload and cut.** |
 
 Supply one decimal slot from 0 to 3. A duplicate load, a different
-unload lane or an uncommissioned slot is refused. Spool ejection and
-external slot 16 are unsupported. A successful reply accepts the
+unload lane or an uncommissioned slot is refused. Ejection requires a
+lane listed in `plus4_handover.colour.eject_slots` and refuses a different
+guarded lane. External slot 16 is unsupported. A successful reply accepts the
 operation for execution on the printer. **Closing the client does not
 cancel it.** Follow `multi_color_controller.operation`,
 `print_stats_manager`, `box_extras.loaded_slot` and the local
@@ -711,8 +726,8 @@ With `--panel-files` and one connected Box, open Controls and tap the
 Box button. The view defaults to read-only. It hides empty lanes and marks present spools
 without a current label with `?`. It checks the label against fresh sensor
 counters independently of the bridge. Tap Back to return to Controls.
-A missing catalogue or lost Box ends the view. Spool ejection, tag reads
-and the external spool selector remain unsupported.
+A missing catalogue or lost Box ends the view. Tag reads and the external
+spool selector remain unsupported.
 
 For attended service, first commission the [standalone route](#standalone-box-controls)
 and meet the same cold, idle and positioning requirements. Add
@@ -722,13 +737,17 @@ Panel print starts require their own switch.
 
 1. Select a present lane and check the field reads `Sel 1` through `Sel 4`.
    These are the four lanes in order, corresponding to client slots 0 to 3.
-2. Within ten seconds, press Load or Unload in a separate touch. **Load
-   can cut and withdraw the currently loaded material before feeding the
-   selected spool.** Unload requires the currently guarded lane.
+2. Within ten seconds, press Load, Unload or Eject in a separate touch.
+   **Load can cut and withdraw the currently loaded material before feeding
+   the selected spool.** Unload requires the currently guarded lane.
+   Eject requires an explicit `eject_mm` limit for this lane. **Eject
+   also authorises a heated unload and cut if this lane is loaded.**
 3. Stay with the printer. `Wait` and `Sent` indicate a pending request or
    acknowledgement. The active lane can show `Feed`, `Heat`, `Cut`, `Out`
-   or `Purge`. If `Check` appears, inspect the local service status.
-   Verify the result using `box_extras.loaded_slot`. Returning to Controls
+   or `Purge`. During `Eject` the lane field disappears when the presence
+   switch clears. Check for `idle` and an empty lane in `plus4_box box1`
+   before removing the spool. If `Check` appears, inspect the local service
+   status. Verify a load or unload using `box_extras.loaded_slot`. Returning to Controls
    does not cancel. Keep [flow stop](#stock-local-print-options) or
    `printctl.py abort-change --yes` available.
 
@@ -747,7 +766,8 @@ The page dispatcher (160991–161050) assigns selectors 11–14 to `p6`–`p9`.
 `UpdateSlotOperationUI` (111602–111652) numbers them 1–4 on the first
 Box. Widgets 3 and 4 call the load and unload handlers (111664–111716
 and 111755–111777), which subtract one for the command slot. Widget 2
-has a separate eject handler and widget 10 selects the external spool.
+uses `HandleUninstallEvent` (111789–111812), which sends `E_BOX SLOT=`
+with the same numbering. Widget 10 selects the external spool.
 The independent renderer converts RGB to RGB565 and chooses contrasting
 text locally. Physical appearance and touch timing still need bench checks.
 
@@ -839,7 +859,7 @@ request may need local inspection. Do not replay it automatically.
 | Jog | One absolute or relative X, Y or Z move after homing. Relative travel is limited to 100 mm. Position checks account for the current G-code origin. Moves stay at or above zero within the configured limits. XY speed is capped at 100 mm/s and Z at 10 mm/s. Chamber heating requires Z below 270 mm. |
 | Extrude and retract | Relative E only on an idle external-spool profile. Both the target and the measured temperature must be in the configured extrusion range and Klipper must permit extrusion. Maximum 100 mm at up to 10 mm/s. |
 | Temperatures | Set hotend, bed and installed chamber targets on calibrated PID heaters. Hotend and bed must stay below the configured maximum and below 370 °C and 125 °C respectively. Chamber requests use `M141` with a 65 °C limit and the homing and clearance checks. While printing, only verified external-spool jobs accept positive changes and hotend targets must stay in the extrusion range. Use `TURN_OFF_HEATERS` when idle. |
-| Box | [Standalone loading, lane changes and unloading](#standalone-box-controls) require a commissioned standalone route. |
+| Box | [Standalone loading, lane changes, unloading and ejection](#standalone-box-controls) require a commissioned standalone route. |
 | Fans and light | Part, auxiliary and circulation fan settings use the printer's existing `M106` routing. Only the binary `caselight` output is addressable. |
 | Speed and flow | During a verified running print, speed accepts 50–100% and flow accepts 90–100%, matching the paired panel. Pause, faults and active Box changes prevent tuning. |
 | Skip a part | During a verified external-spool print, `EXCLUDE_OBJECT NAME=LID.STL_1` excludes one known part by name. Leave at least one other part active. The dashboard must supply the uppercase Klipper name using letters, digits, `_`, `.`, `+` or `-` within 128 characters. |
