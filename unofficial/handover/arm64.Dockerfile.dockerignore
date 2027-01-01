@@ -23,6 +23,7 @@
 !unofficial/handover/cloud.py
 !unofficial/handover/usb.py
 !unofficial/handover/job_history.py
+!unofficial/handover/run_log.py
 !unofficial/handover/preferences.py
 !unofficial/handover/dashboard.py
 !unofficial/handover/manual.py

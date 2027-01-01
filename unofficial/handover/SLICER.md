@@ -1218,17 +1218,36 @@ Control mode is required for changes. The bridge records the original
 library revision before sending the start command. An upload or a feed
 request alone creates no visible print. Paused jobs stay `in_progress`.
 After a replacement or deletion, `exists` is false for the old revision.
-Local prints started outside the bridge have Klippy's filename and no
-library metadata. Start times are estimated from the first observation
-and Klippy's elapsed seconds. A job first seen after completion can have
-a late estimated finish.
+Local prints started outside the bridge have Klippy's staged filename
+and no library metadata.
 
-Use `--library` to retain history across restarts. If Klippy still reports
-the same active file in the same service instance, observation continues.
-A lost active job is `interrupted` with an unknown end time. A reported
-shutdown is distinct from a normal completion. A job that appears and
-disappears between samples can be missed. History cannot resume jobs or
-verify physical extrusion.
+The commissioned print service records native SD starts, completion,
+cancellation, errors and Klippy shutdown independently of the bridge.
+It records start time once, even across pauses, and samples the final
+duration, printing time and filament use before Klippy clears the file.
+If only polling data exists, times are estimates from elapsed seconds
+and the first observation. A late observation can shift the finish time.
+
+Use `--library` to retain the database across restarts. The bridge matches
+the service instance and staged filename to recover the original upload
+revision even when the file has already cleared. Repeated imports leave
+totals unchanged. A deletion suppresses reimport in that library. Deleting
+a history entry or resetting totals leaves the service log intact, so a
+fresh library can still import recent runs without their original names.
+
+Each commission keeps up to 128 runs in a private mode 0600 file at
+`/var/lib/plus4-box/<profile-digest>.runs`. It contains service and staged
+file identifiers, outcomes, times and filament use. A background writer
+replaces and syncs the file on start and finish. If storage fails, new
+events stay in memory and `GET /server/info` reports a warning once the
+bridge observes the fault.
+
+Observation continues across bridge restarts for the same active file
+and service instance. After a service restart an unfinished record is
+`interrupted` with an unknown end time. The last bridge sample may be
+the only progress available. A power cut can lose pending writes, and a
+long outage can overrun the 128-run window. History cannot resume jobs
+or verify physical extrusion.
 
 ## Timelapse recording
 

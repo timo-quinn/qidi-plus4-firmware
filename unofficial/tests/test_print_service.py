@@ -523,6 +523,10 @@ def test_panel_startup_and_fault_after_readiness(monkeypatch, gate):
     )
     monkeypatch.setitem(sys.modules, "printing", printing)
     monkeypatch.setitem(sys.modules, "accessories", accessories)
+    installed = []
+    monkeypatch.setitem(
+        sys.modules, "run_log", SimpleNamespace(install=lambda *args: installed.append(args))
+    )
     calls = []
     handlers = {}
     timers = []
@@ -540,6 +544,7 @@ def test_panel_startup_and_fault_after_readiness(monkeypatch, gate):
     def launch():
         handlers.clear()
         link = candidate.load_config(config)
+        assert installed.pop() == (printer, link.instance, HOST)
         for ready in handlers["klippy:ready"]:
             ready()
         assert timers[-1](1) == 2 and calls.pop() == "started"

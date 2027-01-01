@@ -119,7 +119,8 @@ unsupported.
   state volumes and volatile filesystems are outside this setup.
 - The resident unit creates `/var/lib/plus4-box` as a private mode 0700
   systemd state directory for the print service user. This directory
-  holds the [automatic reload preference](#automatic-spare-lanes) only.
+  holds the [automatic reload preference](#automatic-spare-lanes) and
+  [recent SD print records](SLICER.md#print-history) for each commission.
   Keep the root recovery directory and the commission read-only to this user.
 - A reviewed initramfs-tools image needs `initramfs-hook.sh` as an
   executable build hook and `premount.sh` as an executable
@@ -1222,13 +1223,18 @@ raw XYZ, the panel title, cleared path, disarmed guard and heater targets.
 The other end cases simulate a blocked inlet, late encoder pulse, abort
 during the lift and a final position outside the measured area.
 
+The `cancel` and `recover` replays stop the panel bridge before the
+job ends, clear the SD file and reopen the same library twice. They check
+the original job name, final outcome, duration and filament use against
+the native record, including a job from mounted USB media.
+
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic
 Klippy socket and busy-job refusal. The guest mounts the disposable disk
 at `/var/lib` so both the root handover record and the separate service-owned
 `plus4-box` state directory survive reboots. Each boot checks that the
-disabled automatic reload preference is still present, including after
-both simulated power cuts and revocation. None of these tests validates physical
+disabled automatic reload preference and a flushed synthetic print
+record survive both simulated power cuts and revocation. None of these tests validates physical
 motion, heating, the 90-second startup deadline on the printer or a
 real power interruption.

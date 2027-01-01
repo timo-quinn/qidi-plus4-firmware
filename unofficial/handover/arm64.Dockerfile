@@ -83,7 +83,7 @@ def stop(self,port,baud,*args):
     assert "extras.plus4_handover" in sys.modules
     if os.environ.get("PRINT_MODE")=="1":
         assert "extras.plus4_job" in sys.modules
-        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories","print_status","feed","extras.manual_stepper","colours","station","reload_store","extras.plus4_tools"} <= sys.modules.keys()
+        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories","print_status","run_log","feed","extras.manual_stepper","colours","station","reload_store","extras.plus4_tools"} <= sys.modules.keys()
         import unofficial.screen.session, serial
         assert Path("/run/plus4-diagnostics/klippy.sock").is_socket()
         print("Commissioned ARM64 job module and socket active",flush=True)

@@ -8,8 +8,10 @@ import threading
 import time
 
 if __package__:
+    from . import run_log
     from .job_library import Failure
 else:
+    import run_log
     from job_library import Failure
 
 STATES = {
@@ -44,7 +46,11 @@ class History:
         self.library = library
         self.instance = instance
         self.latest = -1
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.version = None
+        self.active = None
+        self.storage = None
+        self.initialized = False
         with self.library.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS runs (
@@ -61,10 +67,6 @@ class History:
                 );
                 INSERT OR IGNORE INTO run_totals VALUES(1,0,0,0,0,0,0);
             """)
-            db.execute(
-                "DELETE FROM runs WHERE instance!=? AND status IN ('staged','removed')", (instance,)
-            )
-            self._interrupt(db, instance, None)
 
     @staticmethod
     def _finish(db, number, status, end, elapsed, duration, filament):
@@ -150,10 +152,66 @@ class History:
                 for detail in notices:
                     self.events.publish("notify_history_changed", detail)
 
+    def _recover(self, log):
+        version = log.get("version")
+        self.storage = log.get("storage")
+        if self.initialized and (version is None or version == self.version):
+            return
+        rows = list(run_log.decode(log.get("recent", [])))
+        active = None
+        with self._observation() as (db, changes):
+            db.execute("BEGIN IMMEDIATE")
+            for run in rows:
+                if run.outcome == "in_progress":
+                    if run.instance == self.instance:
+                        active = run
+                    continue
+                row = db.execute(
+                    "SELECT serial,status,elapsed,duration,filament FROM runs WHERE instance=? AND source=?",
+                    run[:2],
+                ).fetchone()
+                if row and row[1] not in ("in_progress", "staged"):
+                    continue
+                if row:
+                    number = row[0]
+                else:
+                    number = db.execute(
+                        """INSERT INTO runs(instance,source,name,metadata,status)
+                            VALUES(?,?,?,'{}','staged')""",
+                        (run.instance, run.source, run.source),
+                    ).lastrowid
+                db.execute("UPDATE runs SET started=? WHERE serial=?", (run.started, number))
+                end = run.started + run.elapsed
+                metrics = run[4:]
+                if run.outcome == "interrupted":
+                    end = None
+                    if row and row[2] > run.elapsed:
+                        metrics = row[2:]
+                self._finish(db, number, run.outcome, end, *metrics)
+                changes.append(("finished", number))
+            if not self.initialized:
+                # Import a terminal record before deciding a prior instance
+                # disappeared. Retain deletion markers across service restarts.
+                self._interrupt(db, self.instance, None, changes)
+                db.execute(
+                    "DELETE FROM runs WHERE instance!=? AND status='staged'", (self.instance,)
+                )
+        self.active = active
+        self.version = version
+        self.initialized = True
+
     def observe(self, report, *, force=False):
+        with self.lock:
+            status = report["status"]
+            if status["plus4_handover"]["instance"] != self.instance:
+                raise Failure(409, "Print service changed")
+            if timestamp(report["eventtime"]) < self.latest:
+                return
+            self._recover(status.get("plus4_run_log", {}))
+            self._sample(report, force)
+
+    def _sample(self, report, force):
         status = report["status"]
-        if status["plus4_handover"]["instance"] != self.instance:
-            raise Failure(409, "Print service changed")
         stats = status["print_stats"]
         source = stats.get("filename")
         state = STATES.get(stats.get("state"))
@@ -198,7 +256,11 @@ class History:
             else:
                 number = row[0]
             if not row or row[2] is None:
-                start = time.time() - elapsed
+                start = (
+                    self.active.started
+                    if self.active and self.active.source == source
+                    else time.time() - elapsed
+                )
                 db.execute("UPDATE runs SET started=? WHERE serial=?", (start, number))
             else:
                 start = row[2]

@@ -56,6 +56,11 @@ def check():
 
         assert (DIRECTORY / (bench.PROFILE + ".reload")).read_bytes() == b"0\n"
         print("RELOAD_PERSISTED", stage, flush=True)
+        runs = DIRECTORY / (bench.PROFILE + ".runs")
+        assert runs.stat().st_mode & 0o777 == 0o600
+        (record,) = json.loads(runs.read_bytes())
+        assert record[2] == "completed" and record[4:] == [17, 12, 42]
+        print("HISTORY_PERSISTED", stage, flush=True)
     if printing and stage == "resume":
         bench.CASE.write_text("busy")
         try:

@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import accessories, candidate, printctl, printing, reload_store
+from . import accessories, candidate, printctl, printing, reload_store, run_log
 from .feed_rehearsal import BOX as MONITOR
 from .feed_rehearsal import SWITCH, Feed
 from .printctl import request as api
@@ -54,9 +54,10 @@ def load_config(config):
         raise config.error("Simulation requires file output")
     printing.register(printer, config.get("profile"))
     devices = accessories.Accessories(config)
+    directory = Path.cwd() / "box-preferences"
+    directory.mkdir(mode=0o700)
+    run_log.install(printer, devices.instance, config.get("profile"), directory)
     if devices.colours:
-        directory = Path.cwd() / "box-preferences"
-        directory.mkdir(mode=0o700)
         devices.colours.restore_reload(config.get("profile"), directory)
     sensor = printer.lookup_object("aht10 box1", None)
     if sensor is not None:
@@ -1989,8 +1990,16 @@ def exercise(work, process, guarded):
                 (media / "test.gcode").write_bytes(
                     b";TIME:3900\n" + (work / "test.gcode").read_bytes()
                 )
+            library = work / "library"
+            library.mkdir(mode=0o700)
             with Server(
-                work, "b" * 64, port=0, control=True, panel_start=True, usb_directory=media
+                work,
+                "b" * 64,
+                port=0,
+                control=True,
+                panel_start=True,
+                usb_directory=media,
+                library=library,
             ) as browser:
                 if media:
                     browser.usb.refresh()
@@ -2205,6 +2214,46 @@ def exercise(work, process, guarded):
                 print("Verified dashboard clear with retained job and history", flush=True)
         if end != "cancel":
             assert state["toolhead"]["position"][0] == 24
+        if guarded in ("cancel", "recover"):
+            # Finish and clear the native file while the panel bridge is offline.
+            current = api(
+                work,
+                "objects/query",
+                objects={"plus4_handover": ["instance"], "plus4_run_log": None},
+            )
+            row = current["status"]["plus4_run_log"]["recent"]
+            assert len(row) == 1 and row[0][2] == (
+                "cancelled" if end == "cancel" else "completed"
+            ), row
+            assert api(
+                work,
+                "plus4/clear_finished",
+                instance=current["status"]["plus4_handover"]["instance"],
+                filename=state["print_stats"]["filename"],
+                sample=current["eventtime"],
+            ) == {"cleared": True}
+            assert status()["print_stats"]["state"] == "standby"
+            for _ in range(2):
+                jobs = slicer_request(work, "/server/history/list", studio=True)["result"]["jobs"]
+                assert (
+                    len(jobs) == 1
+                    and jobs[0]["status"] == row[0][2]
+                    and jobs[0]["filename"] == title.decode()
+                ), jobs
+                assert (
+                    jobs[0]["total_duration"] == row[0][4] and jobs[0]["filament_used"] == row[0][6]
+                )
+            saved = work / "box-preferences" / (SHA + ".runs")
+
+            def persisted(saved=saved, row=row):
+                import json
+
+                return saved.exists() and json.loads(saved.read_bytes()) == row
+
+            wait(persisted, 3)
+            print(
+                "Verified native history after SD clear and bridge restart", row[0][2], flush=True
+            )
         print("SD preflight, start, extrusion, pause and", expected, flush=True)
 
     wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])

@@ -34,7 +34,24 @@ def candidate():
         args = Path("/proc/cmdline").read_text().split()
         if "printmode=1" in args:
             import reload_store
+            import run_log
 
+            log = run_log.RunLog("c" * 32, PROFILE)
+            if "scenario=activate" in args:
+                assert not log.recent
+                log.start("tmpabcde123.gcode")
+                log.finish(
+                    {
+                        "filename": "tmpabcde123.gcode",
+                        "total_duration": 17,
+                        "print_duration": 12,
+                        "filament_used": 42,
+                    },
+                    "completed",
+                )
+            log.close()
+            assert log.storage == "ready" and len(log.recent) == 1
+            assert log.recent[0].outcome == "completed" and log.recent[0].filament == 42
             preference = reload_store.Preference(reload_store.DIRECTORY, PROFILE)
             if "scenario=activate" in args:
                 assert preference.read() is None

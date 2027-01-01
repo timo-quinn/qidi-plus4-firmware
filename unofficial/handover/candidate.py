@@ -34,6 +34,7 @@ def load_config(config):
     profile = config.get("profile", None) if hasattr(config, "get") else None
     if profile:
         import printing
+        import run_log
         from accessories import Accessories
 
         if (
@@ -44,6 +45,7 @@ def load_config(config):
             raise config.error("Expected private print socket and live controllers")
         printing.register(printer, profile)
         devices = Accessories(config)
+        run_log.install(printer, devices.instance, profile)
         if devices.colours:
             devices.colours.restore_reload(profile)
     elif not args.get("debuginput") or args.get("debugoutput") or args.get("apiserver"):

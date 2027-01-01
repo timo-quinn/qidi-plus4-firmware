@@ -3319,3 +3319,24 @@ def test_guarded_inlet_alone_does_not_confirm_standalone_engagement(material_cli
     }
     view = request(BOX_QUERY)[1]["result"]["status"]
     assert view["box_extras"]["loaded_slot"] == ("slot1" if phase == "idle" else None)
+
+
+def test_history_recovers_private_record_and_reports_storage_fault(client):
+    request, calls, status, _ = client
+    status["print_stats"].update(filename="", state="standby")
+    status["plus4_run_log"] = {
+        "version": 1,
+        "storage": "fault",
+        "recent": [["a" * 32, "tmpabcde123.gcode", "completed", 1720000000, 15, 10, 22]],
+    }
+    rows = request("/server/history/list")[1]["result"]["jobs"]
+    [job] = [row for row in rows if row["filename"] == "tmpabcde123.gcode"]
+    assert job["status"] == "completed" and job["end_time"] == 1720000015
+    assert job["filament_used"] == 22
+    assert any(
+        "history storage" in warning for warning in request("/server/info")[1]["result"]["warnings"]
+    )
+    assert "plus4_run_log" not in request("/printer/objects/list")[1]["result"]["objects"]
+    code, data = request("/printer/objects/query?plus4_run_log")
+    assert code == 400 or (code == 200 and data["result"]["status"] == {})
+    assert not calls

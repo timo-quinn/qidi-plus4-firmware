@@ -169,6 +169,7 @@ def prepare(
             "cloud.py",
             "usb.py",
             "job_history.py",
+            "run_log.py",
             "preferences.py",
             "dashboard.py",
             "manual.py",

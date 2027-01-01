@@ -10,7 +10,7 @@ COPY --from=guest /etc/ /vm/etc/
 WORKDIR /vm
 RUN ln -s usr/bin bin && ln -s usr/lib lib && ln -s usr/lib64 lib64 && ln -s usr/sbin sbin && mkdir -p usr/local/lib/plus4-handover dev proc sys run tmp var/log var/lib root home/mks && chmod 1777 tmp && touch etc/machine-id
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
-COPY remote_agent.py handover/reload_store.py handover/printing.py handover/resident.py handover/control.py handover/bench.py handover/power.py handover/premount.sh usr/local/lib/plus4-handover/
+COPY remote_agent.py handover/reload_store.py handover/run_log.py handover/printing.py handover/resident.py handover/control.py handover/bench.py handover/power.py handover/premount.sh usr/local/lib/plus4-handover/
 COPY handover/*.service etc/systemd/system/
 RUN <<'SH'
 set -eu

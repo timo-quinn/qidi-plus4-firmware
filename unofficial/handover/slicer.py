@@ -495,7 +495,7 @@ class Server(ThreadingHTTPServer):
         self.box_view = box_view.BoxView(filament_presets)
         self.events = bridge_rpc.Notifications()
         self.status_queries = itertools.count()
-        initial = self.snapshot()
+        initial = self.snapshot(history=True)
         self.host = dashboard.Host()
         self.host.observe()
         self.temperatures = Temperatures()
@@ -759,6 +759,7 @@ class Server(ThreadingHTTPServer):
                         box_view.MONITOR: None,
                         "filament_switch_sensor filament": None,
                         "heaters": ["available_sensors", "available_monitors"],
+                        "plus4_run_log": None,
                         "print_stats": None,
                         "webhooks": ["state"],
                         "plus4_handover": ["instance", "timelapse", "slot", "colour"],
@@ -856,12 +857,13 @@ class Server(ThreadingHTTPServer):
             self.instance = instance
         return report
 
-    def snapshot(self):
-        report = self.read_status(
-            dict.fromkeys(OBJECTS)
-            if self.config_view
-            else dict(dict.fromkeys(OBJECTS), configfile=["config", "settings"])
-        )
+    def snapshot(self, *, history=False):
+        objects = dict.fromkeys(OBJECTS)
+        if not self.config_view:
+            objects["configfile"] = ["config", "settings"]
+        if history:
+            objects["plus4_run_log"] = None
+        report = self.read_status(objects)
         status = report["status"]
         source = status.get("configfile")
         if source and not self.config_view:
@@ -899,7 +901,7 @@ class Server(ThreadingHTTPServer):
         level_panel=None,
     ):
         self.queue.check_claims()
-        self.history.observe(self.snapshot(), force=True)
+        self.history.observe(self.snapshot(history=True), force=True)
         mode = self.mode()
         library = self.source(name)
         metadata = library.metadata(name)
@@ -1146,6 +1148,11 @@ class Server(ThreadingHTTPServer):
             + (["timelapse", "timelapse_frames"] if self.recorder else []),
             "warnings": ["Independent Plus4 bridge with a limited command set"]
             + (
+                ["Native print history storage unavailable. Check service state."]
+                if self.history.storage == "fault"
+                else []
+            )
+            + (
                 ["USB scan incomplete. Check job formats, limits and storage."]
                 if self.usb and self.usb.skipped
                 else []
@@ -1210,7 +1217,14 @@ class Server(ThreadingHTTPServer):
             and self.cloud.cancel()
         ):
             return "ok"
-        report = self.snapshot()
+        report = self.snapshot(
+            history=path.startswith("/server/history/")
+            or (
+                path == "/printer/gcode/script"
+                and isinstance(params.get("script"), str)
+                and params["script"].strip().upper() == "SDCARD_RESET_FILE"
+            )
+        )
         if (
             method == "POST"
             and path == "/printer/gcode/script"
