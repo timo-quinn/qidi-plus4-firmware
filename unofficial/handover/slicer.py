@@ -537,7 +537,13 @@ class Server(ThreadingHTTPServer):
                 self.resources.callback(os.close, fd)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.recorder = (
-                self.resources.enter_context(timelapse.Recorder(recording, self.camera))
+                self.resources.enter_context(
+                    timelapse.Recorder(
+                        recording,
+                        self.camera,
+                        lambda detail: self.events.publish("notify_timelapse_event", detail),
+                    )
+                )
                 if recording
                 else None
             )

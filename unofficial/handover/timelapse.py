@@ -13,8 +13,10 @@ import zipfile
 from pathlib import Path
 
 if __package__:
+    from . import run_log
     from .job_library import Failure
 else:
+    import run_log
     from job_library import Failure
 
 RESERVE = 256 * 1024**2
@@ -25,10 +27,19 @@ DEFAULTS = {
     "hyperlapse_cycle": 30,
     "autorender": True,
     "output_framerate": 30,
+    "variable_fps": False,
+    "targetlength": 10,
+    "variable_fps_min": 5,
+    "variable_fps_max": 60,
+    "duplicatelastframe": 5,
+    "rotation": 0,
+    "flip_x": False,
+    "flip_y": False,
+    "previewimage": True,
     "constant_rate_factor": 23,
     "saveframes": False,
 }
-MOVIE = re.compile(r"[0-9a-f]{32}\.(?:mp4|zip)")
+MOVIE = re.compile(r"[0-9a-f]{32}\.(?:mp4|zip|jpg)")
 FRAME = re.compile(r"[0-9a-f]{32}/[0-9]{6}\.jpg")
 
 
@@ -39,8 +50,8 @@ def atomic(path, data):
         source.replace(path)
 
 
-def checked(values):
-    result = {}
+def checked(values, current=None):
+    result = (current or DEFAULTS).copy()
     for name, value in values.items():
         if name not in DEFAULTS:
             raise ValueError("Unsupported setting")
@@ -58,18 +69,48 @@ def checked(values):
             limits = {
                 "hyperlapse_cycle": (1, 3600),
                 "output_framerate": (1, 60),
+                "targetlength": (1, 3600),
+                "duplicatelastframe": (0, 300),
+                "variable_fps_min": (1, 60),
+                "variable_fps_max": (1, 60),
+                "rotation": (0, 270),
                 "constant_rate_factor": (1, 51),
             }
             low, high = limits[name]
             if type(value) is not int or not low <= value <= high:
                 raise ValueError("Invalid encoding or capture parameter")
         result[name] = value
+    if result["variable_fps_min"] > result["variable_fps_max"] or result["rotation"] % 90:
+        raise ValueError("Invalid frame rate range or rotation")
     return result
 
 
+def rate(settings, frames):
+    if not settings["variable_fps"]:
+        return settings["output_framerate"]
+    return max(
+        settings["variable_fps_min"],
+        min(settings["variable_fps_max"], frames // settings["targetlength"]),
+    )
+
+
+def orientation(settings):
+    # Match the 2.1.3 renderer's precedence for combined camera settings.
+    angle = settings["rotation"]
+    if angle:
+        return {
+            90: ["transpose=clock_flip" if settings["flip_y"] else "transpose=clock"],
+            180: ["hflip", "vflip"],
+            270: ["transpose=cclock"],
+        }[angle]
+    return [op for axis, op in (("flip_x", "hflip"), ("flip_y", "vflip")) if settings[axis]]
+
+
 def key(status):
-    name = status["print_stats"]["filename"]
-    instance = status["plus4_handover"]["instance"]
+    return recording_id(status["plus4_handover"]["instance"], status["print_stats"]["filename"])
+
+
+def recording_id(instance, name):
     if not name or not instance:
         return None
     return hashlib.sha256((instance + "\0" + name).encode()).hexdigest()[:32]
@@ -84,7 +125,7 @@ def markers(status):
 
 
 class Recorder:
-    def __init__(self, root, camera):
+    def __init__(self, root, camera, notify=None):
         if not camera or os.name != "posix":
             raise ValueError("Timelapse needs a configured camera on Linux")
         import fcntl
@@ -99,6 +140,7 @@ class Recorder:
             raise ValueError("Use a dedicated private timelapse directory")
         self.root = root
         self.camera = camera
+        self.notify = notify or (lambda detail: None)
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.worker = None
@@ -120,7 +162,7 @@ class Recorder:
                 ):
                     raise ValueError("Expected a dedicated timelapse directory")
             if (root / "settings.json").exists():
-                self.settings.update(checked(json.loads((root / "settings.json").read_bytes())))
+                self.settings = checked(json.loads((root / "settings.json").read_bytes()))
             if (root / "latest.json").exists():
                 data = json.loads((root / "latest.json").read_bytes())
                 if (
@@ -152,7 +194,7 @@ class Recorder:
 
     def configure(self, values):
         with self.lock:
-            settings = dict(self.settings, **checked(values))
+            settings = checked(values, self.settings)
             atomic(self.root / "settings.json", json.dumps(settings).encode())
             self.settings = settings
             return settings
@@ -181,11 +223,21 @@ class Recorder:
             if self.stop.is_set():
                 return
             if self.active and (name != self.data["name"] or state not in ("printing", "paused")):
+                # A bridge outage may hide the final SD state or a clear.
+                # Never infer success from an idle or replacement printer.
+                if name == self.data["name"]:
+                    completed = state == "complete"
+                else:
+                    rows = list(run_log.decode(status.get("plus4_run_log", {}).get("recent", [])))
+                    completed = any(
+                        row.outcome == "completed"
+                        and recording_id(row.instance, row.source) == self.data["name"]
+                        for row in rows
+                    )
                 self._save(dict(self.data, ended=True))
                 self.active = False
                 if (
-                    state == "complete"
-                    and name == self.data["name"]
+                    completed
                     and self.data["count"]
                     and self.settings["enabled"]
                     and self.settings["autorender"]
@@ -233,7 +285,11 @@ class Recorder:
                 self.error = "Capture limit or insufficient storage"
                 return
             settings = self.settings
-        stamp, image = self.camera.frame(self.stamp)
+        try:
+            stamp, image = self.camera.frame(self.stamp)
+        except (Failure, OSError, ValueError, RuntimeError):
+            self.notify({"action": "newframe", "status": "error"})
+            raise
         current = refresh()
         with self.lock:
             if (
@@ -251,6 +307,14 @@ class Recorder:
             self.last_capture = now
             self.stamp = stamp
             self.error = None
+            self.notify(
+                {
+                    "action": "newframe",
+                    "status": "success",
+                    "frame": str(number),
+                    "framefile": self.info()["lastframefile"],
+                }
+            )
 
     @staticmethod
     def root_info(root, writable):
@@ -344,8 +408,8 @@ class Recorder:
         return "ok"
 
     def _export(self, name, count, action, settings):
+        result = {"action": action}
         try:
-            folder = self.root / name
             inputs = [
                 self.path("timelapse_frames", f"{name}/{i:06d}.jpg") for i in range(1, count + 1)
             ]
@@ -353,59 +417,7 @@ class Recorder:
                 raise ValueError("Insufficient space")
             with tempfile.TemporaryDirectory(prefix=".incomplete-", dir=self.root) as tmp:
                 if action == "render":
-                    output = Path(tmp) / (name + ".mp4")
-                    command = [
-                        "nice",
-                        "-n",
-                        "15",
-                        "ffmpeg",
-                        "-nostdin",
-                        "-v",
-                        "error",
-                        "-xerror",
-                        "-threads",
-                        "1",
-                        "-framerate",
-                        str(settings["output_framerate"]),
-                        "-start_number",
-                        "1",
-                        "-i",
-                        "%06d.jpg",
-                        "-frames:v",
-                        str(count),
-                        "-an",
-                        "-c:v",
-                        "libx264",
-                        "-threads",
-                        "1",
-                        "-preset",
-                        "veryfast",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-crf",
-                        str(settings["constant_rate_factor"]),
-                        "-movflags",
-                        "+faststart",
-                        str(output),
-                    ]
-                    with subprocess.Popen(
-                        command, cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                    ) as proc:
-                        deadline = time.monotonic() + 3600
-                        try:
-                            while proc.poll() is None:
-                                if (
-                                    self.stop.wait(0.25)
-                                    or time.monotonic() > deadline
-                                    or shutil.disk_usage(self.root).free < RESERVE
-                                ):
-                                    raise ValueError("Stopped")
-                            if proc.returncode or not output.stat().st_size:
-                                raise ValueError("Encoding failed")
-                        finally:
-                            if proc.poll() is None:
-                                proc.kill()
-                    output.replace(self.root / output.name)
+                    self._render(name, count, settings, tmp, result)
                 if action == "saveframes" or settings["saveframes"]:
                     archive = Path(tmp) / (name + ".zip")
                     with zipfile.ZipFile(archive, "x") as stream:
@@ -414,6 +426,129 @@ class Recorder:
                                 raise ValueError("Stopped")
                             stream.write(source, source.name)
                     archive.replace(self.root / archive.name)
+                    result["zipfile"] = archive.name
+            self.notify(dict(result, status="success"))
         except (Failure, OSError, ValueError, zipfile.LargeZipFile):
             with self.lock:
                 self.error = "Export failed. Check FFmpeg, storage and saved frames."
+                self.notify(dict(result, status="error", msg=self.error))
+
+    def _render(self, name, count, settings, tmp, result):
+        output = Path(tmp) / (name + ".mp4")
+        extra = settings["duplicatelastframe"]
+        frames = count + extra
+        fps = rate(settings, frames)
+        result["framecount"] = str(frames)
+        self.notify(
+            dict(
+                result,
+                status="started",
+                settings={
+                    "framerate": fps,
+                    "crf": settings["constant_rate_factor"],
+                    "pixelformat": "yuv420p",
+                },
+            )
+        )
+        transforms = orientation(settings)
+        filters = [f"trim=end_frame={count}", *transforms]
+        if extra:
+            filters.append(f"tpad=stop_mode=clone:stop={extra}")
+        command = [
+            "nice",
+            "-n",
+            "15",
+            "ffmpeg",
+            "-nostdin",
+            "-progress",
+            "pipe:1",
+            "-v",
+            "error",
+            "-xerror",
+            "-threads",
+            "1",
+            "-framerate",
+            str(fps),
+            "-start_number",
+            "1",
+            "-i",
+            "%06d.jpg",
+            "-vf",
+            ",".join(filters),
+            "-frames:v",
+            str(frames),
+            "-an",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            str(settings["constant_rate_factor"]),
+            "-movflags",
+            "+faststart",
+            str(output),
+        ]
+        if settings["previewimage"]:
+            preview = Path(tmp) / (name + ".jpg")
+            command.extend(
+                [
+                    "-map",
+                    "0:v:0",
+                    "-vf",
+                    ",".join([f"trim=start_frame={count - 1}", *transforms]),
+                    "-frames:v",
+                    "1",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "mjpeg",
+                    "-update",
+                    "1",
+                    str(preview),
+                ]
+            )
+        self._encode(command, self.root / name, frames, output)
+        if settings["previewimage"]:
+            if not preview.stat().st_size:
+                raise ValueError("Missing movie preview")
+            preview.replace(self.root / preview.name)
+            result["previewimage"] = preview.name
+        output.replace(self.root / output.name)
+        result.update(filename=output.name, msg="Movie ready")
+
+    def _encode(self, command, folder, frames, output):
+        with subprocess.Popen(
+            command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as proc:
+            deadline = time.monotonic() + 3600
+            progress = 0
+            try:
+                # Never wait for encoder output before checking stop and disk space.
+                os.set_blocking(proc.stdout.fileno(), False)
+                while True:
+                    running = proc.poll() is None
+                    stats = proc.stdout.read(65536) or b""
+                    for value in re.findall(rb"(?m)^frame= *([0-9]{1,8})\r?$", stats):
+                        percent = min(100, 100 * int(value) // frames)
+                        if percent > progress:
+                            self.notify(
+                                {"action": "render", "status": "running", "progress": percent}
+                            )
+                            progress = percent
+                    if not running:
+                        break
+                    if (
+                        self.stop.wait(0.25)
+                        or time.monotonic() > deadline
+                        or shutil.disk_usage(self.root).free < RESERVE
+                    ):
+                        raise ValueError("Stopped")
+                if proc.returncode or not output.stat().st_size:
+                    raise ValueError("Encoding failed")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()

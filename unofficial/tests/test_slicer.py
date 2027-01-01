@@ -819,6 +819,19 @@ def test_timelapse_settings_and_recorded_files(client, tmp_path):
         ]
         == "hyperlapse"
     )
+    options = {
+        "rotation": 270,
+        "flip_x": True,
+        "duplicatelastframe": 0,
+        "variable_fps": True,
+        "targetlength": 8,
+    }
+    changed = request("/server/jsonrpc", rpc("machine.timelapse.post_settings", options))[1][
+        "result"
+    ]
+    assert all(changed[key] == value for key, value in options.items())
+    assert request(machine + "settings", {"variable_fps_max": 2, "rotation": 90})[0] == 400
+    assert request(machine + "settings")[1]["result"] == changed
     assert request(machine + "settings", {"output_framerate": 100})[0] == 400
     assert request(machine + "render", {})[0] == 409
     server.recorder.observe(state, lambda: state)
@@ -875,6 +888,8 @@ def test_recorder_isolated_from_control_and_recovers_after_camera_failure(
         tmp_path, KEY, control=True, camera_source="mjpeg", recording=folder, port=0
     ) as server:
         monkeypatch.setattr(server.camera, "frame", frame)
+        session = slicer.bridge_rpc.Session(server, live=True)
+        server.events.connect(session)
         worker = threading.Thread(target=server.serve_forever, args=(0.02,))
         worker.start()
         try:
@@ -892,6 +907,18 @@ def test_recorder_isolated_from_control_and_recovers_after_camera_failure(
                 and server.recorder.info()["error"] is None
             )
             file = server.recorder.info()["lastframefile"]
+            events = [
+                event["params"][0]
+                for event in server.events.pending(session)
+                if event["method"] == "notify_timelapse_event"
+            ]
+            assert events[0] == {"action": "newframe", "status": "error"}
+            assert events[-1] == {
+                "action": "newframe",
+                "status": "success",
+                "frame": "1",
+                "framefile": file,
+            }
             conn = http.client.HTTPConnection(*server.server_address, timeout=3)
             try:
                 conn.request(

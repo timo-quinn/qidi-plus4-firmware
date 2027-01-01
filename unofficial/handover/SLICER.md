@@ -1281,8 +1281,9 @@ or verify physical extrusion.
 Recording is off unless you supply both a camera and a dedicated private
 directory. On Linux, create a new directory on persistent storage outside
 the runtime and job library. Run the bridge as the print service owner.
-For automatic movies the host needs `nice` and FFmpeg with `libx264` on
-its PATH. These are separate from the firmware package.
+For automatic movies the host needs `nice` and FFmpeg with `libx264`,
+the MJPEG encoder and the `trim`, `transpose`, `hflip`, `vflip` and `tpad`
+filters on its PATH. These are separate from the firmware package.
 
 ```sh
 mkdir -m 700 "$HOME/plus4-timelapse"
@@ -1312,17 +1313,49 @@ camera latency and verify framing independently.
   `autorender` default to true. `saveframes` additionally exports a ZIP and
   defaults to false. `output_framerate` accepts 1–60 fps (default 30)
   and `constant_rate_factor` accepts 1–51 (default 23).
-- Completion starts a low-priority H.264 MP4 export. Cancellation and
-  errors leave the frames unrendered. Before the next recording, use
+- With `variable_fps` enabled, the recorder divides the output frame
+  count by `targetlength` in seconds (1–3600, default 10) and rounds
+  down. It clamps the rate between `variable_fps_min` and
+  `variable_fps_max` (1–60 fps, defaults 5 and 60). The movie length
+  can therefore differ from the target. Fixed frame rate remains the default.
+- `duplicatelastframe` adds 0–300 copies of the last frame to the movie.
+  The default is five. These copies count towards the rate calculation.
+  `previewimage` defaults to true and exports a JPEG of the final image.
+  To retain the earlier independent output set `duplicatelastframe` to
+  zero and `previewimage` to false. Neither changes the original JPEGs
+  or the ZIP archive.
+- `rotation` accepts 0, 90, 180 or 270 degrees clockwise. At zero
+  use `flip_x` and `flip_y` independently. As in 2.1.3, a rotation takes
+  precedence except that 90 degrees also honours `flip_y`. The movie
+  and preview use the same orientation. Custom FFmpeg parameters and
+  arbitrary angles are unavailable.
+- Completion starts a low-priority H.264 MP4 export. If the bridge
+  missed the completion and the SD selection changed, a matching
+  completed [native run](#print-history) can still trigger export of
+  the latest unfinished recording. This cannot reconstruct missed
+  frames. Cancellation, unknown outcomes and errors leave the frames
+  unrendered. Before the next recording, use
   `POST /machine/timelapse/render` or `POST /machine/timelapse/saveframes`
   with `--control` to export the latest finished recording. The RPC
   methods use the same names with dots in place of slashes. Only one
   export can run at a time. Check `lastframeinfo` for the outcome.
-- Use `GET /server/files/list?root=timelapse` for finished movies and
-  archives, or `root=timelapse_frames` for JPEGs. Browse either root with
+- Authenticated WebSocket clients receive `notify_timelapse_event` for
+  new frames, camera failures, render start, progress and export
+  results. Wait for `success` before fetching the result. A progress
+  value of 100 can precede publication. Reload `lastframeinfo` and the
+  file list after reconnecting.
+- Use `GET /server/files/list?root=timelapse` for finished movies,
+  JPEG previews and archives, or `root=timelapse_frames` for JPEGs. Browse either root with
   `GET /server/files/directory?path=` followed by the root or frame folder.
   Download `GET /server/files/<root>/<path>` with optional single byte
-  ranges. With `--control`, DELETE a finished MP4 or ZIP at its URL.
+  ranges. With `--control`, DELETE a finished MP4, preview or ZIP at its
+  URL. These are separate files. Disabling previews leaves any previous
+  preview in place.
+
+The reference is the 2.1.3 host package's `moonraker/components/timelapse.py`.
+Lines 88–104 define the defaults, 633–681 cover timing and orientation,
+and 696–837 describe rendering, previews and progress. The independent
+bridge uses opaque filenames and omits private paths and command output.
 
 Allow space for both frames and exports. Capture stops at 6,000 images
 per job or when storage runs low. The bridge checks for 256 MiB of free
