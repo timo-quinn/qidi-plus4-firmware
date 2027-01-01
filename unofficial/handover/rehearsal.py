@@ -1778,14 +1778,17 @@ def exercise(work, process, guarded):
         assert status()["virtual_sdcard"]["file_path"] is None
         if bridge.job_mapping:
             first = panel_cycle(work, session, 5, 1, 121)
-            assert b't22.txt="A2"\xff\xff\xff' in first["frames"], first
-            assert b't23.txt="A1"\xff\xff\xff' in first["frames"]
+            assert b't2.txt="1A"\xff\xff\xff' in first["frames"]
+            assert b'b6.txt="PLA"\xff\xff\xff' in first["frames"]
+            assert b"vis j0,1\xff\xff\xff" in first["frames"]
+            assert b't22.txt="1B"\xff\xff\xff' in first["frames"], first
+            assert b't23.txt="1A"\xff\xff\xff' in first["frames"]
             assert panel_cycle(work, session, 121, 11)["page"] == 121
             manual = panel_cycle(work, session, 121, 7)
-            assert b't22.txt="A1"\xff\xff\xff' in manual["frames"]
+            assert b't22.txt="1A"\xff\xff\xff' in manual["frames"]
             assert panel_cycle(work, session, 121, 11)["page"] == 121
             changed = panel_cycle(work, session, 121, 8)
-            assert b't22.txt="A2"\xff\xff\xff' in changed["frames"]
+            assert b't22.txt="1B"\xff\xff\xff' in changed["frames"]
             assert status()["virtual_sdcard"]["file_path"] is None
             assert panel_cycle(work, session, 121, 2, 5)["page"] == 5
             print("Verified panel colour suggestions and lane swaps before levelling", flush=True)

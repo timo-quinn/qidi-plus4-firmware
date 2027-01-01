@@ -764,6 +764,8 @@ def closest_lanes(targets, available):
 class MappingPage:
     """2.1.3 page 121. A lane already in use exchanges places with the selected tool."""
 
+    LANE_IDS = ("1A", "1B", "1C", "1D")
+
     def __init__(self, entry, status, catalog):
         tools, types, colours = entry
         self.targets = file_colours(tools, types, colours)
@@ -826,17 +828,23 @@ class MappingPage:
                 values[f"t{6 + i}.txt="] = f'"{name}"'
                 values[f"t{6 + i}.bco="] = bg
                 values[f"t{6 + i}.pco="] = fg
-                values[f"t{22 + i}.txt="] = f'"A{lane + 1}"' if lane >= 0 else '"?"'
+                values[f"t{22 + i}.txt="] = f'"{self.LANE_IDS[lane]}"' if lane >= 0 else '"?"'
                 _, bg, fg = self.labels.get(lane, ("?", 16904, 65535))
                 values[f"t{22 + i}.bco="] = bg
                 values[f"t{22 + i}.pco="] = fg
-        for lane in range(4):
-            label, bg, fg = self.labels.get(lane, ("-", 16904, 65535))
+        for lane, lane_id in enumerate(self.LANE_IDS):
+            label, bg, _ = self.labels.get(lane, ("-", 48631, 65535))
+            active = self.selected is not None and self.picks[self.selected] == lane
             values[f"tsw b{2 + lane},"] = 0
             values[f"tsw b{6 + lane},"] = int(self.selected is not None and lane in self.labels)
-            values[f"t{2 + lane}.txt="] = f'"{label}"'
-            values[f"t{2 + lane}.bco="] = bg
-            values[f"t{2 + lane}.pco="] = fg
+            values[f"b{6 + lane}.txt="] = f'"{label}"'
+            values[f"b{6 + lane}.pco="] = 65503 if lane in self.labels else 38066
+            values[f"b{6 + lane}.picc="] = 400 if active else 397
+            values[f"b{6 + lane}.picc2="] = 400 if active else 398
+            values[f"t{2 + lane}.txt="] = f'"{lane_id}"'
+            values[f"j{lane}.bco="] = bg
+            values[f"j{lane}.pco="] = bg
+            values[f"vis j{lane},"] = 1
         values["tsw b1,"] = int(self.ready())
         lines = [f"{k}{v}" for k, v in values.items() if self.shown.get(k) != v]
         self.shown = values

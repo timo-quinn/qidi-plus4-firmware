@@ -159,7 +159,7 @@ def test_panel_job_mapping(replay, monkeypatch, tmp_path, change):
     tick(3, 35, 4)
     tick(4, 1, 5)
     page, frames = tick(5, 1, 121)
-    assert page == 121 and b't22.txt="A1"' in frames and b"tsw b8,0" in frames
+    assert page == 121 and b't22.txt="1A"' in frames and b"tsw b8,0" in frames
     assert b"tsw b1,0" in tick(121, 11)[1]
     assert not started and not server.panel_response
     if change == "back":
@@ -168,7 +168,7 @@ def test_panel_job_mapping(replay, monkeypatch, tmp_path, change):
         assert tick(121, bytes([101, 121, 8, 1]) + END + bytes([101, 121, 2, 1]) + END, 4)[0] == 4
     else:
         frames = tick(121, 8)[1]
-        assert b't22.txt="A2"' in frames and b't23.txt="A1"' in frames and b"tsw b1,1" in frames
+        assert b't22.txt="1B"' in frames and b't23.txt="1A"' in frames and b"tsw b1,1" in frames
         if change == "expired":
             monkeypatch.setattr(
                 accessories.panel_files,
@@ -212,12 +212,16 @@ def test_job_mapping_page_sparse_tools_and_label_validation():
     }
     page = accessories.panel_files.MappingPage([[0, 15], "", ""], state, catalog)
     lines = page.lines()
-    assert 't2.txt="?"' in lines and 't5.txt="PETG"' in lines
+    assert 't2.txt="1A"' in lines and 't5.txt="1D"' in lines
+    assert 'b6.txt="?"' in lines and 'b9.txt="PETG"' in lines
+    assert "j3.bco=4522" in lines and "j3.pco=4522" in lines and "vis j3,1" in lines
+    assert "tsw b9,0" in lines and "b6.picc=397" in lines
     assert 't21.txt="T15"' in lines and 't37.txt="?"' in lines
     assert not page.ready() and not page.press(10)
     assert page.press(26) and not page.press(8) and not page.press(9)
+    assert "tsw b9,1" in page.lines()
     assert page.press(10) and page.ready() and page.picks == [0] + [-1] * 14 + [3]
-    assert 't37.txt="A4"' in page.lines()
+    assert 't37.txt="1D"' in page.lines()
     assert not page.lines()
 
 
@@ -254,12 +258,12 @@ def test_panel_job_mapping_material_review(replay, monkeypatch, tmp_path, case):
     page, frames = tick(5, 1, 121)
     assert page == 121 and not server.panel_response
     if case == "unsafe":
-        assert b't6.txt="T0"' in frames and b't22.txt="A1"' in frames
+        assert b't6.txt="T0"' in frames and b't22.txt="1A"' in frames
         return
     assert b't6.txt="PLA"' in frames and b"t6.bco=63488" in frames
     assert b"t7.bco=31" in frames
     if case == "closest":
-        assert b't22.txt="A2"' in frames and b't23.txt="A1"' in frames
+        assert b't22.txt="1B"' in frames and b't23.txt="1A"' in frames
         assert b"tsw b1,1" in frames
     else:
         assert b't22.txt="?"' in frames and b"tsw b1,0" in frames

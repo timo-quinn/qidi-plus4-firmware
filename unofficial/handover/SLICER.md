@@ -2092,8 +2092,8 @@ the commissioned profile. Recording and optional levelling remain on Preview.
   participate. With incomplete file metadata the page shows tool numbers
   and the commissioned order where available. No suggestions affect a
   remote start, a queue entry or an unattended print.
-- Check each displayed file tool against the physical spools. A1 through
-  A4 refer to slot0 through slot3 of the first Box. Only present, commissioned
+- Check each displayed file tool against the physical spools. 1A through
+  1D refer to slot0 through slot3 of the first Box. Only present, commissioned
   primary lanes are offered. A question mark for a spool label means the
   material is unknown. A question mark for an assignment needs a selection.
 - Press a file tool and then a lane. Choosing a lane assigned to another
@@ -2108,8 +2108,10 @@ the commissioned profile. Recording and optional levelling remain on Preview.
   selection. No assignment changes the default for later prints.
 
 The 2.1.3 `xindi` export associates the tool and lane fields in
-`MultiColorSlots::MultiColorSlots` (lines 83805–84214) and updates them
-in `ShowMultiColorPrintPage` (107330–109322). The page 121 handler at
+`MultiColorSlots::MultiColorSlots` (lines 83805–84222 and 84410–84418)
+and updates them in `ShowMultiColorPrintPage` (107330–109322).
+The lower row uses material buttons `b6`–`b9`, lane names `t2`–`t5`
+and colour swatches `j0`–`j3` (108507–109086). The page 121 handler at
 161712–161831 supplies the touch IDs. `CalculateColorDistance` and
 `InitializeSettingPage` (109371–110035) compare materials and RGB
 distances. The independent host considers all valid permutations of up to
