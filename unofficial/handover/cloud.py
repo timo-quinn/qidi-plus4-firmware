@@ -118,11 +118,18 @@ class Jobs:
         self.worker = None
         self.job = {}
         self.current = {}
+        self.preview = None
         self.pending = False
         self.stopped = -1
         self.cancelled = threading.Event()
         with server.library.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS cloud_requests (uid TEXT PRIMARY KEY)")
+
+    def plate_png(self, revision):
+        with self.lock:
+            if self.preview and self.preview[0] == revision:
+                return self.preview[1]
+        raise Failure(404, "No matching remote preview")
 
     def status(self):
         with self.lock:
@@ -165,6 +172,7 @@ class Jobs:
             # Change ownership together with pending, before notifying clients.
             # The last published status may still describe the previous job.
             self.job = job
+            self.preview = None
             self.cancelled.clear()
             self.pending = True
         self.publish("downloading", 0)
@@ -250,11 +258,17 @@ class Jobs:
                 self.download(target, path)
                 self.check()
                 cause = "Job preparation failed"
+                cover = None
                 if self.job["filename"].lower().endswith(".3mf"):
                     plate = path.with_suffix(".gcode")
-                    server.extract_plate(path, self.job["plateIndex"], plate)
+                    cover, _ = server.extract_plate(
+                        path, self.job["plateIndex"], plate, details=True
+                    )
                     path = plate
-                path, (metadata, _) = server.prepare_file(path, self.mode)
+                path, (metadata, images) = server.prepare_file(path, self.mode)
+                if cover:
+                    images.insert(0, cover)
+                png = next((data for _, _, data in images if data.startswith(b"\x89PNG")), None)
                 metadata.update(
                     filename=self.job["filename"],
                     uuid=uuid.uuid4().hex,
@@ -279,6 +293,8 @@ class Jobs:
                     remote.update(sample=latest["eventtime"], print_time=self.initial[3])
                     with self.lock:
                         self.check()
+                        if png:
+                            self.preview = (metadata["uuid"], png)
                         self.pending = False
 
                 self.check()

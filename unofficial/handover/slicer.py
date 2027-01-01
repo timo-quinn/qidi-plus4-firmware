@@ -87,6 +87,8 @@ MAX_FIELDS = 8192
 VERSION = "plus4-independent"
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
+ACTIVE_PLATE = re.compile(r"/server/files/\.temp/plate_([1-9][0-9]{0,3}|)\.png")
+LIBRARY_PLATE = re.compile(r"\.thumbs/([^/]+)/plate_([1-9][0-9]{0,3})\.png")
 BATCH_DELETE = "/server/files/delete_batch_file"
 MEDIA = ("/server/files/timelapse/", "/server/files/timelapse_frames/")
 LAPSE = "/machine/timelapse/"
@@ -921,6 +923,41 @@ class Server(ThreadingHTTPServer):
     def source(self, name):
         return self.usb.library if self.usb and usb.reserved(name) else self.library
 
+    def active_plate(self, plate):
+        stats = self.snapshot()["status"].get("print_stats", {})
+        selected = self.history.selection(stats.get("filename"))
+        if (
+            stats.get("state") not in ("printing", "paused")
+            or not selected
+            or (
+                selected.get("plateindex", "1")
+                if selected["filename"].lower().endswith(".3mf")
+                else ""
+            )
+            != plate
+        ):
+            raise Failure(404, "No matching active plate")
+        if "uid" in selected:
+            if not self.cloud:
+                raise Failure(404, "Remote preview unavailable")
+            return self.cloud.plate_png(selected["uuid"])
+        return self.source(selected["filename"]).plate_png(selected["uuid"])
+
+    def library_plate(self, stem, plate):
+        with self.exclusive():
+            libraries = [self.library]
+            if self.usb:
+                libraries.append(self.usb.library)
+            matches = [
+                (lib, revision)
+                for lib in libraries
+                for revision in lib.plate_revisions(stem, plate)
+            ]
+            if len(matches) != 1:
+                raise Failure(404, "No unique plate preview")
+            library, revision = matches[0]
+            return library.plate_png(revision)
+
     def writable(self, name):
         if self.usb and usb.reserved(name):
             raise Failure(403, "USB is read only")
@@ -1192,13 +1229,20 @@ class Server(ThreadingHTTPServer):
                 projected = {}
                 if path.endswith("/list") or params.keys() & set(box_view.OBJECTS):
                     projected = self.box_view.observe(report)
-                result = query(report, params if path.endswith("/query") else None, projected)
-                stats = result.get("status", {}).get("print_stats", {})
-                if stats.get("filename"):
-                    result["status"]["print_stats"] = dict(
-                        stats, filename=self.history.label(stats["filename"])
-                    )
-                return result
+                fields = params.get("print_stats")
+                if fields == "" or (
+                    fields and {"filename", "plateindex"}.intersection(fields.split(","))
+                ):
+                    stats = report["status"].get("print_stats", {})
+                    if stats.get("filename"):
+                        selected = self.history.selection(stats["filename"])
+                        if selected:
+                            projected["print_stats"] = dict(
+                                stats,
+                                filename=selected["filename"],
+                                plateindex=selected.get("plateindex", "1"),
+                            )
+                return query(report, params if path.endswith("/query") else None, projected)
             if path in ("/server/history/list", "/server/history/job", "/server/history/totals"):
                 self.history.observe(report, force=True)
                 if path.endswith("/totals"):
@@ -1510,11 +1554,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def download(self, name):
+    def download(self, name, *, active=None):
         library = self.server.source(name)
         with contextlib.ExitStack() as stack:
-            if ".thumbs" in name.split("/"):
-                data = library.preview(name)
+            if active is not None or ".thumbs" in name.split("/"):
+                alias = LIBRARY_PLATE.fullmatch(name)
+                if active is not None:
+                    data = self.server.active_plate(active)
+                elif alias:
+                    data = self.server.library_plate(*alias.groups())
+                else:
+                    data = library.preview(name)
                 source = io.BytesIO(data)
                 mime, size = ("image/jpeg" if name.endswith(".jpg") else "image/png"), len(data)
             else:
@@ -1601,6 +1651,7 @@ class Handler(BaseHTTPRequestHandler):
             path[len("/server/files/config/") :] if path.startswith("/server/files/config/") else ""
         )
         public_config = config_name in (dashboard.FILE, dashboard.CATALOG, box_view.FILE)
+        active_plate = ACTIVE_PLATE.fullmatch(path)
         if (
             self.command == "GET"
             and "token" in params
@@ -1609,6 +1660,7 @@ class Handler(BaseHTTPRequestHandler):
                 or path in ("/webcam", "/webcam/")
                 or path.startswith(FILES)
                 or path.startswith(MEDIA)
+                or active_plate
                 or public_config
             )
         ):
@@ -1638,8 +1690,11 @@ class Handler(BaseHTTPRequestHandler):
             if asset in server.dashboard.assets and "Service-Worker" not in self.headers:
                 return server.dashboard.serve(self, asset, hosts[0])
         if self.command == "GET":
-            if "date" in params and (path.startswith(FILES) or public_config):
+            if "date" in params and (path.startswith(FILES) or active_plate or public_config):
                 require(re.fullmatch("[0-9]{1,16}", params.pop("date")))
+            if active_plate:
+                require(not params)
+                return self.download(path, active=active_plate.group(1))
             if public_config:
                 require(not params)
                 server.snapshot()

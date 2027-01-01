@@ -1,5 +1,6 @@
 """Stock remote print requests. No access to an external host or printer."""
 
+import base64
 import io
 import json
 import os
@@ -267,10 +268,14 @@ def test_failed_job_never_dispatches(source, bench, reason):
 
 
 def test_rpc_plate_and_consumables(source, bench):
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as z:
         z.writestr("Metadata/plate_1.gcode", b"wrong")
         z.writestr("Metadata/plate_2.gcode", JOB)
+        z.writestr("Metadata/plate_2.png", png)
     source.body = archive.getvalue()
     bench.state["plus4_handover"].update(slot="slot1", lanes=[1, 0], colour={"automatic": True})
     with bench.server(source.origin, source.ca) as server:
@@ -291,6 +296,15 @@ def test_rpc_plate_and_consumables(source, bench):
         assert session.call("server.cloud.job", {})["jobState"] == "started"
         assert bench.called[0][:2] == ("start-auto", JOB)
         assert bench.state["plus4_handover"]["lanes"] == [1, 0]
+        bench.state["print_stats"].update(filename="tmp123.gcode", state="printing")
+        query = session.call("printer.objects.query", {"objects": {"print_stats": ["plateindex"]}})
+        assert query["status"]["print_stats"] == {"plateindex": "2"}
+        assert server.active_plate("2") == png
+        with pytest.raises(Failure):
+            server.active_plate("1")
+        assert not server.library.items(False)
+    with bench.server(source.origin, source.ca) as server, pytest.raises(Failure):
+        server.active_plate("2")
 
 
 def test_cancel_before_private_start_issues_barrier(source, bench, monkeypatch):

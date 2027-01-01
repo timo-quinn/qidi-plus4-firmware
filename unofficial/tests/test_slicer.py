@@ -2987,3 +2987,63 @@ def test_material_endpoint_requires_presets(client):
     )
     assert request(MATERIAL_PATH, MATERIAL_FIELDS)[0] == 409
     assert not calls
+
+
+def test_studio_plate_preview_tracks_selected_revision(client):
+    request, _, status, _ = client
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as contents:
+        contents.writestr("Metadata/plate_2.gcode", JOB)
+        contents.writestr("Metadata/plate_2.png", png)
+    body = upload(archive.getvalue(), "Set A.gcode.3mf", plateindex=2, print="true")
+    assert request("/server/files/upload", body)[0] == 201
+    library = "/server/files/gcodes/.thumbs/Set%20A.gcode/plate_2.png"
+    active = "/server/files/.temp/plate_2.png"
+    assert request(library) == (200, png)
+    assert request(active)[0] == 404
+    stats = status["print_stats"]
+    stats.update(filename="tmp0.gcode", state="paused")
+    for url in (active, library):
+        assert request(url, key="wrong")[0] == 401
+        assert request(url + "?date=123") == (200, png)
+        for index in ("1", "", "02", "../../2"):
+            assert request(url.replace("_2.", "_" + index + "."))[0] in (400, 404)
+    q = "/printer/objects/query?print_stats="
+    assert request(q + "plateindex")[1]["result"]["status"]["print_stats"] == {"plateindex": "2"}
+    assert request(q + "filename,plateindex")[1]["result"]["status"]["print_stats"] == {
+        "filename": "Set A.gcode.3mf",
+        "plateindex": "2",
+    }
+    # Keep the original job identity and never serve the new upload's picture.
+    assert (
+        request(
+            "/server/files/upload", upload(archive.getvalue(), "Set A.gcode.3mf", plateindex=2)
+        )[0]
+        == 201
+    )
+    assert request(library) == (200, png)
+    assert request(active)[0] == 404
+
+
+def test_studio_plain_preview_and_ambiguous_basenames(client):
+    request, _, status, _ = client
+    png = b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    job = b"; thumbnail begin 1x1 %d\n; " % len(png) + png + b"\n; thumbnail end\n" + JOB
+    assert (
+        request("/server/files/upload", upload(job, "sample.gcode", path="foo", print="true"))[0]
+        == 201
+    )
+    stats = status["print_stats"]
+    stats.update(filename="tmp0.gcode", state="printing")
+    active = "/server/files/.temp/plate_.png"
+    library = "/server/files/gcodes/.thumbs/sample.gcode/plate_1.png"
+    assert request(active) == request(library) == (200, base64.b64decode(png))
+    assert request("/server/files/.temp/plate_1.png")[0] == 404
+    assert request("/server/files/upload", upload(job, "sample.gcode", path="bar"))[0] == 201
+    assert request(library)[0] == 404
+    assert request(active)[0] == 200
+    stats.update(state="standby")
+    assert request(active)[0] == 404

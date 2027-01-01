@@ -107,6 +107,15 @@ class History:
                 ),
             )
 
+    def selection(self, source):
+        """Return the immutable upload metadata for this SD selection, if known."""
+        with self.library.connect() as db:
+            row = db.execute(
+                "SELECT metadata FROM runs WHERE instance=? AND source=? AND status!='removed'",
+                (self.instance, source),
+            ).fetchone()
+            return json.loads(row[0]) if row else {}
+
     def label(self, source):
         with self.library.connect() as db:
             item = db.execute(

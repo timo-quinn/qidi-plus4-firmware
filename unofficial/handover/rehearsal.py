@@ -752,6 +752,7 @@ def slicer_start(work, *, studio=False, octo=False, pair=False):
 
 def remote_start(work, lanes):
     """Feed a selected 3MF plate through real loopback HTTP and TLS."""
+    import base64
     import http.client
     import io
     import json
@@ -793,6 +794,10 @@ def remote_start(work, lanes):
         if (work / "remote-controls").exists():
             job = job.replace(b"M600\n", b"PAUSE\n")
         z.writestr("Metadata/plate_2.gcode", job)
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        z.writestr("Metadata/plate_2.png", png)
     body = buf.getvalue()
 
     class Source(BaseHTTPRequestHandler):
@@ -841,6 +846,24 @@ def remote_start(work, lanes):
             bridge.cloud.worker.join(20)
             result = bridge.cloud.status()
             assert result["jobState"] == "started", result
+            if not lanes:
+                deadline = time.monotonic() + 10
+                while True:
+                    view = bridge.invoke(
+                        "GET",
+                        "/printer/objects/query",
+                        {"print_stats": "filename,plateindex,state"},
+                    )
+                    stats = view["status"]["print_stats"]
+                    if stats.get("state") == "paused":
+                        break
+                    assert time.monotonic() < deadline, stats
+                    time.sleep(0.1)
+                assert stats == {"filename": "test.3mf", "plateindex": "2", "state": "paused"}, (
+                    stats
+                )
+                assert bridge.active_plate("2") == png
+                print("Verified active remote plate and PNG", flush=True)
             print("Verified remote plate start over loopback TLS", lanes, flush=True)
 
 

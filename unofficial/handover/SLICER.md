@@ -361,6 +361,28 @@ independent of `printer.objects.subscribe`. The subscription trigger is a
 bridge convention. The [stock research](../../docs/firmware/FIRMWARE-2.1.1.md#local-moonraker-and-agent-integration)
 establishes the message format. The stock live trigger remains unverified.
 
+### QIDIStudio plate previews
+
+The [device view](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L938-L956)
+uses `print_stats.filename` and `print_stats.plateindex`. Both come from
+the revision selected at dispatch. Query or subscribe to either field
+independently. The plate number is a string, with `"1"` for plain G-code.
+Authenticated clients can request the following PNGs.
+
+| Path | Selection |
+| --- | --- |
+| `/server/files/.temp/plate_2.png` | Plate 2 of a printing or paused 3MF job. Substitute the selected plate number. |
+| `/server/files/.temp/plate_.png` | The printing or paused plain G-code job. |
+| `/server/files/gcodes/.thumbs/part.gcode/plate_2.png` | Plate 2 of the saved file `part.gcode.3mf`. The [library view](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L2232-L2244) drops the folder and final `.3mf`. For `part.gcode` use `part.gcode/plate_1.png` under the same prefix. |
+
+These paths return the first indexed PNG. They never extract a new
+archive member or convert a JPEG. Missing or ambiguous matches return
+404, including two folders with the same name and plate, or a replaced
+upload whose original preview is gone. The standard thumbnail API still
+provides the full paths for individual images. A remote start retains
+one PNG in memory for the selected revision until the next accepted
+remote request or bridge shutdown. It adds no job to the local library.
+
 ### QIDI client library and materials
 
 Use authenticated GET requests without parameters or the corresponding

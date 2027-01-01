@@ -377,6 +377,27 @@ class Library:
             file_processors=[],
         )
 
+    def plate_revisions(self, stem, plate):
+        # Studio omits the folder and only strips the trailing .3mf suffix.
+        with self.connect() as db:
+            for name, revision, details in db.execute("SELECT name,id,details FROM jobs"):
+                label = name.rsplit("/", 1)[-1]
+                if label.lower().endswith(".3mf"):
+                    label = label[:-4]
+                if label == stem and json.loads(details).get("plateindex", "1") == plate:
+                    yield revision
+
+    def plate_png(self, revision):
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT image FROM previews WHERE job=? AND path LIKE '%.png'
+                   ORDER BY path LIMIT 1""",
+                (revision,),
+            ).fetchone()
+            if not row:
+                raise Failure(404, "No PNG for this upload revision")
+            return row[0]
+
     def preview(self, name):
         with self.connect() as db:
             row = db.execute("SELECT image FROM previews WHERE path=?", (name,)).fetchone()
