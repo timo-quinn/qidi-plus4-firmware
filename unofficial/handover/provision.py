@@ -118,6 +118,7 @@ def prepare(
     trace=None,
     colours=None,
     box_environment=False,
+    reader_map=None,
 ):
     if out.exists() or out.is_symlink():
         raise FileExistsError("Use a new output directory")
@@ -190,9 +191,13 @@ def prepare(
             shutil.copyfile(HERE / name, root / name)
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)
-        if box_environment or any(
-            item is not None
-            for item in (profile, machine, box, panel, slot, calibration, trace, colours)
+        if (
+            box_environment
+            or reader_map is not None
+            or any(
+                item is not None
+                for item in (profile, machine, box, panel, slot, calibration, trace, colours)
+            )
         ):
             if not all((profile, machine, box)):
                 raise ValueError(
@@ -207,6 +212,7 @@ def prepare(
                 box,
                 panel=panel,
                 box_environment=box_environment,
+                reader_map=reader_map,
                 slot=slot,
                 feed=feed,
                 colours=colours_from(colours, machine, box, slot) if colours else None,
@@ -232,6 +238,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--box-environment", action="store_true", help="Read Box climate and both thermistors"
     )
+    parser.add_argument(
+        "--box-reader-map",
+        help="Measured reader number for each lane A through D, two lanes per reader",
+    )
     parser.add_argument("--panel", choices=["2.1.3"])
     parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])
     parser.add_argument("--feed-calibration", type=Path)
@@ -247,6 +257,7 @@ if __name__ == "__main__":
         box=args.box,
         panel=args.panel,
         box_environment=args.box_environment,
+        reader_map=args.box_reader_map,
         slot=args.box_slot,
         calibration=args.feed_calibration,
         trace=args.feed_trace,

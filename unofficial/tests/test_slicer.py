@@ -3519,3 +3519,82 @@ def test_material_label_over_bound_tls_subscription(material_client, loopback_br
     finally:
         observer.disconnect()
         observer.loop_stop()
+
+
+def test_stock_read_rfid_projects_only_confirmed_labels(material_client, monkeypatch):
+    request, calls, status, server = material_client
+    original = printctl.request
+
+    def read(work, method, **params):
+        if method != "plus4/reader":
+            return original(work, method, **params)
+        calls.append(params)
+        return {"material": 1, "color": 4}
+
+    monkeypatch.setattr(printctl, "request", read)
+    status["toolhead"] = {"print_time": 11.25}
+    status["plus4_box box1"]["path_changes"] = 5
+    path = "/printer/gcode/script"
+    cmd = {"script": "READ_RFID SLOT=1"}
+    assert request(path, cmd)[0] == 403
+    server.manual_controls = True
+    assert request(path, cmd)[0] == 409
+    status["plus4_handover"]["reader_map"] = "1122"
+    assert request(path, cmd)[0] == 409
+    from types import SimpleNamespace
+
+    server.catalog = SimpleNamespace(
+        public={
+            "filament": {"1": "Sample PLA"},
+            "vendor_list": {"1": "Example"},
+            "colordict": {"4": "#ABCDEF"},
+            "type": {"1": "PLA"},
+            "min_temp": {"1": 190},
+            "max_temp": {"1": 218},
+            "box_min_temp": {"1": 30},
+            "box_max_temp": {"1": 45},
+        }
+    )
+    assert "READ_RFID" in request("/printer/gcode/help")[1]["result"]
+    for slot in ["16", "4", "-1", "1 CONFIRM=1", "1\nM112"]:
+        assert request(path, {"script": "READ_RFID SLOT=" + slot})[0] == 400
+    assert not calls
+    assert request("/server/jsonrpc", rpc("printer.gcode.script", cmd))[1]["result"] == "ok"
+    assert (
+        len(calls) == 1
+        and calls[0]["slot"] == "slot1"
+        and calls[0]["evidence"]["path_changes"] == 5
+    )
+
+    def info():
+        view = request(BOX_QUERY)[1]["result"]["status"]
+        box = view["box_extras"]["boxes"][0]
+        row = box["filament_info"][1]
+        assert (
+            box["slots"][1]["info_from_rfid"]
+            == row["info_from_rfid"]
+            == view["multi_color_controller"]["box"]["box0_filament_info_1_info_from_rfid"]
+        )
+        return row
+
+    row = info()
+    assert row["info_from_rfid"] == 1 and row["color_rgb_str"] == ["#ABCDEF"]
+    assert row["filament_id"] == "PLA01" and server.box_view.panel_labels()["1"] == [
+        1,
+        "PLA",
+        "#ABCDEF",
+    ]
+    assert request(path, {"script": LABEL})[0] == 200
+    assert info()["info_from_rfid"] == 0
+    assert request(path, cmd)[0] == 200
+    status["plus4_box box1"]["lane_changes"][1] += 2
+    assert info()["info_from_rfid"] == 0 and info()["filament_id"] == ""
+    server.catalog.public["filament"]["1"] = "Unlisted PLA"
+    server.box_view.presets = None
+    assert request(path, cmd)[0] == 200
+    row = info()
+    assert row["info_from_rfid"] == 1 and row["filament_id"] == ""
+    assert row["filament_str"] == "Example Unlisted PLA" and row["max_temp"] == 218
+    del server.catalog.public["colordict"]["4"]
+    assert request(path, cmd)[0] == 409
+    assert info()["info_from_rfid"] == 0

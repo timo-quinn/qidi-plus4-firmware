@@ -260,6 +260,16 @@ features. Older profiles keep their original behaviour.
   before commissioning. The [client fields](SLICER.md#box-status-and-material-labels)
   are for observation only. A failed AHT2X read can stop sampling until
   Klippy restarts.
+* `--box-reader-map` enables [stationary RFID reads](SLICER.md#read-a-stationary-spool)
+  on a retained Box with `--box-slot`. Supply four digits in physical
+  lane order A through D. Each digit selects reader 1 (SPI2 PC6) or 2
+  (SPI2 PC7). Each reader must serve exactly two lanes. For example,
+  `1212` would pair A with C and B with D. This is a synthetic fixture,
+  **not a verified wiring map**. Establish antenna coverage and isolation
+  on a bench first. Omit the flag if either is unknown. The independent
+  host uses its packaged retained-controller protocol adapter. A missing
+  FM17550 command or incompatible controller can prevent startup. This
+  option does not enable the independent MCU diagnostics or any drive.
 * `--box-slot slot0` selects lane A on the retained Box. Slots 1 through 3
   select B through D. The independent host uses the existing polled inputs
   and [runout guard](../box/README.md#supervised-runout-pause). This flag

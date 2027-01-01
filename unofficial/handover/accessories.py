@@ -22,6 +22,7 @@ class Accessories:
         self.preparation = {"phase": "idle", "step": None}
         self.timelapse = {"filename": None, "frame": 0}
         self.slot = config.get("slot", None)
+        self.reader_map = config.get("reader_map", None)
         self.source = config.get("trace_source", None)
         self.panel = config.get("panel", None)
         self.state = "starting" if self.panel else "disabled"
@@ -75,6 +76,12 @@ class Accessories:
                     self.colours.tools.mapping = self.colours.profile["tools"].copy()
 
                 gcode.register_command("PLUS_FOUR_BOX_DISARM", reset_lane)
+        if self.reader_map is not None:
+            if __package__:
+                from .printing import StationaryTags
+            else:
+                from printing import StationaryTags
+            StationaryTags(printer, self, self.reader_map)
         if self.panel:
             self.resume = ResumeGate(printer, self)
             if self.panel != "2.1.3":
@@ -114,6 +121,7 @@ class Accessories:
             "lanes": lanes,
             "slot": self.slot,
             "trace_source": self.source,
+            "reader_map": self.reader_map,
             "panel": self.state,
             "instance": self.instance,
             "timelapse": self.timelapse.copy(),

@@ -202,13 +202,14 @@ applies only to inbound requests. The reporter builds the client objects
 from native sensor readings and a summary of the current operation. It
 reports the [reload setting](SLICER.md#automatic-reload) but cannot change
 it. By default `last_load_slot` reflects verified loads observed during
-reporting and manually assigned labels stay local. Fault descriptions,
+reporting and assigned labels stay local. Fault descriptions,
 service tickets and commissioned material definitions always stay local.
 A missing or invalid lane sample cannot establish a load.
 
 #### Share assigned material labels
 
-To include [manually assigned spool labels](SLICER.md#import-and-label-a-spool),
+To share [manually assigned labels](SLICER.md#import-and-label-a-spool)
+and any [stationary reader labels](SLICER.md#read-a-stationary-spool),
 run the bridge with `--mqtt-materials`, `--control`, `--filament-presets`
 and `--mqtt-profile`. The profile must have a bound user and a device
 focus topic. Restrict both topics to trusted clients. This option
@@ -219,7 +220,9 @@ not share labels.
 Select `multi_color_controller.box` or `box_extras.boxes` for Box lanes
 and `multi_color_controller.extra` for an external spool. Subscribers can
 see material names, types, identifiers, vendors, colours and temperature
-ranges. A lane change or loss of the external inlet signal clears the
+ranges. The Box views also indicate which labels came from the reader.
+The reporter cannot request a scan and receives no raw tag data.
+A lane change or loss of the external inlet signal clears the
 affected label. A superseded sample waits for a fresh reading. A full
 sync request stays pending during that wait. The bridge never uses
 reported labels to select temperatures or change the print profile.

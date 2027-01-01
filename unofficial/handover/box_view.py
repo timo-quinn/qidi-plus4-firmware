@@ -258,6 +258,7 @@ def record(index, box, labels, climate):
         rgb = None
         if connected and lane in labels:
             info.update(labels[lane][1])
+            shared["info_from_rfid"] = info["info_from_rfid"]
             rgb = int(info["color_rgb_str"][0][1:], 16)
         # Stock numeric defaults are placeholders. Labels and temperatures
         # come from filament_info, never from these compatibility values.
@@ -316,7 +317,47 @@ class BoxView:
                 for lane, (counter, info) in self.labels.items()
             }
 
-    def observe(self, report, material=None, *, monitor=False):
+    def tag_label(self, catalog, lane, sample):
+        # The retained Box protocol returns two indices. Vendor 1 is a
+        # catalogue convention, not proof of the spool's manufacturer.
+        try:
+            material, colour = sample["material"], sample["color"]
+            if (
+                type(material) is not int
+                or type(colour) is not int
+                or not 1 <= material <= 99
+                or not 1 <= colour <= 24
+            ):
+                raise ValueError
+            key = str(material)
+            vendor = catalog["vendor_list"]["1"]
+            name = catalog["filament"][key]
+            if not name.startswith(vendor + " "):
+                name = vendor + " " + name
+            preset = self.presets.rows.get(name) if self.presets else None
+            return lane, {
+                "info_from_rfid": 1,
+                "filament_id": preset["filament_id"]
+                if preset and preset["filament_vendor"] == vendor
+                else "",
+                "filament_str": name,
+                "vendor_str": vendor,
+                "filament_type": catalog["type"][key],
+                "color_rgb_str": [catalog["colordict"][str(colour)].upper()],
+                **{
+                    field: catalog[field][key]
+                    for field in ("min_temp", "max_temp", "box_min_temp", "box_max_temp")
+                },
+            }
+        except (KeyError, TypeError, ValueError) as exc:
+            raise Failure(409, "Unknown spool tag or catalogue entry") from exc
+
+    def forget_tag(self, lane):
+        with self.lock:
+            if lane in self.labels and self.labels[lane][1].get("info_from_rfid"):
+                del self.labels[lane]
+
+    def observe(self, report, material=None, *, monitor=False, tag=None):
         status = report["status"]
         service = status["plus4_handover"]
         box = status.get(MONITOR, {})
@@ -355,14 +396,15 @@ class BoxView:
                         del self.labels[lane]
             if monitor:
                 return None
-            if material is not None:
-                if not self.presets:
+            if material is not None or tag is not None:
+                if tag is not None:
+                    lane, info = self.tag_label(*tag)
+                elif not self.presets:
                     raise Failure(409, "Load material presets first")
-                lane, info = (
-                    self.presets.parse(material)
-                    if isinstance(material, str)
-                    else self.presets.resolve(material)
-                )
+                elif isinstance(material, str):
+                    lane, info = self.presets.parse(material)
+                else:
+                    lane, info = self.presets.resolve(material)
                 sd = status.get("virtual_sdcard", {})
                 if (
                     not ready

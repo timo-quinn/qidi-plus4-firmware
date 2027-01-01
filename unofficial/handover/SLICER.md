@@ -611,8 +611,8 @@ These fields cannot authorise motion, heating or a recovery. Missing or
 invalid input never counts as an online Box. Dryer targets and timers
 remain null. The controller returns an empty `box_warning_info` list as
 in the stock V1 status constructor. Use `plus4_box_guard` for faults and
-the local service status for recovery. Live RFID data and the stock
-scheduler remain incomplete.
+the local service status for recovery. Automatic RFID scanning and the
+stock scheduler remain incomplete.
 
 #### Automatic reload
 
@@ -659,6 +659,43 @@ cancel it.** Follow `multi_color_controller.operation`,
 `plus4_handover.colour` status. A load is reported only after completion.
 To interrupt the operation use [flow stop](#stock-local-print-options)
 or `printctl.py abort-change --yes`. Queued moves may still finish.
+
+#### Read a stationary spool
+
+The [QIDIStudio refresh action](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/PrinterTaskDispatcher.cpp#L217-L221)
+sends `READ_RFID SLOT=1` for lane B through `printer.gcode.script`.
+Use a single decimal slot from 0 to 3. This requires a measured
+[reader map](README.md#box-and-panel-options), `--control --manual` and
+the [filament catalogue](#qidi-client-library-and-materials). The bridge
+advertises the command in G-code help only when configured.
+
+Use one stationary, authorised spool on the selected reader with no other
+tag in range. Leave the paired lane empty. The other reader can have
+spools. The mapping and lane switches cannot prove which tag is in range.
+The printer must be cold, idle and disarmed with no file selected, a clear
+path and inlet, and stable Box inputs. The host issues two reads under the
+Klipper command lock. It checks the original selection, tool timestamp,
+guard, switches and counters around both reads. The complete replies must
+agree. There is no rotation, automatic retry, tag write or boot scan.
+
+The bridge receives only the material and palette numbers. It uses
+catalogue vendor 1 by [retained protocol convention](../../analysis/github-releases/qidi-klipper-1.7.0-box-source/box_rfid.py).
+This does not authenticate a manufacturer. Blank or unknown entries fail.
+With optional `--filament-presets`, an exact vendor and name match adds
+the preset ID. Otherwise the ID is empty. Temperature ranges are catalogue
+labels only. The nested and flat views set `info_from_rfid` to 1. A
+manual label replaces the tag label. A rescan discards the previous tag
+label, and a lane change, offline Box or bridge restart clears it.
+Moving just a tag may leave every lane switch unchanged. Recheck the
+physical spool before printing. No scan can change the commissioned
+material, tool, temperature, drying or spare settings.
+
+On a paired panel, add `--panel-box-service`, select the lane on page 114
+and tap RFID within ten seconds. The 2.1.3 dispatcher routes widgets
+71–74 to `HandleRfidEvent` (161139–161150), which uses the previously
+selected lane (111823–111842). The selected lane and panel identity must
+still match after the scan. This operation works without commissioning
+a heated standalone service route. The bridge still needs manual controls.
 
 #### Import and label a spool
 
@@ -726,8 +763,8 @@ With `--panel-files` and one connected Box, open Controls and tap the
 Box button. The view defaults to read-only. It hides empty lanes and marks present spools
 without a current label with `?`. It checks the label against fresh sensor
 counters independently of the bridge. Tap Back to return to Controls.
-A missing catalogue or lost Box ends the view. Tag reads and the external
-spool selector remain unsupported.
+A missing catalogue or lost Box ends the view. [Stationary tag reads](#read-a-stationary-spool)
+require separate commissioning. The external spool selector remains unsupported.
 
 For attended service, first commission the [standalone route](#standalone-box-controls)
 and meet the same cold, idle and positioning requirements. Add

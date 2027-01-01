@@ -36,6 +36,7 @@ if __package__:
         octoprint,
         panel_images,
         printctl,
+        printing,
         studio,
         timelapse,
         usb,
@@ -66,6 +67,7 @@ else:
     import panel_files as catalog
     import panel_images
     import printctl
+    import printing
     import studio
     import timelapse
     import usb
@@ -672,7 +674,7 @@ class Server(ThreadingHTTPServer):
         require(
             self.panel_box_service
             and self.manual_controls
-            and action in ("panel-box-load", "panel-box-unload", "panel-box-eject")
+            and action in ("panel-box-load", "panel-box-unload", "panel-box-eject", "panel-box-tag")
             and isinstance(slot, str)
             and re.fullmatch("slot[0-3]", slot)
             and isinstance(evidence, dict)
@@ -684,6 +686,9 @@ class Server(ThreadingHTTPServer):
                 panel, stamp, permission=self.panel_box_service and self.manual_controls
             )
             self.panel_stamp = stamp
+            if action == "panel-box-tag":
+                self.scan_tag(self.snapshot(), int(slot[-1]), selection=(panel, stamp, evidence))
+                return
             accepted = printctl.request(
                 self.work,
                 "plus4/colour",
@@ -895,6 +900,56 @@ class Server(ThreadingHTTPServer):
         if uid and "print_stats" in status:
             status["print_stats"] = dict(status["print_stats"], uid=uid)
         return report
+
+    def readers_available(self, status):
+        return (
+            self.control
+            and self.manual_controls
+            and self.catalog
+            and printing.valid_readers(status["plus4_handover"].get("reader_map"))
+        )
+
+    def scan_tag(self, report, lane, *, selection=None):
+        if not self.manual_controls:
+            raise Failure(403, "Manual Box service is disabled")
+        status = report["status"]
+        if not self.readers_available(status):
+            raise Failure(409, "Commission the readers and load a filament catalogue first")
+
+        def evidence(state):
+            box = state.get(box_view.MONITOR, {})
+            if (
+                not box_view.online(box)
+                or not box["present"][lane]
+                or type(box.get("path_changes")) is not int
+            ):
+                raise Failure(409, "Check Box inputs")
+            return printing.box_evidence(
+                box, state["toolhead"]["print_time"], state["plus4_box_guard"]["slot"]
+            )
+
+        before = evidence(status)
+        if selection:
+            panel, stamp, selected = selection
+            require(selected == before)
+        self.box_view.forget_tag(lane)
+        sample = printctl.request(
+            self.work,
+            "plus4/reader",
+            instance=self.instance,
+            slot=f"slot{lane}",
+            sample=report["eventtime"],
+            evidence=before,
+            timeout=3,
+        )
+        current = self.snapshot()
+        if before != evidence(current["status"]):
+            raise Failure(409, "Box changed during tag scan")
+        if selection:
+            self.check_panel(
+                panel, stamp, permission=self.panel_box_service and self.manual_controls
+            )
+        self.box_view.observe(current, tag=(self.catalog.public, lane, sample))
 
     def mode(self):
         colour = self.snapshot()["status"]["plus4_handover"]["colour"]
@@ -1302,6 +1357,10 @@ class Server(ThreadingHTTPServer):
                         )
                 if self.control and type(box_view.reload_setting(report["status"])) is bool:
                     commands[box_view.RELOAD] = "Allow commissioned spare lanes for this profile"
+                if self.readers_available(report["status"]):
+                    commands["READ_RFID"] = (
+                        "Read one stationary spool on an unambiguous commissioned reader"
+                    )
                 if self.control and self.box_view.presets:
                     commands[box_view.COMMAND] = (
                         "Label a stationary Box or external spool for display"
@@ -1580,6 +1639,15 @@ class Server(ThreadingHTTPServer):
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
+                if params["script"].upper().startswith("READ_RFID"):
+                    match = re.fullmatch(
+                        r"READ_RFID[ \t]+SLOT=([0-3])", params["script"], re.IGNORECASE | re.ASCII
+                    )
+                    require(match)
+                    with self.exclusive():
+                        self.scan_tag(report, int(match[1]))
+                    self.console.record("READ_RFID SLOT=" + match[1])
+                    return "ok"
                 if params["script"].upper().startswith(tuple(BOX_SERVICE)):
                     if not self.manual_controls:
                         raise Failure(403, "Manual Box service is disabled")
@@ -2057,7 +2125,7 @@ def main():
     parser.add_argument(
         "--panel-box-service",
         action="store_true",
-        help="Allow attended Box loading and unloading on the paired panel with --control --manual",
+        help="Allow commissioned Box service and tag reads on the paired panel with --control --manual",
     )
     parser.add_argument(
         "--panel-levelling",
@@ -2101,7 +2169,7 @@ def main():
     parser.add_argument(
         "--mqtt-materials",
         action="store_true",
-        help="Include manual spool labels in the bound user's Box subscriptions",
+        help="Include manual and stationary reader labels in the bound user's Box subscriptions",
     )
     parser.add_argument(
         "--mqtt-jobs",

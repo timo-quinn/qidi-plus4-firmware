@@ -54,6 +54,25 @@ def load_config(config):
         raise config.error("Simulation requires file output")
     printing.register(printer, config.get("profile"))
     devices = accessories.Accessories(config)
+    if devices.reader_map:
+        from types import SimpleNamespace
+
+        from extras.plus4_box_rfid import BoxReader
+
+        # The file-output MCU has standard SPI, no retained reader command.
+        # Exercise the packaged reply decoder with a synthetic query.
+        def read(args, retry):
+            assert args == [7] and not retry
+            with Path("reader-count").open("a") as f:
+                f.write("1")
+            return {"oid": 7, "status": 1, "data": bytes([1, 4, 20])}
+
+        reader = BoxReader.__new__(BoxReader)
+        reader.retained = True
+        reader.oid = 7
+        reader.query = SimpleNamespace(send=read)
+        printer.add_object("plus4_box_rfid reader2", reader)
+        reader.get_status = lambda now: {}
     directory = Path.cwd() / "box-preferences"
     directory.mkdir(mode=0o700)
     run_log.install(printer, devices.instance, config.get("profile"), directory)
@@ -1418,6 +1437,51 @@ def exercise(work, process, guarded):
                 )
                 print("Verified standalone", command, phases, flush=True)
 
+            if case == "standalone-tags":
+                from .slicer import Server as Bridge
+
+                presets = work / "material.json"
+                presets.write_text(
+                    '{"Example PLA":{"type":"PLA","filament_id":"PLA01","filament_vendor":"Example",'
+                    '"nozzle_temperature":[190,220],"box_temperature_range_low":["0"],'
+                    '"box_temperature_range_high":["40"]}}'
+                )
+                catalog = work / "material.cfg"
+                catalog.write_text(
+                    "[fila1]\nfilament=PLA\ntype=PLA\nmin_temp=190\nmax_temp=220\nbox_min_temp=0\nbox_max_temp=40\n[colordict]\n4=#123ABC\n[vendor_list]\n1=Example\n"
+                )
+                with Bridge(
+                    work,
+                    "b" * 64,
+                    port=0,
+                    control=True,
+                    manual_controls=True,
+                    panel_box_service=True,
+                    filament_presets=presets,
+                    filament_catalog=catalog,
+                ) as bridge:
+                    assert (
+                        bridge.invoke(
+                            "POST", "/printer/gcode/script", {"script": "READ_RFID SLOT=1"}
+                        )
+                        == "ok"
+                    )
+                    assert (work / "reader-count").read_text() == "11"
+                    bridge.refresh_panel()
+                    session = accessories.panel_session()
+                    panel_cycle(work, session, 3)
+                    panel_cycle(work, session, 3, 34, 35)
+                    slots = panel_cycle(work, session, 35, 13, 114)
+                    assert b't6.txt="PLA"\xff\xff\xff' in slots["frames"]
+                    panel_cycle(work, session, 114, 12)
+                    panel_cycle(work, session, 114, 72)
+                    wait(lambda: bridge.panel_response, 3)
+                    assert bridge.panel_response[1] == "accepted", bridge.panel_response
+                    assert (work / "reader-count").read_text() == "1111"
+                    assert status()["extruder"]["target"] == 0
+                    assert status()["plus4_box_guard"]["state"] == "disarmed"
+                    print("Verified stationary tags on QIDIStudio and panel", flush=True)
+                return
             if case.startswith("standalone-eject"):
                 if case == "standalone-eject-panel":
                     service("LOAD")
@@ -2328,6 +2392,7 @@ STATION_CASES = (
     "standalone-eject",
     "standalone-eject-panel",
     "standalone-eject-stuck",
+    "standalone-tags",
     "standalone-abort",
     "standalone-slip",
     "standalone-blocked",
@@ -2554,6 +2619,9 @@ def simulate(payload, work, guarded):
             if guarded in ("no-grip", "blocked-tail", "spare-bounce"):
                 (work / guarded).touch()
     config = candidate.print_config(work, profile, BOX, SHA, **options)
+    if (work / "standalone").exists() and (work / "standalone").read_text() == "standalone-tags":
+        with config.open("a") as f:
+            f.write("reader_map: 1212\n")
     if guarded == "cancel":
         from unofficial.box.config import render_config
 
@@ -2716,6 +2784,7 @@ def simulate(payload, work, guarded):
                 "standalone-panel": {("PB9", 1): 236, ("PB9", 0): 176},
                 "standalone-eject": {("PB9", 0): 118},
                 "standalone-eject-stuck": {("PB9", 0): 176},
+                "standalone-tags": {},
                 "standalone-eject-panel": {("PB9", 1): 236, ("PB9", 0): 294},
                 "standalone-abort": {("PB9", 1): 118},
                 "standalone-slip": {("PB9", 1): 236},

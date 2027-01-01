@@ -418,6 +418,16 @@ def send_box(work, route, message):
         pass  # Lost acknowledgements never trigger automatic retries.
 
 
+class BoxSnapshot(NamedTuple):
+    route: str
+    panel: str
+    evidence: dict
+    materials: object
+    eject_slots: tuple
+    readers: object
+    standalone: bool
+
+
 class BoxSelection:
     """Accept a second press only against the exact view the operator selected."""
 
@@ -435,8 +445,12 @@ class BoxSelection:
         if (
             not catalog.box_route
             or service.get("panel") != "connected"
-            or colour.get("standalone") is not True
-            or colour.get("phase") not in ("idle", "ended")
+            or (
+                colour.get("standalone") is not True
+                and not printing.valid_readers(service.get("reader_map"))
+            )
+            or (service.get("colour") is not None and colour.get("phase") not in ("idle", "ended"))
+            or (service.get("feed") or {}).get("phase") not in (None, "idle")
             or status["virtual_sdcard"].get("file_path") is not None
             or type(tool) not in (int, float)
             or not 0 <= tool < float("inf")
@@ -449,12 +463,14 @@ class BoxSelection:
             )
         ):
             return None
-        return (
+        return BoxSnapshot(
             catalog.box_route,
             status["plus4_panel"]["instance"],
             printing.box_evidence(box, tool, loaded),
             catalog.materials,
             tuple(colour.get("eject_slots", ())),
+            service.get("reader_map"),
+            colour.get("standalone") is True,
         )
 
     def update(self, status, catalog, report, stamp):
@@ -485,16 +501,20 @@ class BoxSelection:
             return None
         if stamp >= self.until:
             self.selected = None
-        evidence = view[2]
+        evidence = view.evidence
         if widget is not None:
             lane, self.selected = self.selected, None
             if 11 <= widget <= 14 and evidence["present"][widget - 11]:
                 self.selected = widget - 11
                 self.until = stamp + 10
-            elif widget in (2, 3, 4) and lane is not None:
+            elif widget in (2, 3, 4, 71, 72, 73, 74) and lane is not None:
                 slot = f"slot{lane}"
-                if widget == 2:
-                    allowed = slot in view[4] and evidence["loaded"] in (None, slot)
+                if widget >= 71:
+                    allowed = printing.valid_readers(view.readers) and evidence["loaded"] is None
+                elif not view.standalone:
+                    allowed = False
+                elif widget == 2:
+                    allowed = slot in view.eject_slots and evidence["loaded"] in (None, slot)
                 else:
                     allowed = (widget == 4) == (slot == evidence["loaded"])
                 if allowed:
@@ -506,9 +526,13 @@ class BoxSelection:
         return None
 
     def message(self, stamp, widget):
-        _, panel, evidence, _, _ = self.view
+        panel, evidence = self.view.panel, self.view.evidence
         lane, request = self.request
-        action = {2: "panel-box-eject", 3: "panel-box-load", 4: "panel-box-unload"}[widget]
+        action = (
+            "panel-box-tag"
+            if widget in (71, 72, 73, 74)
+            else {2: "panel-box-eject", 3: "panel-box-load", 4: "panel-box-unload"}[widget]
+        )
         return [request, stamp, panel, action, f"slot{lane}", evidence]
 
 

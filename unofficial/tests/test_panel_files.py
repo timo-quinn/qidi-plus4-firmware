@@ -837,3 +837,31 @@ def test_panel_reload_tracks_actual_setting_and_denies_stale_presses(setting):
         server.refresh_panel()
         assert f"b5.picc={403 - i}".encode() in tick(133, 6)[1]
         assert len(calls) == i + 1
+
+
+@pytest.mark.parametrize("widget", [2, 3, 4, 71, 72, 73, 74])
+def test_reader_only_selection_cannot_move_a_lane(widget):
+    from unofficial.handover.panel_files import BoxSelection
+
+    state = {
+        "plus4_handover": {"panel": "connected", "reader_map": "1122", "colour": None},
+        "plus4_box_guard": {"latched": False, "slot": None, "state": "disarmed"},
+        "plus4_box box1": {
+            "present": [False, True, False, False],
+            "lane_changes": [0, 1, 0, 0],
+            "motion_edges": 0,
+            "path_changes": 0,
+        },
+        "plus4_panel": {"instance": "a" * 32},
+        "toolhead": {"print_time": 2},
+        "virtual_sdcard": {"file_path": None},
+    }
+    catalog = SimpleNamespace(box_route="test", materials={}, response=[])
+    selection = BoxSelection()
+    selection.update(state, catalog, {}, 1)
+    assert selection.update(state, catalog, {"widget": 12}, 2) == (1, "Sel 2")
+    selection.update(state, catalog, {"widget": widget}, 3)
+    if widget < 71:
+        assert selection.request is None
+    else:
+        assert selection.message(3, widget)[3:5] == ["panel-box-tag", "slot1"]

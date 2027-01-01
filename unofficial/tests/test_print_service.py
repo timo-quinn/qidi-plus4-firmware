@@ -1950,3 +1950,144 @@ def test_standalone_nozzle_interrupt_stops_heat_and_blocks_engagement(gate, acti
         assert replies[-1]["wait_interrupted"] is (stamp == 1)
         assert gate.device.colours.abort is (stamp == 1)
     assert stopped == [True]
+
+
+def test_reader_configuration_requires_an_explicit_lane_pairing(profile, tmp_path):
+    for invalid in (True, "1112", "1234", "1122\\n", 1122):
+        with pytest.raises(ValueError, match="reader"):
+            printing.accessories({"slot": "slot1", "reader_map": invalid})
+    with pytest.raises(ValueError, match="reader"):
+        printing.accessories({"reader_map": "1212"})
+    printing.provision(
+        tmp_path, tmp_path / "profile", HOST, MACHINE, BOX, slot="slot1", reader_map="1212"
+    )
+    data = (tmp_path / printing.MANIFEST).read_bytes()
+    sha = printing.digest(data)
+    settings = printing.validate(data, sha, HOST, MACHINE, BOX)
+    path = candidate.print_config(
+        tmp_path, settings, BOX, sha, **printing.accessories(json.loads(data))
+    )
+    assert "reader_map: 1212" in path.read_text()
+    config = (path.parent / "box.cfg").read_text()
+    assert config.count("[plus4_box_rfid reader") == 2
+    assert config.count("retained_protocol: True") == 2
+    assert "cs_pin: mcu_box1:PC6" in config and "cs_pin: mcu_box1:PC7" in config
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "pair",
+        "empty",
+        "counter",
+        "path",
+        "loaded",
+        "inlet",
+        "mismatch",
+        "stale",
+        "late",
+        "busy",
+        "paused",
+        "hot",
+        "offline",
+        "client",
+        "guard",
+        "tool",
+    ],
+)
+def test_reader_binds_two_samples_to_idle_unambiguous_lane(gate, fault):
+    p = gate.printer
+    original = p.lookup_object
+    device = original("plus4_handover")
+    device.slot = "slot1"
+    device.colours = device.loader = None
+    now = [10.0]
+    p.get_reactor = lambda: SimpleNamespace(monotonic=lambda: now[0])
+    gate.tool.get_status = lambda t: {"print_time": 3}
+    gate.obj[SWITCH] = {"enabled": True, "filament_detected": False}
+    box = {
+        "present": [False, True, True, False],
+        "lane_changes": [0, 1, 3, 0],
+        "path_changes": 3,
+        "motion_edges": 9,
+        "path_occupied": False,
+        "online": True,
+    }
+    tag = bytes((1, 4, 9, 33))
+    reads = []
+    guard = SimpleNamespace(
+        slot=None, reason=None, epoch=object(), last=9.9, _observe=lambda *a, **k: ({}, [], [], [])
+    )
+
+    def sample():
+        reads.append(1)
+        if fault == "counter":
+            box["lane_changes"][1] += 2
+        if fault == "mismatch" and len(reads) == 2:
+            return tag[:-1] + b"x"
+        if fault == "late":
+            now[0] += 3
+        if fault == "guard":
+            guard.epoch = object()
+        return tag
+
+    extra = {
+        "plus4_box box1": SimpleNamespace(changed=5, get_status=lambda t: box),
+        "plus4_box_guard": guard,
+        "plus4_box_rfid reader1": SimpleNamespace(retained=True, query=object(), sample=sample),
+    }
+    p.lookup_object = lambda name, *args: extra[name] if name in extra else original(name, *args)
+    result = []
+    params = {
+        "sample": 9.7,
+        "slot": "slot1",
+        "instance": MACHINE,
+        "evidence": printing.box_evidence(box, 3, None),
+    }
+    if fault == "stale":
+        params["sample"] = 6
+    if fault == "tool":
+        params["evidence"]["print_time"] = 4
+    if fault == "pair":
+        box["present"][0] = True
+    if fault == "empty":
+        box["present"][1] = False
+    if fault == "path":
+        box["path_occupied"] = True
+    if fault == "loaded":
+        guard.slot = "slot1"
+    if fault == "inlet":
+        gate.obj[SWITCH]["filament_detected"] = True
+    if fault == "hot":
+        gate.obj["extruder"]["target"] = 180
+    if fault == "busy":
+        device.preparation["phase"] = "running"
+    if fault == "paused":
+        gate.obj["pause_resume"]["is_paused"] = True
+    if fault == "offline":
+        box["online"] = False
+    if fault in ("pair", "empty"):
+        params["evidence"] = printing.box_evidence(box, 3, None)
+    req = SimpleNamespace(
+        get_dict=params.__getitem__,
+        get_str=params.__getitem__,
+        get_float=params.__getitem__,
+        error=ValueError,
+        send=result.append,
+        get_client_connection=lambda: SimpleNamespace(is_closed=lambda: fault == "client"),
+    )
+    reader = printing.StationaryTags(p, device, "1122")
+    if fault == "ok":
+        reader.handle(req)
+        assert result == [{"material": 1, "color": 4}] and len(reads) == 2
+        with pytest.raises(ValueError):
+            reader.handle(req)
+        assert len(reads) == 2
+    else:
+        with pytest.raises(ValueError):
+            reader.handle(req)
+        assert not result and len(reads) == (
+            2 if fault == "mismatch" else int(fault in ("counter", "late", "guard"))
+        )
+    assert not gate.locked

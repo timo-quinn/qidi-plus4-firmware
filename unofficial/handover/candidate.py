@@ -102,6 +102,7 @@ def print_config(
     source=None,
     colours=None,
     box_environment=False,
+    reader_map=None,
 ):
     from unofficial import printer
     from unofficial.stack import prepare, verify
@@ -117,7 +118,14 @@ def print_config(
         monitor, devices=[device], probe="beacon", retained_box=True, environment=box_environment
     )
     verify(monitor)
-    (config / "box.cfg").write_bytes((monitor / "box.cfg").read_bytes())
+    if reader_map is not None:
+        from unofficial.box.config import render_config
+
+        (config / "box.cfg").write_text(
+            render_config([device], environment=box_environment, retained_rfid=True)
+        )
+    else:
+        (config / "box.cfg").write_bytes((monitor / "box.cfg").read_bytes())
     with (config / "printer.cfg").open("a") as f:
         f.write("\n[include box.cfg]\n")
         if slot:
@@ -145,6 +153,14 @@ def print_config(
         f.write("[plus4_handover]\nprofile: " + profile + "\n")
         if slot:
             f.write("slot: " + slot + "\n")
+            if reader_map is not None:
+                if __package__:
+                    from .printing import valid_readers
+                else:
+                    from printing import valid_readers
+                if not valid_readers(reader_map):
+                    raise ValueError("Invalid reader map")
+                f.write("reader_map: " + reader_map + "\n")
             if source:
                 f.write("trace_source: " + source + "\n")
         if feed:

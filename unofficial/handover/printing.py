@@ -333,6 +333,14 @@ def colour_mode(profile):
     return "commissioned-automatic-v1" if "automatic" in profile else "commissioned-colour-v1"
 
 
+def valid_readers(mapping):
+    return (
+        isinstance(mapping, str)
+        and len(mapping) == 4
+        and mapping.count("1") == mapping.count("2") == 2
+    )
+
+
 def accessories(doc):
     require(
         isinstance(doc, dict)
@@ -348,9 +356,14 @@ def accessories(doc):
             "feed",
             "colours",
             "box_environment",
+            "reader_map",
         },
         "unknown commissioning field",
     )
+    if "reader_map" in doc:
+        require(
+            "slot" in doc and valid_readers(doc["reader_map"]), "Expected commissioned reader pairs"
+        )
     if "box_environment" in doc:
         require(doc["box_environment"] is True, "expected explicit Box sensors")
     if "panel" in doc:
@@ -366,7 +379,7 @@ def accessories(doc):
         check_colours(doc["colours"], doc["machine"], doc["box"], doc.get("slot"))
     options = {
         key: doc[key]
-        for key in ("panel", "slot", "feed", "colours", "box_environment")
+        for key in ("panel", "slot", "feed", "colours", "box_environment", "reader_map")
         if key in doc
     }
     if "slot" in doc:
@@ -415,6 +428,7 @@ def provision(
     feed=None,
     colours=None,
     box_environment=False,
+    reader_map=None,
 ):
     from .. import printer, remote_agent
 
@@ -431,6 +445,8 @@ def provision(
     require(type(box_environment) is bool, "expected boolean Box sensor option")
     if box_environment:
         doc["box_environment"] = True
+    if reader_map is not None:
+        doc["reader_map"] = reader_map
     if panel is not None:
         doc["panel"] = panel
     if slot is not None:
@@ -545,6 +561,101 @@ def valid_mesh(matrix, size):
         and all(type(value) in (int, float) and math.isfinite(value) for value in row)
         for row in matrix
     )
+
+
+class StationaryTags:
+    """One explicit lane on a commissioned, shared reader. No spool rotation."""
+
+    def __init__(self, printer, devices, mapping):
+        require(devices.slot and valid_readers(mapping), "Invalid Box reader mapping")
+        self.printer, self.devices, self.mapping = printer, devices, mapping
+        self.last = -1
+        printer.lookup_object("webhooks").register_endpoint("plus4/reader", self.handle)
+
+    def handle(self, req):
+        mutex = self.printer.lookup_object("gcode").get_mutex()
+        if mutex.test():
+            raise req.error("Printer busy")
+        mutex.lock()
+        try:
+            result = self.read(req)
+        except ValueError as exc:
+            raise req.error(str(exc)) from exc
+        finally:
+            mutex.unlock(None, None, None)
+        req.send(result)
+
+    def read(self, req):
+        p, d = self.printer, self.devices
+        lookup = p.lookup_object
+        sample = req.get_float("sample")
+        slot = req.get_str("slot")
+        require(
+            req.get_str("instance") == d.instance
+            and self.last < sample <= p.get_reactor().monotonic()
+            and slot in ("slot0", "slot1", "slot2", "slot3"),
+            "Stale or unrelated tag request",
+        )
+        self.last = sample
+        lane = int(slot[-1])
+        index = self.mapping[lane]
+        reader = lookup("plus4_box_rfid reader" + index)
+        require(reader.retained and reader.query is not None, "Reader not available")
+        guard = lookup("plus4_box_guard")
+        epoch = guard.epoch
+        evidence = req.get_dict("evidence")
+        box = lookup("plus4_box box1")
+
+        def check():
+            now = p.get_reactor().monotonic()
+            data = box.get_status(now)
+            require(
+                not req.get_client_connection().is_closed()
+                and 0 <= now - sample < 2
+                and d.preparation["phase"] in ("idle", "complete", "started")
+                and (
+                    not d.colours
+                    or d.colours.phase in ("idle", "ended")
+                    and not d.colours.tools.pending
+                )
+                and (not d.loader or d.loader.phase == "idle")
+                and not lookup("pause_resume").pause_command_sent
+                and idle(p)
+                and guard.epoch is epoch
+                and guard.slot is None
+                and guard.reason is None
+                and guard.last is not None
+                and 0 <= now - guard.last <= 1
+                and box.changed is not None
+                and now - box.changed >= 2
+                and data["online"] is True
+                and data["path_occupied"] is False
+                and lookup("filament_switch_sensor filament").get_status(now)["filament_detected"]
+                is False,
+                "Expected a cold, idle printer and stable empty path",
+            )
+            guard._observe(now, require_filament=False)
+            require(
+                evidence
+                == box_evidence(data, lookup("toolhead").get_status(now)["print_time"], None)
+                and all(
+                    data["present"][i] is (i == lane)
+                    for i, r in enumerate(self.mapping)
+                    if r == index
+                ),
+                "Changed or ambiguous spool on shared reader",
+            )
+
+        check()
+        first = reader.sample()
+        check()
+        second = reader.sample()
+        check()
+        require(
+            first == second and len(first) >= 2 and 1 <= first[0] <= 99 and 1 <= first[1] <= 24,
+            "Invalid or inconsistent spool samples",
+        )
+        return {"material": first[0], "color": first[1]}
 
 
 class Preparation:
