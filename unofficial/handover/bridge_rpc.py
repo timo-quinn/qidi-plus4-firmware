@@ -361,6 +361,9 @@ class Session:
                     raise Failure(403, "Read-only bridge")
                 self.server.events.register_agent(self, args)
             self.authorized = self.identified = True
+            if kind == "desktop" and args["client_name"].lower() == "qidistudio":
+                # Send the first available sample even without a machine.proc_stats request.
+                self.stats_sample = {}
             self.fluidd = kind == "web" and args["client_name"].lower() in (
                 "qidi tech",
                 "fluidd",
@@ -442,6 +445,25 @@ class Session:
             self.services["timelapse"] = {"enabled": result["enabled"]}
         return result
 
+    def notifications(self):
+        # Expand each transfer after coalescing, so both views share one queue slot.
+        for event in self.server.events.pending(self):
+            yield event
+            if event["method"] != "notify_slice_download_print":
+                continue
+            transfer = event["params"][0]
+            state = transfer["jobState"]
+            if state == "failed":
+                cause = transfer["failCause"]
+                data = {"jobState": "ERROR", "progress": cause, "failCause": cause}
+            else:
+                data = {"jobState": state, "progress": transfer["progress"].partition("_")[2]}
+            yield {
+                "jsonrpc": "2.0",
+                "method": "notify_cloud_job_state",
+                "params": [{"data": data}],
+            }
+
     def service_update(self):
         """Track service changes separately from Klipper object subscriptions."""
         if not self.services or not self.authorized:
@@ -487,7 +509,16 @@ class Session:
             if self.server.broker and self.server.broker.online
             else "offline"
         }
-        stats["timelapse"] = self.server.recorder.settings if self.server.recorder else None
+        stats["timelapse"] = (
+            self.server.recorder.settings if self.server.recorder else {"enabled": False}
+        )
+        values = self.server.client_settings.copy()
+        view = self.server.config_view
+        if view:
+            diameter = view.public["settings"].get("extruder", {}).get("nozzle_diameter")
+            if diameter and 0 < diameter <= 2:
+                values["nozzle.diameter"] = str(diameter)
+        stats["config_items"] = values
         return {"jsonrpc": "2.0", "method": "notify_proc_stat_update", "params": [stats]}
 
     def update(self):
@@ -603,7 +634,7 @@ def websocket(handler, authorized):
                 refresh = now + 0.5
                 # Queue any lifecycle edge from this sample before its object update.
                 update = client.update()
-                for notice in server.events.pending(client):
+                for notice in client.notifications():
                     protocol.send_text(json.dumps(notice, allow_nan=False).encode())
                 if client.generation != server.events.generation:
                     update = None

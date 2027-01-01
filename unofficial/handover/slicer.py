@@ -698,6 +698,7 @@ class Server(ThreadingHTTPServer):
                         from device_report import Reporter
                     self.reporter = Reporter(device_report_profile, self.broker, mqtt_profile)
             self.preferences = Preferences(self.library)
+            self.client_settings = self.preferences.config("POST", "select_all", {})
             self.views = camera.Views(self.library, self.events)
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance, self.events)
@@ -1012,6 +1013,12 @@ class Server(ThreadingHTTPServer):
                 self.history.observe(sample)
                 self.logs.observe(self, sample["status"])
                 self.temperatures.observe(sample)
+                # Share a filtered snapshot without reading SQLite in each socket loop.
+                if self.events.count():
+                    try:
+                        self.client_settings = self.preferences.config("POST", "select_all", {})
+                    except sqlite3.Error:
+                        pass  # Keep the previous sample while the library is busy.
                 self.host.observe()
                 self.box_view.observe(sample, monitor=True)
                 try:

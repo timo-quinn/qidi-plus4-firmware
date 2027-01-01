@@ -242,6 +242,14 @@ For example, submit this JSON to `POST /printer/print/start` or as the
   `downloading_N%` events can coalesce. `started` indicates a Klipper
   acknowledgement, including an initial automatic feed, and `failed`
   includes `failCause`. Verify actual progress through `print_stats`.
+- Each transfer event is followed on the same authenticated WebSocket by
+  `notify_cloud_job_state`. [QIDIStudio reads the nested `params[0].data`](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1909-L1913)
+  and [displays progress or an error](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1327-L1379).
+  The bridge sends `downloading` with a percentage string, `started` with
+  `100%` on acknowledgement or `ERROR` with a local failure description
+  in `progress` and `failCause`. This additional summary omits the URL,
+  job ID and filename. Both events share a queue entry until delivery.
+  These states describe the local transfer. They do not track remote slicing.
 - The bridge handles one transfer at a time. It checks for interruption
   at read and staging boundaries, sets a ten-minute deadline and rechecks
   the service, profile, motion and print state before submission.
@@ -1036,6 +1044,9 @@ Add `--control` only for an attended, commissioned bench.
 * `machine.system_info` and `machine.proc_stats` expose selected platform
   and resource data. Live sessions requesting statistics also receive
   `notify_proc_stat_update`. Process statistics describe the bridge.
+  An authenticated `desktop` session identifying itself as `QIDIStudio`
+  receives these updates automatically. Other clients can request
+  `machine.proc_stats` on the socket to start updates.
 * `configfile` and `/server/files/config/plus4-view.cfg` show selected
   dimensions, limits and tuning values. Empty section markers identify SD,
   pause and display support and the cancel macro. This read-only view
@@ -1338,6 +1349,17 @@ For example, send `{"section":"general","key":"language","value":"fr_FR"}`
 to `server.database.config.update`. The [supported keys and defaults](preferences.py)
 cover display preferences under `general`, plus `printing`, `box` and `ai`.
 Account, broker, P2P and network settings are excluded.
+
+Live `notify_proc_stat_update` messages include those same supported
+preferences under `config_items`. If the commissioned Klipper view
+provides a positive nozzle diameter up to 2 mm, `nozzle.diameter` gives
+its value as a decimal string. File metadata cannot override it.
+Without a recorder, `timelapse.enabled` is false.
+The [QIDIStudio receiver](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1867-L1893)
+reads `printing.polar_cooler`, the optional diameter and recording state
+from these messages. A loopback WebSocket test checks a synthetic desktop
+identity, preference updates and resets. The actual desktop identification
+sequence still needs verification.
 
 These fields store client choices. Saving one issues no printer command.
 For example, a default `box.auto_read_rfid` value of `"1"` does not start a

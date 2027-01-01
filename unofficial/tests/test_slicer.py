@@ -1691,6 +1691,9 @@ def test_host_sampling_and_live_opt_in(client, monkeypatch):
     assert sample["system_cpu_usage"] == {"cpu": 25.0}
     assert sample["system_memory"]["used"] == 800 and sample["cpu_temp"] == 45.75
     assert sample["mqtt_state"] == {"mqtt_status": "offline"}
+    assert sample["timelapse"] == {"enabled": False}
+    assert sample["config_items"]["printing.polar_cooler"] == "1"
+    assert "nozzle.diameter" not in sample["config_items"]
     assert session.stats_update() is None
 
 
@@ -4966,3 +4969,82 @@ def test_blocks_model_config_alias_of_a_private_profile(tmp_path, option):
     options = {"mqtt_profile": other, option: secret}
     with pytest.raises(ValueError, match="model config"):
         slicer.Server(tmp_path, KEY, port=0, model_config=[alias], **options)
+
+
+def test_studio_desktop_live_config_tracks_updates_and_reset(client):
+    from websockets.sync.client import connect
+
+    request, calls, status, server = client
+    status["configfile"] = {"settings": {"extruder": {"nozzle_diameter": 0.6, "private": "secret"}}}
+    server.snapshot()
+    with server.library.connect() as db:
+        db.execute("INSERT INTO client_config VALUES('user.token','secret')")
+    url = f"ws://127.0.0.1:{server.server_port}/websocket"
+    with connect(url, proxy=None) as ws:
+        args = {
+            "client_name": "QIDIStudio",
+            "type": "desktop",
+            "url": "https://example.org",
+            "version": "1",
+        }
+        ws.send(json.dumps(rpc("server.connection.identify", args)))
+        assert json.loads(ws.recv(timeout=3))["error"]["code"] == 401
+        ws.send(json.dumps(rpc("server.connection.identify", dict(args, api_key=KEY))))
+        assert "connection_id" in json.loads(ws.recv(timeout=3))["result"]
+
+        def check(expected):
+            for _ in range(4):
+                notice = json.loads(ws.recv(timeout=4))
+                assert notice["method"] == "notify_proc_stat_update"
+                sample = notice["params"][0]
+                assert "secret" not in json.dumps(sample)
+                assert sample["timelapse"]["enabled"] is False
+                values = sample["config_items"]
+                assert values["nozzle.diameter"] == "0.6"
+                if values["printing.polar_cooler"] == expected:
+                    return
+            pytest.fail("No matching live client preference")
+
+        check("1")
+        base = "/server/database/config/"
+        key = {"section": "printing", "key": "polar_cooler"}
+        assert request(base + "update", dict(key, value=0))[0] == 200
+        check("0")
+        assert request(base + "delete?section=printing&key=polar_cooler", method="DELETE")[0] == 200
+        check("1")
+    assert not calls
+
+
+@pytest.mark.parametrize("failure", ["Cancelled", "Download failed", None])
+def test_studio_transfer_notification_on_authenticated_socket(client, failure):
+    from websockets.sync.client import connect
+
+    _, _, _, server = client
+    url = f"ws://127.0.0.1:{server.server_port}/websocket"
+    with connect(url, additional_headers={"X-Api-Key": KEY}, proxy=None) as ws:
+        ws.send(json.dumps(rpc("server.websocket.id")))
+        assert "websocket_id" in json.loads(ws.recv(timeout=3))["result"]
+        transfer = {
+            "filename": "private.gcode",
+            "uid": "job-1",
+            "jobState": "downloading",
+            "progress": "downloading_25%",
+        }
+        done = dict(transfer, jobState="started", progress="downloading_100%")
+        expected = {"jobState": "started", "progress": "100%"}
+        if failure:
+            done = dict(transfer, jobState="failed", failCause=failure)
+            expected = {"jobState": "ERROR", "progress": failure, "failCause": failure}
+        for item in (transfer, done):
+            server.events.publish("notify_slice_download_print", item)
+        for item, summary in (
+            (transfer, {"jobState": "downloading", "progress": "25%"}),
+            (done, expected),
+        ):
+            event = json.loads(ws.recv(timeout=3))
+            assert event["method"] == "notify_slice_download_print" and event["params"] == [item]
+            assert json.loads(ws.recv(timeout=3)) == {
+                "jsonrpc": "2.0",
+                "method": "notify_cloud_job_state",
+                "params": [{"data": summary}],
+            }

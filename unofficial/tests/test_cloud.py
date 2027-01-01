@@ -359,9 +359,17 @@ def test_large_job_keeps_terminal_event_available(source, bench):
         server.events.connect(session)
         assert server.invoke("POST", START, params(source.origin)) == "ok"
         assert finish(server)["jobState"] == "started"
-        events = server.events.pending(session)
-        assert events[-1]["params"][0]["jobState"] == "started"
+        events = list(session.notifications())
+        assert events[-2]["params"][0]["jobState"] == "started"
         assert events[0]["params"][0]["progress"] == "downloading_0%"
+        summaries = [
+            event["params"][0]["data"]
+            for event in events
+            if event["method"] == "notify_cloud_job_state"
+        ]
+        assert summaries[0] == {"jobState": "downloading", "progress": "0%"}
+        assert summaries[-1] == {"jobState": "started", "progress": "100%"}
+        assert "private" not in json.dumps(summaries)
 
 
 def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_broker):
