@@ -13,6 +13,11 @@ from pathlib import Path
 WORK = Path("/run/plus4-diagnostics")
 START = ("start", "start-colour", "start-auto")
 MOVING = (
+    "end_parking",
+    "end_cutting",
+    "end_withdrawing",
+    "end_clear",
+    "end_return",
     "parking",
     "draining",
     "cleared",

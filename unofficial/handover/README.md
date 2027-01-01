@@ -524,8 +524,52 @@ and purge separately. Include both in the waste and clearance assessment.
    Use `abort-change --yes` during the sequence or `cancel --yes` for
    the job. Queued moves may complete. Inspect the mechanism and verify
    heater shutdown before recovery. No retry or restart is automatic.
-   The final strand stays loaded. Before another automatic job, restore
-   the cold, disarmed, clear starting condition.
+   By default the final strand stays loaded. Before another automatic
+   job, restore the cold, disarmed, clear starting condition.
+
+### Automatic unloading at print end
+
+**Simulation only.** To finish an automatic job with the shared feed
+path empty, supply an `end_unload` object inside `automatic`. It requires
+a measured `area` and `travel_z` with the same constraints as
+[automatic parking](#automatic-parking-for-slicer-changes). This is a
+separate route because the final slicer position may be outside the
+normal printing area. Omit `end_unload` to retain the loaded strand.
+The profile digest covers the new measurements.
+
+Check the last commanded XYZ, the complete part and all fixtures. The
+route must include the service entry and the final raw position, with
+at least 1 mm of lift available. Allow for offsets and mesh transforms.
+Verify room for the entire outward and return paths. The move to the
+station descends to the measured cutting height and can collide with a
+completed part. There is no collision sensor. Keep the hotend at the
+commissioned temperature through the final command.
+
+1. Preflight records the final tool, exact `PRINT_END` or `END_PRINT`
+   command and its byte range. Only this command on the verified SD job
+   can initiate automatic unloading. A cancellation never initiates it.
+2. After the last queued moves drain, the service verifies job ownership,
+   hotend, guard, current tool and spool, including any spare selected
+   during the print. It lifts and travels to the station in short steps,
+   cuts and withdraws that lane using its measured release and park limits.
+3. The inlet switch stays enabled. During the commanded withdrawal the
+   controller handles its falling edge directly and temporarily suspends
+   the ordinary inlet runout callback. It restores the callback on success
+   or failure. The Box guard continues sampling. Inlet release must precede
+   shared path release, with new encoder evidence at each transition.
+4. The drive must be off and the inlet, shared path and encoder must
+   remain clear or stationary for two seconds and through return travel.
+   Once back at the slicer's final XYZ, the controller clears the guard
+   for that withdrawal, restores the original mapping and runs the
+   native shutdown macro. Check `plus4_handover.colour.unloaded_slot`,
+   the disarmed guard, the completed job and heater targets. The printer
+   still needs fresh preparation before the next print.
+
+Use `cancel` or the paired cancel dialog to interrupt a final operation.
+The controller latches an unload fault, requests shutdown and leaves an
+ambiguous path for inspection. No automatic second cut, automatic reload
+or blind return move follows a failure. See
+[recovery](#recover-from-a-colour-fault).
 
 ### Purge length by colour transition
 
@@ -896,6 +940,12 @@ after different purge lengths in each direction, then verifies the
 step packets for `T1` and the subsequent `T0` spare. The `change-blocked`
 case holds the inlet occupied during the same pause. Only the original
 cold feed may produce Box steps, and the heater targets must return to zero.
+
+The `end-normal` and `end-spare` cases verify the final unload after
+a normal job and a recovered runout. They check reverse step packets,
+raw XYZ, the panel title, cleared path, disarmed guard and heater targets.
+The other end cases simulate a blocked inlet, late encoder pulse, abort
+during the lift and a final position outside the measured area.
 
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print

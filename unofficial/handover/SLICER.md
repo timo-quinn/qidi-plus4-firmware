@@ -84,9 +84,11 @@ python3 -m unofficial.handover.studio start-auto sliced.gcode review.gcode
 Use `start` for a single spool. The importer requires initial tool 0,
 relative extrusion and the complete recognised shutdown block. It
 preserves model commands and final clearance moves, omits vendor sensor
-overrides and final automatic unload, and ends with `PRINT_END`. Inspect
-the path and remove the strand manually under the local procedure after
-printing. The selected profile must be ready for the next job.
+overrides and vendor unload commands, and ends with `PRINT_END`. The
+commissioned controller can perform [automatic final unloading](README.md#automatic-unloading-at-print-end)
+at that point. Include the preset's final park coordinates and final Z
+in the measured travel plan. Without that option, remove the strand
+manually under the local procedure after printing.
 
 Use `start-auto` only for automatic changes with an independently measured
 [parking area and station](README.md#automatic-parking-for-slicer-changes).

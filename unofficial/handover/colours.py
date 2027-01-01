@@ -1,5 +1,6 @@
 """Supervised and automatic SD tool changes for a calibrated Plus4 service station."""
 
+import contextlib
 import json
 import logging
 import re
@@ -94,6 +95,7 @@ def exchange(motor, tool, reactor, observe, limits, park, loading, automatic=Non
                 edges = count
                 require(not path and not inlet, "Path occupied while parking")
                 remaining -= step
+        return edges
     finally:
         motor.do_enable(False)
 
@@ -127,13 +129,32 @@ def engage(motor, tool, reactor, observe, limits, distance):
         motor.do_enable(False)
 
 
-def automatic_job(lines, mapping, chamber, hotend):
+@contextlib.contextmanager
+def expected_withdrawal(helper):
+    """Keep switch sampling active while exchange owns the expected falling edge."""
+    callback = helper.runout_gcode
+    require(
+        callback is not None and helper.sensor_enabled and helper.filament_present,
+        "Missing live inlet before withdrawal",
+    )
+    try:
+        helper.runout_gcode = None
+        yield
+    finally:
+        helper.runout_gcode = callback
+
+
+def automatic_job(lines, mapping, chamber, hotend, *, terminal=None):
     from extras.plus4_job_check import _params, inspect_job
 
     def checked():
         first = True
         ended = False
+        offset = 0
+        tool = None
         for line in lines:
+            start = offset
+            offset += len(line.encode("utf-8"))
             code = line.partition(";")[0].strip()
             if code:
                 name = code.split()[0].upper()
@@ -145,7 +166,13 @@ def automatic_job(lines, mapping, chamber, hotend):
                     first = False
                 else:
                     require(name != "PRINT_START", "Repeated print start")
-                ended = code.upper() in ("PRINT_END", "END_PRINT")
+                if re.fullmatch(r"T[0-3]", name):
+                    tool = name
+                if name in ("PRINT_END", "END_PRINT"):
+                    require(code.upper() == name, "Unexpected print end parameters")
+                    ended = True
+                    if terminal is not None:
+                        terminal.append((start, offset, name, tool))
             yield line
         require(ended, "Missing print end")
 
@@ -188,6 +215,8 @@ def route(tool, profile, mapping, initial, current):
 
 class Colours:
     automatic = recovery = transit = None
+    finishing = False
+    unloaded_slot = None
     recoveries = 0
     resuming = False
     fault_id = fault_phase = None
@@ -221,6 +250,11 @@ class Colours:
         if self.automatic:
             self.native_start = self.gcode.register_command("PRINT_START", None)
             self.gcode.register_command("PRINT_START", self.print_start)
+            if "end_unload" in self.automatic:
+                self.native_end = self.gcode.register_command("PRINT_END", None)
+                self.gcode.register_command("END_PRINT", None)
+                for name in ("PRINT_END", "END_PRINT"):
+                    self.gcode.register_command(name, self.print_end)
             if "runout" in self.automatic or "transit" in self.automatic:
                 self.native_resume = self.gcode.register_command("RESUME", None)
                 self.gcode.register_command("RESUME", self.resume)
@@ -241,6 +275,8 @@ class Colours:
             "automatic": bool(self.automatic),
             "ticket": self.ticket,
             "changes": self.completed,
+            "end_unload": bool(self.automatic and "end_unload" in self.automatic),
+            "unloaded_slot": self.unloaded_slot,
             "runouts_recovered": self.recoveries,
             "pending_spare": self.recovery.destination
             if self.phase == "runout_wait" and self.recovery and not self.recovery.commanded
@@ -298,7 +334,7 @@ class Colours:
                 ):
                     raise req.error("Check the staged job and initial tool")
                 self.abort = False
-                self.reason = None
+                self.reason = self.unloaded_slot = None
                 self.completed = self.recoveries = 0
                 self.recovery = self.transit = None
                 if self.automatic:
@@ -354,12 +390,15 @@ class Colours:
         self.file = self.sd.current_file
         self.original = _stamp(self.file)
         try:
+            terminal = []
             required = automatic_job(
                 self.job._lines(self.file, self.original[-1]),
                 self.profile["tools"],
                 self.job.chamber,
                 self.profile["hotend"],
+                terminal=terminal,
             )
+            (self.terminal,) = terminal
         finally:
             self.file.seek(0)
         data = box.get_status(self.reactor.monotonic())
@@ -449,6 +488,7 @@ class Colours:
             )
             self.at(self.path.points["entry"])
             self.native_start(gcmd)
+            self.started = self.guard.stats.print_start_time
             self.phase = "priming"
             self.deadline = self.reactor.monotonic() + 240
             self.stroke("purge")
@@ -459,6 +499,102 @@ class Colours:
             self.latch(exc)
             self.lookup("heaters").turn_off_all_heaters()
             raise gcmd.error("Automatic prime stopped: " + self.reason) from exc
+
+    def print_end(self, gcmd):
+        # END_PRINT is an alias. Both dispatch the same native stop exactly once.
+        if not self.sd.is_cmd_from_sd():
+            raise gcmd.error("Automatic unloading requires the verified last SD command")
+        try:
+            require(
+                self.phase == "printing"
+                and not self.trip
+                and not self.finishing
+                and self.terminal[2] == gcmd.get_command(),
+                "Unexpected final command",
+            )
+            self.finishing = True
+            self.final_unload()
+            self.native_end(gcmd)
+            self.phase = "ended"
+            self.file = None
+        except Exception as exc:
+            self.latch(exc)
+            self.lookup("heaters").turn_off_all_heaters()
+            raise gcmd.error("Automatic unload stopped: " + self.reason) from exc
+        finally:
+            self.finishing = False
+
+    def verify_terminal(self, now):
+        position, after, _, tool = self.terminal
+        g = self.guard
+        require(
+            self.sd.work_timer is self.worker
+            and self.worker is not None
+            and self.sd.file_position == position
+            and self.sd.next_file_position == after
+            and self.started is not None
+            and self.started == g.stats.print_start_time
+            and g._mode(now) == "printing"
+            and not self.tools.pending
+            and self.tools.m600.get_status(now)["pending"] is False
+            and self.devices.slot == self.origin == self.tools.mapping.get(tool)
+            and g.epoch is self.active_epoch
+            and not g.pause_requested
+            and g.last is not None
+            and 0 <= now - g.last <= 1
+            and not g.motion.invalid
+            and not g.motion.stalled,
+            "Final job, lane or guard changed",
+        )
+
+    def final_unload(self):
+        self.phase = "end_parking"
+        self.worker = self.sd.work_timer
+        self.deadline = self.reactor.monotonic() + 300
+        self.tool.wait_moves()
+        box = self.lookup(BOX).get_status(self.reactor.monotonic())
+        self.origin = self.dest = self.devices.slot
+        self.before = self.active_path
+        self.counters = list(box["lane_changes"])
+        require(
+            self.origin in printing.lane_order(self.profile, self.terminal[3])
+            and inventory(box)[self.origin] == self.initial[self.origin],
+            "Final spool changed",
+        )
+        self.check()
+        points = runout.itinerary(
+            self.automatic["end_unload"],
+            tuple(self.tool.get_position()[:3]),
+            (*self.path.points["entry"], self.path.z),
+        )
+        runout.travel(self.tool, points, self.check)
+        self.phase = "end_cutting"
+        self.deadline = self.reactor.monotonic() + 180
+        self.stroke("cut")
+        self.phase = "end_withdrawing"
+        self.deadline = self.reactor.monotonic() + 1200
+        with expected_withdrawal(self.lookup(SWITCH).runout_helper):
+            self.clear_edges = self.drive(self.origin, False)
+        self.phase = "end_clear"
+        start = self.reactor.monotonic()
+        self.deadline = start + 30
+        while True:
+            self.check_station()
+            now = self.reactor.monotonic()
+            if now - start >= 2:
+                break
+            self.reactor.pause(now + 0.2)
+        self.phase = "end_return"
+        self.deadline = self.reactor.monotonic() + 300
+        runout.travel(self.tool, points[::-1], self.check)
+        runout.at(self.tool, points[0])
+        self.check()
+        # The original guard saw the commanded withdrawal. Expire only that
+        # epoch's queued pause, still under the final SD command mutex.
+        self.guard._clear()
+        self.unloaded_slot = self.origin
+        self.devices.slot = self.profile["tools"]["T0"]
+        self.tools.mapping = self.profile["tools"].copy()
 
     def reset_fault(self, client):
         """Clear the latch without motor, heater, file selection or resume commands."""
@@ -761,9 +897,11 @@ class Colours:
         started = self.reactor.monotonic()
         if self.trip:
             self.trip.verify_service(started)
+        if self.finishing:
+            self.verify_terminal(started)
         stamp = _stamp(self.file)
         now = self.reactor.monotonic()
-        if self.trip:
+        if self.trip or self.finishing:
             require(0 <= now - started <= 1, "Lost supervision during SD check")
         require(
             not self.abort
@@ -772,7 +910,7 @@ class Colours:
             and self.printer.get_state_message()[1] == "ready",
             "Interrupted or expired change",
         )
-        if self.phase == "priming":
+        if self.phase == "priming" or self.finishing:
             require(
                 self.sd.current_file is self.file is self.job.selected
                 and self.sd.is_active()
@@ -780,8 +918,10 @@ class Colours:
                 and not self.sd.must_pause_work
                 and not self.guard.pause.pause_command_sent
                 and stamp == self.original == self.job.stamp,
-                "Initial job interrupted",
+                "Active SD job interrupted",
             )
+            if self.finishing:
+                self.verify_terminal(now)
         else:
             require(
                 self.sd.current_file is self.file is self.job.selected
@@ -835,13 +975,34 @@ class Colours:
                 and not self.guard.reason,
                 "Initial path lost",
             )
+        elif self.phase in ("end_clear", "end_return"):
+            require(
+                changes == 1
+                and not path
+                and not inlet
+                and box["motion_edges"] == self.clear_edges
+                and self.guard.reason == "filament"
+                and self.guard.lost_slot == self.origin
+                and self.lookup("stepper_enable")
+                .get_status(now)["steppers"]
+                .get("plus4_handover plus4_lane" + self.origin[-1])
+                is False,
+                "Final path or drive did not clear",
+            )
         elif self.phase == "parking" and self.recovery:
             require(changes == 0 and path and inlet, "Lost tail while parking")
         elif self.phase == "draining":
             require(changes == int(not path), "Unexpected shared path during tail removal")
         elif self.phase == "cleared":
             require(changes == 1 and not path and not inlet, "Tail path reoccupied")
-        elif self.phase in ("parking", "spare_wait", "cutting", "check_cut"):
+        elif self.phase in (
+            "parking",
+            "spare_wait",
+            "cutting",
+            "check_cut",
+            "end_parking",
+            "end_cutting",
+        ):
             if self.phase == "spare_wait":
                 self.at(self.path.points["entry"])
             require(
@@ -852,9 +1013,19 @@ class Colours:
                 and not self.guard.reason,
                 "Original lane lost",
             )
-        elif self.phase in ("unloading", "loading"):
+        elif self.phase in ("unloading", "loading", "end_withdrawing"):
             self.at(self.path.points["entry"])
-            expected = (0 if path else 1) if self.phase == "unloading" else (2 if path else 1)
+            if self.finishing:
+                require(
+                    (self.guard.slot == self.origin and self.guard.reason is None)
+                    or (
+                        not inlet
+                        and self.guard.lost_slot == self.origin
+                        and self.guard.reason == "filament"
+                    ),
+                    "Unexpected runout during final withdrawal",
+                )
+            expected = (2 if path else 1) if self.phase == "loading" else (0 if path else 1)
             require(
                 changes == expected and self.guard.reason in (None, "changed", "path", "filament"),
                 "Unexpected transition during exchange",
@@ -1015,6 +1186,18 @@ class Colours:
                 edges, last = count, travel
         require(windows >= 2, "Missing independent extruder pull evidence")
 
+    def drive(self, slot, loading):
+        return exchange(
+            self.lookup("plus4_handover plus4_lane" + slot[-1]),
+            self.tool,
+            self.reactor,
+            self.check,
+            self.profile["lanes"][slot],
+            self.profile["park_mm"],
+            loading,
+            self.automatic,
+        )
+
     def transfer(self):
         self.check_station()
         self.deadline = self.reactor.monotonic() + 2400
@@ -1023,17 +1206,7 @@ class Colours:
         )
         for slot, loading in drives:
             self.phase = "loading" if loading else "unloading"
-            motor = self.lookup("plus4_handover plus4_lane" + slot[-1])
-            exchange(
-                motor,
-                self.tool,
-                self.reactor,
-                self.check,
-                self.profile["lanes"][slot],
-                self.profile["park_mm"],
-                loading,
-                self.automatic,
-            )
+            self.drive(slot, loading)
         self.phase = "stabilizing"
         self.deadline = self.reactor.monotonic() + 30
 
@@ -1062,6 +1235,6 @@ class Colours:
         finally:
             self.arming = False
         self.devices.slot = self.dest
-        if self.automatic and "runout" in self.automatic:
+        if self.automatic and ("runout" in self.automatic or "end_unload" in self.automatic):
             self.active_epoch = self.guard.epoch
             self.active_path = self.guard.token[1][0]

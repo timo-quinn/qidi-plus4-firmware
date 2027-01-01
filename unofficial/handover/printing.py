@@ -169,7 +169,8 @@ def check_colours(profile, machine, box, slot):
         auto = profile["automatic"]
         require(
             isinstance(auto, dict)
-            and set(auto) - {"spares", "motion_distance", "runout", "transit", "purge_by_tool_mm"}
+            and set(auto)
+            - {"spares", "motion_distance", "runout", "transit", "end_unload", "purge_by_tool_mm"}
             == {"engage_mm", "release_mm"}
             and all(
                 type(auto[k]) in (int, float) and 0.25 <= auto[k] <= 50
@@ -187,8 +188,9 @@ def check_colours(profile, machine, box, slot):
         )
         if "runout" in auto:
             check_runout(auto, profile["service"])
-        if "transit" in auto:
-            check_transit(auto["transit"], profile["service"])
+        for name in ("transit", "end_unload"):
+            if name in auto:
+                check_transit(auto[name], profile["service"])
     tools = profile["tools"]
     lanes = profile["lanes"]
     require(

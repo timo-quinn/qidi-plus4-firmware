@@ -1006,3 +1006,82 @@ def test_decimal_runout_steps_respect_both_switch_limits():
         == 2.1
     )
     assert steps == [0.3] * 7
+
+
+@pytest.fixture
+def finishing(paused_service):
+    c = paused_service
+    c.finishing = True
+    c.transit = None
+    c.phase = "end_parking"
+    c.guard.slot = c.origin = c.dest = "slot0"
+    c.guard._mode = lambda _: "printing"
+    c.guard.pause.pause_command_sent = c.guard.pause.is_paused = False
+    c.tools.pending = None
+    c.tools.m600.get_status = lambda _: {"pending": False}
+    c.sd.is_active = c.sd.is_cmd_from_sd = lambda: True
+    c.sd.must_pause_work = False
+    c.sd.next_file_position = 55
+    c.worker = c.sd.work_timer = object()
+    c.started = 11
+    c.terminal = (45, 55, "PRINT_END", "T0")
+    c.before = c.active_path = 3
+    assert c.check() == (True, True, 8)
+    return c
+
+
+@pytest.mark.parametrize(
+    "fault", ["stale", "worker", "job", "next", "guard", "lane", "stall", "abort", "pause", "file"]
+)
+def test_final_unload_rechecks_live_selection_across_sd_yield(finishing, fault):
+    c = finishing
+    descriptor = c.file.fileno
+    if fault == "stale":
+        c.guard.last = 19
+
+    def change():
+        c.reactor.now = 21.3
+        c.guard.last = 21.2
+        if fault == "worker":
+            c.sd.work_timer = object()
+        elif fault == "job":
+            c.guard.stats.print_start_time += 1
+        elif fault == "next":
+            c.sd.next_file_position += 1
+        elif fault == "guard":
+            c.guard.epoch = object()
+        elif fault == "lane":
+            c.tools.mapping["T0"] = "slot2"
+        elif fault == "stall":
+            c.guard.motion.stalled = True
+        elif fault == "abort":
+            c.abort = True
+        elif fault == "pause":
+            c.sd.must_pause_work = True
+        elif fault == "file":
+            c.job.selected = None
+        return descriptor()
+
+    c.file.fileno = change
+    with pytest.raises(ValueError):
+        c.check()
+
+
+def test_final_path_requires_quiet_encoder_disabled_motor_and_released_inlet(finishing):
+    c = finishing
+    c.phase = "end_clear"
+    c.box.update(path_changes=4, path_occupied=False)
+    c.guard.reason = "filament"
+    c.guard.slot = None
+    c.clear_edges = 8
+    c.objects[colours.SWITCH].get_status = lambda _: {"enabled": True, "filament_detected": False}
+    stepper = {"plus4_handover plus4_lane0": False}
+    c.objects["stepper_enable"] = SimpleNamespace(get_status=lambda _: {"steppers": stepper})
+    assert c.check() == (False, False, 8)
+    stepper["plus4_handover plus4_lane0"] = True
+    with pytest.raises(ValueError):
+        c.check()
+    stepper["plus4_handover plus4_lane0"] = False
+    c.box["motion_edges"] += 1
+    with pytest.raises(ValueError):
+        c.check()

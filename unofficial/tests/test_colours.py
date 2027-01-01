@@ -1125,3 +1125,55 @@ def test_decimal_encoder_limit_never_allows_an_extra_step():
     with pytest.raises(ValueError, match="Engagement stalled"):
         colours.engage(rig, rig, rig, pulses.__next__, dict(LIMITS, step_mm=0.3, gap_mm=0.3), 3)
     assert rig.moves == [0.3, 0.6, 0.9] and rig.disabled
+
+
+def test_end_unload_requires_explicit_measured_route(reserve):
+    doc = json.loads(reserve.read_text())
+    assert "end_unload" not in read(reserve)["automatic"]
+    for invalid in (
+        True,
+        {},
+        {"area": [8, 8, 20, 20], "travel_z": 1},
+        {"area": [11, 11, 20, 20], "travel_z": 6},
+    ):
+        doc["automatic"]["end_unload"] = invalid
+        reserve.write_text(json.dumps(doc))
+        with pytest.raises(ValueError):
+            read(reserve)
+    plan = {"area": [8, 8, 20, 20], "travel_z": 6}
+    doc["automatic"]["end_unload"] = plan
+    reserve.write_text(json.dumps(doc))
+    assert read(reserve)["automatic"]["end_unload"] == plan
+
+
+@pytest.mark.parametrize("end", ["PRINT_END", "END_PRINT"])
+def test_end_unload_pins_actual_last_selection_and_utf8_byte_position(scan, end):
+    body = "; café\r\nPRINT_START BED=50 HOTEND=205\r\nT0\nT1\n"
+    line = end + "  ; finish\r\n"
+    job = body + line + "; footer\n"
+    pin = []
+    colours.automatic_job(
+        job.splitlines(True), {"T0": "slot0", "T1": "slot2"}, False, 205, terminal=pin
+    )
+    assert pin == [(len(body.encode()), len((body + line).encode()), end, "T1")]
+    with pytest.raises(ValueError):
+        colours.automatic_job(
+            (body + "PRINT_END X=0\n" + line).splitlines(True),
+            {"T0": "slot0", "T1": "slot2"},
+            False,
+            205,
+            terminal=[],
+        )
+
+
+def test_terminal_unload_only_owns_planned_inlet_release():
+    helper = SimpleNamespace(runout_gcode=object(), sensor_enabled=True, filament_present=True)
+    handler = helper.runout_gcode
+    with pytest.raises(ValueError, match="stalled"), colours.expected_withdrawal(helper):
+        assert helper.sensor_enabled and helper.runout_gcode is None
+        raise ValueError("stalled")
+    assert helper.runout_gcode is handler
+    helper.filament_present = False
+    with pytest.raises(ValueError), colours.expected_withdrawal(helper):
+        pytest.fail("No inlet evidence")
+    assert helper.runout_gcode is handler
