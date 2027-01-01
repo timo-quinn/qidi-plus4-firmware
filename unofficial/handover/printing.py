@@ -1639,6 +1639,60 @@ def register(printer, profile):
         finally:
             mutex.unlock(None, None, None)
 
+    last_chime = None
+
+    def chime(req):
+        """One bounded signal per finished SD selection. Never queue behind a command."""
+        nonlocal last_chime
+        lookup = printer.lookup_object
+        device = lookup("plus4_handover")
+        now = printer.get_reactor().monotonic()
+        name = req.get_str("filename")
+        stats = lookup("print_stats").get_status(now)
+        sd = lookup("virtual_sdcard")
+        if (
+            mutex.test()
+            or printer.get_state_message()[1] != "ready"
+            or device.panel != "2.1.3"
+            or device.state != "connected"
+            or req.get_client_connection().is_closed()
+            or req.get_str("instance") != device.instance
+            or not 0 <= now - req.get_float("sample") < 2
+            or not re.fullmatch(r"tmp[a-z0-9_]{8}\.gcode", name)
+            or name == last_chime
+            or stats["filename"] != name
+            or stats["state"] not in ("complete", "cancelled")
+            or sd.is_active()
+            or sd.current_file is not None
+            or lookup("pause_resume").is_paused
+            or lookup("pause_resume").pause_command_sent
+            or device.thermal_wait is not None
+            or device.preparation["phase"] not in ("idle", "complete", "started")
+            or (device.colours and device.colours.phase not in ("idle", "ended"))
+            or (device.loader and device.loader.phase not in ("idle", "confirmed"))
+            or any(
+                lookup(h).get_status(now)["target"] != 0
+                for h in lookup("heaters").get_status(now)["available_heaters"]
+            )
+            or lookup("output_pin beeper").get_status(now)["value"] != 0
+        ):
+            raise req.error("Expected a new finished job with heaters off")
+        mutex.lock()
+        try:
+            last_chime = name
+            run = lookup("gcode").run_script_from_command
+            for index in range(2):
+                if index:
+                    run("G4 P500")
+                try:
+                    run("SET_PIN PIN=beeper VALUE=1")
+                    run("G4 P500")
+                finally:
+                    run("SET_PIN PIN=beeper VALUE=0")
+        finally:
+            mutex.unlock(None, None, None)
+        req.send({"played": True})
+
     def restart_status(req):
         args = printer.get_start_args()
         req.send(
@@ -1858,6 +1912,7 @@ def register(printer, profile):
     printer.lookup_object("webhooks").register_endpoint("plus4/manual", manual.handle)
     printer.lookup_object("webhooks").register_endpoint("plus4/panel_manual", manual.panel)
     printer.lookup_object("webhooks").register_endpoint("plus4/clear_finished", clear_finished)
+    printer.lookup_object("webhooks").register_endpoint("plus4/chime", chime)
     printer.lookup_object("webhooks").register_endpoint("plus4/emergency_stop", emergency_stop)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_start", remote_start)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_control", remote_control)

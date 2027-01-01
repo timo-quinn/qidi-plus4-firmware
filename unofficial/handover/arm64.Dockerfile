@@ -76,6 +76,16 @@ import sys,os,runpy,faulthandler
 from pathlib import Path
 faulthandler.dump_traceback_later(115,repeat=True)
 import klippy,serialhdl
+# A configuration error leaves Klippy serving its error state forever.
+# Surface the cause instead of waiting for the transport timeout.
+original_state = klippy.Printer._set_state
+def report_state(self, message):
+    original_state(self, message)
+    detail, state = self.get_state_message()
+    if state in ("error", "shutdown"):
+        print("ARM64 startup failed", detail, flush=True)
+        os._exit(1)
+klippy.Printer._set_state = report_state
 def stop(self,port,baud,*args):
     assert port in ("/dev/ttyS0","/dev/ttyS2","/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SYNTHETIC-if00")
     if port.startswith("/dev/ttyS"):

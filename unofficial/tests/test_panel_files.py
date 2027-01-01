@@ -2,8 +2,11 @@
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +14,21 @@ import pytest
 from unofficial.handover import accessories, printctl, slicer
 from unofficial.screen.protocol import END
 from unofficial.screen.session import _Transcript
+
+
+def test_packaged_panel_import_does_not_require_host_database():
+    # ARM64 Klippy has a smaller runtime than the system Python bridge.
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-S",
+            "-c",
+            "import sys; sys.modules['sqlite3'] = None; import accessories",
+        ],
+        cwd=Path(accessories.__file__).parent,
+        check=True,
+    )
 
 
 @pytest.fixture
@@ -91,11 +109,14 @@ def replay(tmp_path, monkeypatch, request):
     manual = getattr(request, "param", False) == "manual"
     logs = getattr(request, "param", False) == "logs"
     level = getattr(request, "param", False) == "level"
-    control = level or getattr(request, "param", False) in (True, "mapping")
+    more = getattr(request, "param", None) == "more"
+    if more:
+        status["plus4_handover"]["panel"] = "connected"
+    control = level or more or getattr(request, "param", False) in (True, "mapping")
     box = getattr(request, "param", False) == "box"
     reload_control = getattr(request, "param", False) == "reload"
-    icons = getattr(request, "param", False) == "icons"
-    pictures = getattr(request, "param", False) in ("pictures", "icons")
+    icons = more or getattr(request, "param", False) == "icons"
+    pictures = icons or getattr(request, "param", False) == "pictures"
     if pictures:
         pytest.importorskip("PIL.Image")
     with slicer.Server(
@@ -103,6 +124,8 @@ def replay(tmp_path, monkeypatch, request):
         "a" * 64,
         port=0,
         panel_files=True,
+        panel_more=more,
+        panel_chime=more,
         panel_thumbnails=pictures,
         panel_file_icons=icons,
         control=control or box or reload_control or logs or manual or adjust or wifi,
@@ -300,6 +323,222 @@ def test_no_stale_rows_or_unconfirmed_page_writes(replay):
     status["plus4_handover"]["instance"] = "b" * 32
     assert tick(4, 0, 3)[0] == 3
     assert tick(3, 35)[0] == 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["more"], indirect=True)
+def test_more_controls_share_sound_and_change_picture_and_notice_settings(replay):
+    tick, server, status = replay
+    page, frames = tick(3, 37, 33)
+    assert page == 33
+    for button in (7, 9, 10):
+        assert f"b{button}.picc=108".encode() in frames
+        assert f"b{button}.picc2=110".encode() in frames
+    for widget, field in ((7, 7), (11, 9), (10, 10)):
+        server.panel_response = []
+        assert tick(33, widget)[0] == 33
+        assert reply(server) == "accepted"
+        server.refresh_panel()
+        frames = tick(33)[1]
+        assert f"b{field}.picc=107".encode() in frames
+        assert f"b{field}.picc2=109".encode() in frames
+    assert not accessories.panel_files.read(server.work, status).icons
+    assert server.invoke("POST", "/server/database/config/select_all", {})["general.sound"] == "0"
+    server.invoke(
+        "POST", "/server/database/config/update", {"section": "general", "key": "sound", "value": 1}
+    )
+    server.panel_response = []
+    tick(33, 7)
+    assert reply(server) == "declined"
+    server.refresh_panel()
+    assert b"b7.picc=108" in tick(33)[1]
+    assert tick(33, 4, 32)[0] == 32
+    assert tick(32, 5, 33)[0] == 33
+    assert tick(33, 35, 4)[0] == 4
+
+
+def test_more_controls_disabled_by_default(replay):
+    tick, server, status = replay
+    assert server.more is None
+    assert accessories.panel_files.read(server.work, status).more is None
+    assert tick(3, 37)[0] == 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["more"], indirect=True)
+@pytest.mark.parametrize(
+    "material,page,case",
+    [
+        ("filament_type = PLA+;ABS", 6, "hide"),
+        ("filament_type = PETG-CF", 6, "dismiss"),
+        ("filament_type = PETG", 6, "cancel-dialog"),
+        ("filament_type = ABS;PLA", 7, "timeout"),
+        ("filament_name = QIDI ABS", 7, "hide"),
+        ("filament_type = TPU", 17, "unknown"),
+        ("filament_type = PLA", 17, "foreign"),
+        ("filament_type = PLA", 17, "paused"),
+        ("filament_type = ABS", 7, "runout"),
+        ("filament_type = PLA", 6, "wrong-job"),
+        ("filament_type = PETG", 6, "complete"),
+        ("filament_type = PLA", 17, "off"),
+    ],
+)
+def test_preview_material_notice(replay, tmp_path, monkeypatch, material, page, case):
+    tick, server, status = replay
+    started = []
+
+    def operate(work, action, source, *, staged):
+        staged("tmp12345678.gcode")
+        started.append(action)
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    if case == "off":
+        tick(3, 37, 33)
+        tick(33, 10)
+        assert reply(server) == "accepted"
+        server.refresh_panel()
+        tick(33)
+        tick(33, 33, 3)
+        server.panel_response = []
+    source = tmp_path / "plate"
+    source.write_text(f"; {material}\nPRINT_START BED=50 HOTEND=205\nPRINT_END\n")
+    server.prepare_upload(server.library, "sample0.gcode", source)
+    server.refresh_panel()
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    tick(5, 1)
+    assert reply(server) == "accepted" and started == ["start"]
+    server.panel_response = []
+    status.update(
+        plus4_panel=dict(status["plus4_panel"], job=7), plus4_job={"checked": True, "ok": True}
+    )
+    status["print_stats"].update(
+        state="printing", filename="other.gcode" if case == "foreign" else "tmp12345678.gcode"
+    )
+    status["virtual_sdcard"].update(is_active=True, progress=0.02)
+    status["extruder"]["target"] = 205
+    status["heater_bed"]["target"] = 55
+
+    def pause():
+        status["print_stats"]["state"] = "paused"
+        status["virtual_sdcard"]["is_active"] = False
+        status["pause_resume"]["is_paused"] = True
+
+    if case == "paused":
+        pause()
+    assert tick(5, None, page)[0] == page
+    if page == 17:
+        return
+    assert tick(page)[0] == page
+    widget = None
+    destination = 17
+    if case == "timeout":
+        monkeypatch.setattr(
+            accessories.panel_files, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + 8)
+        )
+    elif case == "runout":
+        pause()
+    elif case == "wrong-job":
+        status["plus4_panel"]["job"] += 1
+        widget = 1
+    elif case == "complete":
+        status["print_stats"]["state"] = "complete"
+        status["virtual_sdcard"]["is_active"] = False
+        status["plus4_panel"]["job"] = 0
+        destination = 3
+    else:
+        widget = int(case == "hide")
+    assert tick(page, widget, destination)[0] == destination
+    if case == "hide":
+        assert reply(server) == "accepted"
+        values = server.more.snapshot()
+        assert values["pla"] is (page != 6) and values["abs"] is (page != 7)
+    else:
+        assert not server.panel_response
+    assert started == ["start"]
+    if case in ("dismiss", "hide"):
+        assert tick(17, bytes([101, page, widget, 0]) + END)[0] == 17
+    if case == "cancel-dialog":
+        assert tick(17, 0, 53)[0] == 53
+        assert started == ["start"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["more"], indirect=True)
+@pytest.mark.parametrize(
+    "finish", ["complete", "cancelled", "error", "standby", "other", "silent", "failure"]
+)
+def test_job_chime_is_once_and_never_replayed(replay, monkeypatch, finish):
+    tick, server, status = replay
+    if finish == "silent":
+        tick(3, 37, 33)
+        tick(33, 7)
+        assert reply(server) == "accepted"
+    calls = []
+
+    def record(work, method, **params):
+        if method == "objects/query":
+            objects = params["objects"]
+            assert "panel" in objects["plus4_handover"]
+            return {"eventtime": 42.0, "status": status}
+        assert method == "plus4/chime"
+        calls.append(params)
+        if finish == "failure":
+            raise RuntimeError
+        return {"played": True}
+
+    monkeypatch.setattr(printctl, "request", record)
+
+    def observe(state, name="tmp12345678.gcode"):
+        status["print_stats"].update(state=state, filename=name)
+        if finish == "complete":
+            stop = iter((False, True))
+            server._monitor(SimpleNamespace(wait=lambda seconds: next(stop)))
+        else:
+            server.more.observe({"status": status, "eventtime": 42.0})
+
+    observe("complete")
+    observe("printing")
+    observe("paused")
+    assert not calls
+    for _ in range(2):
+        observe(
+            "complete" if finish in ("silent", "failure", "other") else finish,
+            "tmp00000000.gcode" if finish == "other" else "tmp12345678.gcode",
+        )
+    if finish in ("complete", "cancelled", "failure"):
+        assert len(calls) == 1 and calls[0]["filename"] == "tmp12345678.gcode"
+        assert calls[0]["sample"] == 42.0 and calls[0]["instance"] == "a" * 32
+    else:
+        assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+def test_panel_preferences_survive_restart_without_granting_icon_access(replay, tmp_path):
+    _, _, status = replay
+    status["plus4_handover"]["panel"] = "connected"
+    root = tmp_path / "retained"
+    root.mkdir(mode=0o700)
+    with pytest.raises(ValueError):
+        slicer.Server(tmp_path, "a" * 64, port=0, control=True, panel_chime=True)
+
+    def reopen():
+        return slicer.Server(
+            tmp_path, "a" * 64, port=0, control=True, panel_more=True, library=root
+        )
+
+    with reopen() as active:
+        view = active.more.snapshot()
+        assert view["icons"] is None and view["pla"] and view["abs"]
+        active.panel_request(json.dumps(["1" * 32, 11, "c" * 32, "more-toggle", 10, view]).encode())
+        assert reply(active) == "accepted"
+    with reopen() as active:
+        active.panel_request(
+            json.dumps(["2" * 32, 11, "c" * 32, "more-toggle", 11, active.more.snapshot()]).encode()
+        )
+        assert reply(active) == "declined"
+        view = active.more.snapshot()
+        assert not view["pla"] and not view["abs"] and view["icons"] is None
 
 
 def test_page_change_requires_fresh_confirmation(replay):

@@ -220,7 +220,13 @@ def inspect_job(path):
         grams = [v.strip() for v in weight[1].split(b",")]
         if len(grams) <= 16 and all(re.fullmatch(rb"\d{1,6}(?:\.\d{1,6})?", v) for v in grams):
             details["filament_weight_total"] = float(sum(Decimal(v.decode()) for v in grams))
-    for key in ("used_extruders", "filament_colour", "filament_type", "curr_bed_type"):
+    for key in (
+        "used_extruders",
+        "filament_colour",
+        "filament_type",
+        "filament_name",
+        "curr_bed_type",
+    ):
         field = re.search(
             rb"(?m)^; " + key.encode() + rb" = ([a-zA-Z0-9 _.,;#()+/-]{1,256})\r?$", data
         )

@@ -552,6 +552,16 @@ def load_config(config):
                 tool.manual_move = pull
         elif devices.slot:
             box = printer.lookup_object(MONITOR)
+            pin = printer.lookup_object("output_pin beeper").mcu_pin
+            set_output = pin.set_digital
+
+            def trace_beeper(stamp, value):
+                set_output(stamp, value)
+                if Path("trace-chime").exists():
+                    with Path("chime-edges").open("a") as trace:
+                        trace.write(f"{stamp} {int(value)}\n")
+
+            pin.set_digital = trace_beeper
             if Path("power-loss-lane").exists():
                 box.on_sample(epoch, 0x2E)
                 printer.lookup_object(SWITCH).runout_helper.filament_present = True
@@ -566,6 +576,14 @@ def load_config(config):
                 dwell(gcmd)
                 if gcmd.get("P", None) == "600":
                     reactor = printer.get_reactor()
+                    if Path("notice-check").exists():
+                        # Hold the synthetic sensor edge until the display has
+                        # sampled an active checked job on the real SD worker.
+                        Path("before-runout").touch()
+                        deadline = reactor.monotonic() + 8
+                        while not Path("release-runout").exists():
+                            assert reactor.monotonic() < deadline
+                            reactor.pause(reactor.monotonic() + 0.05)
                     box.on_sample(reactor.monotonic(), 0x2F)
                     reactor.pause(reactor.monotonic() + 0.6)
 
@@ -3049,12 +3067,13 @@ def exercise(work, process, guarded):
         if not guarded and end == "cancel":
             slicer_start(work, studio=True, octo=(work / "octoprint").exists())
         elif guarded in ("cancel", "recover"):
+            (work / "notice-check").touch()
             media = None
             if guarded == "recover":
                 media = work / "mounted"
                 media.mkdir()
                 (media / "test.gcode").write_bytes(
-                    b";TIME:3900\n" + (work / "test.gcode").read_bytes()
+                    b";TIME:3900\n; filament_type = ABS\n" + (work / "test.gcode").read_bytes()
                 )
             library = work / "library"
             library.mkdir(mode=0o700)
@@ -3064,6 +3083,7 @@ def exercise(work, process, guarded):
                 port=0,
                 control=True,
                 panel_start=True,
+                panel_more=True,
                 usb_directory=media,
                 library=library,
             ) as browser:
@@ -3074,10 +3094,13 @@ def exercise(work, process, guarded):
                         "parts/test.gcode",
                         work / "test.gcode",
                         browser.profile("start"),
-                        ({"estimated_time": 3900}, []),
+                        ({"estimated_time": 3900, "filament_type": "PETG"}, []),
                     )
                 browser.refresh_panel()
                 assert panel_cycle(work, session, 3)["page"] == 3
+                assert panel_cycle(work, session, 3, 37, 33)["page"] == 33
+                assert b"vis b9,0" + bytes([255]) * 3 in panel_cycle(work, session, 33)["frames"]
+                assert panel_cycle(work, session, 33, 33, 3)["page"] == 3
                 assert panel_cycle(work, session, 3, 35, 4)["page"] == 4
                 assert panel_cycle(work, session, 4, 7 if media else 0)["page"] == 4
                 preview = panel_cycle(work, session, 4, 0, 5)
@@ -3088,13 +3111,29 @@ def exercise(work, process, guarded):
                 assert panel_cycle(work, session, 5, 1)["page"] == 5
                 wait(lambda: browser.panel_response)
                 assert browser.panel_response[1] == "accepted", browser.panel_response
+                wait(lambda: (work / "before-runout").exists())
+                notice = 7 if media else 6
+                assert panel_cycle(work, session, 5, None, notice)["page"] == notice
+                if not media:
+                    browser.panel_response = []
+                    assert panel_cycle(work, session, 6, 1, 17)["page"] == 17
+                    wait(lambda: browser.panel_response)
+                    assert (
+                        browser.panel_response[1] == "accepted"
+                        and not browser.more.snapshot()["pla"]
+                    )
+                    print(
+                        "Verified PETG notice dismissal and suppression during printing", flush=True
+                    )
+                (work / "release-runout").touch()
                 wait(lambda: status()["print_stats"]["state"] == "paused")
                 if media:
                     media.rename(work / "detached")
                     browser.usb.refresh()
                     assert not browser.usb.library.items(False)
                     print("Verified USB removal after staging and before refill", flush=True)
-                assert panel_cycle(work, session, 5, None, 17)["page"] == 17
+                    assert panel_cycle(work, session, 7, None, 17)["page"] == 17
+                    print("Verified runout supersedes ABS notice after USB removal", flush=True)
                 print(
                     "Verified paired preview, explicit start and transition to paused job",
                     flush=True,
@@ -3334,6 +3373,33 @@ def exercise(work, process, guarded):
                 objects={"plus4_handover": ["instance"], "plus4_run_log": None},
             )
             row = current["status"]["plus4_run_log"]["recent"]
+            (work / "trace-chime").touch()
+            signal = {
+                "instance": current["status"]["plus4_handover"]["instance"],
+                "filename": state["print_stats"]["filename"],
+                "sample": current["eventtime"],
+            }
+            for mutation in (
+                {"sample": signal["sample"] - 5},
+                {"filename": "tmp00000000.gcode"},
+                None,
+                {},
+            ):
+                try:
+                    reply = api(work, "plus4/chime", **{**signal, **(mutation or {})})
+                except RuntimeError as exc:
+                    assert mutation is not None and "Klippy rejected" in str(exc)
+                else:
+                    assert mutation is None and reply == {"played": True}
+            edges = work / "chime-edges"
+            wait(lambda edges=edges: edges.exists() and len(edges.read_text().splitlines()) >= 4)
+            pulses = [line.split() for line in edges.read_text().splitlines()]
+            assert [int(v) for _, v in pulses] == [1, 0, 1, 0], pulses
+            assert all(
+                abs(float(t) - float(pulses[0][0]) - i * 0.5) < 0.01
+                for i, (t, _) in enumerate(pulses)
+            ), pulses
+            print("Verified two bounded beeper pulses after", expected, flush=True)
             assert row[0][7] == (work / "printer_data/gcodes" / row[0][1]).stat().st_size
             assert len(row) == 1 and row[0][2] == (
                 "cancelled" if end == "cancel" else "completed"

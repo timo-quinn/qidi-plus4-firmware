@@ -502,6 +502,25 @@ class AutomaticTitle:
     def __init__(self, session, port):
         self.session, self.port = session, port
         self.label = None
+        self.prefix = b""
+        # A release for a dismissed material notice can arrive after the
+        # confirmed transition to print status. Preserve every other frame.
+        release = getattr(session, "notice_release", None)
+        session.notice_release = None
+        if release and port.in_waiting == 7:
+            packet = port.read(7)
+            if packet != release:
+                self.prefix = packet
+
+    @property
+    def in_waiting(self):
+        return len(self.prefix) + self.port.in_waiting
+
+    def read(self, size):
+        if not self.prefix:
+            return self.port.read(size)
+        head, self.prefix = self.prefix[:size], self.prefix[size:]
+        return head if len(head) == size else head + self.port.read(size - len(head))
 
     def update(self, status):
         self.label = None
@@ -1262,7 +1281,7 @@ def cycle(session, port, work, stop):
                 and (not box or panel_files.material_page(current["status"]))
                 and (not network or catalog.network)
                 and (not adjust or catalog.adjust_route)
-                and (not settings or catalog.diagnostics_route or catalog.network)
+                and (not settings or catalog.diagnostics_route or catalog.network or catalog.more)
             ):
                 page = None
                 if adjust:
@@ -1270,7 +1289,7 @@ def cycle(session, port, work, stop):
                 elif network:
                     page = 62
                 elif settings:
-                    page = 29 if catalog.diagnostics_route else 32
+                    page = 29 if catalog.diagnostics_route else 33 if catalog.more else 32
                 session.controls_view = None
                 return panel_files.browse(
                     session,

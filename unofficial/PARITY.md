@@ -297,6 +297,14 @@ between System and Update and exercised an outstanding export.
 Physical rendering, resource-local actions and tab timing still need
 bench checks.
 
+[More settings and material notices](handover/SLICER.md#more-settings-and-material-notices)
+cover page 33, shared client sound preferences, file pictures and the
+two material groups. The packaged replay dismissed a PETG notice,
+interrupted an ABS notice with runout after USB removal and checked the
+scheduled beeper edges on completion and cancellation. It rejected
+stale, mismatched and duplicate signals. Physical sound and panel timing
+still need testing. The startup wizard and factory restore are unavailable.
+
 The print notifier matched 216 transitions from the 2.1.3
 `job_state.py` handler with the `notifier.py` standby exclusion.
 The comparison varied old and new states, filename and elapsed time.

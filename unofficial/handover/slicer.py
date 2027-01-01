@@ -581,6 +581,8 @@ class Server(ThreadingHTTPServer):
         panel_files=False,
         panel_thumbnails=False,
         panel_file_icons=False,
+        panel_more=False,
+        panel_chime=False,
         panel_start=False,
         panel_levelling=False,
         panel_box_service=False,
@@ -781,7 +783,8 @@ class Server(ThreadingHTTPServer):
             )
         self.wifi = panel_wifi.Controller(work, wifi_save, forget=wifi_forget) if wifi else None
         self.panel_socket = (
-            panel_network_test is not None
+            panel_more
+            or panel_network_test is not None
             or panel_pairing is not None
             or wifi
             or panel_adjust
@@ -791,6 +794,8 @@ class Server(ThreadingHTTPServer):
             or panel_reload
             or panel_diagnostics is not None
         )
+        if panel_chime and not panel_more:
+            raise ValueError("--panel-chime requires --panel-more")
         if self.panel_socket and (
             not control
             or os.name != "posix"
@@ -950,6 +955,11 @@ class Server(ThreadingHTTPServer):
                         from device_report import Reporter
                     self.reporter = Reporter(device_report_profile, self.broker, mqtt_profile)
             self.preferences = Preferences(self.library)
+            self.more = (
+                catalog.panel_more.Controller(self, panel_file_icons, panel_chime)
+                if panel_more
+                else None
+            )
             self.client_settings = self.preferences.config("POST", "select_all", {})
             self.views = camera.Views(self.library, self.events)
             self.queue = Queue(self.library)
@@ -976,6 +986,9 @@ class Server(ThreadingHTTPServer):
 
     def refresh_panel(self):
         if self.panel_files:
+            more = self.more.snapshot() if self.more else None
+            if more and self.pictures:
+                self.pictures.icons = more["icons"] is True
             addresses = None
             if self.panel_network:
                 links = self.host.system_info()["system_info"]["network"]
@@ -1009,6 +1022,7 @@ class Server(ThreadingHTTPServer):
                 icons=bool(self.pictures and self.pictures.icons),
                 job_mapping=self.job_mapping and self.panel_start,
                 pairing=self.pairing.snapshot() if self.pairing else None,
+                more=more,
                 network_test=[
                     Path(self.inbox.name).name,
                     self.network_test.interfaces,
@@ -1080,6 +1094,22 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action in ("more-toggle", "notice-hide"):
+            require(
+                self.more
+                and self.control
+                and not self.closing.is_set()
+                and len(args) == 2
+                and stamp > self.panel_stamp
+            )
+            if action == "more-toggle":
+                status = self.check_panel(panel, stamp, permission=True)
+                require(status["plus4_handover"].get("panel") == "connected")
+                self.more.toggle(*args)
+            else:
+                self.more.suppress(args[0], panel, args[1], stamp)
+            self.panel_stamp = stamp
+            return
         if action == "network-back":
             test = self.network_test
             require(test and args == [test.result[0]] and test.result[0] and panel == test.panel)
@@ -1353,6 +1383,7 @@ class Server(ThreadingHTTPServer):
                         name,
                         revision,
                         before_dispatch=checked,
+                        panel_request=(request, panel) if self.more else None,
                         assignment=assignment,
                         level_panel=printctl.PanelStart(self.instance, panel, stamp)
                         if action == "level-start"
@@ -1391,6 +1422,7 @@ class Server(ThreadingHTTPServer):
                         "webhooks": ["state"],
                         "plus4_handover": [
                             "instance",
+                            "panel",
                             "timelapse",
                             "slot",
                             "colour",
@@ -1402,6 +1434,8 @@ class Server(ThreadingHTTPServer):
                 )
                 if self.notifier:
                     self.notifier.observe(sample)
+                if self.more:
+                    self.more.observe(sample)
                 self.announcements.observe(sample)
                 self.history.observe(sample)
                 self.logs.observe(self, sample["status"])
@@ -1739,6 +1773,7 @@ class Server(ThreadingHTTPServer):
         ticket=None,
         *,
         before_dispatch=None,
+        panel_request=None,
         plate=None,
         level_panel=None,
         assignment=None,
@@ -1767,6 +1802,8 @@ class Server(ThreadingHTTPServer):
             if before_dispatch:
                 before_dispatch()
             self.history.stage(source, metadata)
+            if self.more and panel_request:
+                self.more.stage(*panel_request, source, metadata)
 
         profile = self.profile(mode)
         with library.select(name, profile, metadata["uuid"]) as path:
@@ -3359,6 +3396,16 @@ def main():
         help="Enable panel browsing with Home and selected job previews (requires Pillow)",
     )
     parser.add_argument(
+        "--panel-more",
+        action="store_true",
+        help="Enable More preferences and short material notices for panel starts with --control",
+    )
+    parser.add_argument(
+        "--panel-chime",
+        action="store_true",
+        help="Allow a two-pulse job completion and cancellation signal with --panel-more",
+    )
+    parser.add_argument(
         "--panel-file-icons",
         action="store_true",
         help="Bench only. Transfer 96-pixel file icons to panel RAM with --panel-thumbnails",
@@ -3689,6 +3736,8 @@ def serve(args, work, key, expected):
         panel_files=args.panel_files,
         panel_thumbnails=args.panel_thumbnails,
         panel_file_icons=args.panel_file_icons,
+        panel_more=args.panel_more,
+        panel_chime=args.panel_chime,
         panel_start=args.panel_start,
         panel_box_service=args.panel_box_service,
         panel_reload=args.panel_reload,

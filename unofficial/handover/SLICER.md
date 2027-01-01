@@ -1844,6 +1844,8 @@ identity, preference updates and resets. The actual desktop identification
 sequence still needs verification.
 
 These fields store client choices. Saving one issues no printer command.
+With [More and the chime](#more-settings-and-material-notices) enabled,
+`general.sound` controls whether the next job finish can sound the beeper.
 For example, a default `box.auto_read_rfid` value of `"1"` does not start a
 reader. Check `multi_color_controller.auto_read_rfid` for the actual
 [commissioned reader state](#automatic-stationary-reads). The same distinction
@@ -2304,9 +2306,9 @@ verify the physical display's response framing or RAM capacity.
 
 ### Settings tabs on the 2.1.3 panel
 
-Enable the network view or USB diagnostics below to open Settings from
-idle Home. With diagnostics enabled this opens System. With only the
-network view enabled it opens the version display. From these tabs you
+Enable USB diagnostics, More or the network view to open Settings from
+idle Home. The first enabled option in that order determines whether
+System, More or the version display opens first. From these tabs you
 can return Home, open Controls or browse Files. Only an enabled feature
 opens its corresponding Network or System tab. Wait for an outstanding
 export to finish before changing tabs.
@@ -2322,6 +2324,47 @@ The 2.1.3 click handler maps tabs 0 and 3 to pages 21 and 31. The
 companion leaves those pages to the existing panel resource, as the
 stock page refresh loop does. No language setting is written to the
 host. Check the artwork and language behaviour on a dedicated bench.
+
+### More settings and material notices
+
+Add `--control --panel-more` to the bridge for page 33. Tap Settings on
+idle Home, then More if System opened first. Wait for each change to
+appear before pressing again. A change requires a fresh view of the same
+idle printer and panel. A concurrent client edit can invalidate a press.
+
+| Setting | Effect |
+| --- | --- |
+| Sound | Shares `general.sound` with [QIDI clients](#qidi-client-preferences). The beeper also requires the separate permission below. |
+| Material notices | Switches both groups off when either is enabled. Tap again to enable both. |
+| File pictures | Switches [file-list icons](#file-list-icons) on or off. Only available with both `--panel-thumbnails` and `--panel-file-icons` on a bench. Home and preview images are independent. |
+
+Use a persistent `--library` to retain changes across restarts. Only Sound
+is part of client preference backups. The startup wizard and factory
+restore controls are hidden. In stock 2.1.3, widget 8 opens the restore
+confirmation on page 94 (xindi lines 160445–160452 and 46158–46174).
+
+With [panel starts](#browse-on-the-213-panel) enabled, a checked job
+started here can show page 6 for PLA or PETG and page 7 for ABS. The
+bridge checks the first `filament_type` or falls back to `filament_name`.
+The notice only appears once the corresponding staged file is printing.
+Printing continues while it is visible. Dismiss it, silence that material
+group for future jobs, or wait five seconds. A pause or runout takes
+priority. Jobs started by a remote client skip this prompt.
+
+Only add `--panel-chime` on a bench with the commissioned beeper output
+(`U_1:PA2`) verified. With Sound enabled the bridge requests two 500 ms
+pulses separated by 500 ms when it observes the same job move from
+printing or paused to complete or cancelled. This includes client starts.
+Klippy checks the connected panel, job identity, idle SD card, command
+and feed state, and zero heater targets before scheduling the pulses.
+Very short jobs can finish between samples. A missed or refused signal
+is never retried. The file-output replay checks scheduled transitions.
+It cannot verify the physical output or audible timing.
+
+The 2.1.3 xindi export shows the More controls at lines 158440–158569,
+their pictures at 49693–49875, material selection at 45778–45846 and
+dismissal at 157602–157650. The pulse pattern follows `PRINT_END`,
+`CANCEL_PRINT` and `BEEP` in the earlier stock macro configuration.
 
 ### Network view on the 2.1.3 panel
 

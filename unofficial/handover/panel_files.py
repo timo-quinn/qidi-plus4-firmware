@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from . import panel_images, panel_wifi, printing
+    from . import panel_images, panel_more, panel_wifi, printing
 else:
     import panel_images
+    import panel_more
     import panel_wifi
     import printing
 
@@ -48,6 +49,7 @@ class Catalog(NamedTuple):
     tool_lists: object = None
     pairing: object = None
     network_test: object = None
+    more: object = None
 
 
 def publish(
@@ -74,6 +76,7 @@ def publish(
     job_mapping=False,
     pairing=None,
     network_test=None,
+    more=None,
 ):
     tool_lists = {} if job_mapping else None
 
@@ -134,6 +137,7 @@ def publish(
                 tool_lists,
                 pairing,
                 network_test,
+                more,
             ),
         ],
         ensure_ascii=False,
@@ -196,6 +200,7 @@ def read(work, status):
             and not (catalog.network and "wlan0" in catalog.network)
             or not panel_wifi.valid(catalog.wifi)
             or type(catalog.icons) is not bool
+            or not panel_more.valid(catalog.more)
             or catalog.network_test is not None
             and not (
                 catalog.network
@@ -292,6 +297,9 @@ class Browser:
         self.pair_button = None
         self.test_button = None
         self.test_id = None
+        self.more_view = None
+        self.more_pending = None
+        self.advisory = None
         self.notice = None
         self.until = 0
         self.route = None
@@ -312,6 +320,7 @@ class Browser:
             None if catalog.tool_lists is None else catalog.tool_lists.get(revision, [])
         )
         self.route = catalog.route
+        self.more_view = catalog.more
         self.pictures = catalog.pictures
         self.levelling = catalog.levelling
         self.level = False
@@ -954,7 +963,7 @@ def box_lines(status, materials, notice=None):
     return lines
 
 
-SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32}
+SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32, 5: 33}
 SETTINGS_PAGES = (*SETTINGS_TABS.values(), 28, 51, 52, 105, 106, 107, *panel_wifi.PAGES)
 ADJUST_PAGES = (95, 14, 15, 16, 61)
 
@@ -1000,6 +1009,9 @@ NAV_RELEASES = {
     *((22, key, 23) for key in range(11, 16)),
     (3, 37, 29),
     (3, 37, 32),
+    (3, 37, 33),
+    (35, 37, 33),
+    (58, 37, 33),
     (29, 6, 51),
     (29, 6, 52),
     (35, 13, 113),
@@ -1183,6 +1195,9 @@ def settings_lines(page, browser, catalog, widget):
         yield from network_lines(browser, catalog, widget)
     elif page == 106:
         yield from latency_lines(browser, catalog)
+    elif page == 33:
+        browser.more_view = catalog.more
+        yield from panel_more.properties(catalog.more)
 
 
 def network_lines(browser, catalog, widget):
@@ -1462,7 +1477,9 @@ def browse(
         if port.read(5) != bytes([102, page]) + END:
             raise ValueError("Unconfirmed library page")
 
-    if settings_page:
+    if session.browser.advisory:
+        source = session.page
+    elif settings_page:
         source = settings_page
     elif box_page:
         source = materials_page if opening else session.page
@@ -1470,6 +1487,50 @@ def browse(
         source = 121 if session.browser.mapping else 5 if session.browser.selection else 4
     confirm(source)
     widget = report.get("widget")
+    if source in (6, 7):
+        browser = session.browser
+        expected, expiry = browser.advisory
+        same = session.confirmed == status["plus4_panel"] and panel_more.lookup(
+            work, browser, status
+        ) == (source, expected)
+        if same and time.monotonic() < expiry:
+            if widget is None and not report["events"]:
+                report.update(page=source, properties=0)
+                return report
+            if widget == 1:
+                send_box(
+                    work,
+                    browser.route,
+                    [
+                        uuid.uuid4().hex,
+                        session.stamp,
+                        session.confirmed["instance"],
+                        "notice-hide",
+                        browser.request,
+                        session.confirmed["job"],
+                    ],
+                )
+        # The notice is informational. Leaving it must never dispatch a job action.
+        if widget in (0, 1) and report["events"] == ["touch"]:
+            session.notice_release = bytes([101, source, widget, 0]) + END
+        active = status["plus4_panel"]["job"] > 0 and status["print_stats"]["state"] in (
+            "printing",
+            "paused",
+        )
+        page, count = bench._refresh(
+            port,
+            session.panel,
+            status,
+            deadline=deadline,
+            stop=stop,
+            seen=session.seen,
+            session=session,
+            navigate=17 if active else 3,
+        )
+        session.browser = None
+        session.confirmed = status["plus4_panel"]
+        report.update(page=page, properties=count)
+        return report
     settings_valid = bool(
         settings_page
         and catalog
@@ -1477,8 +1538,9 @@ def browse(
             (catalog.adjust_route and catalog.adjust_route == session.browser.route)
             if adjusting
             else (
-                (catalog.diagnostics_route or catalog.network)
+                (catalog.diagnostics_route or catalog.network or catalog.more)
                 and catalog.diagnostics_route == session.browser.route
+                and (source != 33 or catalog.more)
                 and (source != 62 or catalog.network)
                 and (
                     source not in panel_wifi.PAGES
@@ -1506,7 +1568,11 @@ def browse(
     network_tab = (
         settings_valid
         and source in (105, 106)
-        and (widget in (0, 3, 4, 34, 35) or (widget == 2 and bool(catalog.diagnostics_route)))
+        and (
+            widget in (0, 3, 4, 34, 35)
+            or (widget == 2 and bool(catalog.diagnostics_route))
+            or (widget == 5 and catalog.more is not None)
+        )
     )
     if source == 106 and (
         network_tab
@@ -1554,6 +1620,17 @@ def browse(
         destination = actions.follow_job(session.confirmed, 3, status) or (
             35 if catalog and ((box_page and widget == 1) or controls) else 3
         )
+        if destination == 17 and source == 5 and widget is None:
+            notice = panel_more.lookup(work, session.browser, status)
+            if notice:
+                page, filename = notice
+                write(f"page {page}".encode("ascii") + END)
+                confirm(page)
+                session.browser.advisory = (filename, time.monotonic() + 5)
+                session.page = page
+                session.confirmed = status["plus4_panel"]
+                report.update(page=page, properties=0)
+                return report
         # A runout can pause the SD worker before the first printing sample.
         panel = status["plus4_panel"]
         if (
@@ -1678,8 +1755,33 @@ def browse(
             )
         elif tab and widget in SETTINGS_TABS:
             target = SETTINGS_TABS[widget]
-            if (target != 29 or catalog.diagnostics_route) and (target != 62 or catalog.network):
+            if (
+                (target != 29 or catalog.diagnostics_route)
+                and (target != 62 or catalog.network)
+                and (target != 33 or catalog.more)
+            ):
                 page = target
+        elif source == 33:
+            if browser.more_pending:
+                if catalog.response[:1] == [browser.more_pending] or session.stamp >= browser.until:
+                    browser.more_pending = None
+            elif (
+                widget in (7, 10, 11)
+                and browser.more_view == catalog.more
+                and (widget != 11 or catalog.more["icons"] is not None)
+                and status["plus4_handover"].get("panel") == "connected"
+            ):
+                route = catalog.more["route"]
+                browser.more_pending = uuid.uuid4().hex
+                browser.until = session.stamp + 5
+                message = [
+                    browser.more_pending,
+                    session.stamp,
+                    browser.panel,
+                    "more-toggle",
+                    widget,
+                    catalog.more,
+                ]
         elif source == 29:
             if browser.request:
                 if catalog.response[:1] == [browser.request]:
@@ -1889,7 +1991,7 @@ def refresh(session, port, work, stop, sample, keypad_input):
             len(packet) != 7
             or packet[:2] != bytes([101, session.page])
             or (
-                session.page not in (*SETTINGS_PAGES, *ADJUST_PAGES, 113, 114, 121, 133)
+                session.page not in (*SETTINGS_PAGES, *ADJUST_PAGES, 6, 7, 113, 114, 121, 133)
                 and packet[2]
                 not in ((0, 1, 2, 3, 4, 33, 35) if session.page == 5 else (*range(11), 33))
             )
