@@ -1183,6 +1183,34 @@ History starts with the bridge and clears after a sampling gap. Graphs
 can lag during storage or camera work. Use live object queries for the
 current readings. The same sensor names work in status subscriptions.
 
+### Moonraker sensor queries
+
+The authenticated read-only sensor routes share the temperature sample
+window. These readings come from commissioned Klipper objects. They
+require no external MQTT sensor feeds.
+
+| GET | JSON-RPC | Result |
+| --- | --- | --- |
+| `/server/sensors/list` | `server.sensors.list` | `sensors` keyed by the available sensor IDs. |
+| `/server/sensors/info` | `server.sensors.info` | Current descriptor for the required `sensor` ID. |
+| `/server/sensors/measurements` | `server.sensors.measurements` | Numeric arrays by sensor and parameter, oldest first. Omit `sensor` to request all. |
+
+Use `extended=true` on list or info for parameter names and units. The
+sensor type is `klipper`. Temperatures and targets are in °C. Power and
+fan speed are ratios. `history_fields` is empty because the bridge
+doesn't attach sensor aggregates to a completed job.
+
+When a commissioned Box reports valid climate data, `box1_climate`
+includes temperature and percent humidity. Offline Boxes and the
+driver's paired zero reading remove this entry. An unavailable monitor
+breaks the measurement series for all of its parameters. Graph queries
+through `server.temperature_store` retain the original null samples.
+
+Calling `server.sensors.list` over an authenticated WebSocket also
+enables `notify_sensor_update` on that connection. The first argument
+maps changed sensor IDs to their current values. Unchanged samples are
+silent. Refresh the list to detect sensors that disappeared.
+
 ### Live camera
 
 Camera access is disabled by default. The optional `--camera` argument

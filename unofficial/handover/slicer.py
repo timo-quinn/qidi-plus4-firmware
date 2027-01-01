@@ -376,6 +376,7 @@ class Temperatures:
         self.latest = None
         self.monitors = set()
         self.data = {}
+        self.climate = {}
 
     def observe(self, report):
         stamp = report["eventtime"]
@@ -389,6 +390,7 @@ class Temperatures:
                     return
                 if stamp - self.latest >= 1.8:
                     self.data.clear()
+                    self.climate.clear()
             self.latest = stamp
             self.monitors = set(heaters.get("available_monitors", []))
             selected = self.monitors.union(heaters.get("available_sensors", []))
@@ -417,6 +419,70 @@ class Temperatures:
                     series[field].append(value)
                 current[name] = series
             self.data = current
+            climate = box_view.climate_values(status.get("aht10 box1", {}))
+            if climate and box_view.online(status.get(box_view.MONITOR, {})):
+                for field, value in climate.items():
+                    self.climate.setdefault(field, deque(maxlen=self.limit)).append(value)
+            else:
+                self.climate.clear()
+
+    def _series(self):
+        # Caller holds the sampling lock. Drop unavailable monitor readings.
+        for name, series in self.data.items():
+            if series["temperatures"][-1] is not None:
+                yield name, {field[:-1]: values for field, values in series.items()}
+        if self.climate:
+            yield "box1_climate", self.climate
+
+    def sensor_values(self):
+        with self.lock:
+            return {name: {k: v[-1] for k, v in series.items()} for name, series in self._series()}
+
+    def sensors(self, action, params):
+        name = params.get("sensor", "")
+        require(isinstance(name, str))
+        if action == "measurements":
+            require(set(params) <= {"sensor"})
+            with self.lock:
+                result = {}
+                for key, series in self._series():
+                    if name and key != name:
+                        continue
+                    # A monitor gap breaks the whole sample, including its targets.
+                    count = next(
+                        (i for i, v in enumerate(reversed(series["temperature"])) if v is None),
+                        self.limit,
+                    )
+                    result[key] = {k: list(values)[-count:] for k, values in series.items()}
+            require(not name or name in result)
+            return result
+        extended = params.get("extended", "false")
+        require(extended in ("true", "false"))
+        values = self.sensor_values()
+        if action == "info":
+            require(set(params) <= {"sensor", "extended"} and name in values)
+        else:
+            require(action == "list" and set(params) <= {"extended"})
+
+        def describe(key):
+            item = {"id": key, "friendly_name": key, "type": "klipper", "values": values[key]}
+            if extended == "true":
+                units = {
+                    "temperature": "°C",
+                    "target": "°C",
+                    "humidity": "%",
+                    "speed": "ratio",
+                    "power": "ratio",
+                }
+                item["parameter_info"] = [{"name": k, "units": units[k]} for k in values[key]]
+                item["history_fields"] = []
+            return item
+
+        return (
+            describe(name)
+            if action == "info"
+            else {"sensors": {key: describe(key) for key in values}}
+        )
 
     def read(self, params):
         include = params.get("include_monitors", "false")
@@ -805,6 +871,7 @@ class Server(ThreadingHTTPServer):
                 sample = self.read_status(
                     {
                         **dict.fromkeys(TEMPERATURES),
+                        "aht10 box1": ["temperature", "humidity"],
                         box_view.MONITOR: None,
                         "filament_switch_sensor filament": None,
                         "heaters": ["available_sensors", "available_monitors"],
@@ -1293,6 +1360,7 @@ class Server(ThreadingHTTPServer):
                 "machine",
                 "proc_stats",
                 "data_store",
+                "sensor",
             ]
             + (["webcam"] if self.camera else [])
             + (["timelapse"] if self.recorder else []),
@@ -1511,6 +1579,12 @@ class Server(ThreadingHTTPServer):
             if path == "/server/cloud/job" and self.cloud:
                 require(not params)
                 return self.cloud.status()
+            if path in (
+                "/server/sensors/list",
+                "/server/sensors/info",
+                "/server/sensors/measurements",
+            ):
+                return self.temperatures.sensors(path.rsplit("/", 1)[1], params)
             if path == "/server/temperature_store":
                 return self.temperatures.read(params)
             if path == "/server/config":

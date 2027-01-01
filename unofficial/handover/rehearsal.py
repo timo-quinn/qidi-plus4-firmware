@@ -742,7 +742,23 @@ def slicer_cancel(work):
                 assert readings["extruder"]["targets"][-2:] == [205, 205]
                 assert readings["heater_bed"]["targets"][-2:] == [50, 50]
                 assert "speeds" in readings["temperature_fan adaptive_board_fan"]
-                print("Verified live temperature histories and fan samples", flush=True)
+                ws.send(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "server.sensors.measurements",
+                            "params": {"sensor": "extruder"},
+                        }
+                    )
+                )
+                sensor = json.loads(ws.recv(timeout=5))["result"]["extruder"]
+                assert sensor["target"][-2:] == [205, 205]
+                assert len(sensor["target"]) == len(sensor["temperature"])
+                print(
+                    "Verified live temperature histories, sensor measurements and fan samples",
+                    flush=True,
+                )
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "printer.print.cancel"}))
                 assert json.loads(ws.recv(timeout=5))["result"] == "ok"
                 changes = [json.loads(ws.recv(timeout=5)) for _ in range(2)]

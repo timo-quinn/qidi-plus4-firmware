@@ -212,6 +212,21 @@ def clear_external():
     return dict(empty_material(), color_rgb_str=[""])
 
 
+def climate_values(climate):
+    temp = climate.get("temperature")
+    humidity = climate.get("humidity")
+    # Pinned aht10.py resets both fields to zero on a failed read.
+    if (
+        type(temp) in (int, float)
+        and math.isfinite(temp)
+        and type(humidity) in (int, float)
+        and 0 <= humidity <= 100
+        and (temp, humidity) != (0, 0)
+    ):
+        return {"temperature": temp, "humidity": humidity}
+    return {}
+
+
 def record(index, box, labels, climate):
     connected = bool(box)
     result = {
@@ -236,19 +251,10 @@ def record(index, box, labels, climate):
             "filament_instert_change_count": "00,00,00,00",
         },
     }
-    if connected:
-        temp = climate.get("temperature")
-        humidity = climate.get("humidity")
-        # Pinned aht10.py resets both fields to zero on a failed read.
-        if (
-            type(temp) in (int, float)
-            and math.isfinite(temp)
-            and type(humidity) in (int, float)
-            and 0 <= humidity <= 100
-            and (temp, humidity) != (0, 0)
-        ):
-            result["aht20_temp"] = temp
-            result["aht20_humidity"] = int(humidity)
+    values = climate_values(climate) if connected else {}
+    if values:
+        result["aht20_temp"] = values["temperature"]
+        result["aht20_humidity"] = int(values["humidity"])
     for lane in range(4):
         result[f"box_inserted_{lane}"] = int(box["present"][lane]) if connected else None
         # V1 populates box_inserted from the lane switch. Its legacy

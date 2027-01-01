@@ -4277,3 +4277,111 @@ def test_database_maintenance_over_live_websocket(client):
         assert call("delete_backup", args)["result"]["backup_path"] == "backup/database/web.db"
     assert request("/server/database/list")[1]["result"]["backups"] == []
     assert not calls
+
+
+def test_sensor_api_serves_only_valid_contiguous_klippy_readings(material_client):
+    request, calls, status, server = material_client
+    server.control = False
+    status["heaters"] = {
+        "available_sensors": ["extruder", "private"],
+        "available_monitors": ["temperature_sensor chamber_guard"],
+    }
+    status["private"] = {"temperature": 50}
+    status["temperature_sensor chamber_guard"] = {"temperature": None}
+    status["extruder"] = {"temperature": 202.5, "power": 0.45, "target": 205}
+    status["aht10 box1"] = {"temperature": 23.4, "humidity": 44.2}
+    base = "/server/sensors/"
+
+    def sample(t):
+        server.temperatures.observe({"status": status, "eventtime": t})
+
+    sample(51)
+    status["aht10 box1"]["humidity"] = 40.5
+    sample(52)
+    assert "sensor" in request("/server/info")[1]["result"]["components"]
+    names = request(base + "list")[1]["result"]["sensors"]
+    assert set(names) == {"extruder", "box1_climate"}
+    assert names["extruder"]["values"] == status["extruder"]
+    assert names["box1_climate"]["values"] == status["aht10 box1"]
+    args = {"sensor": "box1_climate", "extended": True}
+    info = request("/server/jsonrpc", rpc("server.sensors.info", args))[1]["result"]
+    assert info == request(base + "list?extended=true")[1]["result"]["sensors"]["box1_climate"]
+    assert info["history_fields"] == [] and {v["name"] for v in info["parameter_info"]} == {
+        "temperature",
+        "humidity",
+    }
+    assert request(base + "info?sensor=extruder")[1]["result"] == names["extruder"]
+    series = {"temperature": [23.4, 23.4], "humidity": [44.2, 40.5]}
+    assert request(base + "measurements?sensor=box1_climate")[1]["result"] == {
+        "box1_climate": series
+    }
+    assert request(base + "measurements")[1]["result"]["box1_climate"] == series
+    assert request(base + "info?sensor=private")[0] == 400
+    assert request(base + "list?extended=maybe")[0] == 400
+    assert request(base + "measurements?extended=true")[0] == 400
+    assert request(base + "list", key="bad")[0] == 401
+    assert "box1_climate" not in request("/server/temperature_store")[1]["result"]
+    status["aht10 box1"] = {"temperature": 0, "humidity": 0}
+    sample(53)
+    assert request(base + "measurements?sensor=box1_climate")[0] == 400
+    status["aht10 box1"] = {"temperature": 25, "humidity": 41}
+    sample(54)
+    assert request(base + "measurements")[1]["result"]["box1_climate"]["humidity"] == [41]
+    status["plus4_box box1"]["online"] = False
+    sample(55)
+    assert "box1_climate" not in request(base + "list")[1]["result"]["sensors"]
+    assert not calls
+
+
+def test_sensor_value_events_over_authenticated_websocket(client):
+    from websockets.sync.client import connect
+
+    _, calls, status, server = client
+    status["heaters"] = {"available_sensors": ["extruder", "heater_bed"]}
+    status["heater_bed"] = {"temperature": 45}
+    status["extruder"] = {"temperature": 199}
+
+    def sample(t):
+        server.temperatures.observe({"eventtime": t, "status": status})
+
+    sample(50)
+    address = f"127.0.0.1:{server.server_port}"
+    with connect(
+        "ws://" + address + "/websocket",
+        origin="http://" + address,
+        proxy=None,
+        additional_headers={"X-Api-Key": KEY},
+        open_timeout=3,
+        close_timeout=2,
+    ) as ws:
+        ws.send(json.dumps(rpc("server.sensors.list")))
+        assert set(json.loads(ws.recv(timeout=3))["result"]["sensors"]) == {
+            "extruder",
+            "heater_bed",
+        }
+        sample(51)
+        with pytest.raises(TimeoutError):
+            ws.recv(timeout=0.65)
+        status["extruder"]["temperature"] = 201
+        sample(52)
+        assert json.loads(ws.recv(timeout=3)) == {
+            "jsonrpc": "2.0",
+            "method": "notify_sensor_update",
+            "params": [{"extruder": {"temperature": 201}}],
+        }
+    assert not calls
+
+
+def test_sensor_measurements_restart_all_parameters_after_null_monitor(client):
+    request, _, status, server = client
+    chamber = "temperature_sensor chamber_guard"
+    status["heaters"] = {"available_monitors": [chamber]}
+    for i, value in enumerate((22, None, 24, 25)):
+        status[chamber] = {"temperature": value, "target": 50 + i}
+        server.temperatures.observe({"status": status, "eventtime": 50 + i})
+    assert request("/server/sensors/measurements")[1]["result"] == {
+        chamber: {"temperature": [24, 25], "target": [52, 53]}
+    }
+    assert request("/server/temperature_store?include_monitors=true")[1]["result"][chamber][
+        "temperatures"
+    ] == [22, None, 24, 25]

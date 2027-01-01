@@ -29,6 +29,9 @@ READ = {
     "server.cloud.job",
     "server.mqtt.mqtt_status",
     "server.temperature_store",
+    "server.sensors.list",
+    "server.sensors.info",
+    "server.sensors.measurements",
     "server.webcams.list",
     "machine.timelapse.lastframeinfo",
     "access.oneshot_token",
@@ -269,6 +272,7 @@ class Session:
         self.subscription = {}
         self.generation = None
         self.stats_sample = None
+        self.sensor_sample = None
         self.services = {}
         self.identified = False
         self.fluidd = False
@@ -415,6 +419,10 @@ class Session:
             require(all(type(value) in (str, int, float, bool) for value in args.values()))
             args = {k: str(v).lower() if type(v) is bool else str(v) for k, v in args.items()}
         result = self.server.invoke(verb, path, args)
+        if self.live and method == "server.sensors.list":
+            self.sensor_sample = {
+                name: entry["values"] for name, entry in result["sensors"].items()
+            }
         if self.live and method == "machine.proc_stats":
             self.stats_sample = result["moonraker_stats"][-1]
         if self.live and method == "server.mqtt.mqtt_status":
@@ -443,6 +451,16 @@ class Session:
                 "method": "notify_moonraker_status_update",
                 "params": [changes, time.monotonic()],
             }
+        return None
+
+    def sensor_update(self):
+        if self.sensor_sample is None or not self.authorized:
+            return None
+        current = self.server.temperatures.sensor_values()
+        changes = {name: v for name, v in current.items() if v != self.sensor_sample.get(name)}
+        self.sensor_sample = current
+        if changes:
+            return {"jsonrpc": "2.0", "method": "notify_sensor_update", "params": [changes]}
         return None
 
     def stats_update(self):
@@ -578,7 +596,12 @@ def websocket(handler, authorized):
                     protocol.send_text(json.dumps(notice, allow_nan=False).encode())
                 if client.generation != server.events.generation:
                     update = None
-                for event in (update, client.stats_update(), client.service_update()):
+                for event in (
+                    update,
+                    client.stats_update(),
+                    client.service_update(),
+                    client.sensor_update(),
+                ):
                     if event:
                         protocol.send_text(json.dumps(event, allow_nan=False).encode())
             for data in protocol.data_to_send():
