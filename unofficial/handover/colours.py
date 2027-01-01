@@ -529,7 +529,7 @@ class Colours:
             try:
                 require(not self.abort, "Change interrupted")
                 if self.phase == "printing":
-                    if self.automatic and self.guard.reason:
+                    if self.automatic and self.guard.reason and not self.tools.pending:
                         self.detect_runout(now)
                     else:
                         self.phase = "settling"
@@ -539,6 +539,8 @@ class Colours:
                             )
                     self.deadline = now + 30
                 require(now < self.deadline, "Change timed out")
+                if self.phase == "settling" and self.automatic and self.guard.reason:
+                    self.detect_runout(now)
                 if self.phase == "initial_stable":
                     self.initial_sample()
                     now = self.reactor.monotonic()
@@ -598,12 +600,11 @@ class Colours:
             self.gcode.run_script_from_command("RESUME CONFIRM=FILAMENT_CHANGED")
         finally:
             self.resuming = False
+        if not self.recovery or self.recovery.commanded:
+            self.completed += 1
         if self.recovery:
             self.recoveries += 1
-            self.recovery = None
-        else:
-            self.completed += 1
-            self.transit = None
+        self.recovery = self.transit = None
         self.phase = "printing"
 
     def detect_runout(self, now):
@@ -611,7 +612,6 @@ class Colours:
         require(
             "runout" in self.automatic
             and g.reason == "changed"
-            and not self.tools.pending
             and g.epoch is self.active_epoch
             and self.devices.slot == g.lost_slot,
             "Active filament path lost: " + str(g.reason),
@@ -624,7 +624,8 @@ class Colours:
         )
         tool = tools[0]
         box = self.lookup(BOX).get_status(now)
-        dest = route(tool, self.profile, self.tools.mapping, self.initial, inventory(box))
+        current = inventory(box)
+        dest = route(tool, self.profile, self.tools.mapping, self.initial, current)
         require(
             dest != source
             and box["path_changes"] == self.active_path
@@ -635,10 +636,30 @@ class Colours:
         counters = self.counters.copy()
         counters[int(source[-1])] += 1
         require(counters == box["lane_changes"], "Other lanes changed during runout")
+        if self.tools.pending or self.transit:
+            # The original tool still needs a verified spare for its next use.
+            # Do not feed it just to cut it again for an already pending change.
+            require(
+                self.phase == "settling"
+                and self.transit
+                and "transit" in self.automatic
+                and self.transit.tool == self.tools.pending != tool
+                and self.transit.mapping == self.tools.mapping
+                and self.transit.job == g.stats.print_start_time
+                and self.transit.epoch is g.epoch,
+                "Unrelated tool pause during runout",
+            )
+            tool = self.tools.pending
+            dest = route(tool, self.profile, self.tools.mapping, self.initial, current)
+            require(
+                dest == self.tools.mapping[tool] and dest != source, "Requested lane unavailable"
+            )
+            self.transit.pin()
         self.counters = counters
         self.origin, self.dest = source, dest
         self.before = self.active_path
         self.recovery = runout.Recovery(self, tool, source, dest)
+        self.transit = None
         self.phase = "runout_wait"
 
     def prompt(self, phase):
@@ -733,6 +754,8 @@ class Colours:
         if self.trip:
             self.trip.verify_service(now)
             g = self.guard
+            if self.recovery and self.recovery.commanded:
+                self.recovery.verify_request(now)
             if self.recovery and self.phase not in (
                 "purging",
                 "returning",
@@ -740,7 +763,9 @@ class Colours:
                 "restored",
             ):
                 require(
-                    g.pause_requested and g.reason == "changed" and g.lost_slot == self.origin,
+                    g.pause_requested is (not self.recovery.commanded)
+                    and g.reason == "changed"
+                    and g.lost_slot == self.origin,
                     "Runout ownership changed",
                 )
         heater = self.lookup("extruder").get_status(now)

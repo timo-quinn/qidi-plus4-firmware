@@ -633,6 +633,29 @@ of its passage is the inlet switch. Neither switch measures nozzle flow.
    tool `changes`. `using_spares` shows the selected route before recovery completes.
    Use `abort-change --yes` to interrupt recovery. Queued moves can finish.
 
+### Runout during a slicer colour change
+
+If both `transit` and `runout` are configured, the active lane can also
+run out while a slicer tool request is settling, before station travel.
+For example, `T0` may go empty just after the job requests `T1`. With
+the original `T1` pause still intact, the service clears the `T0` tail
+at the chute and loads `T1` directly. The cutter and empty drive stay
+idle. The next `T0` request selects its verified spare.
+
+The paused position must qualify for both travel plans. The service
+uses the measured `runout` route for the entire round trip. The original
+tool must have an eligible spare, and the requested lane must still hold
+its original spool. The controller checks the pending tool, source lane,
+mapping, saved position, SD job and native pause throughout the transfer.
+A manual pause, another lane change, lost downstream evidence or an
+obstructed tail stops recovery. Active loss after parking has begun
+also stops the job.
+
+The panel shows **Runout pause** with the requested tool. After a
+successful resume, both `changes` and `runouts_recovered` increase by
+one. The exhausted tool keeps its old mapping until it is requested
+again. The spare remains parked until then.
+
 ### Recover from a colour fault
 
 Without the measured runout profile, active loss still stops the job.
@@ -801,6 +824,13 @@ stabilisation and return. The `park-loss` replay removes the requested
 lane during the lift and checks the touchscreen, return position and
 motor packets. The missing lane must emit no steps. A separate
 out-of-area request must cancel before travel.
+
+The `change-loss` replay exhausts `T0` during the pending `T1` pause,
+checks the panel title and both return positions, then verifies the
+step packets for `T1` and the subsequent `T0` spare. The `change-blocked`
+case holds the inlet occupied during the same pause. Only the original
+cold feed may produce Box steps, and the heater targets must return to zero.
+
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic

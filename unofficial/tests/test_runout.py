@@ -674,3 +674,201 @@ def test_spare_wait_keeps_cutter_idle_until_stable_at_entry(parking, condition):
         assert commands == ["CANCEL_PRINT"]
     else:
         assert c.phase == "spare_wait" and not commands
+
+
+@pytest.fixture
+def change_loss(changing):
+    return exhaust_at_pause(changing, AUTO["spares"])
+
+
+def exhaust_at_pause(c, spares):
+    c.phase = "settling"
+    c.automatic = c.profile["automatic"] = {**AUTO, "transit": c.transit.plan, "spares": spares}
+    c.tools.source_slot = c.devices.slot
+    c.tools.source_changes = c.active_path
+    c.guard.pause.sd_paused = c.guard.pause.pause_command_sent = True
+    assert not c.transit.ready(20)
+    c.guard.reason = "changed"
+    return c
+
+
+def test_runout_at_pending_colour_change_keeps_the_requested_tool(change_loss):
+    c = change_loss
+    c.detect_runout(20)
+    assert c.phase == "runout_wait" and c.dest == "slot1"
+    assert c.tools.pending == "T1" and c.tools.mapping == c.profile["tools"]
+    assert not c.recovery.ready(20)
+    c.guard.last = 21
+    assert c.recovery.ready(21)
+    assert c.recovery.tool == "T1" and c.recovery.source == "slot0"
+    with pytest.raises(ValueError, match="owns"):
+        c.resume(SimpleNamespace(error=ValueError))
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "position",
+        "job",
+        "tool",
+        "state",
+        "guard",
+        "owner",
+        "source",
+        "counter",
+        "pause",
+        "marker",
+        "active",
+        "destination",
+        "spare",
+        "epoch",
+        "motion",
+    ],
+)
+def test_overlap_rejects_a_changed_request_or_manual_pause(change_loss, field):
+    c = change_loss
+    if field == "position":
+        c.sd.file_position += 1
+    elif field == "job":
+        c.tools.job = 12
+    elif field == "tool":
+        c.tools.pending = "T0"
+    elif field == "state":
+        c.lookup("gcode_move").saved_states["PAUSE_STATE"]["last_position"][0] += 1
+    elif field == "guard":
+        c.guard.reason = "gap"
+    elif field == "owner":
+        c.guard.pause_requested = True
+    elif field == "source":
+        c.tools.source_slot = "slot2"
+    elif field == "counter":
+        c.tools.source_changes += 2
+    elif field == "pause":
+        c.guard.pause.sd_paused = False
+    elif field == "marker":
+        c.tools.m600.get_status = lambda now: {"pending": False}
+    elif field == "active":
+        c.sd.is_active = lambda: True
+    elif field == "destination":
+        c.box["present"][1] = False
+    elif field == "spare":
+        c.box["present"][2] = False
+    elif field == "epoch":
+        c.guard.epoch = object()
+    elif field == "motion":
+        c.guard.motion.stalled = True
+    with pytest.raises(ValueError):
+        c.detect_runout(20)
+        c.recovery.ready(20)
+    assert c.tools.mapping == c.profile["tools"]
+
+
+@pytest.mark.parametrize(
+    "field", ["mapping", "marker", "owner", "file", "source", "counter", "state"]
+)
+def test_request_remains_bound_to_same_pause_while_tail_settles(change_loss, field):
+    c = change_loss
+    c.detect_runout(20)
+    assert not c.recovery.ready(20)
+    c.guard.last = 21
+    if field == "mapping":
+        c.tools.mapping["T0"] = "slot2"
+    elif field == "marker":
+        c.tools.m600.get_status = lambda now: {"pending": False}
+    elif field == "owner":
+        c.guard.pause_requested = True
+    elif field == "file":
+        c.sd.file_position += 1
+    elif field == "source":
+        c.tools.source_slot = "slot2"
+    elif field == "counter":
+        c.tools.source_changes += 2
+    elif field == "state":
+        c.lookup("gcode_move").saved_states["PAUSE_STATE"]["last_position"][2] += 1
+    with pytest.raises(ValueError):
+        c.recovery.ready(21)
+
+
+@pytest.mark.parametrize(
+    "field", ["no_transit", "no_runout", "parking", "mapping", "coordinates", "pause_time"]
+)
+def test_combined_recovery_only_during_original_settling_pause(change_loss, field):
+    c = change_loss
+    if field == "no_transit":
+        del c.automatic["transit"]
+    elif field == "no_runout":
+        del c.automatic["runout"]
+    elif field == "parking":
+        c.phase = "parking"
+    elif field == "mapping":
+        c.tools.mapping["T1"] = "slot3"
+    elif field == "coordinates":
+        c.tool.get_position = lambda: [*ENTRY, 1]
+    elif field == "pause_time":
+        c.guard.stats.last_pause_time += 1
+    with pytest.raises(ValueError):
+        c.detect_runout(20)
+    assert c.recovery is None and c.tools.pending == "T1"
+
+
+@pytest.mark.parametrize("profile", ["transit", "runout"])
+def test_both_travel_areas_must_allow_the_tool_pause(change_loss, profile):
+    c = change_loss
+    c.path = SimpleNamespace(points={"entry": ENTRY[:2]}, z=1)
+    c.automatic[profile] = {**c.automatic[profile], "area": [8, 8, 15, 15]}
+    c.reactor = SimpleNamespace(monotonic=lambda: 21)
+    c.detect_runout(20)
+    c.guard.last = 21
+    assert c.recovery.ready(21)
+    with pytest.raises(ValueError, match="outside measured"):
+        c.recovery.start()
+    assert c.phase == "runout_wait" and c.tool.get_position() == [*START, 1]
+
+
+def test_runout_seen_at_first_poll_of_pending_tool(change_loss):
+    from contextlib import nullcontext
+
+    c = change_loss
+    c.phase = "printing"
+    c.transit = None
+    c.abort = False
+    c.sd.current_file = c.file = object()
+    c.reactor = SimpleNamespace(monotonic=lambda: 20)
+    lock = nullcontext()
+    lock.test = lambda: False
+    c.gcode = SimpleNamespace(get_mutex=lambda: lock)
+    c.poll(20)
+    assert c.phase == "runout_wait" and c.recovery.commanded
+    assert c.tools.pending == "T1" and c.dest == "slot1"
+
+
+@pytest.mark.parametrize("depleted", ["T0", "T1", None])
+def test_runout_routes_by_logical_tool_with_nondefault_lanes(changing, depleted):
+    c = changing
+    # T1 runs out during a switch back to T0. Either may already be on a spare.
+    c.profile["tools"] = {"T0": "slot3", "T1": "slot2"}
+    c.tools.mapping = c.profile["tools"].copy()
+    spares = {"T1": "slot0"}
+    c.initial["slot3"] = (True, 0)
+    if depleted:
+        spares = {"T1": ["slot1", "slot0"]} if depleted == "T1" else {"T0": "slot1", "T1": "slot0"}
+        c.counters[int(c.tools.mapping[depleted][-1])] = 1
+        c.tools.mapping[depleted] = "slot1"
+    else:
+        c.profile["tools"]["T2"] = c.tools.mapping["T2"] = "slot1"
+    c.tools.pending = "T0"
+    c.transit = runout.PauseRoute(c, "T0", c.transit.plan)
+    c.devices.slot = c.guard.lost_slot = c.tools.mapping["T1"]
+    counters = c.counters.copy()
+    counters[int(c.devices.slot[-1])] += 1
+    c.box.update(present=[n == 0 for n in counters], lane_changes=counters)
+    exhaust_at_pause(c, spares)
+    c.detect_runout(20)
+    c.guard.last = 21
+    assert c.recovery.ready(21)
+    assert c.recovery.tool == "T0"
+    assert c.dest == ("slot1" if depleted == "T0" else "slot3")
+    assert (
+        colours.route("T1", c.profile, c.tools.mapping, c.initial, colours.inventory(c.box))
+        == "slot0"
+    )

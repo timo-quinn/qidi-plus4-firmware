@@ -84,6 +84,7 @@ class PauseRoute:
         self.epoch = change.guard.epoch
         self.state = None
         self.rerouted = False
+        self.mapping = change.tools.mapping.copy()
 
     def pin(self):
         c = self.change
@@ -186,6 +187,28 @@ class Recovery(PauseRoute):
         super().__init__(change, tool, change.automatic["runout"])
         self.source = source
         self.destination = destination
+        self.commanded = change.transit is not None
+        if self.commanded:
+            self.pin()
+
+    def verify_request(self, now):
+        c = self.change
+        g = c.guard
+        require(
+            g.pause_requested is False
+            and c.tools.mapping == self.mapping
+            and g.pause.is_paused
+            and g.pause.sd_paused
+            and g.pause.pause_command_sent
+            and not c.sd.is_active()
+            and c.tools.job == self.job
+            and c.tools.pending == self.tool
+            and c.tools.source_slot == self.source
+            and c.tools.source_changes == c.before
+            and c.tools.mapping.get(self.tool) == self.destination
+            and c.tools.m600.get_status(now)["pending"] is True,
+            "Pending colour change no longer owns the pause",
+        )
 
     def ready(self, now):
         c = self.change
@@ -194,17 +217,22 @@ class Recovery(PauseRoute):
             g.epoch is self.epoch
             and g.reason == "changed"
             and g.lost_slot == self.source
-            and not c.tools.pending
             and self.job is not None
             and g.stats.print_start_time == self.job
-            and c.tools.m600.get_status(now)["pending"] is False
             and not g.motion.invalid
             and not g.motion.stalled,
             "Runout pause identity changed",
         )
-        # The pinned Box guard owns PAUSE. Do not take over a user pause.
-        if not g.pause_requested or not g.pause.is_paused:
-            return False
+        if self.commanded:
+            self.verify_request(now)
+        else:
+            require(
+                not c.tools.pending and c.tools.m600.get_status(now)["pending"] is False,
+                "Unexpected tool change during runout",
+            )
+            # Never take over a manual pause.
+            if not g.pause_requested or not g.pause.is_paused:
+                return False
         require(g.last is not None and 0 <= now - g.last <= 1, "Stale runout guard")
         self.pin()
         return (
@@ -221,14 +249,21 @@ class Recovery(PauseRoute):
         c = self.change
         self.prepare()
         entry = self.points[-1]
-        # Record a same-tool transfer on the existing guard pause. The packaged
-        # arm and resume checks still require a real path release and reload.
-        c.tools.source_slot = self.source
-        c.tools.source_changes = c.before
-        c.tools.job = self.job
-        c.tools.pending = self.tool
-        c.tools.mapping[self.tool] = self.destination
-        c.gcode.run_script_from_command("SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=True")
+        if self.commanded:
+            # Honour the existing T command without issuing a second M600.
+            self.verify_request(c.reactor.monotonic())
+            itinerary(c.automatic["transit"], self.points[0], entry)
+        else:
+            # Record a same-tool transfer on the guard pause. Native arm and
+            # resume still require a real path release and reload.
+            c.tools.source_slot = self.source
+            c.tools.source_changes = c.before
+            c.tools.job = self.job
+            c.tools.pending = self.tool
+            c.tools.mapping[self.tool] = self.destination
+            c.gcode.run_script_from_command(
+                "SET_GCODE_VARIABLE MACRO=M600 VARIABLE=pending VALUE=True"
+            )
         c.phase = "parking"
         c.deadline = c.reactor.monotonic() + 300
         chute = (*c.path.points["chute"], c.path.z)
