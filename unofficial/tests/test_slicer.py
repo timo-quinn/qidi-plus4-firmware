@@ -754,6 +754,104 @@ def test_client_restart_permissions_and_fresh_service(client, monkeypatch):
     assert request("/printer/restart", {})[0] == 409
 
 
+def test_update_manager_checks_installed_versions_and_recovery(client, tmp_path, monkeypatch):
+    request, calls, status, server = client
+    from unofficial.handover import updates
+
+    def call(action, args=None):
+        result = request("/server/jsonrpc", rpc("machine.update." + action, args))[1]
+        return result["result"] if "result" in result else result["error"]["code"]
+
+    assert call("status")["version_info"] == {}
+    assert call("full") == 403
+    path = tmp_path / "state.json"
+    records = {
+        name: {"version": "1", "remote_version": "2", "rollback_version": "0"}
+        for name in ("klipper", "moonraker", "system", "fluidd")
+    }
+
+    def save():
+        path.write_text(json.dumps(records))
+        path.chmod(0o600)
+
+    save()
+    server.updates = updates.Manager(path, server.events)
+    observed = []
+
+    def tool(*args, **options):
+        if args[1] == "show":
+            return "LoadState=loaded\nType=oneshot\nActiveState=inactive\nRemainAfterExit=no\n"
+        observed.append(args)
+        assert call("status")["busy"]
+        assert call("full") == 409
+        for name in tuple(records):
+            if (
+                args[-1] == "plus4-update-full.service"
+                or args[-1] == f"plus4-update-{name}.service"
+            ):
+                records[name].update(rollback_version=records[name]["version"], version="2")
+            if args[-1] == f"plus4-recover-{name}.service":
+                records[name].update(
+                    version=records[name]["rollback_version"], rollback_version="2"
+                )
+        save()
+
+    monkeypatch.setattr(slicer, "systemctl", tool)
+    assert call("status", {"refresh": True})["version_info"]["fluidd"]["remote_version"] == "2"
+    assert call("klipper") == 409
+    status["print_stats"].update(state="standby", filename="")
+    original = printctl.request
+
+    def endpoint(work, method, **params):
+        if method == "plus4/ownership":
+            return {"profile": "0" * 64, "idle": True, "sealed": False}
+        if method == "plus4/hold_power":
+            calls.append(params["ticket"])
+            return {"held": params["ticket"]}
+        if method == "plus4/reject_power":
+            assert calls.pop() == params["ticket"]
+            return {"released": True}
+        return original(work, method, **params)
+
+    monkeypatch.setattr(printctl, "request", endpoint)
+    for bad in (
+        {"name": "../system"},
+        {"name": "klipper"},
+        {"name": "fluidd", "url": "https://example.invalid"},
+    ):
+        assert call("client", bad) in (404, -32602)
+    assert call("recover", {"name": "klipper", "hard": True}) == -32602
+    assert call("recover", {"name": "full"}) == 404
+    assert call("client", {"name": "full"}) == 404
+    assert not observed and not calls
+    listener = slicer.bridge_rpc.Session(server, live=True)
+    server.events.connect(listener)
+    for action in ("client", "klipper", "moonraker", "system"):
+        args = {"name": "fluidd"} if action == "client" else {}
+        assert call(action, args) == "ok"
+        name = args.get("name", action)
+        assert observed[-1] == ("--user", "start", f"plus4-update-{name}.service")
+        notices = list(listener.notifications())
+        changes = [n["params"][0] for n in notices if n["method"] == "notify_update_response"]
+        assert changes[-1]["complete"] and changes[0]["proc_id"] == changes[-1]["proc_id"]
+        assert not calls
+    assert call("recover", {"name": "klipper"}) == "ok"
+    assert records["klipper"]["version"] == "1"
+    assert call("full") == "ok" and observed[-1][-1] == "plus4-update-full.service"
+    count = len(observed)
+    assert call("full") == "ok" and len(observed) == count
+    monkeypatch.setattr(slicer, "systemctl", lambda *args, **opts: "LoadState=not-found")
+    assert call("recover", {"name": "klipper"}) == 503 and not calls
+    monkeypatch.setattr(
+        slicer,
+        "systemctl",
+        lambda *args, **opts: tool(*args, **opts) if args[1] == "show" else None,
+    )
+    assert call("recover", {"name": "klipper"}) == 502
+    assert not calls
+    server.events.disconnect(listener)
+
+
 def test_account_routes_require_explicit_enablement(client):
     request, calls, _, _ = client
     assert request("/access/info")[0] == 403

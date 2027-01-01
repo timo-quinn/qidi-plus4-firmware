@@ -24,6 +24,7 @@ LEVELLING = {
 LIMIT = 64 * 1024
 AGENT_TIMEOUT = 5
 READ = {
+    "machine.update.status",
     "machine.device_power.devices",
     "machine.device_power.status",
     "machine.wled.strips",
@@ -76,13 +77,21 @@ MQTT_CONTROL = {
     "server.mqtt.server_change",
 }
 RESTARTS = {"printer.restart", "printer.firmware_restart", "server.restart"}
-MAINTENANCE = RESTARTS | {
-    "machine.reboot",
-    "machine.shutdown",
-    "machine.services.start",
-    "machine.services.stop",
-    "machine.services.restart",
+UPDATES = {
+    "machine.update." + action
+    for action in ("full", "moonraker", "klipper", "system", "client", "recover")
 }
+MAINTENANCE = (
+    RESTARTS
+    | UPDATES
+    | {
+        "machine.reboot",
+        "machine.shutdown",
+        "machine.services.start",
+        "machine.services.stop",
+        "machine.services.restart",
+    }
+)
 MAINTENANCE_PATHS = {"/" + name.replace(".", "/") for name in MAINTENANCE}
 CONTROL = {
     *MAINTENANCE,
@@ -449,6 +458,7 @@ class Session:
                     "server.job_queue.start",
                     "server.extensions.request",
                     *MQTT_CONTROL,
+                    *UPDATES,
                 )
                 or script.startswith("G28")
                 or script.split(maxsplit=1)[:1] == ["READ_RFID"]

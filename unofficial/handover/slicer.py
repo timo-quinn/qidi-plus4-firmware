@@ -43,6 +43,7 @@ if __package__:
         printing,
         studio,
         timelapse,
+        updates,
         usb,
     )
     from . import panel_files as catalog
@@ -77,6 +78,7 @@ else:
     import printing
     import studio
     import timelapse
+    import updates
     import usb
     from announcements import Announcements
     from job_history import History
@@ -541,11 +543,11 @@ def power_available(reboot):
         return False
 
 
-def systemctl(*args):
+def systemctl(*args, timeout=6):
     return subprocess.run(
         ["/usr/bin/systemctl", "--no-ask-password", "--no-pager", *args],
         check=True,
-        timeout=6,
+        timeout=timeout,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -599,6 +601,7 @@ class Server(ThreadingHTTPServer):
         client_restarts=False,
         host_power=False,
         user_services=(),
+        update_state=None,
         expected_instance=None,
         announcement_origin=None,
         announcement_ca=None,
@@ -629,6 +632,7 @@ class Server(ThreadingHTTPServer):
         self.user_services = set(user_services)
         if len(self.user_services) > 8 or any(
             not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", name)
+            or name.lower().startswith(("plus4-update-", "plus4-recover-"))
             or name.lower()
             in (
                 "klipper",
@@ -766,6 +770,7 @@ class Server(ThreadingHTTPServer):
         self.box_view = box_view.BoxView(filament_presets)
         self.box_view.catalog = self.catalog
         self.events = bridge_rpc.Notifications()
+        self.updates = updates.Manager(update_state, self.events)
         self.status_queries = itertools.count()
         initial = self.snapshot(history=True)
         if expected_instance and self.instance != expected_instance:
@@ -1794,6 +1799,7 @@ class Server(ThreadingHTTPServer):
             + (["notifier"] if self.notifier else [])
             + (["authorization"] if self.accounts else [])
             + (["power"] if self.power_caselight else [])
+            + (["update_manager"] if self.updates.names else [])
             + (["wled"] if self.lights.strips else [])
             + (["webcam"] if self.camera else [])
             + (["timelapse"] if self.recorder else []),
@@ -1835,9 +1841,7 @@ class Server(ThreadingHTTPServer):
                 info["service_state"][service] = {"active_state": "unknown", "sub_state": "unknown"}
         return report
 
-    def power_request(self, path, profile, sample):
-        if not power_available(path == "/machine/reboot"):
-            raise Failure(403, "Host power action requires existing non-interactive authorisation")
+    def hold(self, profile, sample):
         ticket = secrets.token_hex(16)
         held = printctl.request(
             self.work,
@@ -1851,14 +1855,53 @@ class Server(ThreadingHTTPServer):
         if held != {"held": ticket}:
             raise Failure(503, "Check host power reservation")
         self.power_pending = True
+        return ticket
+
+    def release(self, ticket):
+        released = printctl.request(
+            self.work, "plus4/reject_power", instance=self.instance, ticket=ticket, timeout=3
+        )
+        if released != {"released": True}:
+            raise Failure(503, "Maintenance lock still held")
+        self.power_pending = False
+
+    @contextlib.contextmanager
+    def install(self, unit, profile, sample):
+        try:
+            listing = systemctl(
+                "--user", "show", "--property=LoadState,Type,ActiveState,RemainAfterExit", unit
+            )
+            properties = dict(line.split("=", 1) for line in listing.splitlines())
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise Failure(503, "Installer unavailable") from None
+        if properties != {
+            "LoadState": "loaded",
+            "Type": "oneshot",
+            "ActiveState": "inactive",
+            "RemainAfterExit": "no",
+        }:
+            raise Failure(503, "Expected an idle one-shot installer")
+        ticket = self.hold(profile, sample)
+        try:
+            systemctl("--user", "start", unit, timeout=180)
+        except (FileNotFoundError, PermissionError):
+            self.release(ticket)
+            raise Failure(503, "Installer launch rejected") from None
+        except (OSError, subprocess.SubprocessError):
+            raise Failure(503, "Check local installation before releasing the printer") from None
+        try:
+            yield
+        finally:
+            self.release(ticket)
+
+    def power_request(self, path, profile, sample):
+        if not power_available(path == "/machine/reboot"):
+            raise Failure(403, "Host power action requires existing non-interactive authorisation")
+        ticket = self.hold(profile, sample)
         try:
             systemctl("--no-block", "reboot" if path == "/machine/reboot" else "poweroff")
         except (FileNotFoundError, PermissionError):
-            released = printctl.request(
-                self.work, "plus4/reject_power", instance=self.instance, ticket=ticket, timeout=3
-            )
-            if released == {"released": True}:
-                self.power_pending = False
+            self.release(ticket)
             raise Failure(503, "Host power request rejected") from None
         except (OSError, subprocess.SubprocessError):
             raise Failure(503, "Unknown host power state. Check supervisor locally") from None
@@ -1868,7 +1911,13 @@ class Server(ThreadingHTTPServer):
         if not (self.control and caller and caller.admin):
             raise Failure(403, "Operator API key required")
         service = None
-        if path.startswith("/machine/services/"):
+        update = path.startswith("/machine/update/")
+        if update:
+            if not self.updates.names:
+                raise Failure(403, "Local updates disabled")
+            if self.updates.lock.locked():
+                raise Failure(409, "Update already running")
+        elif path.startswith("/machine/services/"):
             require(set(params) == {"service"} and isinstance(params["service"], str))
             service = params["service"]
             if path.endswith("/restart") and service in ("klipper", "moonraker"):
@@ -1879,7 +1928,7 @@ class Server(ThreadingHTTPServer):
         else:
             require(not params)
         power = path in ("/machine/reboot", "/machine/shutdown")
-        if not service and not (self.host_power if power else self.client_restarts):
+        if not update and not service and not (self.host_power if power else self.client_restarts):
             raise Failure(403, "Maintenance operation disabled")
         with self.exclusive():
             if self.restarting or self.power_pending or self.closing.is_set():
@@ -1890,6 +1939,12 @@ class Server(ThreadingHTTPServer):
             info = printctl.request(self.work, "plus4/ownership", action="inspect", timeout=3)
             if info.get("idle") is not True or info.get("sealed") is not False:
                 raise Failure(409, "Expected a cold idle print service")
+            if update:
+                return self.updates.apply(
+                    path.rsplit("/", 1)[1],
+                    params,
+                    lambda unit: self.install(unit, info["profile"], report["eventtime"]),
+                )
             if service:
                 try:
                     systemctl("--user", path.rsplit("/", 1)[1], service + ".service")
@@ -1922,6 +1977,8 @@ class Server(ThreadingHTTPServer):
     def invoke(self, method, path, params, *, studio=False, caller=None):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
+        if method == "GET" and path == "/machine/update/status":
+            return self.updates.status(params)
         if method == "POST" and path in bridge_rpc.MAINTENANCE_PATHS:
             return self.maintenance(path, params, caller)
         if (
@@ -3190,6 +3247,11 @@ def main():
     )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
+        "--update-state",
+        type=Path,
+        help="Trusted local installer inventory for independently provisioned units",
+    )
+    parser.add_argument(
         "--user-service",
         action="append",
         default=[],
@@ -3350,6 +3412,7 @@ def serve(args, work, key, expected):
         key,
         client_restarts=args.client_restarts,
         user_services=args.user_service,
+        update_state=args.update_state,
         host_power=args.host_power,
         expected_instance=expected,
         control=args.control,

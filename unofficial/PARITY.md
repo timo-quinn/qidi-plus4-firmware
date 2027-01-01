@@ -22,7 +22,8 @@ No row here certifies physical operation or endorsement by QIDI.
 The 2.1.3 xindi export lists 100 distinct method names in
 `decompiled.c` lines 15916–16216, counting `machine.update.status`
 once. With a simulated service behind the [bridge](handover/bridge_rpc.py),
-93 names reach a recognised route. This check counts a permission or
+all 100 names reach a recognised route. The [inventory test](tests/test_client_routes.py)
+includes a deliberately unknown method and counts a permission or
 parameter error as recognition. It cannot measure client compatibility
 or establish that the stock configuration enables every listed module.
 
@@ -34,10 +35,21 @@ or establish that the stock configuration enables every listed module.
 | [Local accounts](handover/SLICER.md#local-accounts) | Create, list, identify, reset, change passwords and delete accounts. Exercise login, refresh, logout and revocation over HTTP, WebSockets and the camera stream. |
 | [Optional power and WLED controls](handover/SLICER.md#case-light-and-wled) | Case-light output through a Klipper device and WLED status and commands through a loopback HTTPS fixture. |
 | [Service and host maintenance](handover/SLICER.md#service-and-host-maintenance) | Packaged bridge, Klippy and firmware restarts, service and host power requests with simulated system commands, supervisor lock transfer and refusal cases. |
+| [Local update manager](handover/SLICER.md#local-update-manager) | Status, component and full updates and recovery against an installer fixture. Version mismatches and unconfigured installer units fail. |
 
-The remaining seven names cover component updates.
-A stock client still needs testing with each supported
-operation and its actual parameters.
+The inventory covers method names referenced by one client. It excludes
+stock service enrolment, transport details, payload variants, measurements
+and physical behaviour. A stock client still needs testing with each
+supported operation and its actual parameters. The independent package
+does not provision site-specific installers or QIDI services.
+
+The [Plus4 network guide](https://wiki.qidi3d.com/en/X-Plus4/Manual/wifi)
+describes pairing a signed-in QIDI Link app with a code displayed by the
+printer, then using that account in QIDI Studio. The local account tests
+exercise a separate credential store. Validation of that online flow
+requires an authorised test device and account, confirmation that the
+app and desktop see the same device, and a check that unbinding ends
+remote access. Keep pairing codes and tokens out of test fixtures.
 
 ## Stock dashboard check
 

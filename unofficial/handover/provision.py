@@ -36,6 +36,7 @@ RUNTIME = (
     "box_view.py",
     "job_library.py",
     "cloud.py",
+    "updates.py",
     "usb.py",
     "job_history.py",
     "run_log.py",

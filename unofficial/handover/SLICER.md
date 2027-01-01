@@ -1191,6 +1191,68 @@ The [replay](rehearsal.py) uses packaged Klippy with simulated devices.
 test doubles. Physical MCU reconnect timing, systemd authorisation and
 clean power cycles require separate bench validation.
 
+### Local update manager
+
+The [update manager](updates.py) follows the
+[Moonraker update interface](https://github.com/Arksine/moonraker/blob/master/moonraker/components/update_manager/update_manager.py).
+It delegates installation to independently provisioned systemd user
+units. With no inventory, status returns an empty `version_info` and
+updates stay disabled. No vendor installer, download credentials or
+privileged service is included.
+
+Use `--update-state /private/versions.json` to read a trusted inventory.
+The file must be regular, at most 32 KiB, owned by root or the bridge
+user on Linux and protected against group and other writes. Keep the
+directory private and separate from uploads. For example, a site
+providing a local web release and a host release might report
+
+```json
+{
+  "fluidd": {"version":"1.0.0","remote_version":"1.1.0","rollback_version":"0.9.0"},
+  "klipper": {"version":"2.0.0","remote_version":"2.0.0","rollback_version":null}
+}
+```
+
+Provide one to twelve component records. Names start with a lowercase
+letter and use lowercase ASCII letters, digits, underscores or hyphens
+up to 48 characters. The bridge fixes the component list at startup.
+`klipper`, `moonraker` and `system` identify the corresponding independent
+host components. Other names identify client builds. The reserved names
+`client`, `status`, `recover` and `full` cannot be component names.
+Version labels must describe the installed, available and previous
+releases respectively. Use null when no recovery release exists.
+
+| Route under `/machine/update/` | JSON-RPC | Behaviour |
+| --- | --- | --- |
+| `GET status` | `machine.update.status` | Read the inventory and busy flag. Optional `refresh=true` also reads from disk. |
+| `POST klipper`, `moonraker` or `system` | `machine.update.klipper`, `.moonraker`, `.system` | Update that component to its advertised version. |
+| `POST client` | `machine.update.client` | Select a client with `{"name":"fluidd"}`. |
+| `POST full` | `machine.update.full` | Install the advertised set together. |
+| `POST recover` | `machine.update.recover` | Select a component by name to restore its previous release. Hard resets and dependency changes are disabled. |
+
+All writes require the bridge API key and `--control`. Provision
+`plus4-update-NAME.service`, `plus4-update-full.service` and
+`plus4-recover-NAME.service` only for operations you authorise. Replace
+`NAME` with the corresponding inventory name. Each unit must be loaded,
+inactive, `Type=oneshot` and `RemainAfterExit=no`. The installer must
+validate its own source and integrity, install into a separate release
+location, then atomically publish the actual installed versions before
+exiting. Never modify the live controller tree in place, restart the
+supervisor from the installer or overwrite the stock recovery path.
+Activation of a new commissioned release still requires the
+[handover procedure](README.md#commissioned-single-spool-printing).
+
+The bridge holds the cold idle printer lock during the installer and
+version check. It waits up to 180 seconds, compares every reported
+version with the expected result and rejects unrelated changes. A
+missing unit or a version already installed causes no installer start.
+An uncertain process failure keeps the lock for local inspection.
+Follow `notify_update_response` for the application, operation ID, message
+and completion flag. A verified change also emits `notify_update_refreshed`.
+The [offline tests](../tests/test_slicer.py) replace systemd and the
+installer inventory with fixtures. They cannot verify a site's installer
+or the bootability of any installed release.
+
 ### Case light and WLED
 
 The optional [Moonraker device interfaces](https://moonraker.readthedocs.io/en/latest/external_api/devices/)
