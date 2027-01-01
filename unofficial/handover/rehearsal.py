@@ -471,6 +471,22 @@ def slicer_cancel(work):
                     "filename": "test.gcode",
                     "state": "paused",
                 }
+                deadline = time.monotonic() + 5
+                while True:
+                    ws.send(
+                        json.dumps(
+                            {"jsonrpc": "2.0", "id": 3, "method": "server.temperature_store"}
+                        )
+                    )
+                    readings = json.loads(ws.recv(timeout=5))["result"]
+                    if len(readings["extruder"]["temperatures"]) >= 2:
+                        break
+                    assert time.monotonic() < deadline, readings
+                    time.sleep(0.1)
+                assert readings["extruder"]["targets"][-2:] == [205, 205]
+                assert readings["heater_bed"]["targets"][-2:] == [50, 50]
+                assert "speeds" in readings["temperature_fan adaptive_board_fan"]
+                print("Verified live temperature histories and fan samples", flush=True)
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "printer.print.cancel"}))
                 assert json.loads(ws.recv(timeout=5))["result"] == "ok"
                 update = json.loads(ws.recv(timeout=5))

@@ -114,6 +114,21 @@ Only the documented subset is available. There is no raw Klippy bridge,
 unrestricted script execution, access-token service or hosted dashboard.
 The bridge does not offer full Fluidd or QIDIStudio device sessions.
 
+### Heater and fan graphs
+
+Request [cached temperatures](https://moonraker.readthedocs.io/en/latest/external_api/server/#request-cached-temperature-data)
+with `GET /server/temperature_store` or `server.temperature_store` over
+JSON-RPC. The authenticated bridge polls roughly once per second and
+retains up to 1,200 samples per sensor in memory, oldest first. The
+response includes reported targets, heater power and temperature fan
+speed alongside temperatures. Set `include_monitors=true` for optional
+temperature monitors, whose readings can be null. Only known Plus4
+printer and Box sensors reported by Klipper are eligible.
+
+History starts with the bridge and clears after a sampling gap. Graphs
+can lag during storage or camera work. Use live object queries for the
+current readings. The same sensor names work in status subscriptions.
+
 ### Live camera
 
 Camera access is disabled by default. The optional `--camera` argument

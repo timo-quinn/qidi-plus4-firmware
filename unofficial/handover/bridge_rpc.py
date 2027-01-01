@@ -16,6 +16,7 @@ else:
 LIMIT = 64 * 1024
 READ = {
     "server.info",
+    "server.temperature_store",
     "server.webcams.list",
     "machine.timelapse.lastframeinfo",
     "access.oneshot_token",

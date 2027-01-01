@@ -5,6 +5,7 @@ import contextlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import zipfile
 import zlib
+from collections import deque
 from email.parser import BytesHeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,13 +65,30 @@ FILES = "/server/files/gcodes/"
 MEDIA = ("/server/files/timelapse/", "/server/files/timelapse_frames/")
 LAPSE = "/machine/timelapse/"
 QUEUE = "/server/job_queue/"
-OBJECTS = printctl.OBJECTS + (
-    "display_status",
-    "gcode_move",
-    "fan",
-    "heaters",
-    "motion_report",
-    "exclude_object",
+SENSORS = (
+    "temperature_sensor chamber_guard",
+    "temperature_sensor chamber_probe",
+    "temperature_sensor mainboard_mcu",
+    "temperature_sensor toolhead_mcu",
+    "temperature_sensor host",
+    "temperature_sensor beacon_coil",
+    "temperature_fan adaptive_board_fan",
+    "temperature_sensor box1",
+    "temperature_sensor heater_temp_a_box1",
+    "temperature_sensor heater_temp_b_box1",
+)
+TEMPERATURES = SENSORS + ("extruder", "heater_bed", "heater_generic chamber")
+OBJECTS = (
+    printctl.OBJECTS
+    + SENSORS
+    + (
+        "display_status",
+        "gcode_move",
+        "fan",
+        "heaters",
+        "motion_report",
+        "exclude_object",
+    )
 )
 
 
@@ -184,6 +203,69 @@ def receive(stream, size, boundary, directory):
             raise
 
 
+class Temperatures:
+    """Recent, contiguous Klippy samples. Never backfill gaps with invented readings."""
+
+    limit = 1200
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.latest = None
+        self.monitors = set()
+        self.data = {}
+
+    def observe(self, report):
+        stamp = report["eventtime"]
+        status = report["status"]
+        heaters = status.get("heaters", {})
+        if type(stamp) not in (int, float) or not math.isfinite(stamp):
+            return
+        with self.lock:
+            if self.latest is not None:
+                if stamp - self.latest < 0.95:
+                    return
+                if stamp - self.latest >= 1.8:
+                    self.data.clear()
+            self.latest = stamp
+            self.monitors = set(heaters.get("available_monitors", []))
+            selected = self.monitors.union(heaters.get("available_sensors", []))
+            current = {}
+            for name in TEMPERATURES:
+                if name not in selected:
+                    continue
+                sensor = status.get(name, {})
+                values = {
+                    key + "s": sensor[key]
+                    for key in ("temperature", "target", "power", "speed")
+                    if key in sensor
+                }
+                if "temperatures" not in values:
+                    continue
+                if not all(
+                    (name in self.monitors and field == "temperatures" and value is None)
+                    or (type(value) in (int, float) and math.isfinite(value))
+                    for field, value in values.items()
+                ):
+                    continue
+                series = self.data.get(name, {})
+                if series.keys() != values.keys():
+                    series = {field: deque(maxlen=self.limit) for field in values}
+                for field, value in values.items():
+                    series[field].append(value)
+                current[name] = series
+            self.data = current
+
+    def read(self, params):
+        include = params.get("include_monitors", "false")
+        require(set(params) <= {"include_monitors"} and include in ("true", "false"))
+        with self.lock:
+            return {
+                name: {field: list(values) for field, values in series.items()}
+                for name, series in self.data.items()
+                if include == "true" or name not in self.monitors
+            }
+
+
 class Server(ThreadingHTTPServer):
     """A temporary or persistent inbox. Only opaque private paths reach printctl."""
 
@@ -221,6 +303,8 @@ class Server(ThreadingHTTPServer):
         self.studio_profile = studio_profile
         self.instance = None
         initial = self.snapshot()
+        self.temperatures = Temperatures()
+        self.temperatures.observe(initial)
         self.lock = threading.Lock()
         self.connections = threading.BoundedSemaphore(12)
         self.sockets = threading.BoundedSemaphore(4)
@@ -372,19 +456,22 @@ class Server(ThreadingHTTPServer):
     def _monitor(self, stop):
         # Observe local and panel controls even with no HTTP clients. Keep
         # polling and disk I/O off the accept and emergency control paths.
-        while not stop.wait(0.5 if self.recorder else 2):
+        while not stop.wait(0.5 if self.recorder else 1):
             try:
                 sample = printctl.request(
                     self.work,
                     "objects/query",
                     timeout=3,
                     objects={
+                        **dict.fromkeys(TEMPERATURES),
+                        "heaters": ["available_sensors", "available_monitors"],
                         "print_stats": None,
                         "webhooks": ["state"],
                         "plus4_handover": ["instance", "timelapse"],
                     },
                 )
                 self.history.observe(sample)
+                self.temperatures.observe(sample)
                 try:
                     self.refresh_panel()
                 except (OSError, ValueError, sqlite3.Error):
@@ -633,11 +720,14 @@ class Server(ThreadingHTTPServer):
                     "hostname": "plus4-independent",
                     "software_version": VERSION,
                 }
+            if path == "/server/temperature_store":
+                return self.temperatures.read(params)
             if path == "/server/config":
                 return {
                     "config": {
                         "server": {"host": self.server_address[0], "port": self.server_port},
                         "job_queue": {"automatic_transition": False},
+                        "data_store": {"temperature_store_size": Temperatures.limit},
                     }
                 }
             if path == "/server/info":

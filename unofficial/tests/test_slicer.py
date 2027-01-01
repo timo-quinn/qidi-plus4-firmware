@@ -1150,3 +1150,70 @@ def test_usb_cache_limit_and_shutdown_stop_before_another_read(client, tmp_path,
     server.usb.refresh()
     assert len(server.usb.versions) == 1 and server.usb.skipped == 2
     assert not server.library.items(True)
+
+
+def test_temperature_store_history_and_optional_monitors(client):
+    request, calls, status, server = client
+    path = "/server/temperature_store"
+    chamber = "temperature_sensor chamber_guard"
+    fan = "temperature_fan adaptive_board_fan"
+    status["heaters"] = {
+        "available_sensors": ["extruder", fan, "private"],
+        "available_monitors": [chamber],
+    }
+    status["extruder"] = {"temperature": 200, "target": 205, "power": 0.7}
+    status[fan] = {"temperature": 49, "target": 40, "speed": 0.5}
+    status[chamber] = {"temperature": None}
+    status["private"] = {"temperature": 33}
+
+    def record(t):
+        server.temperatures.observe({"status": status, "eventtime": t})
+
+    record(50)
+    status["extruder"]["temperature"] = 201
+    record(50.2)
+    status["extruder"]["temperature"] = 202
+    status[chamber]["temperature"] = 35.4
+    record(51)
+    expected = {
+        "extruder": {"temperatures": [200, 202], "targets": [205, 205], "powers": [0.7, 0.7]},
+        fan: {"temperatures": [49, 49], "targets": [40, 40], "speeds": [0.5, 0.5]},
+    }
+    assert request(path) == (200, {"result": expected})
+    expected[chamber] = {"temperatures": [None, 35.4]}
+    assert (
+        request("/server/jsonrpc", rpc("server.temperature_store", {"include_monitors": True}))[1][
+            "result"
+        ]
+        == expected
+    )
+    assert request(path + "?include_monitors=true")[1]["result"] == expected
+    assert request(path + "?include_monitors=maybe")[0] == 400
+    assert request(path + "?extra=1")[0] == 400
+    assert request(path, key="wrong")[0] == 401
+    assert request("/printer/objects/query?temperature_sensor%20chamber_guard=temperature")[1][
+        "result"
+    ]["status"] == {chamber: {"temperature": 35.4}}
+    assert not calls
+
+
+def test_temperature_store_is_bounded_and_resets_on_sampling_gap(client):
+    request, calls, status, server = client
+    path = "/server/temperature_store"
+    status["heaters"] = {"available_sensors": ["heater_bed"]}
+
+    def record(t, value):
+        status["heater_bed"] = {"temperature": value}
+        server.temperatures.observe({"status": status, "eventtime": t})
+
+    for t in range(1202):
+        record(50 + t, t)
+    record(900, 999)
+    assert request(path)[1]["result"]["heater_bed"]["temperatures"] == list(range(2, 1202))
+    record(1300, 28)
+    assert request(path)[1]["result"] == {"heater_bed": {"temperatures": [28]}}
+    record(1301, float("nan"))
+    assert request(path)[1]["result"] == {}
+    status["plus4_handover"]["instance"] = "other"
+    assert request(path)[0] == 409
+    assert not calls
