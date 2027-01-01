@@ -321,16 +321,18 @@ def test_stop_at_first_bad_sample(feeder, fault):
     assert feeder.steps[-1] is False
 
 
-def test_panel_clock_and_missing_chamber(monkeypatch, tmp_path):
-    # Klippy's RAW time and the Python deadline clock can differ by seconds.
+@pytest.mark.parametrize("now,deadline_clock", [(0.5, 120.5), (144.0, 24.0)])
+def test_panel_clock_and_missing_chamber(monkeypatch, tmp_path, now, deadline_clock):
+    # Each clock has its own positive epoch even on a freshly booted runner.
+    from unofficial.screen import bench
     from unofficial.screen.session import _Session, _Transcript
 
-    now = time.monotonic() - 120
+    monkeypatch.setattr(bench, "monotonic", lambda: deadline_clock)
     monkeypatch.setattr(
         accessories,
         "time",
         SimpleNamespace(
-            clock_gettime=lambda clock: now, CLOCK_MONOTONIC_RAW=14, monotonic=time.monotonic
+            clock_gettime=lambda clock: now, CLOCK_MONOTONIC_RAW=14, monotonic=bench.monotonic
         ),
     )
     status = {
