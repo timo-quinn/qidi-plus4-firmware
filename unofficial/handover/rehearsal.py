@@ -27,7 +27,28 @@ def load_config(config):
     devices = accessories.Accessories(config)
     if devices.panel:
         devices.state = "connected"
-    if devices.loader:
+    if devices.colours:
+
+        def install(motor):
+            move = motor.do_move
+
+            def inject(target, **params):
+                move(target, **params)
+                reactor = printer.get_reactor()
+                box = printer.lookup_object(MONITOR)
+                switch = printer.lookup_object(SWITCH).runout_helper
+                # Remove from the inlet before releasing the shared path.
+                path = target > 0 or target == -0.25
+                switch.filament_present = target >= 0.5
+                box.on_sample(
+                    reactor.monotonic(), 0x0C | (0 if path else 0x10) | ((box.sample ^ 0x20) & 0x20)
+                )
+
+            motor.do_move = inject
+
+        for lane in (0, 1):
+            install(printer.lookup_object(f"plus4_handover plus4_lane{lane}"))
+    elif devices.loader:
 
         def replace(gcmd):
             printer.lookup_object(MONITOR).on_sample(printer.get_reactor().monotonic(), 0x2E)
@@ -84,7 +105,10 @@ def load_config(config):
 
         status("z_tilt", applied=True)
         status("bed_mesh", mesh_matrix=[[0.0, 0.0], [0.0, 0.0]])
-        if devices.slot:
+        if devices.colours:
+            printer.lookup_object(MONITOR).on_sample(epoch, 0x2C)
+            printer.lookup_object(SWITCH).runout_helper.filament_present = True
+        elif devices.slot:
             box = printer.lookup_object(MONITOR)
             box.on_sample(epoch, 0x3E)
             # File output skips the wall time of a dwell. Supply the sensor
@@ -105,6 +129,15 @@ def load_config(config):
         status("temperature_sensor chamber_probe", temperature=22.0)
         for name in ("heater_bed", "extruder"):
             status(name, temperature=22.0)
+        if devices.colours:
+            hotend = printer.lookup_object("extruder")
+            original = hotend.get_status
+
+            def measured(t):
+                data = original(t)
+                return dict(data, temperature=data["target"] or 22.0)
+
+            hotend.get_status = measured
 
     printer.register_event_handler("klippy:ready", ready)
     return devices
@@ -152,6 +185,61 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if guarded == "colour":
+
+        def phase():
+            return status()["plus4_handover"]["colour"]["phase"]
+
+        def reached(target):
+            value = phase()
+            if value == "fault":
+                raise RuntimeError("Colour fault " + str(status()["plus4_handover"]["colour"]))
+            return value == target
+
+        time.sleep(2.5)
+        printctl.operate(work, "confirm-loaded")
+        printctl.operate(work, "start-colour", work / "test.gcode")
+        session = accessories.panel_session()
+        for number, tool in enumerate(("T1", "T0"), 1):
+            wait(lambda: reached("check_cut"))
+            paused = status()
+            assert paused["plus4_tools"]["pending_tool"] == tool
+            assert paused["pause_resume"]["is_paused"]
+            assert not api(work, "plus4/ownership", action="seal")["sealed"]
+            assert panel_cycle(work, session, 17)["properties"] >= 7
+            printctl.operate(work, "transfer")
+            wait(lambda: reached("check_load"))
+            assert status()["plus4_tools"]["change_stage"] == "confirm"
+            printctl.operate(work, "purge")
+            wait(
+                lambda n=number: (
+                    status()["plus4_handover"]["colour"]["changes"] == n or reached("printing")
+                )
+            )
+            print("Verified cutter, unload, feed, purge, wipe and resume for", tool, flush=True)
+        wait(lambda: status()["print_stats"]["state"] == "complete")
+        state = status()
+        assert state["plus4_tools"]["active_tool"] == "T0"
+        assert state["plus4_handover"]["colour"]["changes"] == 2
+        assert state["toolhead"]["position"][:3] == [24.0, 10.0, 1.0]
+        assert abs(state["toolhead"]["position"][3] - 2.3) < 0.0001, state["toolhead"]["position"]
+        assert state["extruder"]["target"] == state["heater_bed"]["target"] == 0
+        print("Verified two-colour completion and absolute extrusion restoration", flush=True)
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        wait(lambda: phase() == "ended")
+        wrong = work / "bad-entry.gcode"
+        wrong.write_text("PRINT_START BED=50 HOTEND=205\nT0\nG90\nG1 X11 Y10 F600\nT1\nPRINT_END\n")
+        printctl.operate(work, "start-colour", wrong)
+        wait(lambda: phase() == "fault")
+        wait(lambda: status()["print_stats"]["state"] == "cancelled")
+        refused = status()
+        assert "service position" in refused["plus4_handover"]["colour"]["reason"], refused
+        assert refused["extruder"]["target"] == refused["heater_bed"]["target"] == 0
+        assert refused["toolhead"]["position"][:3] == [11.0, 10.0, 1.0]
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        assert api(work, "plus4/ownership", action="seal")["sealed"]
+        print("Verified wrong-entry refusal, cancellation and final idle seal", flush=True)
+        return
     if guarded:
         session = accessories.panel_session()
         assert panel_cycle(work, session, 3)["properties"] == 3
@@ -299,6 +387,38 @@ def simulate(payload, work, guarded):
         }
     if guarded:
         options["source"] = printing.trace_source("b" * 32, BOX, "slot0")
+    if guarded == "colour":
+        service = {
+            "entry": [10, 10],
+            "approach": [12, 10],
+            "cut": [13, 10],
+            "chute": [10, 15],
+            "brush_start": [11, 15],
+            "brush_end": [14, 15],
+            "z": 1,
+            "purge_mm": 1.0,
+            "wipes": 2,
+            "clearance": [9, 9, 16, 16],
+        }
+        lanes = {
+            s: {
+                "slot": s,
+                "rotation_distance": 13.6,
+                "invert_dir": False,
+                "step_mm": 0.25,
+                "gap_mm": 1,
+                "path_max_mm": 1,
+                "total_max_mm": 2,
+            }
+            for s in ("slot0", "slot1")
+        }
+        options["colours"] = {
+            "tools": {"T0": "slot0", "T1": "slot1"},
+            "service": service,
+            "hotend": 205,
+            "park_mm": 0.25,
+            "lanes": lanes,
+        }
     config = candidate.print_config(work, profile, BOX, SHA, **options)
     if guarded == "cancel":
         from unofficial.box.config import render_config
@@ -316,6 +436,10 @@ def simulate(payload, work, guarded):
         + ("G4 P600\n" if guarded else "M600\n")
         + "G1 X24 E0.2 F600\nPRINT_END\n"
     )
+    if guarded == "colour":
+        job.write_text(
+            "PRINT_START BED=50 HOTEND=205\nT0\nG90\nM82\nG1 X10 Y10 E0.1 F600\nT1\nT1\nG1 X10 Y10 E0.2 F600\nT0\nG1 X24 Y10 E0.3 F600\nPRINT_END\n"
+        )
     host = work / "klippy"
     shutil.copytree(
         payload / "host/klipper/klippy", host, ignore=shutil.ignore_patterns("*.so", "*.pyc")
@@ -358,13 +482,18 @@ def simulate(payload, work, guarded):
             oid = params["oid"]
             key = drives[oid], directions.get(oid, 0)
             steps[key] = steps.get(key, 0) + params["count"]
-    assert steps == ({("PC14", 1): 118} if guarded else {}), steps
+    if guarded == "colour":
+        assert steps == {(pin, d): n for pin in ("PC14", "PB9") for d, n in ((0, 176), (1, 118))}, (
+            steps
+        )
+    else:
+        assert steps == ({("PC14", 1): 118} if guarded else {}), steps
     print("Verified Box step packets", steps, flush=True)
     for suffix in ("", "-U_1", "-mcu_box1"):
         assert (work / ("packets" + suffix)).stat().st_size > 0
 
 
 if __name__ == "__main__":
-    for guarded in (False, "cancel", "recover"):
+    for guarded in ("colour", False, "cancel", "recover"):
         with tempfile.TemporaryDirectory() as tmp:
             simulate(Path(sys.argv[1]).resolve(), Path(tmp), guarded)

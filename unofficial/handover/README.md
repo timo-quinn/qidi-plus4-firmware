@@ -186,8 +186,10 @@ An optional [accessory profile](#box-and-panel-options) adds single-lane
 runout supervision and a local touchscreen session. Moonraker and QIDI
 cloud services remain offline. A separate [calibrated cold load](#calibrated-cold-load)
 can advance one selected lane up to the inlet switch on an attended bench.
-There is no automatic extruder engagement, cutter, purge sequence, tool
-change or cloud upload. Physical feeding remains unverified.
+The opt-in [multicolour profile](#supervised-multicolour-printing) adds
+cutter travel, lane exchange, purge, wiping and resume for mapped tools.
+It requires two operator checks per change. Physical feeding, cutting and
+extruder engagement remain unverified.
 
 **Bench verification required.** This code has only been exercised with
 simulated hardware. Independently verify the board, probe, Z reference,
@@ -294,6 +296,10 @@ They accept raw Klipper commands beyond this helper's checks.
 | `confirm-loaded` | After manually checking the configured lane, path and inlet, arm the guard with two seconds of stable evidence. Repeat after clearing a runout. |
 | `disarm` | Clear supervision while idle after cancellation or completion. |
 | `start --job FILE` | Copy a trusted job to temporary storage and request native SD preflight. |
+| `start-colour --job FILE` | Request SD preflight and enable supervised changes for this job only. |
+| `transfer` | Confirm a clean cut and authorize withdrawal, parking and replacement feed. |
+| `purge` | Confirm extruder grip and authorize purge, wipe and automatic resume. |
+| `abort-change` | Interrupt a pending change from a second local session. |
 | `pause`, `resume` | Pause or resume a supervised job. |
 | `permit-resume` | Allow one paired touchscreen resume for an ordinary paused job with an armed lane. |
 | `resume-filament` | Confirm a completed manual M600 change and request resume. |
@@ -376,6 +382,70 @@ manual clearance and `reset-feed --yes` with stable empty paths. There
 is no automatic reverse, retry or recovery of a partially fed spool.
 A disconnect or reboot discards the in-memory latch. Inspect the path
 before issuing any new request.
+
+### Supervised multicolour printing
+
+**Simulation only so far.** Keep the machine attended. The Box encoder
+and two switches cannot establish a clean cut, free withdrawal, extruder
+grip or a clear nozzle. Do not use the rehearsal coordinates, distances
+or temperatures on hardware. Verify the [drive checks](#calibrated-cold-load)
+for each lane and independently qualify cutter travel, waste disposal,
+clearances and purge quantity. Keep clear of moving and heated parts.
+
+For offline provisioning add `--box-slot SLOT --colours PLAN.json`.
+Leave out the single-lane `--feed-calibration` and `--feed-trace` flags.
+Supply one JSON object with exactly these fields.
+
+| Field | Required measurement or mapping |
+| --- | --- |
+| `tools` | Map two to four consecutive names starting at `T0` to distinct `slot0` through `slot3` on Box 1. `T0` must match `--box-slot`. |
+| `service` | The [service path](../printer/service.py) with XY pairs `entry`, `approach`, `cut`, `chute`, `brush_start`, `brush_end`, one `z`, a clear rectangle `clearance` ordered as min X, min Y, max X, max Y, `purge_mm` and `wipes`. |
+| `hotend` | One integer change temperature in °C for all materials. The profile accepts 170–300. Klipper heater and extrusion limits still apply. |
+| `park_mm` | Measured additional reverse travel after clearing the shared switch, common to all lanes, 0.25–30 mm. Include this in each total travel budget. The encoder may no longer see this segment. |
+
+Place a matching calibration and manual trace beside the plan for every
+mapped slot, for example `slot2.json` and `slot2.jsonl`. Capture each
+trace separately using the guard-only profile for that lane on the same
+machine and Box. Provisioning replays every trace. Review the resulting
+`commissioned-colour-v1` manifest and its new digest. Only mapped lanes
+receive driver definitions. Plain profiles keep their existing behaviour.
+
+1. Review the entire job and use bare [slicer tool selections](../box/README.md#supervised-slicer-tool-changes).
+   Start on `T0`. Before **each change**, the slicer must take the toolhead
+   safely from the part to the exact physical `entry` XY and service Z.
+   Account for offsets, bed mesh and the growing part. Plan the return
+   path from entry in the job too. The controller checks raw Klipper
+   toolhead coordinates within 0.001 mm. It cannot plan a collision-free
+   transit or verify the actual position. Omit duplicate slicer cutting,
+   unload, purge and wipe commands.
+2. Manually load and check `T0`, then use `confirm-loaded --yes` and
+   `start-colour --job FILE --yes` after normal print preparation.
+   Repeating the current tool does nothing. A different mapped tool
+   pauses the job. With the original path intact, XYZ homed and the hotend
+   within 5 °C of the specified target, the controller moves to approach,
+   cuts and retraces the stroke to entry.
+3. Check `plus4_handover.colour.phase` and `plus4_tools.pending_tool` in
+   `status`. At `check_cut`, independently verify separation and free
+   withdrawal before `transfer --yes`. The old drive reverses until the
+   inlet and then the shared switch clear, then parks. The next drive
+   advances to the shared switch and then to the inlet. Separate encoder
+   evidence is required at both transitions in each direction.
+4. At `check_load`, verify the new strand is gripped and the chute and
+   brush are clear before `purge --yes`. This re-arms the guard, purges
+   at the chute in increments of at most 1 mm, wipes, returns to entry
+   and requests guarded resume. Verify printing, the active tool and
+   the change count. If the job finishes on another lane, disarm while
+   idle and manually restore and confirm `T0` before the next job.
+
+Both prompts expire after 120 seconds. Heater targets can stay active
+while paused. Keep the transfer and purge clients connected. The panel
+can display pending tool changes and request cancellation. Neither a
+panel gesture nor `resume-filament` supplies the two confirmations.
+Use `abort-change --yes` during a change or `cancel --yes` for the job.
+Queued motion can finish. A change fault latches the service and attempts
+cancellation. Verify motion has stopped and heaters are off. Inspect and
+clear the mechanism before a fresh service start. There is no automatic
+retry or resumption across a restart.
 
 ### Print recovery
 
@@ -478,6 +548,11 @@ remains file-only and excluded from provisioning. A third case exercises
 the [commissioned loader](feed.py) over the real private socket with
 synthetic switch inputs and file-output MCUs. It verifies the same packets,
 runout, replacement, re-arming, one-time touchscreen resume and completion.
+A fourth job changes from `T0` to `T1` and back, including a repeated
+`T1`. It supplies synthetic confirmations, checks reverse and forward
+packets on both lanes and verifies absolute extrusion after both purges.
+A wrong entry coordinate must cancel without a cutter move and leave
+heater targets at zero.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic

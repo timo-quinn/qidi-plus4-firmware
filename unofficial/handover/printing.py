@@ -61,10 +61,43 @@ def check_feed(feed, machine, box, slot):
     )
 
 
+def check_colours(profile, machine, box, slot):
+    require(
+        isinstance(profile, dict)
+        and set(profile) == {"tools", "lanes", "service", "hotend", "park_mm"}
+        and isinstance(profile["tools"], dict)
+        and isinstance(profile["lanes"], dict)
+        and isinstance(profile["service"], dict)
+        and type(profile["hotend"]) is int
+        and 170 <= profile["hotend"] <= 300
+        and type(profile["park_mm"]) in (int, float)
+        and 0.25 <= profile["park_mm"] <= 30,
+        "invalid colour profile",
+    )
+    tools = profile["tools"]
+    lanes = profile["lanes"]
+    require(
+        2 <= len(tools) <= 4
+        and tools.get("T0") == slot
+        and set(tools) == {"T" + str(n) for n in range(len(tools))}
+        and all(isinstance(s, str) for s in tools.values())
+        and len(lanes) == len(tools)
+        and set(lanes) == set(tools.values()),
+        "expected distinct consecutive tools starting with the commissioned T0",
+    )
+    for lane, limits in lanes.items():
+        check_feed(limits, machine, box, lane)
+        require(
+            2 * limits["step_mm"] + profile["park_mm"] <= limits["total_max_mm"],
+            "insufficient travel for two switches and parking",
+        )
+
+
 def accessories(doc):
     require(
         isinstance(doc, dict)
-        and not set(doc) - {"mode", "host", "machine", "box", "settings", "panel", "slot", "feed"},
+        and not set(doc)
+        - {"mode", "host", "machine", "box", "settings", "panel", "slot", "feed", "colours"},
         "unknown commissioning field",
     )
     if "panel" in doc:
@@ -75,7 +108,10 @@ def accessories(doc):
         )
     if "feed" in doc:
         check_feed(doc["feed"], doc["machine"], doc["box"], doc.get("slot"))
-    options = {key: doc[key] for key in ("panel", "slot", "feed") if key in doc}
+    if "colours" in doc:
+        require("feed" not in doc, "choose a single-lane or colour profile")
+        check_colours(doc["colours"], doc["machine"], doc["box"], doc.get("slot"))
+    options = {key: doc[key] for key in ("panel", "slot", "feed", "colours") if key in doc}
     if "slot" in doc:
         options["source"] = trace_source(doc["machine"], doc["box"], doc["slot"])
     return options
@@ -94,7 +130,8 @@ def validate(data, profile, host, machine, box):
         and doc["machine"] == machine
         and doc["box"] == box
         and doc["host"] == host
-        and doc["mode"] == "commissioned-single-spool-v1",
+        and doc["mode"]
+        == ("commissioned-colour-v1" if "colours" in doc else "commissioned-single-spool-v1"),
         "commissioning identity mismatch",
     )
     settings = doc["settings"]
@@ -110,7 +147,7 @@ def validate(data, profile, host, machine, box):
     return settings
 
 
-def provision(root, source, host, machine, box, *, panel=None, slot=None, feed=None):
+def provision(root, source, host, machine, box, *, panel=None, slot=None, feed=None, colours=None):
     from .. import printer, remote_agent
 
     require(remote_agent.BOX.fullmatch(box), "unknown retained Box")
@@ -127,6 +164,9 @@ def provision(root, source, host, machine, box, *, panel=None, slot=None, feed=N
         doc["panel"] = panel
     if slot is not None:
         doc["slot"] = slot
+    if colours is not None:
+        doc["mode"] = "commissioned-colour-v1"
+        doc["colours"] = colours
     if feed is not None:
         doc["feed"] = feed
     data = (json.dumps(doc, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()

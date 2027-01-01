@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 WORK = Path("/run/plus4-diagnostics")
+COLOUR = ("transfer", "purge", "abort-change")
 FEED = ("feed", "reset-feed", "abort-feed")
 COMMANDS = {
     "disarm": "PLUS_FOUR_BOX_DISARM",
@@ -30,6 +31,7 @@ OBJECTS = (
     "virtual_sdcard",
     "pause_resume",
     "plus4_job",
+    "plus4_tools",
     "plus4_handover",
     "plus4_box box1",
     "plus4_box_guard",
@@ -127,7 +129,36 @@ def free_bytes(directory):
     return fs.f_bavail * fs.f_frsize
 
 
+def colour_request(work, action, filename=None):
+    current = request(work, "objects/query", objects={"plus4_handover": None})
+    service = current["status"]["plus4_handover"]
+    if not service.get("colour"):
+        raise ValueError("No colour profile")
+    return request(
+        work,
+        "plus4/colour",
+        action=action,
+        instance=service["instance"],
+        sample=current["eventtime"],
+        ticket=service["colour"]["ticket"],
+        filename=filename,
+        timeout=2460 if action == "transfer" else 300,
+    )
+
+
 def operate(work, action, source=None):
+    if action in ("cancel", "cooldown"):
+        # The G-code mutex may belong to a long-running exchange. Interrupt
+        # the private operation first instead of waiting behind all moves.
+        try:
+            result = request(work, "objects/query", objects={"plus4_handover": None}, timeout=1)
+            colour = result["status"].get("plus4_handover", {}).get("colour")
+            if colour and colour["phase"] in ("cutting", "unloading", "loading", "purging"):
+                return colour_request(work, "abort-change")
+        except (KeyError, OSError, ValueError, RuntimeError):
+            pass  # Still request the ordinary stop below.
+    if action in COLOUR:
+        return colour_request(work, action)
     if action == "permit-resume":
         current = request(
             work, "objects/query", objects={"plus4_handover": None, "plus4_panel": None}
@@ -157,7 +188,7 @@ def operate(work, action, source=None):
         )
     if action == "status":
         return request(work, "objects/query", objects=dict.fromkeys(OBJECTS))["status"]
-    if action in ("home", "home-z", "tram", "mesh", "start"):
+    if action in ("home", "home-z", "tram", "mesh", "start", "start-colour"):
         state = operate(work, "status")
         if (
             state["webhooks"]["state"] != "ready"
@@ -174,7 +205,7 @@ def operate(work, action, source=None):
         if slot not in ("slot0", "slot1", "slot2", "slot3"):
             raise ValueError("No commissioned Box lane")
         command = "PLUS_FOUR_BOX_ARM SLOT=" + slot + " CONFIRM=LOADED"
-    elif action == "start":
+    elif action in ("start", "start-colour"):
         if not source:
             raise ValueError("A trusted job is required")
         matrix = state["bed_mesh"]["mesh_matrix"]
@@ -193,7 +224,11 @@ def operate(work, action, source=None):
             or guard.get("latched") is not False
         ):
             raise ValueError("Confirm the loaded Box lane before starting")
+        if bool(state.get("plus4_handover", {}).get("colour")) != (action == "start-colour"):
+            raise ValueError("Use start-colour only with a commissioned colour profile")
         name = stage(work, source)
+        if action == "start-colour":
+            return colour_request(work, action, name)
         command = "SDCARD_PRINT_FILE FILENAME=" + name
     else:
         command = COMMANDS[action]
@@ -210,7 +245,7 @@ def trace_load(work):
         "print_stats": ["state"],
         "pause_resume": ["is_paused"],
         "virtual_sdcard": ["is_active", "file_path"],
-        "plus4_handover": ["slot", "instance", "trace_source"],
+        "plus4_handover": ["slot", "instance", "trace_source", "colour"],
         "plus4_box_guard": ["state", "latched"],
         box: None,
         switch: ["enabled", "filament_detected"],
@@ -231,6 +266,7 @@ def trace_load(work):
             not previous < stamp <= now
             or now - stamp >= 1
             or (previous >= 0 and stamp - previous >= 1)
+            or identity.get("colour") is not None
             or not identity.get("instance")
             or (owner and identity != owner)
             or identity.get("slot") not in ("slot0", "slot1", "slot2", "slot3")
@@ -278,6 +314,8 @@ def main():
             "confirm-loaded",
             "permit-resume",
             *FEED,
+            "start-colour",
+            *COLOUR,
             *COMMANDS,
         ],
     )
@@ -286,8 +324,8 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0 or WORK.stat().st_uid != os.geteuid():
         parser.error("Run as the local print service user")
-    if (args.action == "start") != bool(args.job):
-        parser.error("Use --job only and always with start")
+    if (args.action in ("start", "start-colour")) != bool(args.job):
+        parser.error("Use --job only and always with start or start-colour")
     if args.action not in ("status", "trace-load") and not args.yes:
         parser.error("Explicit --yes required for printer controls")
     try:

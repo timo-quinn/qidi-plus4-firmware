@@ -21,6 +21,13 @@ class Accessories:
         self.stop = threading.Event()
         self.resume = None
         self.loader = None
+        self.colours = None
+        if config.get("colours", None):
+            if __package__:
+                from .colours import Colours
+            else:
+                from colours import Colours
+            self.colours = Colours(config, self)
         if config.get("feed", None):
             if __package__:
                 from .feed import Loader
@@ -37,6 +44,10 @@ class Accessories:
                 raise config.error("Expected a guarded lane on Box 1")
 
             def confirm(gcmd):
+                if self.colours and self.colours.arming:
+                    return arm(gcmd)
+                if self.colours and self.colours.tools.pending:
+                    raise gcmd.error("Finish the pending colour change first")
                 if gcmd.get("SLOT") != self.slot:
                     raise gcmd.error("Check the commissioned Box lane")
                 if self.loader and self.loader.phase == "fault":
@@ -46,6 +57,14 @@ class Accessories:
                     self.loader.phase = "confirmed"
 
             gcode.register_command(command, confirm)
+            if self.colours:
+                disarm = gcode.register_command("PLUS_FOUR_BOX_DISARM", None)
+
+                def reset_lane(gcmd):
+                    disarm(gcmd)
+                    self.slot = self.colours.profile["tools"]["T0"]
+
+                gcode.register_command("PLUS_FOUR_BOX_DISARM", reset_lane)
         if self.panel and self.slot:
             self.resume = ResumeGate(printer, self)
         if self.panel:
@@ -61,6 +80,7 @@ class Accessories:
             "panel": self.state,
             "instance": self.instance,
             "feed": self.loader.status() if self.loader else None,
+            "colour": self.colours.status() if self.colours else None,
             "resume": self.resume.status(eventtime) if self.resume else None,
         }
 
@@ -225,6 +245,13 @@ def cycle(session, port, work, stop):
     def dispatch(event):
         if port.in_waiting or stop.is_set():
             raise ValueError("Panel event interrupted")
+        if (
+            event["action"] == "cancel"
+            and data.get("colour")
+            and data["colour"]["phase"] in ("cutting", "unloading", "loading", "purging")
+        ):
+            printctl.operate(work, "abort-change")
+            return
         if printctl.request(work, "plus4/panel", timeout=1.5, event=event) != {"accepted": True}:
             raise ValueError("Panel event refused")
 

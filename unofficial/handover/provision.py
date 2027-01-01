@@ -81,6 +81,30 @@ def qualify(calibration, trace, machine, box, slot):
     return limits
 
 
+def colours_from(path, machine, box, slot):
+    from ..box.inventory import unique_keys
+    from ..printer.service import ServicePath
+
+    printing.require(path.stat().st_size <= 8192, "oversized colour profile")
+    profile = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
+    printing.require(
+        isinstance(profile, dict)
+        and set(profile) == {"tools", "service", "hotend", "park_mm"}
+        and isinstance(profile["tools"], dict)
+        and 2 <= len(profile["tools"]) <= 4,
+        "invalid colour settings",
+    )
+    ServicePath(profile["service"])
+    lanes = profile["lanes"] = {}
+    for lane in profile["tools"].values():
+        printing.require(lane in ("slot0", "slot1", "slot2", "slot3"), "expected a local Box lane")
+        lanes[lane] = qualify(
+            path.with_name(lane + ".json"), path.with_name(lane + ".jsonl"), machine, box, lane
+        )
+    printing.check_colours(profile, machine, box, slot)
+    return profile
+
+
 def prepare(
     bundle,
     sha,
@@ -93,6 +117,7 @@ def prepare(
     slot=None,
     calibration=None,
     trace=None,
+    colours=None,
 ):
     if out.exists() or out.is_symlink():
         raise FileExistsError("Use a new output directory")
@@ -127,6 +152,7 @@ def prepare(
             "candidate.py",
             "accessories.py",
             "feed.py",
+            "colours.py",
             "control.py",
             "resident.py",
             "printing.py",
@@ -141,14 +167,25 @@ def prepare(
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)
         if any(
-            item is not None for item in (profile, machine, box, panel, slot, calibration, trace)
+            item is not None
+            for item in (profile, machine, box, panel, slot, calibration, trace, colours)
         ):
             if not all((profile, machine, box)):
                 raise ValueError(
                     "Print provisioning requires a commissioned profile, machine ID and Box"
                 )
             feed = qualify(calibration, trace, machine, box, slot) if calibration or trace else None
-            printing.provision(root, profile, sha, machine, box, panel=panel, slot=slot, feed=feed)
+            printing.provision(
+                root,
+                profile,
+                sha,
+                machine,
+                box,
+                panel=panel,
+                slot=slot,
+                feed=feed,
+                colours=colours_from(colours, machine, box, slot) if colours else None,
+            )
         for path in root.rglob("*"):
             executable = (
                 path.is_relative_to(tree) and path.relative_to(tree).as_posix() in agent.EXECUTABLES
@@ -171,6 +208,7 @@ if __name__ == "__main__":
     parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])
     parser.add_argument("--feed-calibration", type=Path)
     parser.add_argument("--feed-trace", type=Path)
+    parser.add_argument("--colours", type=Path)
     args = parser.parse_args()
     prepare(
         args.bundle,
@@ -183,6 +221,7 @@ if __name__ == "__main__":
         slot=args.box_slot,
         calibration=args.feed_calibration,
         trace=args.feed_trace,
+        colours=args.colours,
     )
     result = {"version": control.VERSION, "sha256": args.sha256, "installed": False}
     if args.commissioned_profile:

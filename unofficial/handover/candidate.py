@@ -86,12 +86,13 @@ def load_config(config):
     return devices if profile else ready
 
 
-def print_config(work, settings, device, profile, *, panel=None, slot=None, feed=None, source=None):
+def print_config(
+    work, settings, device, profile, *, panel=None, slot=None, feed=None, source=None, colours=None
+):
     from unofficial import printer
     from unofficial.stack import prepare, verify
 
-    # Always verify the passive profile first. A separate calibration may
-    # add exactly one drive to the commissioned configuration below.
+    # Verify the passive profile before adding calibrated drives.
     measured = work / "measured"
     monitor = work / "monitor"
     config = work / "config"
@@ -105,12 +106,22 @@ def print_config(work, settings, device, profile, *, panel=None, slot=None, feed
         f.write("\n[include box.cfg]\n")
         if slot:
             f.write("[plus4_box_guard]\nobserve_motion: True\n")
-        if feed:
+        if feed or colours:
             if __package__:
                 from .feed import section
             else:
                 from feed import section
-            f.write(section(slot, feed))
+            if feed:
+                f.write(section(slot, feed))
+            if colours:
+                from unofficial.printer.service import ServicePath
+
+                ServicePath(colours["service"])
+                for lane, limits in colours["lanes"].items():
+                    f.write(section(lane, limits))
+                f.write("[plus4_tools]\n")
+                for tool, lane in colours["tools"].items():
+                    f.write(f"{tool.lower()}: {lane}\n")
         f.write("[plus4_handover]\nprofile: " + profile + "\n")
         if slot:
             f.write("slot: " + slot + "\n")
@@ -119,6 +130,12 @@ def print_config(work, settings, device, profile, *, panel=None, slot=None, feed
         if feed:
             limits = {k: feed[k] for k in ("step_mm", "gap_mm", "path_max_mm", "total_max_mm")}
             f.write("feed: " + json.dumps(limits, allow_nan=False) + "\n")
+        if colours:
+            lanes = {
+                k: {name: v[name] for name in ("step_mm", "gap_mm", "total_max_mm", "path_max_mm")}
+                for k, v in colours["lanes"].items()
+            }
+            f.write("colours: " + json.dumps(dict(colours, lanes=lanes), allow_nan=False) + "\n")
         if panel:
             f.write("panel: " + panel + "\n")
     (work / "printer_data/gcodes").mkdir(parents=True)
