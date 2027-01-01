@@ -196,6 +196,69 @@ FILE = "plus4-view.cfg"
 CATALOG = "officiall_filas_list.cfg"
 
 
+def model_config(paths, private=()):
+    """Snapshot only the public JSON resources selected by the operator."""
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    try:
+        remaining = 256 * 1024
+        models = {}
+        if len(paths) > 32:
+            raise ValueError
+        for path in paths:
+            key = path.stem
+            if (
+                path.suffix != ".json"
+                or path.is_symlink()
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,95}", key)
+                or key == "error"
+                or key in models
+            ):
+                raise ValueError
+            with open(
+                path,
+                "rb",
+                opener=lambda name, mode: os.open(
+                    name, mode | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                ),
+            ) as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or any(
+                    path is not None and os.path.samestat(info, os.stat(path)) for path in private
+                ):
+                    raise ValueError
+                raw = source.read(remaining + 1)
+            remaining -= len(raw)
+            if remaining < 0:
+                raise ValueError
+            models[key] = json.loads(raw.decode("utf8"), object_pairs_hook=unique)
+        # Leave room for the enclosing RPC and broker envelopes on every
+        # supported Python interpreter, independent of its recursion limit.
+        level = [models]
+        for _ in range(33):
+            children = []
+            for item in level:
+                if isinstance(item, dict):
+                    children.extend(item.values())
+                elif isinstance(item, list):
+                    children.extend(item)
+            if not children:
+                break
+            level = children
+        else:
+            raise ValueError
+        # Verify that every transport can encode this snapshot.
+        json.dumps(models, ensure_ascii=False, allow_nan=False).encode("utf8")
+        return models
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Invalid public model config") from None
+
+
 class Catalog:
     """A display-only snapshot. No profile or heater reads these values."""
 

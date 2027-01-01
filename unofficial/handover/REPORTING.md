@@ -141,6 +141,24 @@ block may not survive a restart. Disable the old profile before restarting.
 After authorised re-enrolment, provision a fresh private broker profile
 at a new path. Do not reuse credentials for a lost binding.
 
+## Model configuration replies
+
+The 2.1.3 `MQTTClient._handle_model_config_request` handler reads UTF-8
+`*.json` files from `QIDI_Client/resource/model_config` and keys the
+response by filename stem. The firmware update archive inspected here
+contains no such model files. The [local endpoint](SLICER.md#model-configuration)
+uses operator-selected files and rejects invalid input before serving
+clients. It never scans a vendor installation.
+
+To share the same snapshot over a provisioned TLS broker, add
+`--mqtt-models` alongside `--model-config` and `--mqtt-profile`. Use
+a bound user and a dedicated device topic. Send `server.mqtt.model_config`
+with no parameters in the [request envelope below](#broker-job-requests).
+Anyone with access to the uplink can read the full model data in the
+QoS 1 reply. Job access and model sharing are independent permissions.
+A local Mosquitto test checked the correlated reply with synthetic data.
+The vendor service and app have not been tested.
+
 ## Broker job requests
 
 Run the [slicer bridge](SLICER.md#remote-start) with `--mqtt-profile`

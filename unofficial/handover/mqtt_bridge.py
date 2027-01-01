@@ -19,13 +19,21 @@ else:
 
 
 class Broker:
-    def __init__(self, server, path, jobs, agent_events=(), *, materials=False):
+    def __init__(self, server, path, jobs, agent_events=(), *, materials=False, models=False):
         self.server = server
         self.profile = mqtt_report.read(path)
         if jobs and (not self.profile.get("focus_topic") or not server.cloud or not server.control):
             raise ValueError(
                 "Broker job requests need a bound device topic and a trusted job origin"
             )
+        if models and not (
+            server.model_config
+            and self.profile.get("focus_topic")
+            and self.profile["bound"]
+            and self.profile["user"]
+        ):
+            raise ValueError("Model replies require a bound device topic and public models")
+        self.models = models
         self.jobs = jobs
         if materials and not (
             server.control and self.profile.get("focus_topic") and server.box_view.presets
@@ -98,7 +106,7 @@ class Broker:
                 self.online = False
 
     def handle(self, session, frame):
-        if not self.jobs or not self.online or self.server.closing.is_set():
+        if not (self.jobs or self.models) or not self.online or self.server.closing.is_set():
             return
         stamp = frame.get("ts")
         rpc = frame.get("data")
@@ -170,6 +178,12 @@ class Broker:
         return "ok"
 
     def dispatch(self, method, args, identity):
+        if self.models and method == "server.mqtt.model_config":
+            if args:
+                raise Failure(400, "Unexpected model request parameters")
+            return self.server.model_config
+        if not self.jobs:
+            raise Failure(-32601, "Unsupported broker operation")
         if method in ("printer.print.pause", "printer.print.resume", "printer.print.cancel"):
             return self.control(method.rsplit(".", 1)[1], args, identity)
         if method == "printer.print.start":

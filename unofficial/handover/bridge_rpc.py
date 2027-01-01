@@ -31,6 +31,7 @@ READ = {
     "server.database.list",
     "server.cloud.job",
     "server.mqtt.mqtt_status",
+    "server.mqtt.model_config",
     "server.temperature_store",
     "server.sensors.list",
     "server.sensors.info",

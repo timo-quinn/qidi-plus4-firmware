@@ -413,7 +413,15 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
 
     try:
         assert ready.wait(4)
-        options = {"mqtt_profile": path, "mqtt_jobs": True, "reconnect_job": True}
+        model = tmp_path / "Plus4.json"
+        model.write_text('{"sizes":[0.4]}')
+        options = {
+            "mqtt_profile": path,
+            "mqtt_jobs": True,
+            "reconnect_job": True,
+            "model_config": [model],
+            "mqtt_models": True,
+        }
         with bench.server(source.origin, source.ca, **options) as server:
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
@@ -425,6 +433,9 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
                 assert (
                     request("printer.gcode.script", {"script": "G28"}, 1)["error"]["code"] == -32601
                 )
+                assert request("server.mqtt.model_config", {}, 12)["result"] == {
+                    "Plus4": {"sizes": [0.4]}
+                }
                 assert request("printer.print.start", {"filename": "local.gcode"}, 2)["error"]
                 assert not source.requests
                 job = params(source.origin)

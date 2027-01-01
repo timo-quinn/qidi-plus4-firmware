@@ -4876,3 +4876,93 @@ def test_service_log_caps_changes_and_records_loss_without_raw_details(client):
         len(klippy.splitlines()) == 257 and b"private" not in klippy and b"print=unknown" in klippy
     )
     assert server.logs.read("moonraker").count(b"service=disconnected") == 1
+
+
+def test_read_model_configuration_snapshot(client, tmp_path):
+    request, calls, _, server = client
+    path = "/server/mqtt/model_config"
+    assert request(path) == (200, {"result": {"error": "model_config directory not found"}})
+    first = tmp_path / "Plus4.json"
+    second = tmp_path / "Profile-0.4.json"
+    first.write_text('{"model":"Plus4","nozzle":[0.4]}')
+    second.write_text('["basic",2]')
+    (tmp_path / "private.json").write_text('{"private":"not shared"}')
+    expected = {"Plus4": {"model": "Plus4", "nozzle": [0.4]}, "Profile-0.4": ["basic", 2]}
+    with slicer.Server(tmp_path, KEY, port=0, model_config=[first, second]) as source:
+        assert not source.control
+        second.write_text('{"replaced":true}')
+        assert source.invoke("GET", path, {}) == expected
+        server.model_config = source.model_config
+    assert request(path, key="bad")[0] == 401
+    assert request(path + "?path=private.json")[0] == 400
+    assert request(path, {})[0] >= 400
+    assert request(path) == (200, {"result": expected})
+    rpc = {"jsonrpc": "2.0", "method": "server.mqtt.model_config", "id": 7}
+    assert request("/server/jsonrpc", rpc) == (200, {"jsonrpc": "2.0", "id": 7, "result": expected})
+    assert slicer.bridge_rpc.Session(server, live=True).call(rpc["method"], {}) == expected
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "symlink",
+        "huge",
+        "duplicate",
+        "extension",
+        "keys",
+        "nonfinite",
+        "error",
+        "malformed",
+        "depth",
+        "escape",
+        "many",
+    ],
+)
+def test_model_config_refuses_invalid_snapshot(tmp_path, issue):
+    path = tmp_path / "Fixture.json"
+    path.write_text("{}")
+    paths = [path]
+    if issue == "symlink":
+        if os.name != "posix":
+            pytest.skip("requires symlinks")
+        link = tmp_path / "linked.json"
+        link.symlink_to(path)
+        paths = [link]
+    if issue == "huge":
+        path.write_text(" " * 262145 + "{}")
+    if issue == "duplicate":
+        paths.append(path)
+    if issue == "extension":
+        paths = [path.rename(tmp_path / "notes.txt")]
+    if issue == "keys":
+        path.write_text('{"k":0,"k":1}')
+    if issue == "nonfinite":
+        path.write_text("[1e999]")
+    if issue == "error":
+        paths = [path.rename(tmp_path / "error.json")]
+    if issue == "malformed":
+        path.write_text("{")
+    if issue == "depth":
+        path.write_text("[" * 1250 + "]" * 1250)
+    if issue == "escape":
+        path.write_text('["' + chr(92) + 'ud800"]')
+    if issue == "many":
+        paths *= 33
+    with pytest.raises(ValueError, match="model config"):
+        slicer.dashboard.model_config(paths)
+
+
+@pytest.mark.parametrize("option", ["mqtt_profile", "device_report_profile", "notifier_profile"])
+def test_blocks_model_config_alias_of_a_private_profile(tmp_path, option):
+    secret = tmp_path / "private.json"
+    secret.write_text('{"token":"fixture"}')
+    other = tmp_path / "broker.json"
+    other.write_text("{}")
+    alias = secret
+    if os.name == "posix":
+        alias = tmp_path / "Public.json"
+        os.link(secret, alias)
+    options = {"mqtt_profile": other, option: secret}
+    with pytest.raises(ValueError, match="model config"):
+        slicer.Server(tmp_path, KEY, port=0, model_config=[alias], **options)

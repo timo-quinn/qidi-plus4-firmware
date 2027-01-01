@@ -530,6 +530,8 @@ class Server(ThreadingHTTPServer):
         device_report_profile=None,
         notifier_profile=None,
         mqtt_jobs=False,
+        model_config=(),
+        mqtt_models=False,
         mqtt_materials=False,
         mqtt_agent_events=(),
         dashboard_zip=None,
@@ -547,6 +549,11 @@ class Server(ThreadingHTTPServer):
             raise ValueError("Agent forwarding requires a private MQTT profile")
         if mqtt_materials and not mqtt_profile:
             raise ValueError("Material reports require a private MQTT profile")
+        if mqtt_models and not (mqtt_profile and model_config):
+            raise ValueError("Model sharing requires public models and a private MQTT profile")
+        self.model_config = dashboard.model_config(
+            model_config, private=(mqtt_profile, device_report_profile, notifier_profile)
+        )
         if mqtt_jobs and not mqtt_profile:
             raise ValueError("Broker job requests require a private MQTT profile")
         if job_origin is not None and (not control or library is None):
@@ -673,7 +680,12 @@ class Server(ThreadingHTTPServer):
                 else:
                     from mqtt_bridge import Broker
                 self.broker = Broker(
-                    self, mqtt_profile, mqtt_jobs, mqtt_agent_events, materials=mqtt_materials
+                    self,
+                    mqtt_profile,
+                    mqtt_jobs,
+                    mqtt_agent_events,
+                    materials=mqtt_materials,
+                    models=mqtt_models,
                 )
                 if device_report_profile:
                     if __package__:
@@ -1572,6 +1584,9 @@ class Server(ThreadingHTTPServer):
         if method == "GET" and path == "/server/extensions/list":
             require(not params)
             return self.events.list_agents()
+        if method == "GET" and path == "/server/mqtt/model_config":
+            require(not params)
+            return self.model_config or {"error": "model_config directory not found"}
         if method == "GET" and path == "/server/mqtt/mqtt_status":
             require(not params)
             return {"mqtt_status": "online" if self.broker and self.broker.online else "offline"}
@@ -2597,6 +2612,18 @@ def main():
         help="Opt in to periodic HTTPS device reports using an operator-provisioned origin",
     )
     parser.add_argument("--notifier-profile", type=Path, help="Private HTTPS print event profile")
+    parser.add_argument(
+        "--model-config",
+        type=Path,
+        action="append",
+        default=[],
+        help="Publish this public model JSON to authenticated bridge clients (repeatable)",
+    )
+    parser.add_argument(
+        "--mqtt-models",
+        action="store_true",
+        help="Also share model JSON in replies on the broker uplink",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-agent-event",
@@ -2676,6 +2703,8 @@ def main():
         notifier_profile=args.notifier_profile,
         device_report_profile=args.device_report_profile,
         mqtt_jobs=args.mqtt_jobs,
+        model_config=args.model_config,
+        mqtt_models=args.mqtt_models,
         mqtt_materials=args.mqtt_materials,
         mqtt_agent_events=args.mqtt_agent_events,
         dashboard_zip=args.dashboard,

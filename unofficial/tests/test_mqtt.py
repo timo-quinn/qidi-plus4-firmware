@@ -525,3 +525,60 @@ def test_device_status_transport_error_defers_retry_without_revoking_profile(mon
     r.schedule.last -= 43201
     r.tick(stop)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("enabled,jobs", [(False, True), (True, True), (True, False)])
+def test_mqtt_model_permission_is_separate_from_jobs(monkeypatch, enabled, jobs):
+    from unofficial.handover import mqtt_bridge, reporting
+
+    monkeypatch.setattr(bridge, "read", lambda _: profile())
+    data = {"Plus4": {"key": True}}
+    server = SimpleNamespace(model_config=data, control=jobs, cloud=jobs, closing=threading.Event())
+    controller = mqtt_bridge.Broker(server, None, jobs, models=enabled)
+    controller.online = True
+    sent = []
+    client = SimpleNamespace(publish=lambda topic, payload, **kw: sent.append(json.loads(payload)))
+    session = reporting.Session(client, serial="test-printer", version="1", ver="1")
+    session.connect(shard="test", user="example")
+    sent.clear()
+
+    def call(method, args):
+        controller.handle(
+            session,
+            {
+                "serialNumber": "test-printer",
+                "event": "request",
+                "ts": int(time.time() * 1000),
+                "data": {"id": 17, "method": method, "params": args},
+            },
+        )
+        return sent.pop()["data"]
+
+    method = "server.mqtt.model_config"
+    if enabled:
+        assert call(method, {})["result"] == data
+        assert call(method, {"name": "other"})["error"]
+    else:
+        assert call(method, {})["error"]["code"] == -32601
+    if not jobs:
+        assert (
+            call("printer.print.start", {"fileurl": "https://fixture.invalid"})["error"]["code"]
+            == -32601
+        )
+
+
+@pytest.mark.parametrize("missing", ["topic", "bound", "user", "models"])
+def test_mqtt_model_config_requires_private_binding_and_model_files(monkeypatch, missing):
+    from unofficial.handover import mqtt_bridge
+
+    record = profile()
+    if missing == "topic":
+        del record["focus_topic"]
+    if missing == "user":
+        record["user"] = ""
+    if missing == "bound":
+        record["bound"] = False
+    monkeypatch.setattr(bridge, "read", lambda _: record)
+    server = SimpleNamespace(model_config={} if missing == "models" else {"Plus4": []})
+    with pytest.raises(ValueError, match="bound device topic"):
+        mqtt_bridge.Broker(server, None, False, models=True)

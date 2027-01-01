@@ -556,6 +556,31 @@ provides the full paths for individual images. A remote start retains
 one PNG in memory for the selected revision until the next accepted
 remote request or bridge shutdown. It adds no job to the local library.
 
+### Model configuration
+
+Authenticated clients can read `GET /server/mqtt/model_config` or
+`server.mqtt.model_config` without arguments. This works with a read-only
+bridge and no broker. Use `--model-config /path/to/Plus4.json` once per
+**public** resource. Every authenticated client can read the entire
+contents. Never supply a private profile, a credential file or job data.
+
+For example, providing `Plus4.json` containing `{"sizes":[0.4]}` gives
+`{"result":{"Plus4":{"sizes":[0.4]}}}` over HTTP. This example only
+illustrates the envelope. Clients determine the required model fields.
+Without files the result is `{"error":"model_config directory not found"}`.
+The snapshot does not change printer configuration or print limits.
+
+The bridge reads up to 32 named regular UTF-8 JSON files totalling
+256 KiB at startup. Use distinct filename stems of up to 96 ASCII
+characters beginning with a letter or digit. Spaces, periods, underscores,
+plus signs and hyphens are also allowed after the first character.
+The name `error` is reserved. A model cannot be the same file as a configured
+MQTT, notification or device report profile, even through a hard link.
+Symlinks, duplicate JSON keys, non-finite numbers and excessive nesting
+prevent startup. Restart the bridge to
+replace this snapshot. [Broker access](REPORTING.md#model-configuration-replies)
+requires a separate option.
+
 ### QIDI client library and materials
 
 Use authenticated GET requests without parameters or the corresponding
