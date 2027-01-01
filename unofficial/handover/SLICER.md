@@ -190,7 +190,7 @@ One SQLite transaction covers all jobs, explicitly created folders and
 preview paths in a transfer. Copies have independent identities and retain the
 original profile and byte checks. An explicit folder persists when empty.
 Other folders are inferred from child paths. Each library holds up to 256
-explicit folders and 256 jobs. None of these operations access USB media.
+explicit folders and 256 local jobs. Mounted media uses a separate cache.
 
 The scanner reads up to 2 MiB of the selected G-code before Studio conversion. It
 recognises selected slicer, diameter and layer comments, printing time estimates
@@ -220,7 +220,8 @@ names can look alike. A changed list must be displayed again before a
 row press is accepted. Select a file to open page 5. It displays the
 logical path and, for recognised slicer comments, the estimated print time.
 Back returns to the listing. The recording indicator follows the bridge's
-recorder. USB media and proprietary panel thumbnails are not supported.
+recorder. Use the USB tab for [mounted jobs](#mounted-usb-jobs) and Local
+to return. Proprietary panel thumbnails are not supported.
 
 For an attended, commissioned printer only, `--control --panel-start`
 enables the Print button and includes `--panel-files`. Using `--control`
@@ -257,6 +258,39 @@ Back, Print, bed levelling, recording and Box selection.
 [Transcript tests](../tests/test_panel_files.py) and the packaged cancellation
 replay verify the host frames. The physical panel layout and UART timing
 still need a bench check.
+
+### Mounted USB jobs
+
+Add `--usb /media/plus4/reviewed` with the absolute path of a dedicated
+folder on an already mounted drive. The operator controls mounting and
+ejection outside the bridge. Use a read-only mount with only trusted
+jobs. The folder may be absent when starting the bridge. The scanner
+checks again about three seconds after each pass. It does not run
+installers, follow symbolic links, traverse other filesystems or modify
+the source. The configured path is trusted even when media changes.
+Do not enable this on an unattended or publicly accessible USB port.
+
+The scanner reads regular, single-link `.gcode` files and the first
+plate of `.3mf` files. The bridge's native or Studio setting applies.
+It skips hidden entries and limits a scan to 4,096 entries, 256 jobs
+and 16 path components including `USB`. The temporary cache holds up
+to 512 MiB of prepared jobs. Allow additional runtime space for SQLite,
+thumbnails, conversion and staging. `GET /server/info` warns about an
+incomplete scan. Correct invalid files on the source before retrying.
+
+- The virtual folder `gcodes/USB` is reserved in this mode. Move any
+  existing local folder of that name first. List files, fetch metadata,
+  download prepared jobs or browse the panel as for local jobs. On the
+  panel, `NO USB` indicates an unavailable folder.
+- With controls enabled, start a reviewed job using a name such as
+  `USB/parts/cube.gcode`. With `--panel-start` the same preview and start
+  checks apply to the USB tab. The bridge checks the source identity
+  before staging and again before dispatch. The job runs from a separate
+  local copy. Removal after dispatch cannot change the running file.
+- To retain or queue a job, first copy it to an unused local filename.
+  For example, POST `{"source":"gcodes/USB/cube.gcode","dest":"gcodes/cube.gcode"}`
+  to `/server/files/copy`. Copies preserve the import profile and previews.
+  USB folder copies, moves, edits and deletions are unavailable.
 
 ### Trusted uploads and printing
 

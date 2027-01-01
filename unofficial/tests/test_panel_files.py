@@ -322,3 +322,43 @@ def test_ambiguous_display_path_stays_read_only(replay):
     assert b't2.txt="Read only"' in tick(4, 0, 5)[1]
     assert b't2.txt="Read only"' in tick(5, 1)[1]
     assert server.panel_response == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux USB cache and panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+def test_usb_tabs_preview_start_and_removal(replay, tmp_path, monkeypatch):
+    from unofficial.handover import usb
+
+    tick, server, _ = replay
+    selected = []
+
+    def capture(work, action, source, *, staged):
+        staged("sd.gcode")
+        selected.append(source.read_bytes())
+
+    monkeypatch.setattr(printctl, "operate", capture)
+    folder = tmp_path / "mounted"
+    server.usb = usb.Media(folder, server)
+    server.usb.refresh()
+    server.refresh_panel()
+    tick(3, 35, 4)
+    assert b't6.txt="NO USB"' in tick(4, 7)[1]
+    folder.mkdir()
+    data = b";TIME:120\nPRINT_START\nPRINT_END\n"
+    (folder / "cube.gcode").write_bytes(data)
+    server.usb.refresh()
+    server.refresh_panel()
+    _, frames = tick(4)
+    assert b't0.txt="cube.gcode"' in frames and b't1.txt=""' in frames
+    assert b't0.txt="cube.gcode"' in tick(4, 8)[1]
+    assert b't0.txt="jobs"' in tick(4, 6)[1]
+    tick(4, 7)
+    frames = tick(4, 0, 5)[1]
+    assert b't1.txt="USB/cube.gcode"' in frames and b't2.txt="0h2m"' in frames
+    tick(5, 1)
+    assert reply(server) == "accepted" and selected == [data]
+    folder.rename(tmp_path / "detached")
+    server.usb.refresh()
+    server.refresh_panel()
+    assert b't6.txt="NO USB"' in tick(5, 1, 4)[1]
+    assert b't0.txt="jobs"' in tick(4, 6)[1]

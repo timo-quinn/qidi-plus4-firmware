@@ -1014,3 +1014,139 @@ def test_directory_changes_preserve_previews_and_rollback_in_one_transaction(cli
     assert request(files + "directory?path=gcodes/shelf/empty")[0] == 200
     assert request(files + "gcodes/shelf/jobs/b.gcode") == (200, job)
     assert not calls
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory descriptors")
+def test_mounted_usb_library_and_frozen_start(client, tmp_path, monkeypatch):
+    from unofficial.handover import usb
+
+    request, calls, status, server = client
+    media = tmp_path / "mounted"
+    folder = media / "models"
+    folder.mkdir(parents=True)
+    path = folder / "part.gcode"
+    path.write_bytes(JOB)
+    (folder / "other.cfg").write_bytes(b"private")
+    (media / "link.gcode").symlink_to(path)
+    (media / "bad").symlink_to(folder)
+    (media / "hard.gcode").hardlink_to(folder / "other.cfg")
+    os.mkfifo(media / "blocked.gcode")
+    server.usb = usb.Media(media, server)
+    server.usb.refresh()
+    base = "/server/files/"
+    directory = base + "directory?path=gcodes"
+    assert request(directory)[1]["result"]["dirs"][0]["dirname"] == "USB"
+    assert request(directory + "//USB")[1]["result"]["dirs"][0]["dirname"] == "models"
+    [item] = request(base + "list")[1]["result"]
+    name = "USB/models/part.gcode"
+    assert item["path"] == name and item["permissions"] == "r"
+    assert request(base + "gcodes/" + name) == (200, JOB)
+    revision = request(base + "metadata?filename=" + name)[1]["result"]["uuid"]
+    assert request(base + "gcodes/" + name, method="DELETE")[0] == 403
+    assert request(base + "upload", upload(path="USB"))[0] == 403
+    assert request(base + "directory", {"path": "gcodes/USB/new"})[0] == 403
+    assert (
+        request(base + "move", {"source": "gcodes/" + name, "dest": "gcodes/test.gcode"})[0] == 403
+    )
+    assert not calls
+    status["print_stats"]["state"] = "standby"
+    assert request("/printer/print/start", {"filename": name})[0] == 200
+    assert calls == [("start", JOB)]
+    path.write_bytes(JOB + b";changed\n")
+    assert request("/printer/print/start", {"filename": name})[0] == 409
+    server.usb.refresh()
+    with pytest.raises(slicer.Failure, match="changed"):
+        server.start(name, revision)
+    assert (
+        request(base + "copy", {"source": "gcodes/" + name, "dest": "gcodes/local.gcode"})[0] == 200
+    )
+    media.rename(tmp_path / "detached")
+    assert request("/printer/print/start", {"filename": name})[0] == 409
+    server.usb.refresh()
+    assert request(directory + "/USB")[0] == 404
+    assert request(base + "gcodes/local.gcode") == (200, JOB + b";changed\n")
+    assert len(calls) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory descriptors")
+def test_usb_cannot_hide_existing_library_or_fetch_symlink(client, tmp_path):
+    request, _, _, server = client
+    folder = tmp_path / "real"
+    folder.mkdir()
+    link = tmp_path / "usb"
+    link.symlink_to(folder)
+    with pytest.raises(ValueError):
+        slicer.Server(tmp_path, KEY, port=0, usb_directory=link)
+    request("/server/files/upload", upload(path="USB"))
+    from unofficial.handover import usb
+
+    with pytest.raises(ValueError, match="USB"):
+        usb.Media(folder, server)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux media monitor")
+def test_usb_monitor_indexes_only_plate_one_and_releases_detached_cache(client, tmp_path):
+    import time
+
+    _, calls, _, _ = client
+    mount = tmp_path / "test-media"
+    mount.mkdir()
+    with zipfile.ZipFile(mount / "plates.3mf", "w") as archive:
+        archive.writestr("Metadata/plate_1.gcode", JOB)
+        archive.writestr("Metadata/plate_2.gcode", JOB * 2)
+    (mount / "invalid.3mf").write_bytes(b"malformed")
+    with slicer.Server(tmp_path, KEY, port=0, usb_directory=mount) as server:
+        worker = threading.Thread(target=server.serve_forever, args=(0.05,))
+        worker.start()
+        try:
+
+            def wait(predicate):
+                deadline = time.monotonic() + 6
+                while not predicate():
+                    assert time.monotonic() < deadline
+                    time.sleep(0.05)
+
+            name = "USB/plates.3mf"
+            wait(lambda: server.usb.skipped and name in server.usb.versions)
+            files = server.invoke("GET", "/server/files/list", {})
+            assert len(files) == 1 and files[0]["size"] == len(JOB)
+            assert server.invoke("GET", "/server/info", {})["warnings"][-1].startswith(
+                "USB scan incomplete"
+            )
+            assert not server.library.items(True)
+            mount.rename(tmp_path / "ejected")
+            wait(lambda: not server.usb.online and not server.usb.versions)
+            assert server.invoke("GET", "/server/files/list", {}) == [] and not calls
+        finally:
+            server.shutdown()
+            worker.join(5)
+        assert not worker.is_alive()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux media monitor")
+def test_usb_cache_limit_and_shutdown_stop_before_another_read(client, tmp_path, monkeypatch):
+    from unofficial.handover import usb
+
+    _, _, _, server = client
+    root = tmp_path / "mounted"
+    root.mkdir()
+    for name in ("a.gcode", "b.gcode", "c.gcode"):
+        (root / name).write_bytes(JOB)
+    server.usb = usb.Media(root, server)
+    stop = threading.Event()
+    original = server.usb.index
+    attempts = []
+
+    def index(name, key):
+        attempts.append(name)
+        stop.set()
+        return original(name, key)
+
+    monkeypatch.setattr(server.usb, "index", index)
+    server.usb.refresh(stop)
+    assert len(attempts) == 1
+    monkeypatch.setattr(server.usb, "index", original)
+    monkeypatch.setattr(usb, "MAX_CACHE", len(JOB))
+    server.usb.refresh()
+    assert len(server.usb.versions) == 1 and server.usb.skipped == 2
+    assert not server.library.items(True)

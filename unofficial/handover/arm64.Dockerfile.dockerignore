@@ -15,6 +15,7 @@
 !unofficial/handover/printctl.py
 !unofficial/handover/slicer.py
 !unofficial/handover/job_library.py
+!unofficial/handover/usb.py
 !unofficial/handover/job_history.py
 !unofficial/handover/bridge_rpc.py
 !unofficial/handover/camera.py

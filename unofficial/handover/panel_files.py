@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 CATALOG = "panel-library.json"
-LIMIT = 3 * 1024**2
+LIMIT = 4 * 1024**2
 
 
 class Catalog(NamedTuple):
@@ -20,9 +20,10 @@ class Catalog(NamedTuple):
     route: str
     recording: object
     response: list
+    usb: object
 
 
-def publish(work, instance, library, route="", recording=None, response=None):
+def publish(work, instance, library, route="", recording=None, response=None, media=None):
     with library.connect() as db:
         db.execute("BEGIN")
         jobs = {
@@ -32,8 +33,23 @@ def publish(work, instance, library, route="", recording=None, response=None):
             )
         }
         folders = [name for (name,) in db.execute("SELECT name FROM folders ORDER BY name")]
+    online = media.online if media else None
+    if online:
+        with media.library.connect() as db:
+            jobs.update(
+                {
+                    name: [revision, json.loads(details).get("estimated_time")]
+                    for name, revision, details in db.execute(
+                        "SELECT name,id,details FROM jobs ORDER BY name"
+                    )
+                }
+            )
     data = json.dumps(
-        [instance, time.monotonic(), Catalog(jobs, folders, route, recording, response or [])],
+        [
+            instance,
+            time.monotonic(),
+            Catalog(jobs, folders, route, recording, response or [], online),
+        ],
         ensure_ascii=False,
     ).encode()
     if len(data) > LIMIT:
@@ -70,7 +86,9 @@ def read(work, status):
             or not 0 <= time.monotonic() - stamp < 8
             or not isinstance(jobs, dict)
             or not isinstance(folders, list)
-            or len(jobs) > 256
+            or len(jobs) > 512
+            or catalog.usb is not None
+            and type(catalog.usb) is not bool
             or len(folders) > 256
             or not all(isinstance(n, str) for n in folders)
             or not all(
@@ -97,6 +115,7 @@ def label(value):
 
 class Browser:
     def __init__(self):
+        self.root = ""
         self.folder = ""
         self.index = 0
         self.rows = None
@@ -175,6 +194,10 @@ class Browser:
         dirs = set()
         files = []
         for name in [*jobs, *folders]:
+            if not self.root and catalog.usb is not None and name.startswith("USB/"):
+                continue
+            if self.root and not catalog.usb:
+                continue
             if name.startswith(self.folder):
                 child, slash, _ = name[len(self.folder) :].partition("/")
                 if slash or name in folders:
@@ -185,15 +208,16 @@ class Browser:
 
     def render(self, catalog, widget):
         rows = self.entries(catalog)
-        if self.folder and not rows and self.folder[:-1] not in catalog[1]:
-            self.folder = ""
+        if self.folder != self.root and not rows and self.folder[:-1] not in catalog.folders:
+            self.folder = self.root
             self.index = 0
             rows = self.entries(catalog)
         if widget is not None and rows == self.rows:
-            if widget == 6:
-                self.folder = ""
+            if widget in (6, 7):
+                self.root = "USB/" if widget == 7 else ""
+                self.folder = self.root
                 self.index = 0
-            elif widget == 8:
+            elif widget == 8 and self.folder != self.root:
                 self.folder = self.folder[:-1].rpartition("/")[0]
                 if self.folder:
                     self.folder += "/"
@@ -213,7 +237,11 @@ class Browser:
                     self.index = 0
         self.rows = self.entries(catalog)
         self.index = max(0, min(self.index, (len(self.rows) - 1) // 6))
-        lines = ["vis q1,0", f't6.txt="/{label(self.folder)}"']
+        path = "NO USB" if self.root and not catalog.usb else "/" + label(self.folder)
+        lines = ["vis q1,0", f't6.txt="{path}"']
+        normal, pressed = (18, 17) if self.root else (15, 16)
+        for tab in (6, 7):
+            lines.extend((f"b{tab}.picc={normal}", f"b{tab}.picc2={pressed}"))
         shown = self.rows[self.index * 6 :][:6]
         for row in range(6):
             if row < len(shown):
@@ -225,7 +253,7 @@ class Browser:
                 (f't{row}.txt="{label(name)}"', f"b{row}.picc={normal}", f"b{row}.picc2={pressed}")
             )
         for button, enabled in (
-            (8, bool(self.folder)),
+            (8, self.folder != self.root),
             (9, self.index > 0),
             (10, (self.index + 1) * 6 < len(self.rows)),
         ):

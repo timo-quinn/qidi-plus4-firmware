@@ -21,10 +21,19 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import bridge_rpc, camera, printctl, studio, timelapse
+    from . import bridge_rpc, camera, printctl, studio, timelapse, usb
     from . import panel_files as catalog
     from .job_history import History
-    from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job, validate_parts
+    from .job_library import (
+        MAX_JOB,
+        RESERVE,
+        Failure,
+        Library,
+        Queue,
+        inspect_job,
+        relative,
+        validate_parts,
+    )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bridge_rpc
@@ -33,8 +42,18 @@ else:
     import printctl
     import studio
     import timelapse
+    import usb
     from job_history import History
-    from job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job, validate_parts
+    from job_library import (
+        MAX_JOB,
+        RESERVE,
+        Failure,
+        Library,
+        Queue,
+        inspect_job,
+        relative,
+        validate_parts,
+    )
 
 CHUNK = 65536
 MAX_FIELDS = 8192
@@ -183,6 +202,7 @@ class Server(ThreadingHTTPServer):
         recording=None,
         panel_files=False,
         panel_start=False,
+        usb_directory=None,
     ):
         if panel_start and (
             not control
@@ -215,6 +235,7 @@ class Server(ThreadingHTTPServer):
             self.inbox = tempfile.TemporaryDirectory(dir=work)
             self.resources.callback(self.inbox.cleanup)
             self.library = Library(Path(self.inbox.name), library)
+            self.usb = usb.Media(usb_directory, self) if usb_directory else None
             if library is not None:
                 # Only one process may reconcile a library with Klippy.
                 import fcntl
@@ -254,6 +275,7 @@ class Server(ThreadingHTTPServer):
                 Path(self.inbox.name).name if self.panel_start else "",
                 self.recorder.settings["enabled"] if self.recorder else None,
                 self.panel_response,
+                self.usb,
             )
 
     def _panel_loop(self, channel):
@@ -322,7 +344,7 @@ class Server(ThreadingHTTPServer):
                     require(
                         self.recorder
                         and type(enabled) is bool
-                        and self.library.metadata(name)["uuid"] == revision
+                        and self.source(name).metadata(name)["uuid"] == revision
                     )
                     with self.recorder.lock:
                         require(self.recorder.settings["enabled"] is enabled)
@@ -381,12 +403,21 @@ class Server(ThreadingHTTPServer):
     def serve_forever(self, poll_interval=0.5):
         stop = threading.Event()
         monitor = threading.Thread(target=self._monitor, args=(stop,), daemon=True)
+        media = (
+            threading.Thread(target=self.usb.monitor, args=(stop,), daemon=True)
+            if self.usb
+            else None
+        )
+        if media:
+            media.start()
         monitor.start()
         try:
             super().serve_forever(poll_interval)
         finally:
             stop.set()
             monitor.join()
+            if media:
+                media.join()
 
     def server_close(self):
         self.closing.set()
@@ -436,16 +467,21 @@ class Server(ThreadingHTTPServer):
         self.queue.check_claims()
         self.history.observe(self.snapshot(), force=True)
         mode = self.mode()
-        metadata = self.library.metadata(name)
+        library = self.source(name)
+        metadata = library.metadata(name)
+        if self.usb and library is self.usb.library:
+            self.usb.verify(name, metadata["uuid"])
         if expected is not None and expected != metadata["uuid"]:
             raise Failure(409, "Upload changed")
 
         def staged(source):
+            if self.usb and library is self.usb.library:
+                self.usb.verify(name, metadata["uuid"])
             if before_dispatch:
                 before_dispatch()
             self.history.stage(source, metadata)
 
-        with self.library.select(name, self.profile(mode), metadata["uuid"]) as path:
+        with library.select(name, self.profile(mode), metadata["uuid"]) as path:
             if mode != self.mode():
                 raise Failure(409, "Print mode changed")
             with self.queue.dispatch(ticket) if ticket else contextlib.nullcontext():
@@ -517,19 +553,40 @@ class Server(ThreadingHTTPServer):
         finally:
             self.lock.release()
 
+    extract_plate = staticmethod(select_plate)
+
+    def source(self, name):
+        return self.usb.library if self.usb and usb.reserved(name) else self.library
+
+    def writable(self, name):
+        if self.usb and usb.reserved(name):
+            raise Failure(403, "USB is read only")
+
+    def prepare_upload(self, library, name, path):
+        mode = self.mode()
+        metadata = inspect_job(path)
+        if self.studio_profile:
+            translated = path.with_suffix(".translated")
+            if shutil.disk_usage(path.parent).free < path.stat().st_size + RESERVE:
+                raise Failure(507, "Insufficient runtime storage")
+            studio.translate(path, translated, mode)
+            path = translated
+        if (
+            self.usb
+            and library is self.usb.library
+            and (
+                sum(item["size"] for item in library.items(False).values()) + path.stat().st_size
+                > usb.MAX_CACHE
+            )
+        ):
+            raise Failure(507, "Media cache full")
+        return library.publish(name, path, self.profile(mode), metadata)
+
     def store(self, stream, length, boundary):
         with self.exclusive(), tempfile.TemporaryDirectory(dir=self.inbox.name) as tmp:
             name, path, start = receive(stream, length, boundary, Path(tmp))
-            mode = self.mode()
-            metadata = inspect_job(path)
-            if self.studio_profile:
-                translated = path.with_suffix(".translated")
-                if shutil.disk_usage(path.parent).free < path.stat().st_size + RESERVE:
-                    raise Failure(507, "Insufficient runtime storage")
-                studio.translate(path, translated, mode)
-                path.unlink()
-                path = translated
-            old, identity = self.library.publish(name, path, self.profile(mode), metadata)
+            self.writable(name)
+            old, identity = self.prepare_upload(self.library, name, path)
             path.unlink()
             change = {
                 "item": dict(self.item(name), root="gcodes"),
@@ -593,7 +650,12 @@ class Server(ThreadingHTTPServer):
                     "failed_components": [],
                     "registered_directories": ["gcodes"]
                     + (["timelapse", "timelapse_frames"] if self.recorder else []),
-                    "warnings": ["Independent Plus4 bridge with a limited command set"],
+                    "warnings": ["Independent Plus4 bridge with a limited command set"]
+                    + (
+                        ["USB scan incomplete. Check job formats, limits and storage."]
+                        if self.usb and self.usb.skipped
+                        else []
+                    ),
                     "websocket_count": self.events.count(),
                     "klippy_connected": True,
                     "klippy_state": state,
@@ -614,7 +676,7 @@ class Server(ThreadingHTTPServer):
                 return self.history.jobs(params, single=path.endswith("/job"))
             if path in ("/server/files/metadata", "/server/files/thumbnails"):
                 require(set(params) == {"filename"})
-                return self.library.metadata(
+                return self.source(params["filename"]).metadata(
                     params["filename"], thumbnails=path.endswith("/thumbnails")
                 )
             if path == QUEUE + "status":
@@ -636,7 +698,10 @@ class Server(ThreadingHTTPServer):
                 ):
                     return self.recorder.files(params["root"], self.control)
                 require(params in ({}, {"root": "gcodes"}))
-                return list(self.library.items(self.control).values())
+                items = self.library.items(self.control)
+                if self.usb:
+                    items.update(self.usb.library.items(False))
+                return list(items.values())
             if path == "/server/files/directory":
                 require(
                     params.keys() <= {"path", "extended"}
@@ -648,11 +713,17 @@ class Server(ThreadingHTTPServer):
                     "timelapse_frames",
                 ):
                     return self.recorder.directory(directory, self.control)
-                return self.library.directory(
-                    directory,
-                    self.control,
-                    params.get("extended") == "true",
-                )
+                if directory.startswith("gcodes//"):
+                    directory = "gcodes/" + directory[8:]
+                extended = params.get("extended") == "true"
+                if self.usb and usb.reserved(directory[7:]) and directory.startswith("gcodes/"):
+                    return self.usb.directory(directory, extended)
+                result = self.library.directory(directory, self.control, extended)
+                if self.usb and self.usb.online and directory.rstrip("/") == "gcodes":
+                    result["dirs"].append(
+                        {"dirname": "USB", "permissions": "r", "size": 0, "modified": 0}
+                    )
+                return result
             raise Failure(404, "Unknown endpoint")
         if not self.control:
             raise Failure(403, "Read-only bridge")
@@ -667,9 +738,23 @@ class Server(ThreadingHTTPServer):
                             and params["force"] in ("false", "False", False)
                         )
                     )
+                    if self.usb:
+                        self.writable(relative(params["path"]))
                     change = self.library.folder(params["path"], method == "POST")
                 else:
                     require(method == "POST" and set(params) == {"source", "dest"})
+                    if self.usb:
+                        source = relative(params["source"])
+                        dest = relative(params["dest"], True)
+                        self.writable(dest)
+                        if usb.reserved(source):
+                            if path.endswith("/move"):
+                                raise Failure(403, "USB is read only")
+                            change = self.usb.copy(source, dest)
+                            self.events.publish("notify_filelist_changed", change)
+                            return change
+                        if not dest and source.rsplit("/", 1)[-1] == "USB":
+                            raise Failure(403, "USB is read only")
                     stats = self.snapshot()["status"]["print_stats"]
                     active = (
                         self.history.label(stats.get("filename", ""))
@@ -712,7 +797,9 @@ class Server(ThreadingHTTPServer):
                 raise Failure(404, "Unknown endpoint")
             require(not params)
             with self.exclusive():
-                deleted = self.library.delete(unquote(path[len(FILES) :], errors="strict"))
+                name = unquote(path[len(FILES) :], errors="strict")
+                self.writable(name)
+                deleted = self.library.delete(name)
                 self.events.publish("notify_filelist_changed", deleted)
                 return deleted
         require(method == "POST")
@@ -779,7 +866,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def download(self, name):
-        library = self.server.library
+        library = self.server.source(name)
         with contextlib.ExitStack() as stack:
             if ".thumbs" in name.split("/"):
                 data = library.preview(name)
@@ -990,6 +1077,9 @@ def main():
         action="store_true",
         help="Allow paired print starts and recording switches with --control",
     )
+    parser.add_argument(
+        "--usb", type=Path, help="Read trusted jobs from a dedicated mounted directory"
+    )
     args = parser.parse_args()
     if args.panel_start and not args.control:
         parser.error("--panel-start requires --control")
@@ -1009,6 +1099,7 @@ def main():
         recording=args.timelapse,
         panel_files=args.panel_files,
         panel_start=args.panel_start,
+        usb_directory=args.usb,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")
