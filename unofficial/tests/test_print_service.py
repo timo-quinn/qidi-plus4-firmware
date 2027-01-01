@@ -1576,3 +1576,146 @@ def test_touchscreen_warmup_cancel_binds_current_panel_job_and_wait(gate, change
         with pytest.raises(ValueError):
             handle(req)
         assert not replies and not stopped
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing-plan",
+        "occupied",
+        "absent",
+        "counter",
+        "encoder",
+        "inlet",
+        "outside",
+        "low-lift",
+        "disconnect",
+        "modified",
+        "abort",
+        "ok",
+    ],
+)
+def test_prepare_auto_requires_unchanged_clear_supply_and_measured_travel(
+    preparation, monkeypatch, tmp_path, fault
+):
+    from unofficial.handover import colours
+    from unofficial.printer import job, plus4_job
+
+    monkeypatch.setitem(sys.modules, "extras.plus4_job", plus4_job)
+    monkeypatch.setitem(sys.modules, "extras.plus4_job_check", job)
+    gate = preparation
+    staged = tmp_path / "tmp123.gcode"
+    staged.write_bytes(b"PRINT_START BED=50 HOTEND=205\nT1\nT0\nPRINT_END\n")
+    monkeypatch.setattr(printctl, "stage", lambda *args: staged.name)
+    sd = SimpleNamespace(
+        current_file=None,
+        file_position=0,
+        is_active=lambda: False,
+        get_status=lambda t: gate.obj["virtual_sdcard"],
+    )
+    sd._reset_file = lambda: setattr(sd, "current_file", None)
+    check = SimpleNamespace(chamber=False, _lines=lambda f, size: iter(f))
+    data = {
+        "present": [fault != "absent", True, False, False],
+        "lane_changes": [0] * 4,
+        "online": True,
+        "path_changes": 0,
+        "motion_edges": 0,
+    }
+    switch = {"filament_detected": False}
+    guard = SimpleNamespace(
+        slot=None,
+        reason=None,
+        get_status=lambda t: {"state": "disarmed", "latched": False},
+        _observe=lambda t, require_filament: (
+            {},
+            [0] if fault == "occupied" else [],
+            [0],
+            [(tuple(data["lane_changes"]), data["motion_edges"])],
+        ),
+    )
+    objects = {
+        "virtual_sdcard": sd,
+        "plus4_job": check,
+        "plus4_box_guard": guard,
+        colours.BOX: SimpleNamespace(changed=-5, get_status=lambda t: data),
+        colours.SWITCH: SimpleNamespace(get_status=lambda t: switch),
+    }
+    lookup = gate.printer.lookup_object
+    gate.printer.lookup_object = lambda key, *a: objects.get(key) or lookup(key, *a)
+    c = colours.Colours.__new__(colours.Colours)
+    gate.device.colours = c
+    gate.device.slot = "slot0"
+    gate.device.loader = None
+    c.lookup = gate.printer.lookup_object
+    c.guard = guard
+    c.job = check
+    c.reactor = gate.printer.get_reactor()
+    c.phase = "idle"
+    c.tool = gate.tool
+    c.automatic = {"engage_mm": 0.5}
+    if fault != "missing-plan":
+        c.automatic["prepare"] = {"area": [8, 8, 25, 25], "travel_z": 8}
+    c.profile = {"automatic": c.automatic, "tools": {"T0": "slot0", "T1": "slot1"}, "hotend": 205}
+    c.path = SimpleNamespace(points={"entry": (10, 10)}, z=1)
+    pos = [26 if fault == "outside" else 21, 22, 7.5 if fault == "low-lift" else 5, 3]
+    gate.tool.get_position = lambda: pos.copy()
+    moves = []
+    feeds = []
+    with staged.open("r+", encoding="ascii") as selected:
+
+        def move(target, speed):
+            assert gate.locked and speed == 5 and target[3] == 3
+            moves.append(target)
+            pos[:] = target
+            if fault == "disconnect":
+                gate.closed = True
+            if fault == "modified":
+                selected.seek(0, 2)
+                selected.write("; revised\n")
+                selected.flush()
+            if fault == "abort":
+                gate.sample = 1
+                assert gate.run("abort-prepare") == {"phase": "stopping", "step": "entry"}
+
+        def after(command):
+            if command == "M23 " + staged.name:
+                sd.current_file = selected
+                gate.obj["virtual_sdcard"]["file_path"] = staged.name
+            if command == "Z_TILT_ADJUST":
+                if fault == "counter":
+                    data["lane_changes"][0] += 2
+                if fault == "encoder":
+                    data["motion_edges"] += 1
+                if fault == "inlet":
+                    switch["filament_detected"] = True
+
+        def feed(selection, stamp, plan, client):
+            assert gate.locked and selection is sd.current_file is selected
+            assert stamp == plus4_job._stamp(selected) and selected.tell() == 0
+            assert not client.is_closed()
+            assert pos == [10, 10, 1, 3]
+            feeds.append(plan.lanes)
+
+        gate.after = after
+        gate.tool.manual_move = move
+        c.begin_feed = feed
+        if fault == "ok":
+            result = printctl.operate(tmp_path, "prepare-auto", staged)
+            assert result == {"phase": "started", "step": None}
+            assert feeds == [["slot1", "slot0"]]
+            assert moves[0] == [21, 22, 8, 3]
+            assert all(m[2] == 8 for m in moves if m[:2] != [10, 10])
+        else:
+            with pytest.raises(ValueError):
+                printctl.operate(tmp_path, "prepare-auto", staged)
+            assert not feeds and sd.current_file is None
+            if fault in ("missing-plan", "occupied", "absent"):
+                assert "G28" not in gate.commands
+            if fault in ("counter", "encoder", "inlet"):
+                assert "BED_MESH_CALIBRATE" not in gate.commands
+            if fault in ("disconnect", "modified", "abort"):
+                assert len(moves) == 1 and gate.commands[-1] == "BED_MESH_CLEAR"
+            else:
+                assert not moves
+        assert not gate.locked and "M24" not in gate.commands

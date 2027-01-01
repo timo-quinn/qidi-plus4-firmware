@@ -348,6 +348,9 @@ def load_config(config):
                     nonlocal drained
                     previous = tool.get_position()[3]
                     move(target, speed)
+                    # Homing and probing can pass only a partial XYZ target.
+                    if len(target) < 4 or target[3] is None:
+                        return
                     phase = devices.colours.phase
                     if phase == "end_parking" and (Path.cwd() / "end-abort").exists():
                         # File-output wait_moves does not sleep for the lift.
@@ -919,22 +922,25 @@ def exercise(work, process, guarded):
         print("Verified dashboard extrusion, retract, mode restoration and cooldown", flush=True)
         return
     if (work / "prepare").exists():
+        action = "prepare-auto" if guarded else "prepare-start"
+        if guarded:
+            time.sleep(2.5)
         assert status()["toolhead"]["homed_axes"] == ""
         invalid = work / "unmapped.gcode"
         invalid.write_bytes(b"PRINT_START BED=50 HOTEND=205\nT3\nPRINT_END\n")
         try:
-            printctl.operate(work, "prepare-start", invalid)
+            printctl.operate(work, action, invalid)
         except RuntimeError as error:
             assert "Klippy rejected" in str(error)
         else:
-            raise AssertionError("Unmapped external-spool tool accepted")
+            raise AssertionError("Unmapped tool accepted")
         refused = status()
         assert refused["plus4_handover"]["preparation"]["step"] == "preflight"
         assert refused["toolhead"]["homed_axes"] == ""
         assert refused["virtual_sdcard"]["file_path"] is None
         print("Verified cold rejection of unmapped tool before homing", flush=True)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            task = pool.submit(printctl.operate, work, "prepare-start", work / "test.gcode")
+            task = pool.submit(printctl.operate, work, action, work / "test.gcode")
             wait(lambda: (work / "first-probe").exists())
             assert not api(work, "plus4/ownership", action="seal")["sealed"]
             assert printctl.operate(work, "abort-prepare") == {"phase": "stopping", "step": "mesh"}
@@ -971,6 +977,7 @@ def exercise(work, process, guarded):
             pass
         finally:
             os.close(fd)
+    if (work / "prepare").exists() and not guarded:
         assert printctl.operate(work, "prepare-start", work / "test.gcode")["phase"] == "started"
         wait(lambda: status()["print_stats"]["state"] == "paused")
         assert status()["gcode_macro M600"]["pending"]
@@ -985,7 +992,13 @@ def exercise(work, process, guarded):
         return
     if guarded in AUTOMATIC:
         time.sleep(2.5)
-        if (work / "remote").exists():
+        if (work / "prepare").exists():
+            result = printctl.operate(work, "prepare-auto", work / "test.gcode")
+            assert result == {"phase": "started", "step": None}
+            assert status()["plus4_handover"]["colour"]["phase"] == "initial_stable"
+            assert len(status()["bed_mesh"]["mesh_matrix"]) == 25
+            print("Verified cold mesh, entry travel and automatic feed", flush=True)
+        elif (work / "remote").exists():
             remote_start(work, [0, 1])
         elif guarded == "cascade":
             slicer_start(work)
@@ -1613,9 +1626,9 @@ def simulate(payload, work, guarded):
     if guarded in ("remote", "remote-auto"):
         (work / "remote").touch()
         guarded = "auto" if guarded == "remote-auto" else False
-    if guarded == "prepare":
+    if guarded in ("prepare", "prepare-auto"):
         (work / "prepare").touch()
-        guarded = False
+        guarded = "auto" if guarded == "prepare-auto" else False
     profile = {
         "stage": "commission",
         "probe": "stock",
@@ -1688,6 +1701,11 @@ def simulate(payload, work, guarded):
         }
         if guarded != "colour":
             options["colours"]["automatic"] = {"release_mm": 0.5, "engage_mm": 0.5}
+            if (work / "prepare").exists():
+                options["colours"]["automatic"]["prepare"] = {
+                    "area": [8, 8, 292, 292],
+                    "travel_z": 8,
+                }
             for limits in lanes.values():
                 limits["gap_mm"] = 0.5
             if guarded == "spare":
@@ -1911,6 +1929,7 @@ if __name__ == "__main__":
         "cancel",
         "recover",
         "prepare",
+        "prepare-auto",
         "remote",
         "remote-controls",
         "dashboard",

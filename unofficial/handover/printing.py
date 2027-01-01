@@ -171,7 +171,15 @@ def check_colours(profile, machine, box, slot):
         require(
             isinstance(auto, dict)
             and set(auto)
-            - {"spares", "motion_distance", "runout", "transit", "end_unload", "purge_by_tool_mm"}
+            - {
+                "spares",
+                "motion_distance",
+                "runout",
+                "transit",
+                "end_unload",
+                "prepare",
+                "purge_by_tool_mm",
+            }
             == {"engage_mm", "release_mm"}
             and all(
                 type(auto[k]) in (int, float) and 0.25 <= auto[k] <= 50
@@ -189,7 +197,7 @@ def check_colours(profile, machine, box, slot):
         )
         if "runout" in auto:
             check_runout(auto, profile["service"])
-        for name in ("transit", "end_unload"):
+        for name in ("transit", "end_unload", "prepare"):
             if name in auto:
                 check_transit(auto[name], profile["service"])
     tools = profile["tools"]
@@ -436,7 +444,7 @@ def valid_mesh(matrix, size):
 
 
 class Preparation:
-    """One attended stock-probe cycle, optionally holding a single-spool selection."""
+    """One attended stock-probe cycle, optionally holding a staged job."""
 
     steps = (
         ("clear", "BED_MESH_CLEAR"),
@@ -452,7 +460,7 @@ class Preparation:
         self.started = None
         self.cancel = False
         self.client = None
-        self.selection = None
+        self.selection = self.supply = None
         printer.register_event_handler("probe:update_results", self.probe)
 
     def probe(self, results):
@@ -484,13 +492,24 @@ class Preparation:
             return
         gcode = lookup("gcode")
         mutex = gcode.get_mutex()
-        start = action == "prepare-start"
+        automatic = action == "prepare-auto"
+        start = automatic or action == "prepare-start"
         if start:
             name = req.get_str("filename")
-            if device.slot or device.colours or not re.fullmatch(r"tmp[a-z0-9_]+\.gcode", name):
+            if not re.fullmatch(r"tmp[a-z0-9_]+\.gcode", name):
+                raise req.error("Expected a staged job")
+            if automatic:
+                colour = device.colours
+                if not (
+                    device.slot and colour and colour.automatic and "prepare" in colour.automatic
+                ):
+                    raise req.error(
+                        "Expected an automatic profile with measured preparation travel"
+                    )
+            elif device.slot or device.colours:
                 raise req.error("Expected a staged external-spool job")
         if (
-            action not in ("prepare", "prepare-start")
+            action not in ("prepare", "prepare-start", "prepare-auto")
             or mutex.test()
             or lookup("beacon", None) is not None
         ):
@@ -512,6 +531,8 @@ class Preparation:
                     sd = lookup("virtual_sdcard")
                     job = lookup("plus4_job")
                     require(sd.current_file is None, "Job already selected")
+                    if automatic:
+                        self.supply = colour.clear_supply(now)
                     gcode.run_script_from_command("M23 " + name)
                     self.selection = sd.current_file
                     require(
@@ -519,18 +540,39 @@ class Preparation:
                         "Unexpected selection",
                     )
                     stamp = _stamp(self.selection)
-                    report = inspect_job(
-                        job._lines(self.selection, stamp[-1]), {}, chamber=job.chamber
-                    )
-                    self.selection.seek(0)
-                    require(report["ok"] and stamp == _stamp(self.selection), "Invalid staged job")
+                    if automatic:
+                        plan = colour.scan_selection(self.selection, stamp)
+                    else:
+                        report = inspect_job(
+                            job._lines(self.selection, stamp[-1]), {}, chamber=job.chamber
+                        )
+                        self.selection.seek(0)
+                        require(report["ok"], "Invalid staged job")
+                    require(stamp == _stamp(self.selection), "Staged job changed")
                     self.check(device, client, selecting=True)
                 for step, command in self.steps:
                     state["step"] = step
                     gcode.run_script_from_command(command)
                     lookup("toolhead").wait_moves()
                     self.check(device, client, step)
-                if start:
+                if automatic:
+                    state["step"] = "entry"
+
+                    def check_entry():
+                        self.check(device, client, "mesh")
+                        require(stamp == _stamp(self.selection), "Staged job changed")
+
+                    colour.approach(check_entry)
+                    check_entry()
+                    self.started = self.client = None
+                    state.update(phase="dispatching", step="feed")
+                    colour.reset_start()
+                    try:
+                        colour.begin_feed(self.selection, stamp, plan, client)
+                    except Exception as exc:
+                        colour.fail(exc)
+                        raise
+                elif start:
                     require(stamp == _stamp(self.selection), "Staged job changed")
                     # From this point use normal SD cancellation. The native
                     # start scans the same descriptor again under this lock.
@@ -547,7 +589,7 @@ class Preparation:
                     sd._reset_file()
                 # A rejected or interrupted last sample must not enable print start.
                 if (
-                    state["step"] in ("mesh", "start")
+                    state["step"] in ("mesh", "entry", "feed", "start")
                     and self.printer.get_state_message()[1] == "ready"
                 ):
                     gcode.run_script_from_command("BED_MESH_CLEAR")
@@ -557,7 +599,7 @@ class Preparation:
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise req.error("Preparation refused or interrupted") from exc
         finally:
-            self.started = self.client = self.selection = None
+            self.started = self.client = self.selection = self.supply = None
             mutex.unlock(None, None, None)
 
     def check(self, device, client, step=None, *, probing=False, selecting=False):
@@ -585,6 +627,8 @@ class Preparation:
                 and (not device.loader or device.loader.phase == "idle"),
                 "Check Box state",
             )
+        if self.supply is not None:
+            require(device.colours.clear_supply(now) == self.supply, "Box supply changed")
         if step is None:
             return
         mesh = lookup("bed_mesh").get_status(now)

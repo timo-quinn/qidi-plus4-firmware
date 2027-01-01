@@ -167,9 +167,9 @@ def colour_request(work, action, filename=None):
 
 
 def operate(work, action, source=None, *, staged=None, remote=None):
-    if action in ("prepare", "prepare-start", "abort-prepare"):
+    if action in ("prepare", "prepare-start", "prepare-auto", "abort-prepare"):
         options = {}
-        if action == "prepare-start":
+        if action in ("prepare-start", "prepare-auto"):
             if not source:
                 raise ValueError("A trusted job is required")
             options["filename"] = stage(work, source)
@@ -180,7 +180,7 @@ def operate(work, action, source=None, *, staged=None, remote=None):
             action=action,
             instance=current["status"]["plus4_handover"]["instance"],
             sample=current["eventtime"],
-            timeout=3 if action == "abort-prepare" else 2110,
+            timeout={"abort-prepare": 3, "prepare-auto": 4260}.get(action, 2110),
             **options,
         )
     if action in ("cancel", "cooldown"):
@@ -396,6 +396,7 @@ def main():
             "trace-load",
             "prepare",
             "prepare-start",
+            "prepare-auto",
             "abort-prepare",
             *START,
             "confirm-loaded",
@@ -410,9 +411,9 @@ def main():
     args = parser.parse_args()
     if os.geteuid() == 0 or WORK.stat().st_uid != os.geteuid():
         parser.error("Run as the local print service user")
-    if (args.action in (*START, "prepare-start")) != bool(args.job):
+    if (args.action in (*START, "prepare-start", "prepare-auto")) != bool(args.job):
         parser.error(
-            "Use --job only and always with prepare-start, start, start-colour or start-auto"
+            "Use --job only and always with prepare-start, prepare-auto, start, start-colour or start-auto"
         )
     if args.action not in ("status", "trace-load") and not args.yes:
         parser.error("Explicit --yes required for printer controls")

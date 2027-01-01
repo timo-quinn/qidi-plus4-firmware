@@ -1127,23 +1127,24 @@ def test_decimal_encoder_limit_never_allows_an_extra_step():
     assert rig.moves == [0.3, 0.6, 0.9] and rig.disabled
 
 
-def test_end_unload_requires_explicit_measured_route(reserve):
+@pytest.mark.parametrize("name", ["end_unload", "prepare"])
+def test_automatic_service_requires_explicit_measured_route(reserve, name):
     doc = json.loads(reserve.read_text())
-    assert "end_unload" not in read(reserve)["automatic"]
+    assert name not in read(reserve)["automatic"]
     for invalid in (
         True,
         {},
         {"area": [8, 8, 20, 20], "travel_z": 1},
         {"area": [11, 11, 20, 20], "travel_z": 6},
     ):
-        doc["automatic"]["end_unload"] = invalid
+        doc["automatic"][name] = invalid
         reserve.write_text(json.dumps(doc))
         with pytest.raises(ValueError):
             read(reserve)
     plan = {"area": [8, 8, 20, 20], "travel_z": 6}
-    doc["automatic"]["end_unload"] = plan
+    doc["automatic"][name] = plan
     reserve.write_text(json.dumps(doc))
-    assert read(reserve)["automatic"]["end_unload"] == plan
+    assert read(reserve)["automatic"][name] == plan
 
 
 @pytest.mark.parametrize("end", ["PRINT_END", "END_PRINT"])

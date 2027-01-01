@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import uuid
+from typing import NamedTuple
 
 from unofficial.printer.service import ServicePath
 
@@ -227,6 +228,15 @@ def route(tool, profile, mapping, initial, current):
     raise ValueError("Missing lane without an available spare")
 
 
+class FeedPlan(NamedTuple):
+    terminal: tuple
+    inventory: dict
+    mapping: dict
+    lanes: list
+    path_changes: int
+    lane_changes: list
+
+
 class Colours:
     automatic = recovery = transit = None
     finishing = False
@@ -347,19 +357,13 @@ class Colours:
                     or self.guard.slot != (None if self.automatic else self.profile["tools"]["T0"])
                 ):
                     raise req.error("Check the staged job and initial tool")
-                self.abort = False
-                self.reason = self.unloaded_slot = None
-                self.completed = self.recoveries = 0
-                self.recovery = self.transit = None
+                self.reset_start()
                 if self.automatic:
-                    self.client = req.get_client_connection()
                     try:
-                        self.initial_load(name)
+                        self.initial_load(name, req.get_client_connection())
                     except Exception as exc:
                         self.fail(exc)
                         raise req.error("Automatic start refused. Inspect the printer.") from exc
-                    finally:
-                        self.client = None
                 else:
                     self.gcode.run_script_from_command("SDCARD_PRINT_FILE FILENAME=" + name)
                     self.file = self.job.selected
@@ -387,7 +391,13 @@ class Colours:
                     self.client = None
             req.send(self.status())
 
-    def initial_load(self, name):
+    def reset_start(self):
+        self.abort = False
+        self.reason = self.unloaded_slot = None
+        self.completed = self.recoveries = 0
+        self.recovery = self.transit = None
+
+    def initial_load(self, name, client):
         from extras.plus4_job import _stamp
 
         now = self.reactor.monotonic()
@@ -402,44 +412,81 @@ class Colours:
         self.at(self.path.points["entry"])
         self.gcode.run_script_from_command("M23 " + name)
         self.file = self.sd.current_file
-        self.original = _stamp(self.file)
+        original = _stamp(self.file)
+        plan = self.scan_selection(self.file, original)
+        self.begin_feed(self.file, original, plan, client)
+
+    def scan_selection(self, selected, original):
         try:
-            required, self.terminal = automatic_job(
-                self.job._lines(self.file, self.original[-1]),
+            required, terminal = automatic_job(
+                self.job._lines(selected, original[-1]),
                 self.profile["tools"],
                 self.job.chamber,
                 self.profile["hotend"],
             )
         finally:
-            self.file.seek(0)
+            selected.seek(0)
+        box = self.lookup(BOX)
         data = box.get_status(self.reactor.monotonic())
         require(
             box.changed is not None and self.reactor.monotonic() - box.changed >= 2,
             "Box inputs changed during preflight",
         )
-        self.initial = inventory(data)
+        initial = inventory(data)
         mapping = self.profile["tools"].copy()
-        self.required = []
+        lanes = []
         # Preserve first-use order even when the initial tool needs a spare.
         for tool in required:
-            mapping[tool] = route(tool, self.profile, mapping, self.initial, self.initial)
-            self.required.append(mapping[tool])
+            mapping[tool] = route(tool, self.profile, mapping, initial, initial)
+            lanes.append(mapping[tool])
+        return FeedPlan(
+            terminal, initial, mapping, lanes, data["path_changes"], list(data["lane_changes"])
+        )
+
+    def clear_supply(self, now):
+        sample = self.guard._observe(now, require_filament=False)
+        changed = self.lookup(BOX).changed
+        require(
+            not sample[1]
+            and self.guard.slot is None
+            and self.guard.reason is None
+            and self.lookup(SWITCH).get_status(now)["filament_detected"] is False
+            and changed is not None
+            and now - changed >= 2,
+            "Expected stable empty paths before preparation",
+        )
+        return sample
+
+    def approach(self, check):
+        plan = self.automatic["prepare"]
+        entry = (*self.path.points["entry"], self.path.z)
+        points = runout.itinerary(plan, tuple(self.tool.get_position()[:3]), entry)
+        runout.travel(self.tool, points, check)
+        self.at(self.path.points["entry"])
+
+    def begin_feed(self, selected, original, plan, client):
+        self.client = client
+        self.file, self.original = selected, original
+        self.terminal, self.initial, self.required = plan.terminal, plan.inventory, plan.lanes
+        self.before, self.counters = plan.path_changes, plan.lane_changes
         # Publish one mapping to the pinned guard, SD preflight and touchscreen.
-        self.tools.mapping = mapping
+        self.tools.mapping = plan.mapping
         self.dest = self.origin = self.required[0]
-        self.before, self.counters = data["path_changes"], list(data["lane_changes"])
         self.phase = "initial_feed"
         self.deadline = self.reactor.monotonic() + 1200
-        exchange(
-            self.lookup("plus4_handover plus4_lane" + self.dest[-1]),
-            self.tool,
-            self.reactor,
-            self.initial_sample,
-            self.profile["lanes"][self.dest],
-            self.profile["park_mm"],
-            True,
-            self.automatic,
-        )
+        try:
+            exchange(
+                self.lookup("plus4_handover plus4_lane" + self.dest[-1]),
+                self.tool,
+                self.reactor,
+                self.initial_sample,
+                self.profile["lanes"][self.dest],
+                self.profile["park_mm"],
+                True,
+                self.automatic,
+            )
+        finally:
+            self.client = None
         self.phase = "initial_stable"
         self.deadline = self.reactor.monotonic() + 30
 
@@ -448,6 +495,7 @@ class Colours:
 
         stamp = _stamp(self.file)
         now = self.reactor.monotonic()
+        mesh = self.lookup("bed_mesh").get_status(now)["mesh_matrix"]
         require(
             not self.abort
             and now < self.deadline
@@ -464,7 +512,8 @@ class Colours:
             and not self.guard.pause.pause_command_sent
             and self.tool.get_status(now)["homed_axes"] == "xyz"
             and self.lookup("z_tilt").get_status(now)["applied"] is True
-            and self.lookup("bed_mesh").get_status(now)["mesh_matrix"],
+            and mesh
+            and mesh[0],
             "Initial feed interrupted",
         )
         self.at(self.path.points["entry"])

@@ -320,6 +320,7 @@ They accept raw Klipper commands beyond this helper's checks.
 | `confirm-loaded` | After manually checking the configured lane, path and inlet, arm the guard with two seconds of stable evidence. Repeat after clearing a runout. |
 | `disarm` | Clear supervision while idle after cancellation or completion. |
 | `prepare-start --job FILE` | Check one external-spool job, run attended cold preparation and start the selected job automatically after a successful mesh. |
+| `prepare-auto --job FILE` | Run [attended Box preparation and start](#attended-box-preparation-and-start) with a separately measured approach to the service station. |
 | `start --job FILE` | Copy a trusted job to temporary storage and request native SD preflight. |
 | `start-colour --job FILE` | Request SD preflight and enable supervised changes for this job only. |
 | `start-auto --job FILE` | Start a commissioned automatic job from a clear path. Keep the client connected through the initial feed. |
@@ -378,8 +379,8 @@ On a commissioned external-spool printer with a qualified stock probe,
 a print. Check the job, filament, nozzle, bed and clearances first.
 Only use this after qualifying the full preparation and print sequence
 separately. Remain present. **The job can heat and move immediately after
-probing without another confirmation.** Beacon and Box profiles must use
-their separate preparation and start procedures.
+probing without another confirmation.** This command rejects Beacon and
+Box profiles.
 
 The local client stages the file before requesting the cycle. Klipper holds
 the command lock and checks the selected file before homing. Throughout
@@ -399,6 +400,38 @@ The packaged rehearsal rejects an unmapped tool before homing, aborts
 a selected job at a synthetic probe trigger, then runs a complete cold
 cycle and a combined start through a filament pause and print end.
 Physical trigger accuracy, thermal drift and clearance remain unverified.
+
+### Attended Box preparation and start
+
+**Simulation only.** `printctl.py prepare-auto --job FILE --yes` links the
+qualified stock-probe cycle to [automatic multicolour printing](#automatic-multicolour-printing).
+It has no remote or slicer shortcut. Use a clear bed, cold printer,
+disarmed guard, settled spools and empty path and inlet. Stay present.
+**Feed, heating, purge and printing can follow probing without further input.**
+
+This requires a separate `prepare` object inside the commissioned `automatic`
+profile. Measure `area` as `[min_x, min_y, max_x, max_y]` in machine coordinates
+and `travel_z` in mm. Qualify the full lift from the actual mesh endpoint,
+straight crossing and descent at the service entry. Both endpoints must
+be inside the rectangle and at least 1 mm below the travel height.
+The software checks these bounds only. It cannot detect obstructions.
+An existing tool-change or end-unload route does not enable this command.
+
+The service checks the job and chooses all required lanes, including any
+eligible spares, before homing. It keeps the selected file open at byte
+zero. At probe samples and between commands it checks for an empty inlet
+and unchanged Box presence, lane counters, path transitions and encoder
+count. After the mesh, it checks the approach in segments of at most 5 mm
+at 5 mm/s. A failed approach clears the mesh while Klipper is ready and
+releases the inactive selection. Inspect the printer before retrying.
+
+Use `abort-prepare --yes` while `preparation.phase` is `running`, including
+the `entry` step. Use `abort-change --yes` during feed and `cancel --yes`
+for the job. A `started` reply indicates handoff to the automatic controller
+after cold feed. Follow `plus4_handover.colour` for stability, arming and
+priming, then `print_stats` for the job. The packaged replay checks early
+tool rejection, probe interruption, a fresh mesh, approach, initial feed,
+two tool changes, panel status, completion and Box step counts.
 
 ### Inspect a manual load
 
