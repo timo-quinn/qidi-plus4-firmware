@@ -50,6 +50,14 @@ work as `printer.breakmacro`, `printer.breakheater` and `printer.emergency_stop`
   acquiring the job or G-code lock. The resident supervisor can react to
   the resulting service failure. Inspect the machine before recovery.
 
+After a completed or cancelled print, the dashboard's **Clear File**
+button sends the bare `SDCARD_RESET_FILE` script. In control mode the
+bridge records the final history sample. Klipper then checks the service
+instance, sample age and filename under its command lock. It refuses a
+live selection, pending pause, busy lock, error state or nonzero heater
+target. Clearing resets the displayed print statistics and leaves the
+saved job, history and queue intact.
+
 An acknowledgement only confirms dispatch. Verify motion, heater targets
 and printer state locally. Keep an independent physical stop available.
 
@@ -286,7 +294,7 @@ Add `--control` only for an attended, commissioned bench.
 In an offline Chromium session, the unmodified QIDI Tech Fluidd
 `v1.30.4-0e2802f` from Plus4 2.1.3 opened the dashboard, uploaded a job
 with **Upload & Print**, displayed progress and sent pause, resume,
-cancel, both interrupts and confirmed emergency stop to a synthetic
+cancel, both interrupts, clear file and confirmed emergency stop to a synthetic
 printer. The packaged Klippy replay below the HTTP layer uses file output
 and no physical heat. Other controls visible in the stock UI, including
 restart, manual motion and heater editing, are outside this test and
@@ -565,10 +573,17 @@ does not establish that loading succeeded or the print finished.
 
 The bridge follows the [Moonraker history API](https://moonraker.readthedocs.io/en/latest/external_api/history/).
 Run one bridge per library. A second process cannot open the same
-persistent directory. While serving, the bridge reads Klippy every two
-seconds, independently of connected clients. Ongoing print statistics
+persistent directory. The bridge samples Klippy once a second, or twice
+a second while recording, independently of connected clients. Ongoing print statistics
 are saved every 30 seconds and refreshed on history queries. The bridge
 also samples on startup and before starting a new job.
+
+Live clients receive `notify_history_changed` after the database commit.
+The `added` action carries the job when first seen in progress. A
+`finished` event carries the final record, including jobs first seen after
+completion and earlier jobs interrupted by a new selection. Pauses and
+progress samples do not create extra rows. Reload the history list after
+reconnecting. This keeps the stock **Re-Print** tab current during a session.
 
 | Request | Behaviour |
 | --- | --- |

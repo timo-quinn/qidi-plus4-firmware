@@ -992,7 +992,8 @@ automatic changes and decoded Box packets using the requested primary
 lanes. The replay requires OpenSSL.
 
 Four dashboard cases use file-first HTTP uploads. They check native start,
-status, selected settings, temperature queries and job controls. The stop
+status, selected settings, temperature queries and job controls. Clearing
+the cancelled job must preserve its saved file and history. The stop
 case verifies Klipper shutdown. The two warmup cases exercise the native heater
 loop with a cold simulated bed and verify that cancel and breakheater clear the
 targets before the hotend receives a nonzero target. These cases run

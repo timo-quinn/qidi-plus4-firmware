@@ -720,6 +720,41 @@ def register(printer, profile):
     preparation = Preparation(printer)
     interrupts = Interrupts(printer, preparation)
 
+    def clear_finished(req):
+        # Native SDCARD_RESET_FILE can pause and close a live selection.
+        # Never enqueue it behind another command or a service handover.
+        if mutex.test():
+            raise req.error("Printer busy")
+        mutex.lock()
+        try:
+            lookup = printer.lookup_object
+            device = lookup("plus4_handover")
+            now = printer.get_reactor().monotonic()
+            sd = lookup("virtual_sdcard")
+            stats = lookup("print_stats").get_status(now)
+            if (
+                printer.get_state_message()[1] != "ready"
+                or req.get_str("instance") != device.instance
+                or not 0 <= now - req.get_float("sample") < 2
+                or stats["state"] not in ("cancelled", "complete")
+                or not stats["filename"]
+                or stats["filename"] != req.get_str("filename")
+                or sd.current_file is not None
+                or sd.is_active()
+                or lookup("pause_resume").pause_command_sent
+                or lookup("pause_resume").get_status(now)["is_paused"] is not False
+                or any(
+                    lookup(name).get_status(now)["target"] != 0
+                    for name in lookup("heaters").get_status(now)["available_heaters"]
+                )
+            ):
+                raise req.error("Expected the same finished print with heaters off")
+            lookup("gcode").run_script_from_command("SDCARD_RESET_FILE")
+            device.remote_job = None
+            req.send({"cleared": True})
+        finally:
+            mutex.unlock(None, None, None)
+
     def emergency_stop(req):
         # Mirror Klipper's emergency_stop webhook, with an additional
         # instance check. Neither SD nor G-code locks may delay shutdown.
@@ -862,6 +897,7 @@ def register(printer, profile):
 
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
+    printer.lookup_object("webhooks").register_endpoint("plus4/clear_finished", clear_finished)
     printer.lookup_object("webhooks").register_endpoint("plus4/emergency_stop", emergency_stop)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_start", remote_start)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_control", remote_control)

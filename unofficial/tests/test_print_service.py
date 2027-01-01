@@ -1464,3 +1464,69 @@ def test_local_cancel_falls_through_if_wait_finished_in_flight(monkeypatch, tmp_
     monkeypatch.setattr(printctl, "request", request)
     assert printctl.operate(tmp_path, "cancel") == {"accepted": "cancel"}
     assert requests == ["objects/query", "plus4/interrupt"] + ([] if waiting else ["gcode/script"])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "complete",
+        "cancelled",
+        "paused",
+        "printing",
+        "error",
+        "replaced",
+        "locked",
+        "selected",
+        "stale",
+        "instance",
+        "pause",
+        "hot",
+        "active",
+    ],
+)
+def test_clear_finished_file_rechecks_selection_and_session_under_lock(gate, change):
+    device = gate.device
+    device.remote_job = ("tmpjob.gcode", "req")
+    gate.obj["print_stats"].update(
+        state=change if change in ("cancelled", "paused", "printing", "error") else "complete",
+        filename="new.gcode" if change == "replaced" else "tmpjob.gcode",
+    )
+    gate.obj["pause_resume"]["is_paused"] = change == "pause"
+    gate.obj["extruder"]["target"] = 200 if change == "hot" else 0
+    if change == "locked":
+        gate.locked.append(True)
+    old = gate.printer.lookup_object
+    sd = SimpleNamespace(
+        current_file=object() if change == "selected" else None,
+        is_active=lambda: change == "active",
+    )
+    gate.printer.lookup_object = lambda name: sd if name == "virtual_sdcard" else old(name)
+    commands = []
+
+    def run(command):
+        assert gate.locked
+        commands.append(command)
+
+    gate.gcode.run_script_from_command = run
+    params = {
+        "filename": "tmpjob.gcode",
+        "instance": MACHINE if change != "instance" else "other",
+        "sample": 1 if change != "stale" else -3,
+    }
+    replies = []
+    request = SimpleNamespace(
+        get_str=params.__getitem__,
+        get_float=params.__getitem__,
+        error=ValueError,
+        send=replies.append,
+    )
+    handler = gate.handlers["plus4/clear_finished"]
+    if change in ("complete", "cancelled"):
+        handler(request)
+        assert commands == ["SDCARD_RESET_FILE"] and replies == [{"cleared": True}]
+        assert device.remote_job is None
+    else:
+        with pytest.raises(ValueError):
+            handler(request)
+        assert not replies and not commands and device.remote_job
+    assert bool(gate.locked) == (change == "locked")

@@ -1,5 +1,6 @@
 """Observe independent Klippy print statistics in the bridge's private library."""
 
+import contextlib
 import json
 import math
 import re
@@ -38,7 +39,8 @@ def timestamp(value):
 
 
 class History:
-    def __init__(self, library, instance):
+    def __init__(self, library, instance, events=None):
+        self.events = events
         self.library = library
         self.instance = instance
         self.latest = -1
@@ -77,7 +79,7 @@ class History:
                 (elapsed, duration, filament, elapsed, duration),
             )
 
-    def _interrupt(self, db, instance, current):
+    def _interrupt(self, db, instance, current, changes=None):
         # A replaced service or SD selection proves that the old print is
         # gone. It does not prove completion or an exact finish time.
         for number, owner, source, elapsed, duration, used in db.execute(
@@ -85,6 +87,8 @@ class History:
         ).fetchall():
             if owner != instance or (current is not None and current != source):
                 self._finish(db, number, "interrupted", None, elapsed, duration, used)
+                if changes is not None:
+                    changes.append(("finished", number))
 
     def stage(self, source, metadata):
         # Snapshot the exact upload before the SD worker can start. A staged
@@ -111,6 +115,32 @@ class History:
             ).fetchone()
             return item[0] if item else source
 
+    SELECT = """SELECT serial,runs.name,metadata,status,started,ended,elapsed,duration,filament,jobs.id IS NOT NULL
+               FROM runs LEFT JOIN jobs ON jobs.id=runs.revision
+               WHERE status NOT IN ('staged','removed')"""
+
+    @contextlib.contextmanager
+    def _observation(self):
+        # Take the exact display label and revision from the same transaction.
+        # Publish in observation order, only after SQLite commits successfully.
+        with self.lock:
+            changes = []
+            with self.library.connect() as db:
+                yield db, changes
+                if self.events and changes:
+                    notices = [
+                        {
+                            "action": action,
+                            "job": self._job(
+                                db.execute(self.SELECT + " AND serial=?", (number,)).fetchone()
+                            ),
+                        }
+                        for action, number in changes
+                    ]
+            if self.events and changes:
+                for detail in notices:
+                    self.events.publish("notify_history_changed", detail)
+
     def observe(self, report, *, force=False):
         status = report["status"]
         if status["plus4_handover"]["instance"] != self.instance:
@@ -120,10 +150,10 @@ class History:
         state = STATES.get(stats.get("state"))
         when = timestamp(report["eventtime"])
         if stats.get("state") == "standby" and source == "":
-            with self.lock, self.library.connect() as db:
+            with self._observation() as (db, changes):
                 if when >= self.latest:
                     self.latest = when
-                    self._interrupt(db, self.instance, "")
+                    self._interrupt(db, self.instance, "", changes)
             return
         if not source or not state or "total_duration" not in stats:
             return
@@ -132,7 +162,7 @@ class History:
         filament = max(0, timestamp(stats["filament_used"]))
         if status["webhooks"]["state"] == "shutdown" and state == "in_progress":
             state = "klippy_shutdown"
-        with self.lock, self.library.connect() as db:
+        with self._observation() as (db, changes):
             if when < self.latest:
                 return
             self.latest = when
@@ -148,7 +178,7 @@ class History:
                     return
                 if elapsed == row[3]:
                     return
-            self._interrupt(db, self.instance, source)
+            self._interrupt(db, self.instance, source, changes)
             if not row:
                 # Local printctl selections also use one new path per print.
                 number = db.execute(
@@ -165,6 +195,10 @@ class History:
                 start = row[2]
             end = None if state == "in_progress" else start + elapsed
             self._finish(db, number, state, end, elapsed, duration, filament)
+            if state != "in_progress":
+                changes.append(("finished", number))
+            elif not row or row[1] == "staged":
+                changes.append(("added", number))
 
     @staticmethod
     def _job(row):
@@ -185,9 +219,7 @@ class History:
         }
 
     def jobs(self, params, *, single=False):
-        sql = """SELECT serial,runs.name,metadata,status,started,ended,elapsed,duration,filament,jobs.id IS NOT NULL
-               FROM runs LEFT JOIN jobs ON jobs.id=runs.revision
-               WHERE status NOT IN ('staged','removed')"""
+        sql = self.SELECT
         with self.library.connect() as db:
             if single:
                 if set(params) != {"uid"}:

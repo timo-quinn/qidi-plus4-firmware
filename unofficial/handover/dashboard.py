@@ -351,6 +351,7 @@ class Console:
         "PAUSE": "Pause the current print",
         "RESUME": "Resume an ordinary pause",
         "CANCEL_PRINT": "Cancel the current print or pending download",
+        "SDCARD_RESET_FILE": "Clear a completed or cancelled job from the display",
     }
     queries: ClassVar = {
         "M105": "Report heater temperatures",

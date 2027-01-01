@@ -1814,3 +1814,79 @@ def test_dashboard_rejects_ambiguous_filename(client, name):
     body = dashboard_form().replace(b"Demo.gcode", name)
     assert request("/server/files/upload", body)[0] == 400
     assert not request("/server/files/list")[1]["result"] and not calls
+
+
+def test_clear_file_only_after_finished_and_preserves_history(client, monkeypatch):
+    request, calls, status, server = client
+    native = printctl.request
+    seen = []
+
+    def query(work, method, **params):
+        if method == "plus4/clear_finished":
+            seen.append(params)
+            status["print_stats"] = {"state": "standby", "filename": ""}
+            return {"cleared": True}
+        return native(work, method, **params)
+
+    monkeypatch.setattr(printctl, "request", query)
+    url = "/printer/gcode/script"
+    command = {"script": "SDCARD_RESET_FILE"}
+    assert request(url, command)[0] == 409
+    status["print_stats"].update(
+        state="cancelled", total_duration=9, print_duration=8, filament_used=12
+    )
+    server.control = False
+    assert request(url, command)[0] == 403
+    server.control = True
+    assert request(url, {"script": "SDCARD_RESET_FILE\nM24"})[0] == 400
+    assert not seen
+    assert request("/server/jsonrpc", rpc("printer.gcode.script", command, 3))[1]["result"] == "ok"
+    assert seen == [
+        {"sample": 42, "instance": "session", "filename": "private.gcode", "timeout": 3}
+    ]
+    assert request("/server/history/list")[1]["result"]["jobs"][0]["status"] == "cancelled"
+    assert request(url, command)[0] == 409
+    assert not calls
+
+
+def test_live_history_notifies_added_finished_and_interrupted_once(client):
+    from websockets.sync.client import connect
+
+    request, _, status, server = client
+
+    def observe(source, state):
+        status["print_stats"] = {
+            "filename": source,
+            "state": state,
+            "total_duration": 7,
+            "print_duration": 6,
+            "filament_used": 4,
+        }
+        return request("/server/history/list")[1]["result"]["jobs"]
+
+    with connect(
+        "ws://127.0.0.1:" + str(server.server_port) + "/websocket",
+        additional_headers={"X-Api-Key": KEY},
+        proxy=None,
+    ) as ws:
+
+        def expect(action, job):
+            message = json.loads(ws.recv(timeout=3))
+            assert message["method"] == "notify_history_changed"
+            assert message["params"] == [{"action": action, "job": job}]
+
+        ws.send(json.dumps(rpc("server.history.list", {}, 42)))
+        assert json.loads(ws.recv(timeout=3))["result"]["count"] == 0
+        [job] = observe("first.gcode", "printing")
+        expect("added", job)
+        observe("first.gcode", "paused")
+        [done] = observe("first.gcode", "cancelled")
+        expect("finished", done)
+        observe("first.gcode", "cancelled")
+        added = observe("second.gcode", "printing")[0]
+        expect("added", added)
+        new, interrupted, _ = observe("last.gcode", "printing")
+        assert interrupted["status"] == "interrupted"
+        expect("finished", interrupted)
+        expect("added", new)
+        expect("finished", observe("", "standby")[0])

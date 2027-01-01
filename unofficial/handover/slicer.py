@@ -402,7 +402,7 @@ class Server(ThreadingHTTPServer):
                 self.broker = Broker(self, mqtt_profile, mqtt_jobs)
             self.preferences = Preferences(self.library)
             self.queue = Queue(self.library)
-            self.history = History(self.library, self.instance)
+            self.history = History(self.library, self.instance, self.events)
             self.history.observe(initial, force=True)
             if self.panel_start:
                 channel = self.resources.enter_context(
@@ -1173,6 +1173,24 @@ class Server(ThreadingHTTPServer):
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
+                if params["script"].strip().upper() == "SDCARD_RESET_FILE":
+                    stats = report["status"]["print_stats"]
+                    if stats["state"] not in ("cancelled", "complete") or not stats.get("filename"):
+                        raise Failure(409, "No finished print to clear")
+                    with self.exclusive():
+                        self.history.observe(report, force=True)
+                        result = printctl.request(
+                            self.work,
+                            "plus4/clear_finished",
+                            instance=self.instance,
+                            filename=stats["filename"],
+                            sample=report["eventtime"],
+                            timeout=3,
+                        )
+                        if result.get("cleared") is not True:
+                            raise Failure(409, "Could not clear finished print")
+                    self.console.record("SDCARD_RESET_FILE")
+                    return "ok"
                 action = ACTIONS.get(params["script"].strip().upper())
                 require(action)
             elif path in ("/printer/print/pause", "/printer/print/resume", "/printer/print/cancel"):

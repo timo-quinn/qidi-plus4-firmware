@@ -578,9 +578,12 @@ def slicer_cancel(work):
                 print("Verified live temperature histories and fan samples", flush=True)
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "printer.print.cancel"}))
                 assert json.loads(ws.recv(timeout=5))["result"] == "ok"
-                update = json.loads(ws.recv(timeout=5))
-                assert update["method"] == "notify_status_update"
-                assert update["params"][0] == {"print_stats": {"state": "cancelled"}}
+                changes = [json.loads(ws.recv(timeout=5)) for _ in range(2)]
+                notices = {item["method"]: item["params"][0] for item in changes}
+                assert notices["notify_status_update"] == {"print_stats": {"state": "cancelled"}}
+                done = notices["notify_history_changed"]
+                assert done["action"] == "finished" and done["job"]["status"] == "cancelled"
+                assert done["job"]["filename"] == "test.gcode" and done["job"]["exists"]
                 print("Verified live WebSocket cancellation and changed fields", flush=True)
         finally:
             server.shutdown()
@@ -1413,6 +1416,16 @@ def exercise(work, process, guarded):
             assert result["status"] == "cancelled" and result["end_time"] is not None
             assert result["total_duration"] >= active[0]["total_duration"]
             print("Verified retained Studio history after a native cancellation", flush=True)
+            if (work / "dashboard").exists():
+                cleared = slicer_request(
+                    work, "/printer/gcode/script", {"script": "SDCARD_RESET_FILE"}, studio=True
+                )
+                assert cleared["result"] == "ok" and status()["print_stats"]["state"] == "standby"
+                saved = slicer_request(
+                    work, "/server/history/job?uid=" + active[0]["job_id"], studio=True
+                )["result"]["job"]
+                assert saved["exists"] and saved["status"] == "cancelled"
+                print("Verified dashboard clear with retained job and history", flush=True)
         if end != "cancel":
             assert state["toolhead"]["position"][0] == 24
         print("SD preflight, start, extrusion, pause and", expected, flush=True)
