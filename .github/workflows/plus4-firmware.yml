@@ -50,10 +50,10 @@ jobs:
               print(f"artifact={PACKAGE}-{VERSION}-arm64", file=output)
               print(f"deb={DEB}", file=output)
 
-      - name: Install video test tools
+      - name: Install video and broker test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg mosquitto openssl
 
       - name: Test the standalone recipe
         run: |

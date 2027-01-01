@@ -2,10 +2,79 @@
 
 [reporting.py](reporting.py) implements the report lifecycle described in
 the [2.1.3 MQTT comparison](../../docs/firmware/FIRMWARE-2.1.3-MQTT.md).
-It has no device enrolment, broker discovery, network connection,
-subscription to remote commands or printer control. The companion
-includes it for use by a separately authenticated transport. Neither
-the sensor tests nor the handover automatically start a publisher.
+The handover includes the library and an optional TLS client,
+[`mqtt_report.py`](mqtt_report.py). Nothing connects automatically.
+The client reads selected Klippy fields and accepts only requests for
+status updates. It has no job control, G-code execution, account
+enrolment or broker discovery.
+
+## Connect an authorised broker
+
+Use a separate account on a broker you administer or have explicit access
+to. Provision publish access only for the assigned `up/<shard>` and
+`u/<user>` topics. For optional focus requests, limit subscribe access to
+one assigned `d/<device>` topic. Only trusted clients should be able to
+publish there. Anyone with publish access can request the public process
+values, including temperatures and positions. Configure a packet size
+limit on the broker. The reporter discards focus payloads over 16 KiB
+after delivery.
+
+Use a dedicated virtual environment with Python 3.8 or newer and
+[Eclipse Paho](https://eclipse.dev/paho/files/paho.mqtt.python/html/client.html)
+2.1.0. Run as the print service user. Keep the JSON profile outside the
+checkout and runtime directory in a private regular file owned by that
+user with mode `0600`. The following example uses synthetic routes and
+work states. Obtain the complete mapping for your service before use.
+
+```json
+{
+  "host": "localhost",
+  "port": 8883,
+  "ca": "/absolute/path/to/bench-ca.pem",
+  "client_id": "bench-printer",
+  "username": "bench-reporter",
+  "password": "replace-locally",
+  "serial": "example",
+  "version": "test",
+  "ver": "one",
+  "shard": "example",
+  "user": "viewer",
+  "bound": true,
+  "focus_topic": "d/bench-printer",
+  "mapping": {
+    "standby": ["summary", "idle"],
+    "printing": ["jobState", "busy"],
+    "paused": ["jobState", "paused"],
+    "complete": ["jobState", "finished"],
+    "cancelled": ["jobState", "cancelled"],
+    "error": ["klipper", "error"],
+    "shutdown": ["klipper", "shutdown"]
+  }
+}
+```
+
+Omit `ca` for system trust. The host must match the certificate. For
+summary-only operation omit `focus_topic` and use an empty `user` when
+unbound. Binding is supplied by the operator. The reporter never reads
+vendor identities or passwords. Never commit a populated profile.
+
+```sh
+python3 -m venv "$HOME/plus4-reporter"
+"$HOME/plus4-reporter/bin/python" -m pip install paho-mqtt==2.1.0
+"$HOME/plus4-reporter/bin/python" -IB /usr/local/lib/plus4-handover/mqtt_report.py "$HOME/plus4-report.json"
+```
+
+A focus request is a JSON object with `action` set to `focus.start`,
+`focus.renew` or `focus.full` and the corresponding fields below at
+the top level. Start requires a future `expireAt` and an `objects` map.
+The client drops retained messages delivered on subscription. It samples
+roughly every half second and reopens a clean connection on transient
+transport loss with a two to sixty second backoff. Each retry reloads
+the profile. Stop and restart the process to change an active binding.
+Authentication or certificate failures, a changed Klippy instance in
+the session and missing work states stop the process. Ctrl+C requests
+offline presence and a clean disconnect. Like 2.1.3 it sets no last will,
+so abrupt loss can leave stale presence at the broker.
 
 ## Session interface
 
@@ -54,6 +123,11 @@ presence payloads against an authorised service before deployment.
 
 [Session tests](../tests/test_reporting.py) use an in-memory client.
 The [print replay](rehearsal.py) samples a paused virtual SD job in packaged
-Klippy and checks that it can report without a UID. These tests do not
-verify [account binding or P2P](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md),
-a real MQTT broker, phone notifications or cloud service acceptance.
+Klippy through the reporter's field selection and checks that it can
+report without a UID. [Transport tests](../tests/test_mqtt.py) use TLS,
+a disposable password file and a second client on a loopback Mosquitto
+broker. Install Mosquitto, `mosquitto_passwd`, OpenSSL and the repository
+test dependencies on Linux to run them. These checks exercise the
+independent profile. They do not verify QIDI's broker, request envelope,
+[account binding or P2P](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md),
+phone notifications or cloud service acceptance.

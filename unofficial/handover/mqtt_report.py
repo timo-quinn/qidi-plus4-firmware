@@ -1,0 +1,225 @@
+"""Publish Plus4 status through an explicitly provisioned TLS broker."""
+
+import argparse
+import json
+import os
+import re
+import signal
+import ssl
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+
+if __package__:
+    from . import printctl, reporting
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import printctl
+    import reporting
+
+REQUIRED = {
+    "host",
+    "port",
+    "client_id",
+    "serial",
+    "version",
+    "ver",
+    "shard",
+    "user",
+    "bound",
+    "username",
+    "password",
+    "mapping",
+}
+FOCUS = {"focus.start", "focus.renew", "focus.full"}
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate key")
+    return obj
+
+
+def validate(record):
+    if not isinstance(record, dict) or not REQUIRED <= record.keys() <= REQUIRED | {
+        "ca",
+        "focus_topic",
+    }:
+        raise ValueError("Invalid report profile")
+    for k, v in record.items():
+        if k not in ("port", "bound", "mapping", "user") and (
+            not isinstance(v, str) or not v or len(v) > 4096 or "\0" in v
+        ):
+            raise ValueError("Missing report parameter")
+    if (
+        not re.fullmatch("[a-zA-Z0-9.-]{1,253}", record["host"])
+        or type(record["port"]) is not int
+        or not 1 <= record["port"] <= 65535
+        or type(record["bound"]) is not bool
+        or not isinstance(record["user"], str)
+        or ("ca" in record and not Path(record["ca"]).is_absolute())
+    ):
+        raise ValueError("Invalid broker settings")
+    reporting.route("up/", record["shard"])
+    user = reporting.route("u/", record["user"])
+    if "focus_topic" in record and (
+        not user
+        or not record["bound"]
+        or not re.fullmatch(r"d/[A-Za-z0-9_-]{1,128}", record["focus_topic"])
+    ):
+        raise ValueError("Invalid focus subscription")
+    mapping = record["mapping"]
+    if not isinstance(mapping, dict) or not mapping:
+        raise ValueError("Missing work states")
+    for pair in mapping.values():
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or pair[0] not in ("jobState", "summary", "klipper")
+            or type(pair[1]) not in (str, int)
+        ):
+            raise ValueError("Invalid work state")
+    return record
+
+
+def read(path):
+    with open(
+        path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    ) as source:
+        info = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+            or info.st_size > 32768
+        ):
+            raise ValueError("Expected private broker profile")
+        return validate(json.loads(source.read(32769), object_pairs_hook=unique))
+
+
+def sample(work=printctl.WORK):
+    fields = {
+        name: list(keys) for name, keys in reporting.PUBLIC.items() if name in printctl.OBJECTS
+    }
+    fields["plus4_handover"] = ["instance"]
+    return printctl.request(work, "objects/query", objects=fields, timeout=3)
+
+
+def receive(session, topic, message):
+    """Only the provisioned topic can request a filtered status subscription."""
+    if not topic or message.retain or message.topic != topic or len(message.payload) > 16384:
+        return
+    try:
+        params = json.loads(message.payload.decode("utf8"), object_pairs_hook=unique)
+        if isinstance(params, dict):
+            action = params.pop("action", None)
+            if action in FOCUS:
+                session.focus(action, params)
+    except (ValueError, TypeError, RecursionError):
+        return
+
+
+def connected(profile, stop, query):
+    """One clean connection. Never replay queued reports across sessions."""
+    import paho.mqtt.client as mqtt
+
+    validate(profile)
+    client = mqtt.Client(
+        mqtt.CallbackAPIVersion.VERSION2,
+        client_id=profile["client_id"],
+        clean_session=True,
+        reconnect_on_failure=False,
+    )
+    client.tls_set_context(ssl.create_default_context(cafile=profile.get("ca")))
+    client.username_pw_set(profile["username"], profile["password"])
+    client.max_queued_messages_set(8)
+    session = reporting.Session(
+        client, serial=profile["serial"], version=profile["version"], ver=profile["ver"]
+    )
+    topic = profile.get("focus_topic")
+    ready = False
+
+    def subscribed(client, userdata, mid, codes, properties):
+        nonlocal ready
+        if len(codes) != 1 or codes[0].is_failure:
+            raise PermissionError("Focus subscription rejected")
+        ready = True
+
+    def accepted(client, userdata, flags, reason, properties):
+        nonlocal ready
+        if reason.is_failure:
+            raise PermissionError("Report connection refused")
+        if topic:
+            if client.subscribe(topic, qos=1)[0] != mqtt.MQTT_ERR_SUCCESS:
+                raise OSError("Subscription unavailable")
+        else:
+            ready = True
+
+    client.on_connect = accepted
+    client.on_subscribe = subscribed
+    client.on_message = lambda client, userdata, msg: receive(session, topic, msg)
+    started = False
+    try:
+        client.connect(profile["host"], profile["port"], keepalive=30)
+        deadline = time.monotonic() + 10
+        due = 0
+        while not stop.is_set():
+            if client.loop(timeout=0.1) != mqtt.MQTT_ERR_SUCCESS:
+                raise OSError("Broker connection lost")
+            now = time.monotonic()
+            if not ready:
+                if now >= deadline:
+                    raise TimeoutError("Broker handshake timed out")
+                continue
+            if now >= due:
+                sample_data = query()
+                if not started:
+                    session.connect(shard=profile["shard"], user=profile["user"])
+                    started = True
+                now = time.monotonic()
+                session.observe(now, sample_data, profile["mapping"], bound=profile["bound"])
+                due = now + 0.5
+            else:
+                session.poll(now)
+        return started
+    finally:
+        try:
+            if started and client.is_connected():
+                # Even a local state error may have reset the session's routes.
+                session.publish("up/" + profile["shard"], {"server": "offline"}, retain=True)
+                client.loop_write()
+        finally:
+            client.disconnect()
+            session.reset()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", type=Path)
+    args = parser.parse_args()
+    if os.name != "posix" or os.geteuid() == 0 or printctl.WORK.stat().st_uid != os.geteuid():
+        parser.error("Run as the local print service user")
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    delay = 2
+    while not stop.is_set():
+        try:
+            profile = read(args.profile)
+        except (ValueError, OSError, RecursionError):
+            parser.error("Check the broker profile and its permissions")
+        try:
+            connected(profile, stop, sample)
+        except (PermissionError, ssl.SSLError, ValueError, KeyError):
+            parser.error("Check TLS, broker access, print service and state mapping")
+        except (RuntimeError, OSError):
+            print("Reporting interrupted. Retrying with a fresh session.", file=sys.stderr)
+            stop.wait(delay)
+            delay = min(delay * 2, 60)
+
+
+if __name__ == "__main__":
+    main()

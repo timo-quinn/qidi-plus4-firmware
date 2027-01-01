@@ -480,6 +480,7 @@ def slicer_start(work, *, studio=False):
 def reporting_check(work):
     import json
 
+    from .mqtt_report import sample
     from .reporting import Session
 
     sent = []
@@ -496,7 +497,8 @@ def reporting_check(work):
     session.connect(shard="test", user="viewer")
     session.focus("focus.start", {"expireAt": 110000, "objects": {"print_stats": ["state"]}})
     for now in (0, 1, 1.1):
-        status = api(work, "objects/query", objects=dict.fromkeys(printctl.OBJECTS))
+        status = sample(work)
+        assert "filename" not in status["status"]["print_stats"]
         session.observe(now, status, {"paused": ("jobState", "paused")}, bound=True)
     session.close()
     assert len(sent) == 4

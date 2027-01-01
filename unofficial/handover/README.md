@@ -281,9 +281,9 @@ response may mean the action took effect. Check status before retrying.
 
 ### Status reporting
 
-[Read-only reporting](REPORTING.md) accepts Klippy samples and an external
-MQTT transport. The companion includes the library. No network connection
-or cloud reporting is enabled by provisioning it.
+[Read-only reporting](REPORTING.md) includes an optional TLS client for
+a separately provisioned MQTT broker. The operator starts it separately.
+Provisioning the companion leaves all reporting disabled.
 
 ### Slicer connections
 

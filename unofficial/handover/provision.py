@@ -164,6 +164,7 @@ def prepare(
             "camera.py",
             "timelapse.py",
             "reporting.py",
+            "mqtt_report.py",
             "studio.py",
             "premount.sh",
             "initramfs-hook.sh",

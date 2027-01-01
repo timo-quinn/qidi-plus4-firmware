@@ -19,6 +19,7 @@
 !unofficial/handover/camera.py
 !unofficial/handover/timelapse.py
 !unofficial/handover/reporting.py
+!unofficial/handover/mqtt_report.py
 !unofficial/handover/studio.py
 !unofficial/handover/resident.py
 !unofficial/handover/premount.sh
