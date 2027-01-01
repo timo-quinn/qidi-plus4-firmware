@@ -11,7 +11,7 @@ starts Klippy, changes the printer profile or controls stock services.
 The client contracts come from the public
 [QIDIStudio host](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/Utils/OctoPrint.cpp)
 and [QIDISlicer Moonraker host](https://github.com/QIDITECH/QIDISlicer/blob/988f4198021ce0b5907636a146f83481aa7daf89/src/slic3r/Utils/Moonraker.cpp).
-Tests use independent request fixtures. Actual desktop builds, discovery,
+Tests use independent request fixtures. Actual desktop builds, LAN operation,
 device web views, cloud connections and real printing remain unverified.
 
 | Request | Behaviour |
@@ -225,6 +225,48 @@ using the identification message below. Never forward the Klippy socket or expos
 listener on a public interface. Stop with Ctrl+C. By default the inbox
 and key expire on normal exit. Restart after a service change and
 configure the new key.
+
+### QIDI local discovery
+
+Keep the [SSH tunnel](#connection) running. The optional standalone
+[discovery helper](discovery.py) runs from the checkout on the **slicer
+workstation**. It does not start with the printer, open a remote HTTP
+listener, contact a printer or need the API key. Use only on an isolated
+bench network. Replace the example address and prefix with those of the
+workstation interface the slicer uses for its broadcast.
+
+```sh
+python3 -I -B unofficial/handover/discovery.py --interface 192.168.12.5/24 --name Bench-4
+```
+
+Open network lookup in the physical printer dialog within two minutes.
+The helper answers the local workstation's query with `127.0.0.1`.
+Check the selected address **before** entering the API key. Discovery is
+unauthenticated. Other devices can also answer. The packet has no HTTP
+port, so set `127.0.0.1:10088` explicitly if the dialog shows only the IP.
+If the OS does not deliver local broadcasts, enter that address manually.
+The key and all bridge permissions still apply. Ctrl+C stops discovery
+early and leaves the tunnel alone.
+
+For an existing access-controlled gateway on the isolated network, run the
+helper there with its private address/prefix and add `--client 192.168.12.17`
+for one different workstation on the same subnet. This advertises the
+gateway's address. The gateway must already provide the authenticated
+endpoint and preserve the bridge's loopback Host and origin checks.
+The helper does no forwarding. Do not expose the bridge to the LAN.
+
+The listener binds UDP 8989 on all IPv4 interfaces to receive broadcasts
+and filters by source IP. That filter is not authentication. The helper
+sends at most two unicast replies per second. It recognises the nine-byte
+[QIDIStudio request](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/Utils/Udp.cpp#L741-L742)
+and the 72-byte
+[QIDISlicer request](https://github.com/QIDITECH/QIDISlicer/blob/988f4198021ce0b5907636a146f83481aa7daf89/src/slic3r/Utils/Udp.cpp#L694-L696).
+It ignores padding and uses the seven-field layout found in the 2.1.3
+`udp_server` with a
+[legacy name and model](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/Utils/Udp.cpp#L808-L836)
+and the address in the third field. No serial number, MAC, account or
+key is sent. This covers the slicer lookup only. It does not provide
+Bonjour, a device registration service or cloud pairing.
 
 ### JSON-RPC and live status
 
