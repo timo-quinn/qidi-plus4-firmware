@@ -85,7 +85,21 @@ def validate(record):
     return record
 
 
+def revocation(path):
+    path = Path(path)
+    return path.with_name(path.name + ".unbound")
+
+
 def read(path):
+    marker = revocation(path)
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return validate(private_json(path))
+    raise ValueError("Broker binding unavailable. Check the .unbound marker")
+
+
+def private_json(path):
     with open(
         path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     ) as source:
@@ -97,7 +111,7 @@ def read(path):
             or info.st_size > 32768
         ):
             raise ValueError("Expected private broker profile")
-        return validate(json.loads(source.read(32769), object_pairs_hook=unique))
+        return json.loads(source.read(32769), object_pairs_hook=unique)
 
 
 def sample(work=printctl.WORK):
@@ -191,6 +205,8 @@ def connected(profile, stop, query, *, broker=None):
         while not stop.is_set():
             if client.loop(timeout=0.1) != mqtt.MQTT_ERR_SUCCESS:
                 raise OSError("Broker connection lost")
+            if stop.is_set():
+                break
             now = time.monotonic()
             if not ready:
                 if now >= deadline:
@@ -198,6 +214,8 @@ def connected(profile, stop, query, *, broker=None):
                 continue
             if now >= due:
                 sample_data = query()
+                if stop.is_set():
+                    break
                 if not started:
                     session.connect(
                         shard=profile["shard"],

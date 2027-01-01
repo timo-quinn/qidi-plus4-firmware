@@ -76,6 +76,71 @@ the session and missing work states stop the process. Ctrl+C requests
 offline presence and a clean disconnect. Like 2.1.3 it sets no last will,
 so abrupt loss can leave stale presence at the broker.
 
+## Periodic HTTPS device reports
+
+The bridge can use the [2.1.3 periodic reporting schedule and six device
+fields](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md#device-reporting)
+with an authorised HTTPS receiver. This is independent of the local
+dashboard network view. No origin is built in. Omit
+`--device-report-profile` to leave these reports off.
+
+Use a separate private JSON file with the same ownership and permissions
+as the MQTT file. The following example selects Wi-Fi before Ethernet.
+Use only a receiver authorised to receive the printer identity, MAC and
+IPv4 address and to revoke this local MQTT binding.
+
+```json
+{
+  "origin": "https://reports.example",
+  "region": "test",
+  "interfaces": ["wlan0", "eth0"],
+  "ca": "/absolute/path/to/bench-ca.pem"
+}
+```
+
+Omit `ca` for the system trust store. Give one or two distinct interface
+names in priority order. Install `iproute2`. The bridge reads its own
+interfaces and sends the first available non-link-local IPv4 address and
+its interface MAC, even for an **unbound** profile. Use the printer host
+when the receiver expects printer addresses. The operator provides the
+serial, binding state and firmware version in the MQTT profile. Keep
+the version accurate for this independent build.
+
+```sh
+"$HOME/plus4-reporter/bin/python" -IB /usr/local/lib/plus4-handover/slicer.py \
+  --mqtt-profile "$HOME/plus4-report.json" \
+  --device-report-profile "$HOME/plus4-device.json"
+```
+
+The reporter checks once per hour using a monotonic clock. A bound
+profile becomes eligible after one hour and an unbound profile after
+twelve. Changing the profile requires a restart, which resets the timer.
+No address skips the attempt. The next interval begins when a request
+finishes, including transport failures. There is no startup request.
+
+The bridge posts JSON to `/community/v1/device/status/report` with
+`serialNumber`, `bind`, `macAddress`, `ipAddress`, `firmwareVersion`
+and `region`. It sends no broker password, API key or vendor headers.
+Redirects are ignored. This does not enrol a printer or establish that
+the vendor accepts these requests.
+
+### Binding loss
+
+An HTTPS 4xx or 5xx response with a top-level integer `code` of `40004`
+stops a bound bridge's MQTT session and periodic reports. This does not
+cancel a print, stop local monitoring or delete an account. Check any
+command already admitted. Invalid JSON, oversized responses, a bare
+HTTP error or the same code in a successful response do not revoke access.
+
+The bridge creates a private `.unbound` marker beside the broker file,
+for example `plus4-report.json.unbound`. Keep this directory private
+and writable. Both the bridge and standalone reporter refuse to load that
+profile while the marker exists. The credentials themselves remain
+unchanged. If marker storage fails, the current session stops but the
+block may not survive a restart. Disable the old profile before restarting.
+After authorised re-enrolment, provision a fresh private broker profile
+at a new path. Do not reuse credentials for a lost binding.
+
 ## Broker job requests
 
 Run the [slicer bridge](SLICER.md#remote-start) with `--mqtt-profile`

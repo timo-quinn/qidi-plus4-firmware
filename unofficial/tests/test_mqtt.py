@@ -397,3 +397,131 @@ def test_material_reports_require_explicit_bound_subscription(monkeypatch):
     del record["focus_topic"]
     with pytest.raises(ValueError):
         mqtt_bridge.Broker(server, None, False, materials=True)
+
+
+def test_device_report_timer_skips_offline_hours_and_resets_after_binding_changes():
+    from unofficial.handover.device_report import Schedule
+
+    s = Schedule(1, False)
+    assert not s.due(43200, False)
+    assert s.due(43201, False)
+    # No address so no attempt. The next hourly iteration stays eligible.
+    assert s.due(46801, False)
+    s.finished(46804)
+    assert not s.due(50404, False)
+    assert not s.due(54004, True)
+    assert not s.due(57603, True)
+    assert s.due(57604, True)
+    s.finished(57613)
+    assert not s.due(61204, True)
+    assert s.due(61213, True)
+    assert not s.due(64813, False)
+    assert not s.due(108012, False)
+    assert s.due(108013, False)
+
+
+@pytest.mark.parametrize(
+    "body,lost",
+    [
+        (b'{"code":40004}', True),
+        (b'{"code":40004.0}', False),
+        (b'{"code":40004,"value":NaN}', False),
+        (b'{"code":"40004"}', False),
+        (b'{"error":{"code":40004}}', False),
+        (b'{"code":1,"code":40004}', False),
+        (b"", False),
+        (b"invalid", False),
+        (b'{"code":40004}' + b" " * 65536, False),
+    ],
+)
+def test_device_report_error_body_must_be_unambiguous(body, lost):
+    from unofficial.handover.device_report import binding_lost
+
+    assert binding_lost(body) is lost
+
+
+def test_periodic_identity_prefers_wifi_then_ethernet_and_excludes_other_interfaces():
+    from unofficial.handover.device_report import address
+
+    def link(n):
+        return {
+            "ip_addresses": [
+                {"address": "fe80::1", "family": "ipv6", "is_link_local": True},
+                {"address": "192.0.2." + str(n), "family": "ipv4", "is_link_local": False},
+            ],
+            "mac_address": "02:00:00:00:00:0" + str(n),
+        }
+
+    links = {"eth0": link(1), "other": link(2), "wlan0": link(3)}
+    assert address(links, ["wlan0", "eth0"]) == ("02:00:00:00:00:03", "192.0.2.3")
+    links["wlan0"]["ip_addresses"].pop()
+    assert address(links, ["wlan0", "eth0"]) == ("02:00:00:00:00:01", "192.0.2.1")
+    assert address(links, ["wlan0"]) is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"origin": "http://bench.example"},
+        {"origin": "https://name@bench.example"},
+        {"interfaces": []},
+        {"interfaces": ["eth0", "eth0"]},
+        {"interfaces": ["*"]},
+        {"region": True},
+        {"password": "x"},
+        {"ca": "relative"},
+    ],
+)
+def test_device_report_profile_rejects_invalid_routes_and_mixed_secrets(monkeypatch, bad):
+    from unofficial.handover import device_report
+
+    config = {"origin": "https://bench.example", "interfaces": ["wlan0"], "region": "test"}
+    config.update(bad)
+    monkeypatch.setattr(bridge, "private_json", lambda path: config)
+    with pytest.raises(ValueError):
+        device_report.Reporter(None, SimpleNamespace(profile=profile()), "broker.json")
+
+
+def test_device_status_transport_error_defers_retry_without_revoking_profile(monkeypatch):
+    from unofficial.handover import device_report
+
+    r = object.__new__(device_report.Reporter)
+    r.broker = SimpleNamespace(profile=profile(), online=True)
+    r.region = "test"
+    r.interfaces = ["eth0"]
+    r.schedule = device_report.Schedule(time.monotonic() - 3601, True)
+    stop = threading.Event()
+    calls = []
+
+    def fail(payload):
+        calls.append(payload)
+        raise TimeoutError
+
+    monkeypatch.setattr(
+        device_report.dashboard,
+        "links",
+        lambda interfaces: {
+            "eth0": {
+                "ip_addresses": [
+                    {"address": "192.0.2.1", "family": "ipv4", "is_link_local": False}
+                ],
+                "mac_address": "02:00:00:00:00:01",
+            }
+        },
+    )
+    monkeypatch.setattr(r, "post", fail)
+    r.tick(stop)
+    r.tick(stop)
+    assert len(calls) == 1 and not stop.is_set() and r.broker.online
+    r.broker.profile = profile(bound=False)
+    r.tick(stop)
+    r.schedule.last -= 43100
+    r.tick(stop)
+    assert len(calls) == 1
+    r.schedule.last -= 101
+    r.tick(stop)
+    assert len(calls) == 2 and calls[-1]["bind"] is False
+    stop.set()
+    r.schedule.last -= 43201
+    r.tick(stop)
+    assert len(calls) == 2

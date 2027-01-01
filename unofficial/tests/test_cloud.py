@@ -115,6 +115,16 @@ def source(tmp_path):
         def log_message(self, *args):
             pass
 
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            data.requests.append((self.path, json.loads(body), dict(self.headers)))
+            self.send_response(data.status)
+            self.send_header("Content-Length", str(len(data.body)))
+            if data.status == 302:
+                self.send_header("Location", data.origin + "/second")
+            self.end_headers()
+            self.wfile.write(data.body)
+
         def do_GET(self):
             data.requests.append((self.path, self.headers.get("X-Api-Key")))
             data.opened.set()
@@ -633,3 +643,115 @@ def test_bind_only_running_remote_job_after_restart(source, bench, change):
         assert not server.cloud.busy()
         assert server.cloud.preview is None
     assert len(source.requests) == len(bench.called) == 1 and not bench.controls
+
+
+def test_bound_status_report_isolated_failure_and_revocation(
+    tmp_path, source, bench, loopback_broker, monkeypatch
+):
+    from unofficial.handover import dashboard, mqtt_report
+
+    broker = dict(
+        loopback_broker,
+        host="127.0.0.1",
+        client_id="device",
+        username="fixture",
+        password="disposable",
+        serial="printer",
+        version="test",
+        ver="v1",
+        shard="test",
+        user="operator",
+        bound=True,
+        mapping={"standby": ["summary", "idle"]},
+        focus_topic="d/device",
+    )
+    path = tmp_path / "broker.json"
+    path.write_text(json.dumps(broker))
+    config = tmp_path / "reports.json"
+    config.write_text(
+        json.dumps(
+            {
+                "origin": source.origin,
+                "interfaces": ["wlan0", "eth0"],
+                "region": "test",
+                "ca": str(source.ca),
+            }
+        )
+    )
+    for file in (path, config):
+        file.chmod(0o600)
+    network = []
+    monkeypatch.setattr(dashboard, "ip_snapshot", lambda: json.dumps(network))
+    monkeypatch.setattr(
+        mqtt_report, "sample", lambda work: {"eventtime": time.monotonic(), "status": bench.state}
+    )
+    with bench.server(
+        source.origin, source.ca, mqtt_profile=path, mqtt_jobs=True, device_report_profile=config
+    ) as server:
+        stop = threading.Event()
+        worker = threading.Thread(target=server.broker.run, args=(stop,), daemon=True)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 6
+            while not server.broker.online and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert server.broker.online
+            r = server.reporter
+            r.tick(stop)
+            assert not source.requests
+            r.schedule.last -= 3601
+            r.tick(stop)
+            assert not source.requests
+            network.append(
+                {
+                    "ifname": "eth0",
+                    "operstate": "UP",
+                    "link_type": "ether",
+                    "address": "02:00:00:00:00:01",
+                    "addr_info": [{"family": "inet", "local": "192.0.2.1", "scope": "global"}],
+                }
+            )
+            for i, (status, body) in enumerate(
+                [
+                    (200, b'{"code":40004}'),
+                    (302, b'{"code":40004}'),
+                    (404, b"{}"),
+                    (403, b'{"code":"40004"}'),
+                    (403, b'{"code":40004}'),
+                ],
+                1,
+            ):
+                source.status = status
+                source.body = body
+                r.tick(stop)
+                r.tick(stop)
+                assert len(source.requests) == i
+                route, report, headers = source.requests[-1]
+                assert route == "/community/v1/device/status/report"
+                assert report == {
+                    "serialNumber": "printer",
+                    "bind": True,
+                    "region": "test",
+                    "firmwareVersion": "test",
+                    "ipAddress": "192.0.2.1",
+                    "macAddress": "02:00:00:00:00:01",
+                }
+                assert (
+                    "Authorization" not in headers
+                    and "X-Api-Key" not in headers
+                    and "disposable" not in str(headers)
+                )
+                if i < 5:
+                    assert not stop.is_set() and server.broker.online
+                    r.schedule.last -= 3601
+            worker.join(4)
+            assert stop.is_set() and not worker.is_alive() and not server.broker.online
+            assert not server.closing.is_set() and server.server_info()["klippy_connected"]
+            assert not bench.called and not bench.controls
+            assert json.loads(path.read_bytes()) == broker
+            assert mqtt_report.revocation(path).read_bytes() == b"unbound\n"
+            with pytest.raises(ValueError, match="unbound"):
+                mqtt_report.read(path)
+        finally:
+            stop.set()
+            worker.join(5)

@@ -198,6 +198,7 @@ def prepare(
             "reporting.py",
             "mqtt_bridge.py",
             "mqtt_report.py",
+            "device_report.py",
             "studio.py",
             "premount.sh",
             "initramfs-hook.sh",

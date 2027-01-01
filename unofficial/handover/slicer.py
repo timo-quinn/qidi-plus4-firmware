@@ -524,6 +524,7 @@ class Server(ThreadingHTTPServer):
         job_ca=None,
         reconnect_job=False,
         mqtt_profile=None,
+        device_report_profile=None,
         mqtt_jobs=False,
         mqtt_materials=False,
         mqtt_agent_events=(),
@@ -536,6 +537,8 @@ class Server(ThreadingHTTPServer):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
         self.manual_controls = manual_controls
+        if device_report_profile and not mqtt_profile:
+            raise ValueError("Device reporting requires a private MQTT profile")
         if mqtt_agent_events and not mqtt_profile:
             raise ValueError("Agent forwarding requires a private MQTT profile")
         if mqtt_materials and not mqtt_profile:
@@ -631,6 +634,7 @@ class Server(ThreadingHTTPServer):
             if self.cloud:
                 self.resources.callback(self.cloud.close)
             self.broker = None
+            self.reporter = None
             if mqtt_profile:
                 if __package__:
                     from .mqtt_bridge import Broker
@@ -639,6 +643,12 @@ class Server(ThreadingHTTPServer):
                 self.broker = Broker(
                     self, mqtt_profile, mqtt_jobs, mqtt_agent_events, materials=mqtt_materials
                 )
+                if device_report_profile:
+                    if __package__:
+                        from .device_report import Reporter
+                    else:
+                        from device_report import Reporter
+                    self.reporter = Reporter(device_report_profile, self.broker, mqtt_profile)
             self.preferences = Preferences(self.library)
             self.views = camera.Views(self.library, self.events)
             self.queue = Queue(self.library)
@@ -926,13 +936,22 @@ class Server(ThreadingHTTPServer):
             if self.usb
             else None
         )
+        # Binding loss must not stop local supervision or cancel a print.
+        remote_stop = threading.Event()
+        reporter = (
+            threading.Thread(target=self.reporter.run, args=(remote_stop,), daemon=True)
+            if self.reporter
+            else None
+        )
         broker = (
-            threading.Thread(target=self.broker.run, args=(stop,), daemon=True)
+            threading.Thread(target=self.broker.run, args=(remote_stop,), daemon=True)
             if self.broker
             else None
         )
         if media:
             media.start()
+        if reporter:
+            reporter.start()
         if broker:
             broker.start()
         monitor.start()
@@ -941,11 +960,14 @@ class Server(ThreadingHTTPServer):
         finally:
             self.closing.set()
             stop.set()
+            remote_stop.set()
             monitor.join()
             if media:
                 media.join()
             if broker:
                 broker.join()
+            if reporter:
+                reporter.join(timeout=6)
 
     def server_close(self):
         self.closing.set()
@@ -2455,6 +2477,11 @@ def main():
         metavar="NAME",
         help="Share addresses and traffic counters for this Linux interface with authenticated dashboard clients. Repeat for another interface.",
     )
+    parser.add_argument(
+        "--device-report-profile",
+        type=Path,
+        help="Opt in to periodic HTTPS device reports using an operator-provisioned origin",
+    )
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-agent-event",
@@ -2515,6 +2542,7 @@ def main():
         job_ca=args.job_ca,
         reconnect_job=args.reconnect_job,
         mqtt_profile=args.mqtt_profile,
+        device_report_profile=args.device_report_profile,
         mqtt_jobs=args.mqtt_jobs,
         mqtt_materials=args.mqtt_materials,
         mqtt_agent_events=args.mqtt_agent_events,
