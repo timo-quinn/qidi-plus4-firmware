@@ -503,6 +503,7 @@ class Server(ThreadingHTTPServer):
     """A temporary or persistent inbox. Only opaque private paths reach printctl."""
 
     daemon_threads = False
+    version = VERSION
 
     def __init__(
         self,
@@ -545,6 +546,7 @@ class Server(ThreadingHTTPServer):
         dashboard_levelling=False,
         network_interfaces=(),
         peripheral_groups=(),
+        levelling_bed=0,
     ):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
@@ -556,6 +558,16 @@ class Server(ThreadingHTTPServer):
         if dashboard_levelling and not control:
             raise ValueError("Dashboard levelling requires control mode")
         self.dashboard_levelling = dashboard_levelling
+        if (
+            type(levelling_bed) is not int
+            or levelling_bed
+            and not (
+                (dashboard_levelling or panel_adjust)
+                and printing.levelling_temperature(levelling_bed)
+            )
+        ):
+            raise ValueError("Invalid levelling bed temperature or missing permission")
+        self.levelling_bed = levelling_bed
         if device_report_profile and not mqtt_profile:
             raise ValueError("Device reporting requires a private MQTT profile")
         if mqtt_agent_events and not mqtt_profile:
@@ -770,6 +782,7 @@ class Server(ThreadingHTTPServer):
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
                 network=addresses,
                 manual_route=Path(self.inbox.name).name if self.panel_manual else "",
+                adjust_bed=self.levelling_bed if self.panel_adjust else 0,
                 adjust_route=Path(self.inbox.name).name if self.panel_adjust else "",
             )
             if self.pictures:
@@ -825,7 +838,20 @@ class Server(ThreadingHTTPServer):
             and type(stamp) in (int, float)
         )
         if action == "panel-prepare":
-            (motion,) = args
+            extra = {}
+            if self.levelling_bed:
+                motion, heat = args
+                require(isinstance(heat, list) and len(heat) == 2)
+                target, limit = heat
+                require(
+                    type(limit) is int
+                    and limit == self.levelling_bed
+                    and printing.levelling_temperature(target)
+                    and target <= limit
+                )
+                extra["bed_target"] = str(target)
+            else:
+                (motion,) = args
             require(type(motion) in (float, int))
             with self.exclusive():
                 require(stamp > self.panel_stamp)
@@ -842,6 +868,7 @@ class Server(ThreadingHTTPServer):
                     print_time=motion,
                     ticket=request,
                     timeout=2110,
+                    **extra,
                 )
                 require(result["phase"] == "complete")
             return
@@ -1238,6 +1265,8 @@ class Server(ThreadingHTTPServer):
             name = match[2] or match[3]
             require(printing.valid_profile(operation, name))
             extra.update(operation=operation, profile=name)
+        elif command == "BED_MESH_CALIBRATE" and self.levelling_bed:
+            extra["bed_target"] = str(self.levelling_bed)
         with self.exclusive():
             result = printctl.request(
                 self.work,
@@ -1246,7 +1275,7 @@ class Server(ThreadingHTTPServer):
                 sample=report["eventtime"],
                 instance=self.instance,
                 print_time=tool["print_time"],
-                timeout=5 if extra else 2110,
+                timeout=5 if command == "BED_MESH_PROFILE" else 2110,
                 **extra,
             )
             expected = {"BED_MESH_CALIBRATE": "complete", "BED_MESH_PROFILE": "profile"}.get(
@@ -2714,9 +2743,16 @@ def main():
         help="Allow commissioned Box service and tag reads on the paired panel with --control --manual",
     )
     parser.add_argument(
+        "--levelling-bed",
+        type=int,
+        default=0,
+        metavar="TEMP",
+        help="Bed target in C for --panel-adjust or --dashboard-levelling mesh (35 to 120, default off)",
+    )
+    parser.add_argument(
         "--panel-adjust",
         action="store_true",
-        help="Allow attended standalone cold levelling on the paired panel with --control",
+        help="Allow attended standalone levelling on the paired panel with --control",
     )
     parser.add_argument(
         "--panel-levelling",
@@ -2838,6 +2874,13 @@ def main():
         parser.error("--manual requires --control")
     if args.panel_levelling and not args.panel_start:
         parser.error("--panel-levelling requires --panel-start")
+    if args.levelling_bed and not (
+        (args.panel_adjust or args.dashboard_levelling)
+        and printing.levelling_temperature(args.levelling_bed)
+    ):
+        parser.error(
+            "--levelling-bed needs --panel-adjust or --dashboard-levelling and 35 to 120 C"
+        )
     if args.panel_adjust and not args.control:
         parser.error("--panel-adjust requires --control")
     if args.panel_start and not args.control:
@@ -2884,6 +2927,7 @@ def main():
         filament_presets=args.filament_presets,
         manual_controls=args.manual,
         dashboard_levelling=args.dashboard_levelling,
+        levelling_bed=args.levelling_bed,
         network_interfaces=args.network_interface,
         peripheral_groups=args.peripheral,
     ) as server:

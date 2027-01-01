@@ -37,6 +37,7 @@ class Catalog(NamedTuple):
     network: object = None
     manual_route: str = ""
     adjust_route: str = ""
+    adjust_bed: int = 0
 
 
 def publish(
@@ -56,6 +57,7 @@ def publish(
     network=None,
     manual_route="",
     adjust_route="",
+    adjust_bed=0,
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -97,6 +99,7 @@ def publish(
                 network,
                 manual_route,
                 adjust_route,
+                adjust_bed,
             ),
         ],
         ensure_ascii=False,
@@ -154,6 +157,9 @@ def read(work, status):
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.diagnostics_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.manual_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.adjust_route)
+            or type(catalog.adjust_bed) is not int
+            or catalog.adjust_bed
+            and not (catalog.adjust_route and printing.levelling_temperature(catalog.adjust_bed))
             or catalog.network is not None
             and (
                 not isinstance(catalog.network, dict)
@@ -190,6 +196,7 @@ class Browser:
         self.notice = None
         self.until = 0
         self.route = None
+        self.bed_limit = 0
         self.transfer = None
         self.pictures = ""
         self.level = False
@@ -676,7 +683,7 @@ def box_lines(status, materials, notice=None):
 
 SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32}
 SETTINGS_PAGES = (*SETTINGS_TABS.values(), 51, 52)
-ADJUST_PAGES = (95, 14, 15, 61)
+ADJUST_PAGES = (95, 14, 15, 16, 61)
 
 
 # Origin, widget and confirmed destination of a delayed release.
@@ -765,26 +772,47 @@ def cold_clock(status):
     return motion
 
 
-def adjust(browser, source, widget, status, catalog, stamp):
+def adjust(browser, source, widget, status, catalog, stamp, entry=None):
     # Bind the Start button to the same idle position the operator inspected.
     phase = status["plus4_handover"].get("preparation", {})
     page = source
     message = None
     if source == 95 and widget == 1:
+        browser.bed_limit = catalog.adjust_bed
         browser.motion = cold_clock(status)
         if browser.motion is not None:
             browser.until = stamp + 30
             page = 14
-    elif source == 14:
-        if cold_clock(status) != browser.motion or stamp >= browser.until:
+    elif source in (14, 16):
+        if (
+            cold_clock(status) != browser.motion
+            or stamp >= browser.until
+            or browser.bed_limit != catalog.adjust_bed
+        ):
             browser.motion = None
-        if widget == 6 or (widget == 3 and browser.motion is None):
+        # The stock numeric result itself requests a start. Bind it to the
+        # confirmed keypad visit and to the limit shown before entry.
+        submit = widget == 3 or entry is not None
+        if (
+            widget == 6
+            or (submit and browser.motion is None)
+            or (
+                entry is not None
+                and not (printing.levelling_temperature(entry) and entry <= browser.bed_limit)
+            )
+        ):
             page = 95
-        elif widget == 3:
+        elif widget == 0 and browser.bed_limit and browser.motion is not None:
+            page = 16
+        elif submit:
             browser.request = uuid.uuid4().hex
             browser.until = stamp + 10
             browser.stopping = False
             message = [browser.request, stamp, browser.panel, "panel-prepare", browser.motion]
+            if browser.bed_limit:
+                message.append(
+                    [entry if entry is not None else browser.bed_limit, browser.bed_limit]
+                )
             page = 15
     elif source == 15:
         answer = catalog.response
@@ -809,7 +837,7 @@ def adjust_lines(page, status, browser):
         bed = status.get("heater_bed", {}).get("temperature")
         if type(bed) in (int, float) and 0 <= bed < 999:
             yield f't0.txt="{int(bed)}/"'
-        yield "n0.val=0"
+        yield f"n0.val={browser.bed_limit}"
         yield f"vis b3,{int(browser.motion is not None)}"
     if page == 15:
         nozzle = status.get("extruder", {})
@@ -890,7 +918,7 @@ def browse(
         elif widget != 6:
             widget = None
     tab = settings_valid and (
-        (adjusting and source != 15)
+        (adjusting and source not in (15, 16))
         or (source in SETTINGS_TABS.values() and not session.browser.request)
     )
     controls = tab and widget == 34
@@ -944,7 +972,9 @@ def browse(
         count = len(lines)
     elif adjusting:
         browser = session.browser
-        page, message, abort = adjust(browser, source, widget, status, catalog, session.stamp)
+        page, message, abort = adjust(
+            browser, source, widget, status, catalog, session.stamp, report.get("entry")
+        )
         if page != source:
             write(f"page {page}".encode("ascii") + END)
             confirm(page)
@@ -1080,11 +1110,12 @@ def browse(
     return report
 
 
-def refresh(session, port, work, stop, sample):
+def refresh(session, port, work, stop, sample, keypad_input):
     from unofficial.screen.protocol import END
 
     touches = []
-    while port.in_waiting:
+    result = keypad_input(port, 14, 0) if session.page == 16 else None
+    while session.page != 16 and port.in_waiting:
         if len(touches) >= 2:
             raise ValueError("Ambiguous file selection")
         packet = port.read(7)
@@ -1121,8 +1152,13 @@ def refresh(session, port, work, stop, sample):
         "box": None,
         "initialized": False,
     }
-    if session.page == 14 and not 0 < session.stamp - previous <= 2:
+    if session.page in (14, 16) and (
+        not 0 < session.stamp - previous <= 2 or session.confirmed != status.get("plus4_panel")
+    ):
         session.browser.motion = None
+    if result is not None:
+        report["entry"] = result["value"] if result.get("kind") == "setting" else -1
+        report["events"] = [result.get("kind", "discard")]
     if (
         touches
         and touches[0][1] == 1

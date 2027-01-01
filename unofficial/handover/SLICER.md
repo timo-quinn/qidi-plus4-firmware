@@ -1086,6 +1086,11 @@ Disarm the Box. Release any selected file. Home all axes before calibration,
 tramming or profile changes. Use the local operator controls or the
 [manual option](#manual-controls) for homing.
 
+**Check the bridge settings before choosing Calibrate.** With
+[heated levelling](#heated-levelling) enabled, Calibrate and the plain
+`BED_MESH_CALIBRATE` API command also heat the bed. The Fluidd button
+does not ask for a temperature or a second confirmation.
+
 | Control | Effect |
 | --- | --- |
 | **Tools → Z_TILT_ADJUST** | Clear the active surface, adjust both Z drives and home Z again. No mesh remains active. |
@@ -1712,9 +1717,9 @@ With the printer idle and heaters cold, open **Adjust** from Home, Controls
 or Fans. Select **Auto level** and inspect the machine before pressing
 Start within 30 seconds. **Start can immediately home, tram and probe.**
 A changed position, panel, heater state or expired selection requires
-a new review. The companion keeps the bed target at zero. The stock
-heated workflow, manual screw calibration and resonance controls remain
-outside this mode.
+a new review. The bed stays off by default. See
+[heated levelling](#heated-levelling) before enabling a temperature.
+Manual screw calibration and resonance controls remain outside this mode.
 
 Back during review leaves without moving. During a running cycle the
 back gesture on page 15 requests cancellation of that specific operation.
@@ -1733,6 +1738,49 @@ from page 61 at 159362–159373. The `panel-adjust` packaged replay checks
 cancellation during a synthetic probe, an empty mesh after interruption
 and a new completed cycle with no selected file. The displayed stages
 and physical button behaviour still need bench verification.
+
+### Heated levelling
+
+**Simulation only.** The optional `--levelling-bed TEMP` setting applies to
+every enabled standalone calibration route. Use `--panel-adjust` for the
+paired screen or `--dashboard-levelling` for Fluidd and its API. Both need
+`--control`. Enable only the routes you intend to use. Keep the same cold
+entry checks, attend the entire cycle and verify the bed PID calibration,
+probe clearance and surface suitability first.
+
+- Omit the setting or use zero to stay cold. A nonzero setting must be an
+  integer from 35 to 120 °C and below the commissioned bed maximum.
+- **Start** on page 14 uses the displayed target. For a lower target, tap
+  the temperature and enter 35 °C through the displayed value on page 16.
+  **Submitting the number starts calibration immediately.** The entry
+  expires with the original 30-second review. Invalid entries cancel the
+  review. Edits apply once and do not change the configured target.
+- **Calibrate** in Fluidd uses the configured value. There is no override
+  in the script. Separate tramming, profile changes, preview levelling
+  and the local `prepare` command retain their cold behaviour.
+
+After clearing the mesh, Klippy waits for the native bed PID controller
+to settle before moving. Watch `plus4_handover.preparation.step` for
+`bed-heating` and `heater_bed` for live readings. The nozzle fields on
+page 15 still show nozzle data. A missing bed sample, changed target,
+overshoot above 5 °C during warm-up or deviation over 2 °C after settling
+interrupts the operation at the next check. The 30-minute preparation
+limit includes heating. The other heaters must remain cold and off.
+
+Use Back on page 15, `printer.breakmacro` or `abort-prepare --yes` to
+interrupt. Check that the bed target has returned to zero after a stop,
+failure or completion. **The surface can still be hot.** Verify the mesh
+at the intended operating temperature. There is no automatic thermal
+compensation or validation of a saved profile against the current bed
+temperature. See Klipper's [probe calibration guidance](https://www.klipper3d.org/Probe_Calibrate.html).
+
+The stock 2.1.3 `xindi` export shows the bed wait at 41739–41806,
+the page 16 keypad at 157767–157788 and the page 14 widget 4 result at
+162698–162718. The independent implementation rejects excess temperatures
+and does not write vendor settings. The `panel-heated` packaged replay
+cancels during warm-up and then measures a fresh mesh with a synthetic
+thermistor and probe. Physical heat, UART timing and probe accuracy remain
+unverified.
 
 ### Panel levelling
 

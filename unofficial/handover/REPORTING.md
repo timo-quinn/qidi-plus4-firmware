@@ -172,9 +172,26 @@ Use the same serial number, freshness rules, JSON-RPC ID and
 
 | Method | Example params | Result |
 | --- | --- | --- |
+| `server.info` | `{}` | Klippy connection and state, bridge version and the MQTT component subset. |
+| `printer.info` | `{}` | State, empty state message and independent printer identity. |
+| `printer.objects.list` | `{}` | Sorted `objects` names with at least one public field in the current sample. |
+| `server.mqtt.mqtt_status` | `{}` | `{"mqtt_status":"online"}` while servicing queries. |
 | `printer.objects.query` | `{"objects":{"print_stats":["state"],"extruder":["temperature"]}}` | One Klippy sample with `eventtime` and `status` under the same public field limits as focus. |
 | `printer.objects.subscribe` | `{"objects":{"print_stats":null}}` | Register the request ID for this connection. The result is `{"status":"ok"}`. |
 | `printer.objects.subscribe` | `{"objects":{}}` | Remove the same request ID. |
+
+These discovery calls take no arguments. They use the same active user,
+device topic and Klippy instance as the object query. The list includes
+derived objects, such as `display_status` when the virtual SD card supplies
+progress. It omits empty selections and private service objects. Clients
+should refresh it as printer state changes. No system hostname, error
+text, storage locations or local configuration are returned.
+
+The stock 2.1.3 MQTT request handler invokes dispatch (`coroutines.c`
+lines 46179–46185). The independent bridge implements only the methods
+listed here and the separately authorised operations below. The TLS
+loopback test sends all four discovery requests through Mosquitto before
+starting live focus updates. It does not establish vendor app compatibility.
 
 The 2.1.3 MQTT special request handler checks the object map, adds or
 discards the ID and returns the acknowledgement (`coroutines.c` lines

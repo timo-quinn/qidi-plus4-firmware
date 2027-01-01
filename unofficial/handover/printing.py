@@ -576,7 +576,7 @@ def query(c, record, seal):
     )
 
 
-def idle(printer, *, preparing=False, probing=False, selection=None):
+def idle(printer, *, preparing=False, probing=False, selection=None, levelling_bed=None):
     if printer.get_state_message()[1] != "ready":
         return False
     now = printer.get_reactor().monotonic()
@@ -606,10 +606,14 @@ def idle(printer, *, preparing=False, probing=False, selection=None):
         or status("gcode_macro M600")["pending"] is not False
     ):
         return False
-    return cold(printer, now)
+    return heater_state(printer, now, levelling_bed)
 
 
 def cold(printer, now):
+    return heater_state(printer, now, None)
+
+
+def heater_state(printer, now, levelling_bed):
     def status(name):
         return printer.lookup_object(name).get_status(now)
 
@@ -617,6 +621,10 @@ def cold(printer, now):
     if not {"extruder", "heater_bed"} <= set(heaters):
         return False
     for name in heaters:
+        if name == "heater_bed" and levelling_bed is not None:
+            if not levelling_bed.valid(now):
+                return False
+            continue
         h = status(name)
         if (
             type(h["target"]) not in (int, float)
@@ -971,6 +979,53 @@ def valid_profile(operation, name):
     )
 
 
+def levelling_temperature(value):
+    return type(value) is int and 35 <= value <= 120
+
+
+class LevellingBed:
+    """Own the bed target for a single standalone measurement."""
+
+    def __init__(self, printer, target, now):
+        self.target = target
+        self.settled = False
+        lookup = printer.lookup_object
+        settings = lookup("configfile").get_status(now)["settings"]["heater_bed"]
+        self.limit = settings["max_temp"]
+        self.heaters = lookup("heaters")
+        self.heater = self.heaters.lookup_heater("heater_bed")
+        require(
+            self.heater is not None
+            and settings.get("control") == "pid"
+            and levelling_temperature(target)
+            and math.isfinite(self.limit)
+            and target < self.limit,
+            "Check commissioned bed PID limits",
+        )
+        self.check_cold(now)
+
+    def check_cold(self, now):
+        # The pinned heater returns zero for a stale MCU reading.
+        measured, active = self.heater.get_temp(now)
+        require(active == 0 and 0 < measured < 45, "Expected a fresh cold bed sample")
+
+    def valid(self, now):
+        measured, active = self.heater.get_temp(now)
+        return (
+            active == self.target
+            and 0 < measured < self.limit
+            and (abs(measured - self.target) <= 2 if self.settled else measured <= self.target + 5)
+        )
+
+    def release(self, now):
+        try:
+            self.heater.set_temp(0)
+            require(self.heater.get_temp(now)[1] == 0, "Bed target did not clear")
+        except Exception:
+            self.heaters.turn_off_all_heaters()
+            raise
+
+
 class Preparation:
     """One attended stock-probe cycle, optionally holding a staged job."""
 
@@ -986,6 +1041,7 @@ class Preparation:
         self.printer = printer
         self.last = -1
         self.started = None
+        self.bed = None
         self.cancel = False
         self.client = None
         self.selection = self.supply = self.panel = self.ticket = None
@@ -994,6 +1050,26 @@ class Preparation:
         self.mesh_profiles = {}
         printer.register_event_handler("probe:update_results", self.probe)
         printer.register_event_handler("stepper_enable:motor_off", self.mesh_profiles.clear)
+
+    def interrupt(self):
+        self.cancel = True
+        if self.bed is not None:
+            self.bed.release(self.printer.get_reactor().monotonic())
+
+    def warm(self, device, client, bed):
+        reactor = self.printer.get_reactor()
+        bed.check_cold(reactor.monotonic())
+        self.bed = bed
+        device.preparation["step"] = "bed-heating"
+        bed.heater.set_temp(bed.target)
+        while True:
+            self.check(device, client, "clear")
+            now = reactor.monotonic()
+            if not bed.heater.check_busy(now):
+                bed.settled = True
+                self.check(device, client, "clear")
+                return
+            reactor.pause(now + 0.25)
 
     def profile(self, req, device, client, gcode, now):
         operation = req.get_str("operation")
@@ -1102,7 +1178,7 @@ class Preparation:
                 raise req.error("Different panel preparation")
             if self.started is None or stamp < self.started:
                 raise req.error("No matching preparation")
-            self.cancel = True
+            self.interrupt()
             req.send({"phase": "stopping", "step": device.preparation["step"]})
             return
         gcode = lookup("gcode")
@@ -1155,6 +1231,15 @@ class Preparation:
                 )
             self.check(device, client)
             steps = self.dashboard_steps(req, action, now) if dashboard else self.steps
+            target = req.get_str("bed_target", "0")
+            heating = None
+            if target != "0":
+                require(
+                    action in ("panel-prepare", "dashboard-mesh")
+                    and re.fullmatch("[1-9][0-9]{1,2}", target),
+                    "Bed heat requires a standalone calibration",
+                )
+                heating = LevellingBed(self.printer, int(target), now)
             if action == "dashboard-profile":
                 return self.profile(req, device, client, gcode, now)
             self.client = client
@@ -1198,7 +1283,12 @@ class Preparation:
                     gcode.run_script_from_command(command)
                     lookup("toolhead").wait_moves()
                     self.check(device, client, step)
+                    if step == "clear" and heating is not None:
+                        self.warm(device, client, heating)
                     if step == "mesh":
+                        if self.bed is not None:
+                            self.bed.release(self.printer.get_reactor().monotonic())
+                            self.bed = None
                         measured = lookup("bed_mesh").get_status(
                             self.printer.get_reactor().monotonic()
                         )
@@ -1251,9 +1341,14 @@ class Preparation:
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise req.error("Preparation refused or interrupted") from exc
         finally:
-            self.started = self.client = self.selection = self.supply = None
-            self.panel = self.ticket = None
-            mutex.unlock(None, None, None)
+            try:
+                if self.bed is not None:
+                    self.bed.release(self.printer.get_reactor().monotonic())
+            finally:
+                self.bed = None
+                self.started = self.client = self.selection = self.supply = None
+                self.panel = self.ticket = None
+                mutex.unlock(None, None, None)
 
     def check(self, device, client, step=None, *, probing=False, selecting=False):
         lookup = self.printer.lookup_object
@@ -1267,6 +1362,7 @@ class Preparation:
                 preparing=selecting or probing or step is not None,
                 probing=probing,
                 selection=self.selection,
+                levelling_bed=self.bed,
             )
             and lookup("pause_resume").pause_command_sent is False,
             "Preparation interrupted",
@@ -1423,9 +1519,13 @@ class Interrupts:
             device.colours.abort = True
             self.heaters.turn_off_all_heaters()
             interrupted = True
-        if action == "breakmacro":
-            if self.preparation.started is not None and stamp >= self.preparation.started:
+        if self.preparation.started is not None and stamp >= self.preparation.started:
+            if self.preparation.bed is not None:
+                interrupted = True
+                self.preparation.interrupt()
+            elif action == "breakmacro":
                 self.preparation.cancel = True
+        if action == "breakmacro":
             if (
                 device.loader
                 and device.loader.phase in ("to_path", "to_inlet")

@@ -5593,3 +5593,37 @@ def test_stock_devices_camera_modes_and_usb_descriptions(client, monkeypatch, tm
         ],
     }
     assert not calls
+
+
+@pytest.mark.parametrize("temp", [-1, 1, 34, 121, 60.5, False, "60"])
+def test_heated_levelling_requires_valid_opt_in(tmp_path, temp):
+    with pytest.raises(ValueError, match="bed"):
+        slicer.Server(
+            tmp_path, KEY, port=0, control=True, dashboard_levelling=True, levelling_bed=temp
+        )
+    with pytest.raises(ValueError, match="bed"):
+        slicer.Server(tmp_path, KEY, port=0, control=True, levelling_bed=60)
+
+
+def test_heated_dashboard_mesh_only(client, monkeypatch):
+    request, _, state, server = client
+    server.dashboard_levelling = True
+    server.levelling_bed = 60
+    state["toolhead"] = {"homed_axes": "xyz", "print_time": 8.5}
+    state["print_stats"]["state"] = "standby"
+    state["virtual_sdcard"].update(file_path=None, is_active=False)
+    original = printctl.request
+    calls = []
+
+    def native(work, method, **args):
+        if method != "plus4/prepare":
+            return original(work, method, **args)
+        calls.append(args)
+        return {"phase": "complete" if args["action"] == "dashboard-mesh" else "idle", "step": None}
+
+    monkeypatch.setattr(printctl, "request", native)
+    for script in ("Z_TILT_ADJUST", "BED_MESH_CALIBRATE", "BED_MESH_CLEAR"):
+        assert request("/printer/gcode/script", {"script": script})[0] == 200
+    assert [c.get("bed_target") for c in calls] == [None, "60", None]
+    assert calls[1]["timeout"] == 2110
+    assert request("/printer/gcode/script", {"script": "BED_MESH_CALIBRATE TARGET=100"})[0] == 400

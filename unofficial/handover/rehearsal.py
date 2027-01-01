@@ -557,6 +557,19 @@ def load_config(config):
             status("temperature_sensor chamber_probe", temperature=22.0)
         for name in ("heater_bed", "extruder"):
             status(name, temperature=22.0)
+        if Path("panel-heated").exists():
+            # Simulate the thermistor only. Keep native target and PID busy checks.
+            bed = printer.lookup_object("heaters").lookup_heater("heater_bed")
+
+            def bed_sample(now):
+                bed.smoothed_temp = (
+                    bed.target_temp if bed.target_temp and Path("settle-bed").exists() else 22.0
+                )
+                return bed.smoothed_temp, bed.target_temp
+
+            bed.get_temp = bed_sample
+            bed_status = bed.get_status
+            bed.get_status = lambda t: dict(bed_status(t), temperature=bed_sample(t)[0])
         if devices.colours or manual:
             hotend = printer.lookup_object("extruder")
             original = hotend.get_status
@@ -584,7 +597,7 @@ def panel_cycle(work, session, page, touch=None, destination=None, *, setting=No
     if setting is not None:
         widget, value = setting
         reply["events_hex"] = (
-            bytes([113, {18: 17, 36: 35, 58: 35}.get(page, page), widget])
+            bytes([113, {16: 14, 18: 17, 36: 35, 58: 35}.get(page, page), widget])
             + value.to_bytes(2, "little")
             + b"\xff" * 3
         ).hex()
@@ -1629,19 +1642,52 @@ def exercise(work, process, guarded):
         )
         print("Verified panel levelling", "cancel" if cancel else "start", flush=True)
 
-    def adjust(cancel):
-        with PanelBridge(work, "b" * 64, control=True, port=0, panel_adjust=True) as bridge:
+    def adjust(cancel, temperature=0):
+        with PanelBridge(
+            work, "b" * 64, control=True, port=0, panel_adjust=True, levelling_bed=temperature
+        ) as bridge:
             assert not bridge.panel_start and not bridge.panel_manual
             bridge.refresh_panel()
             session = accessories.panel_session()
             panel_cycle(work, session, 3)
             assert panel_cycle(work, session, 3, 36, 95)["page"] == 95
             review = panel_cycle(work, session, 95, 1, 14)
-            assert review["page"] == 14 and b"n0.val=0" + bytes([255]) * 3 in review["frames"], (
-                review
-            )
-            assert panel_cycle(work, session, 14, 3, 15)["page"] == 15
-            if cancel:
+            assert (
+                review["page"] == 14
+                and f"n0.val={temperature}".encode() + bytes([255]) * 3 in review["frames"]
+            ), review
+            if temperature and not cancel:
+                assert panel_cycle(work, session, 14, 0, 16)["page"] == 16
+                assert panel_cycle(work, session, 16, destination=15, setting=(4, 55))["page"] == 15
+            else:
+                assert panel_cycle(work, session, 14, 3, 15)["page"] == 15
+            if temperature:
+                target = temperature if cancel else 55
+                wait(
+                    lambda: (
+                        status()["heater_bed"]["target"] == target
+                        or bridge.panel_response[1:] == ["declined"]
+                    )
+                )
+                hot = status()
+                assert hot["heater_bed"]["target"] == target, hot["plus4_handover"]
+                assert hot["toolhead"]["homed_axes"] == ""
+                assert hot["print_stats_manager"]["main_status"] == "bed_heating"
+                bridge.refresh_panel()
+                if cancel:
+                    panel_cycle(work, session, 15, 6)
+                else:
+                    panel_cycle(work, session, 15)
+                    (work / "settle-bed").touch()
+                    wait(
+                        lambda: (
+                            (work / "first-probe").exists()
+                            or bridge.panel_response[1:] == ["declined"]
+                        )
+                    )
+                    assert status()["heater_bed"]["target"] == target
+                    (work / "release-probe").touch()
+            elif cancel:
                 wait(
                     lambda: (
                         (work / "first-probe").exists() or bridge.panel_response[1:] == ["declined"]
@@ -1662,12 +1708,27 @@ def exercise(work, process, guarded):
             if not cancel:
                 assert panel_cycle(work, session, 61, 3, 95)["page"] == 95
             assert status()["virtual_sdcard"]["file_path"] is None
+            if temperature:
+                finished = status()
+                assert finished["heater_bed"]["target"] == 0
+                if cancel:
+                    assert finished["toolhead"]["homed_axes"] == ""
+                else:
+                    assert len(finished["bed_mesh"]["mesh_matrix"]) == 25
+                print(
+                    "Verified standalone heated mesh", "abort" if cancel else "complete", flush=True
+                )
             print("Verified standalone panel mesh", "abort" if cancel else "complete", flush=True)
 
     panel_adjust = (work / "panel-adjust").exists()
     panel_level = (work / "panel-level").exists()
     if panel_level:
         from .slicer import Server as PanelBridge
+    if (work / "panel-heated").exists():
+        adjust(True, 60)
+        wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+        adjust(False, 60)
+        return
     if (work / "prepare").exists():
         presets = work / "example-materials.json"
         presets.write_text(
@@ -3103,8 +3164,8 @@ def simulate(payload, work, guarded):
     if guarded == "dashboard-level":
         (work / guarded).touch()
         guarded = "prepare"
-    if guarded == "panel-adjust":
-        (work / "panel-adjust").touch()
+    if guarded in ("panel-adjust", "panel-heated"):
+        (work / guarded).touch()
         guarded = "panel-level"
     if guarded in ("panel-level", "panel-level-auto"):
         (work / "panel-level").touch()
@@ -3552,6 +3613,7 @@ if __name__ == "__main__":
         "prepare",
         "prepare-auto",
         "panel-adjust",
+        "panel-heated",
         "panel-level",
         "panel-level-auto",
         "remote",

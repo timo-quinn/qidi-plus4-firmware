@@ -2742,3 +2742,169 @@ def test_dashboard_session_mesh_profiles_validate_origin_and_rollback(preparatio
     assert gate.commands[-1] == "BED_MESH_CLEAR"
     assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
     assert not gate.locked
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "panel",
+        "wrong-control",
+        "maximum",
+        "low",
+        "high",
+        "prior-bed",
+        "stale-before",
+        "stale-clear",
+        "breakheater",
+        "breakmacro",
+        "missing",
+        "lost",
+        "late",
+        "interrupt",
+        "other-heat",
+        "overshoot",
+        "stale",
+        "target",
+        "cold-probe",
+        "hot-probe",
+        "failure",
+        "panel-loss",
+        "ignored-zero",
+        "early-idle",
+        "hot-end",
+    ],
+)
+def test_heated_levelling_uses_only_the_commissioned_bed_and_always_releases(preparation, case):
+    gate = preparation
+    gate.tool.get_status(0)["homed_axes"] = "xyz"
+    gate.device.panel = "2.1.3"
+    gate.device.state = "connected"
+    gate.obj["plus4_panel"] = {"profile": "2.1.3", "instance": "c" * 32, "job": 0}
+    gate.obj["configfile"] = {
+        "settings": {
+            "heater_bed": {
+                "control": "watermark" if case == "wrong-control" else "pid",
+                "max_temp": 60 if case == "maximum" else 125,
+            }
+        }
+    }
+    bed = gate.obj["heater_bed"]
+    if case == "prior-bed":
+        bed["target"] = 50
+    writes = []
+    time = [1.0]
+
+    def set_temp(value):
+        assert gate.locked
+        writes.append(value)
+        if case != "ignored-zero" or value:
+            bed["target"] = value
+
+    def get_temp(stamp):
+        stale = case == "stale-before" or (case == "stale-clear" and gate.commands)
+        return (0 if stale else bed["temperature"], bed["target"])
+
+    heaters = gate.printer.lookup_object("heaters")
+    heater = SimpleNamespace(
+        set_temp=set_temp,
+        get_temp=get_temp,
+        check_busy=lambda now: case != "early-idle" and now < 1.5,
+    )
+    heaters.lookup_heater = lambda key: (
+        heater if case != "missing" and key == "heater_bed" else None
+    )
+    heaters.turn_off_all_heaters = lambda: bed.update(target=0)
+    if case in ("breakheater", "breakmacro"):
+        gate.device.loader = gate.device.colours = None
+        gate.handlers["klippy:ready"]()
+
+    def pause(until):
+        assert gate.device.preparation == {"phase": "running", "step": "bed-heating"}
+        assert not any(
+            cmd.startswith(("G28", "Z_TILT", "BED_MESH_CALIBRATE")) for cmd in gate.commands
+        )
+        assert not gate.call("seal")["sealed"]
+        time[0] = until
+        bed["temperature"] = 60
+        if case == "lost":
+            gate.closed = True
+        if case == "late":
+            time[0] += 1801
+        if case == "interrupt":
+            printctl.request(
+                None, "plus4/prepare", sample=until, instance=MACHINE, action="abort-prepare"
+            )
+            assert bed["target"] == 0
+        if case in ("breakheater", "breakmacro"):
+            replies = []
+            for stamp in (0.1, until):
+                gate.handlers["plus4/interrupt"](
+                    SimpleNamespace(
+                        get_str={"instance": MACHINE, "action": case}.__getitem__,
+                        get_float=lambda _, stamp=stamp: stamp,
+                        error=ValueError,
+                        send=replies.append,
+                    )
+                )
+                assert replies[-1]["wait_interrupted"] is (stamp == until)
+                assert bed["target"] == (0 if stamp == until else 60)
+        if case == "other-heat":
+            gate.obj["extruder"]["target"] = 150
+        if case == "overshoot":
+            bed["temperature"] = 68
+        if case == "stale":
+            bed["temperature"] = 0
+        if case == "target":
+            bed["target"] = 61
+        if case == "panel-loss":
+            gate.device.state = "fault"
+        return time[0]
+
+    gate.printer.get_reactor = lambda: SimpleNamespace(monotonic=lambda: time[0], pause=pause)
+
+    def after(command):
+        if command == "BED_MESH_CLEAR":
+            return
+        assert bed["target"] == 60 and time[0] >= 1.5
+        if command == "BED_MESH_CALIBRATE":
+            if case == "failure":
+                raise ValueError("probe failure")
+            if case == "cold-probe":
+                bed["temperature"] = 54
+            if case == "hot-probe":
+                bed["temperature"] = 63
+            if case == "hot-end":
+                gate.obj["extruder"]["temperature"] = 55
+            gate.handlers["probe:update_results"]([])
+
+    gate.after = after
+
+    def run():
+        return printctl.request(
+            None,
+            "plus4/prepare",
+            action="panel-prepare" if case in ("panel", "panel-loss") else "dashboard-mesh",
+            sample=0.5,
+            instance=MACHINE,
+            print_time=0.0,
+            ticket="a" * 32,
+            panel="c" * 32,
+            bed_target={"low": "34", "high": "121"}.get(case, "60"),
+        )
+
+    if case in ("ok", "panel"):
+        assert run() == {"phase": "complete", "step": None}
+        assert len(gate.obj["bed_mesh"]["mesh_matrix"]) == 25
+    else:
+        with pytest.raises(ValueError):
+            run()
+        if "BED_MESH_CALIBRATE" in gate.commands:
+            assert gate.obj["bed_mesh"]["mesh_matrix"] == [[]]
+    if case in ("low", "high", "maximum", "wrong-control", "prior-bed", "missing", "stale-before"):
+        assert not gate.commands and not writes
+    elif case == "stale-clear":
+        assert gate.commands == ["BED_MESH_CLEAR"] and not writes
+    else:
+        assert writes[0] == 60 and writes[-1] == 0 and bed["target"] == 0
+    assert not gate.locked

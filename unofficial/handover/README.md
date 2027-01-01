@@ -571,6 +571,9 @@ This requires a separate bridge option and the same cold bench conditions.
 
 The [standalone Adjust option](SLICER.md#standalone-levelling-from-adjust)
 requests this cold cycle from the paired touchscreen without a print file.
+With either bridge route, [heated levelling](SLICER.md#heated-levelling)
+can add an attended bed warm-up before standalone calibration. It requires
+a separate opt-in and leaves the local preparation commands unchanged.
 
 After `complete`, verify the mesh and clearance and wait for idle status.
 The last cycle result does not certify the current machine position.

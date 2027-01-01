@@ -1720,3 +1720,81 @@ def test_panel_adjust_standalone_mesh_without_start_permission(replay, monkeypat
         assert tick(15, None, 61)[0] == 61
         assert tick(61, 3, 95)[0] == 95
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("replay", ["adjust"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="local socket")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "start",
+        "edit",
+        "low",
+        "high",
+        "wrong",
+        "duplicate",
+        "changed",
+        "moved",
+        "cancel",
+        "stale",
+        "unconfirmed",
+        "cold",
+    ],
+)
+def test_heated_adjust(replay, monkeypatch, case):
+    tick, server, status = replay
+    controls_status(status)
+    server.levelling_bed = 0 if case == "cold" else 60
+    server.refresh_panel()
+    calls = []
+    original = printctl.request
+
+    def native(work, method, **args):
+        if method != "plus4/prepare":
+            return original(work, method, **args)
+        calls.append(args)
+        return {"phase": "complete", "step": None}
+
+    monkeypatch.setattr(printctl, "request", native)
+    tick(3, 36, 95)
+    page, frames = tick(95, 1, 14)
+    assert page == 14
+    if case == "cold":
+        assert tick(14, 0)[0] == 14 and not calls
+        return
+    assert b"n0.val=60" in frames
+    if case == "start":
+        assert tick(14, 3, 15)[0] == 15
+    else:
+        assert tick(14, 0, 16)[0] == 16
+        tick(16, bytes([101, 14, 0, 0]) + END)
+        value = {"low": 34, "high": 61}.get(case, 55)
+        packet = bytes([113, 14, 3 if case == "wrong" else 4, value, 0]) + END
+        if case == "duplicate":
+            packet *= 2
+        if case == "changed":
+            server.levelling_bed = 70
+            server.refresh_panel()
+        if case == "moved":
+            status["toolhead"]["print_time"] += 1
+        if case == "cancel":
+            packet = bytes([101, 16, 6, 1]) + END
+        if case == "stale":
+            for _ in range(30):
+                tick(16)
+        if case == "unconfirmed":
+            with pytest.raises(ValueError, match="Unconfirmed"):
+                tick(16, packet, 14)
+            assert not calls
+            return
+        if case != "edit":
+            assert tick(16, packet, 95)[0] == 95 and not calls
+            return
+        assert tick(16, packet, 15)[0] == 15
+    for _ in range(100):
+        if calls:
+            break
+        time.sleep(0.01)
+    [fields] = calls
+    assert fields["bed_target"] == ("60" if case == "start" else "55")
+    assert fields["action"] == "panel-prepare" and fields["timeout"] == 2110

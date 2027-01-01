@@ -19,6 +19,9 @@ else:
     from job_library import Failure
 
 
+DISCOVERY = ("printer.info", "server.info", "printer.objects.list", "server.mqtt.mqtt_status")
+
+
 class Broker:
     def __init__(
         self, server, path, jobs, agent_events=(), *, materials=False, models=False, queries=False
@@ -163,7 +166,11 @@ class Broker:
         try:
             if rpc.get("jsonrpc", "2.0") != "2.0" or not isinstance(args, dict):
                 raise Failure(-32602, "Invalid request")
-            if self.queries and method in ("printer.objects.query", "printer.objects.subscribe"):
+            if self.queries and method in DISCOVERY:
+                if args or not session.user:
+                    raise Failure(400, "Expected a bound discovery request")
+                reply["result"] = self.discover(session, method)
+            elif self.queries and method in ("printer.objects.query", "printer.objects.subscribe"):
                 reply["result"] = self.objects(session, method, args, identity)
             else:
                 reply["result"] = self.dispatch(method, args, identity)
@@ -186,10 +193,42 @@ class Broker:
         if method == "printer.objects.subscribe":
             return session.register(identity, args["objects"])
         fields = reporting.selection(args["objects"])
+        sample = self.query_sample(session)
+        return {"eventtime": sample["eventtime"], "status": session.snapshot(sample, fields)}
+
+    def query_sample(self, session):
         sample = self.sample()
         if session.instance != self.server.instance or self.server.closing.is_set():
             raise Failure(409, "Changed printer")
-        return {"eventtime": sample["eventtime"], "status": session.snapshot(sample, fields)}
+        return sample
+
+    def discover(self, session, method):
+        # Never forward local endpoints. They can contain paths, configuration
+        # errors, machine identities and capabilities unavailable on this topic.
+        sample = self.query_sample(session)
+        if method == "printer.objects.list":
+            return {"objects": sorted(session.snapshot(sample, reporting.PUBLIC))}
+        if method == "server.mqtt.mqtt_status":
+            return {"mqtt_status": "online"}
+        state = sample["status"]["webhooks"]["state"]
+        if state not in ("ready", "startup", "shutdown", "error", "disconnected"):
+            raise Failure(409, "Unknown service state")
+        if method == "printer.info":
+            return {
+                "state": state,
+                "state_message": "",
+                "hostname": "plus4-independent",
+                "software_version": self.server.version,
+            }
+        return {
+            "moonraker_version": self.server.version,
+            "klippy_connected": state != "disconnected",
+            "klippy_state": state,
+            "components": ["klippy_apis", "mqtt"],
+            "failed_components": [],
+            "registered_directories": [],
+            "warnings": [],
+        }
 
     def control(self, action, args, identity):
         uid = args.get("uid")

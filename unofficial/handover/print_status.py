@@ -30,6 +30,7 @@ MAIN = frozenset(
 )
 
 PREPARING = {
+    "bed-heating": ("bed_heating", "Heating"),
     "home": ("homing", "Homing"),
     "tram": ("leveling_gantry", "Tramming"),
     "home-z": ("z_tilt_homing", "Homing"),

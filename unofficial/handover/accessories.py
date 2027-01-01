@@ -970,7 +970,7 @@ def keypad_input(port, source, widget):
             raise ValueError("Invalid keypad gesture")
         if port.in_waiting and port.read(7) != frame[:3] + bytes([0]) + END:
             raise ValueError("Mixed keypad gestures")
-        if frame[1] == {17: 18, 35: 36}[source] and frame[3] == 1:
+        if frame[1] == {14: 16, 17: 18, 35: 36}[source] and frame[3] == 1:
             return decode(frame[:-3])
         return {}
     if first != bytes([113]):
@@ -984,7 +984,7 @@ def keypad_input(port, source, widget):
             raise ValueError("Mixed keypad results")
         return {}
     event = decode(frame[:-3])
-    expected = (0, 1, 2) if source == 35 else (widget,)
+    expected = {14: (4,), 35: (0, 1, 2)}.get(source, (widget,))
     if event["page"] != source or event["widget"] not in expected:
         return {}
     return event
@@ -1169,7 +1169,7 @@ def cycle(session, port, work, stop):
     session.release = None
     before = session.stamp
     if getattr(session, "browser", None) is not None:
-        report = panel_files.refresh(session, display, work, stop, sample)
+        report = panel_files.refresh(session, display, work, stop, sample, keypad_input)
         ticket = report.pop("abort_mesh", None)
         if ticket and data.get("preparation", {}).get("phase") == "running":
             try:

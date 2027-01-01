@@ -122,7 +122,8 @@ def broker(loopback_broker):
     return profile(**loopback_broker)
 
 
-def test_authenticated_tls_broker_round_trip(broker):
+@pytest.mark.parametrize("discovery", [False, True])
+def test_authenticated_tls_broker_round_trip(broker, monkeypatch, discovery):
     import paho.mqtt.client as mqtt
 
     observer = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="observer")
@@ -144,8 +145,22 @@ def test_authenticated_tls_broker_round_trip(broker):
         "extruder": {"temperature": 211},
     }
 
+    def sample():
+        return {"status": state, "eventtime": 1}
+
+    handler = None
+    if discovery:
+        from unofficial.handover import mqtt_bridge, slicer
+
+        monkeypatch.setattr(bridge, "read", lambda _: broker)
+        monkeypatch.setattr(bridge, "sample", lambda _: sample())
+        server = SimpleNamespace(
+            version=slicer.Server.version, work=None, instance="private", cloud=None, closing=stop
+        )
+        handler = mqtt_bridge.Broker(server, None, False, queries=True)
+
     def run():
-        reports.append(bridge.connected(broker, stop, lambda: {"status": state, "eventtime": 1}))
+        reports.append(bridge.connected(broker, stop, sample, broker=handler))
 
     worker = threading.Thread(target=run, daemon=True)
     try:
@@ -156,6 +171,27 @@ def test_authenticated_tls_broker_round_trip(broker):
         assert topic == "up/test" and qos == 1 and msg["event"] == "jobState"
         assert msg["data"]["job"]["uid"] == "native"
         assert msg["data"]["workState"] == "busy" and "private" not in str(msg)
+
+        if discovery:
+            for method in (
+                "printer.info",
+                "server.info",
+                "printer.objects.list",
+                "server.mqtt.mqtt_status",
+            ):
+                frame = {
+                    "event": "request",
+                    "serialNumber": broker["serial"],
+                    "ts": int(time.time() * 1000),
+                    "data": {"jsonrpc": "2.0", "id": "discover", "method": method},
+                }
+                observer.publish("d/fixture", json.dumps(frame), qos=1).wait_for_publish(3)
+                topic, ack, qos = inbox.get(timeout=4)
+                assert topic == "up/test" and qos == 1 and ack["event"] == "ack"
+                assert ack["action"] == method and "private" not in str(ack)
+                assert ack["data"]["id"] == "discover" and ack["data"]["result"]
+                if method == "printer.objects.list":
+                    assert "extruder" in ack["data"]["result"]["objects"]
 
         def focus(action, **params):
             observer.publish(
@@ -571,6 +607,8 @@ def test_mqtt_model_permission_is_separate_from_jobs(monkeypatch, enabled, jobs)
         )
         return sent.pop()["data"]
 
+    for name in ("printer.info", "server.info", "printer.objects.list"):
+        assert call(name, {})["error"]["code"] == -32601
     assert call("printer.objects.query", {"objects": {"fan": None}})["error"]["code"] == -32601
     method = "server.mqtt.model_config"
     if enabled:
@@ -684,6 +722,7 @@ def object_channel(monkeypatch):
     server = SimpleNamespace(
         work=None, control=False, instance="fixture", cloud=None, closing=threading.Event()
     )
+    server.version = "plus4-independent"
     broker = mqtt_bridge.Broker(server, None, False, queries=True)
     broker.online = True
     messages = []
@@ -712,8 +751,12 @@ def object_channel(monkeypatch):
 
     monkeypatch.setattr(bridge.printctl, "request", read)
 
-    def query(objects, method="printer.objects.query", rid=5):
-        rpc = {"method": method, "params": {"objects": objects}, "id": rid}
+    def query(objects, method="printer.objects.query", rid=5, *, params=None):
+        rpc = {
+            "method": method,
+            "params": {"objects": objects} if params is None else params,
+            "id": rid,
+        }
         frame = {
             "serialNumber": "test-printer",
             "event": "request",
@@ -864,3 +907,63 @@ def test_studio_remote_plate_and_light_are_public_without_file_details(monkeypat
         expected["plateindex"] = "2"
     assert values == {"print_stats": expected, "output_pin caselight": {"value": 1}}
     assert "private" not in str(values) and "remote-9" not in str(values)
+
+
+@pytest.mark.parametrize(
+    "method", ["printer.info", "server.info", "printer.objects.list", "server.mqtt.mqtt_status"]
+)
+def test_bound_discovery_reads_only_public_process_state(object_channel, method):
+    query, session, calls, status = object_channel
+    status["webhooks"]["state_message"] = "private.gcode"
+    status["private_sensor"] = {"temperature": 25}
+    status["heater_bed"] = {"target": 0, "temperature": 22}
+    status["extruder"] = {"private": True}
+    assert query({}, method, params={"verbose": True})["error"]["code"] == -32602
+    assert not calls
+    result = query({}, method, "lookup", params={})["result"]
+    if method == "printer.objects.list":
+        names = result["objects"]
+        assert set(names) >= {
+            "heater_bed",
+            "fan",
+            "webhooks",
+            "print_stats",
+            "display_status",
+            "fan_generic cooling_fan",
+        }
+        assert names == sorted(set(names))
+        assert not {"plus4_handover", "extruder", "private_sensor", "configfile"} & set(names)
+    elif method == "printer.info":
+        assert result == {
+            "state": "ready",
+            "state_message": "",
+            "hostname": "plus4-independent",
+            "software_version": "plus4-independent",
+        }
+    elif method == "server.info":
+        assert result["klippy_state"] == "ready" and result["klippy_connected"] is True
+        assert result["components"] == ["klippy_apis", "mqtt"]
+        assert result["moonraker_version"] == "plus4-independent"
+    else:
+        assert result == {"mqtt_status": "online"}
+    assert not session.subscriptions and not session.objects
+    session.instance = "prior"
+    assert query({}, method, params={})["error"]["code"] == 409
+    session.user = ""
+    assert "error" in query({}, method, params={})
+
+
+def test_bound_discovery_rejects_unknown_state_and_role_escalation(object_channel):
+    query, _, calls, status = object_channel
+    for method in (
+        "machine.system_info",
+        "server.files.list",
+        "printer.gcode.script",
+        "printer.print.start",
+    ):
+        assert query({}, method, params={})["error"]["code"] == -32601
+    assert not calls
+    status["webhooks"]["state"] = "private"
+    assert "error" in query({}, "printer.info", params={})
+    status["webhooks"]["state"] = "shutdown"
+    assert query({}, "server.info", params={})["result"]["klippy_state"] == "shutdown"
