@@ -170,6 +170,7 @@ def prepare(
             "preferences.py",
             "dashboard.py",
             "manual.py",
+            "print_status.py",
             "bridge_rpc.py",
             "camera.py",
             "timelapse.py",

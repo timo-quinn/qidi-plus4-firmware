@@ -3047,3 +3047,37 @@ def test_studio_plain_preview_and_ambiguous_basenames(client):
     assert request(active)[0] == 200
     stats.update(state="standby")
     assert request(active)[0] == 404
+
+
+def test_studio_subscribes_to_print_phase_and_part_fan(client):
+    request, calls, status, server = client
+    status.update(
+        fan={"speed": 0.25, "rpm": None},
+        print_stats_manager={"main_status": "bed_heating", "sub_status": "Heating"},
+    )
+    names = request("/printer/objects/list")[1]["result"]["objects"]
+    assert {"fan", "fan_generic cooling_fan", "print_stats_manager"} <= set(names)
+    sub = slicer.bridge_rpc.Session(server, live=True)
+    fields = {
+        "print_stats_manager": ["main_status", "sub_status"],
+        "fan_generic cooling_fan": ["speed"],
+    }
+    initial = sub.call("printer.objects.subscribe", {"objects": fields})
+    assert initial["status"] == {
+        "print_stats_manager": status["print_stats_manager"],
+        "fan_generic cooling_fan": {"speed": 0.25},
+    }
+    status.update(
+        fan={"speed": 0.8},
+        print_stats_manager={"main_status": "printing", "sub_status": "Printing"},
+    )
+    assert sub.update()["params"][0] == {
+        "print_stats_manager": status["print_stats_manager"],
+        "fan_generic cooling_fan": {"speed": 0.8},
+    }
+    assert sub.update() is None
+    assert (
+        request("/printer/gcode/script", {"script": "SET_FAN_SPEED FAN=cooling_fan SPEED=0.75"})[0]
+        != 200
+    )
+    assert not calls

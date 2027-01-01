@@ -1508,6 +1508,8 @@ def query(report, params, projected=None):
     allowed = {
         k: status[k] for k in (*OBJECTS, "configfile") if k in status and k != "plus4_handover"
     }
+    if "fan" in allowed:
+        allowed["fan_generic cooling_fan"] = allowed["fan"]
     allowed.update(projected or {})
     sd = allowed.get("virtual_sdcard", {})
     allowed["virtual_sdcard"] = {k: v for k, v in sd.items() if k != "file_path"}

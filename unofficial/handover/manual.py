@@ -5,13 +5,13 @@ from pathlib import Path
 from typing import NamedTuple
 
 HEATERS = {"M104": "extruder", "M140": "heater_bed", "M141": "heater_generic chamber"}
-FANS = {"auxiliary_cooling_fan": 2, "chamber_circulation_fan": 3}
+FANS = {"cooling_fan": 0, "auxiliary_cooling_fan": 2, "chamber_circulation_fan": 3}
 NUMBER = r"([0-9]{1,4}(?:\.[0-9]{1,6})?)"
 COORD = r"(-?[0-9]{1,4}(?:\.[0-9]{1,6})?)"
 HELP = {
     "M106": "Set part, auxiliary or chamber circulation fan",
     "M107": "Stop part, auxiliary or chamber circulation fan",
-    "SET_FAN_SPEED": "Set auxiliary or chamber circulation fan",
+    "SET_FAN_SPEED": "Set part, auxiliary or chamber circulation fan",
     "SET_HEATER_TEMPERATURE": "Set a commissioned heater target",
     "M104": "Set hotend target",
     "M140": "Set bed target",
@@ -71,6 +71,11 @@ def decode(script):
             match[1] != "M141" and value < {"M104": 370, "M140": 125}[match[1]]
         ):
             return Operation("heat", match[1], value)
+    # Studio wraps its single extruder jog in XYZ mode changes. Use our
+    # relative E path regardless of which extrusion mode the last job left.
+    jog = re.fullmatch(r"G91\nG1 E(-?[0-9]{1,3}) F300\nG90", text)
+    if jog:
+        text = "M83\nG1 E" + jog[1] + " F300"
     for mode, axes, tail, kind in (
         ("G91", "XYZ", "\nG90", "relative"),
         ("G90", "XYZ", "", "absolute"),

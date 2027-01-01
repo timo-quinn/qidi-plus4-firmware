@@ -124,6 +124,7 @@ def gate():
         get_reactor=lambda: SimpleNamespace(monotonic=lambda: 1),
         get_state_message=lambda: ("ok", "ready"),
         lookup_object=lookup,
+        add_object=handlers.__setitem__,
         register_event_handler=handlers.__setitem__,
         command_error=ValueError,
     )
@@ -1404,6 +1405,16 @@ def test_dashboard_interrupt_breaks_native_wait_without_continuing_sd_macro(gate
         )
 
     def warm(gcmd):
+        status = gate.handlers["print_stats_manager"].get_status(1)
+        assert (
+            status["main_status"]
+            == {
+                "M109": "extruder_heating",
+                "M190": "bed_heating",
+                "TEMPERATURE_WAIT": "chamber_heating",
+            }[command]
+        )
+        assert status["sub_status"] == "Heating"
         if not events:
             with pytest.raises(ValueError):
                 interrupt("stale")
@@ -1423,13 +1434,15 @@ def test_dashboard_interrupt_breaks_native_wait_without_continuing_sd_macro(gate
 
     gate.gcode.register_command = register
     gate.handlers["klippy:ready"]()
+    gcmd = SimpleNamespace(error=ValueError, get={"SENSOR": "heater_generic chamber"}.get)
     with pytest.raises(ValueError, match="interrupted"):
-        commands[command](SimpleNamespace(error=ValueError))
+        commands[command](gcmd)
         events.append("continued")
     assert events == ["off", True]
     assert device.thermal_wait is None
+    assert gate.handlers["print_stats_manager"].get_status(1)["main_status"] == "ready"
     interrupt()
-    commands[command](SimpleNamespace(error=ValueError))
+    commands[command](gcmd)
     assert events == ["off", True, True]
 
 
@@ -1776,3 +1789,81 @@ def test_panel_preparation_preserves_original_sample_and_owner(
 def test_remote_cannot_request_cold_start(tmp_path):
     with pytest.raises(ValueError, match="local only"):
         printctl.operate(tmp_path, "prepare-auto", tmp_path / "test.gcode", remote={})
+
+
+def test_native_print_status_scopes_macro_stack_to_job(gate):
+    manager = gate.handlers["print_stats_manager"]
+    gate.device.colours = gate.device.loader = None
+    stats = gate.obj["print_stats"]
+
+    def command(name, **args):
+        gate.handlers[name](SimpleNamespace(get=args.get, get_int=args.get, error=ValueError))
+
+    assert manager.get_status(1) == {
+        "main_status": "ready",
+        "sub_status": "",
+        "main_status_stack": [],
+        "sub_status_stack": [],
+        "current_step": 0,
+    }
+    stats.update(state="printing", filename="tmp1.gcode")
+    command("SET_PRINT_MAIN_STATUS", MAIN_STATUS="clear_nozzle", SUB_STATUS="Wiping")
+    command("PUSH_PRINT_STATUS")
+    command("SET_PRINT_MAIN_STATUS", MAIN_STATUS="purging", KEEP_SUB=1)
+    assert manager.get_status(1)["sub_status"] == "Wiping"
+    command("SET_PRINT_SUB_STATUS", SUB_STATUS="Priming")
+    command("PUSH_PRINT_STATUS")
+    saved = manager.get_status(1)
+    assert saved["main_status_stack"] == ["clear_nozzle", "purging"]
+    assert saved["sub_status_stack"] == ["Wiping", "Priming"]
+    command("POP_PRINT_STATUS")
+    command("POP_PRINT_STATUS")
+    command("POP_PRINT_STATUS")
+    # Stock POP restores the saved main state but keeps the active sub-status.
+    assert manager.get_status(1)["main_status"] == "clear_nozzle"
+    assert manager.get_status(1)["sub_status"] == "Priming"
+    assert len(saved["main_status_stack"]) == 2
+    for args in ({"MAIN_STATUS": "bad"}, {"MAIN_STATUS": "printing", "SUB_STATUS": "x" * 129}):
+        with pytest.raises(ValueError):
+            command("SET_PRINT_MAIN_STATUS", **args)
+    assert manager.get_status(1)["main_status"] == "clear_nozzle"
+    for _ in range(32):
+        command("PUSH_PRINT_STATUS")
+    with pytest.raises(ValueError):
+        command("PUSH_PRINT_STATUS")
+    stats["filename"] = "tmp2.gcode"
+    assert manager.get_status(1)["main_status_stack"] == []
+    assert manager.get_status(1)["main_status"] == "printing"
+    command("SET_PRINT_MAIN_STATUS", MAIN_STATUS="completing")
+    stats["state"] = "complete"
+    assert manager.get_status(1)["main_status"] == "ready"
+
+
+def test_service_status_precedes_macro_labels_and_resets(gate):
+    manager = gate.handlers["print_stats_manager"]
+    gate.device.loader = gate.device.colours = None
+    gate.device.preparation.update(phase="running", step="mesh")
+    assert manager.get_status(1)["main_status"] == "meshing"
+    gate.device.preparation["phase"] = "started"
+    gate.device.loader = SimpleNamespace(phase="to_path", cancel=False)
+    assert manager.get_status(1)["main_status"] == "filament_load"
+    gate.device.loader.phase = "idle"
+    gate.obj["print_stats"].update(state="paused", filename="tmp3.gcode")
+    gate.device.colours = SimpleNamespace(
+        phase="material_wait",
+        abort=False,
+        origin="slot0",
+        dest="slot1",
+        temperature={"slot0": 215, "slot1": 205}.__getitem__,
+    )
+    assert manager.get_status(1)["main_status"] == "extruder_cooling"
+    gate.device.colours.phase = "purging"
+    assert manager.get_status(1)["main_status"] == "purging"
+    gate.device.colours.abort = True
+    assert manager.get_status(1)["main_status"] == "cancelling"
+    gate.device.colours = None
+    assert manager.get_status(1)["main_status"] == "pausing"
+    gate.obj["print_stats"]["state"] = "printing"
+    assert manager.get_status(1)["main_status"] == "printing"
+    gate.obj["print_stats"]["state"] = "error"
+    assert manager.get_status(1)["sub_status"] == "Stopped"

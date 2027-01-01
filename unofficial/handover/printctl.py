@@ -49,6 +49,7 @@ COMMANDS = {
 OBJECTS = (
     "webhooks",
     "print_stats",
+    "print_stats_manager",
     "virtual_sdcard",
     "pause_resume",
     "plus4_job",

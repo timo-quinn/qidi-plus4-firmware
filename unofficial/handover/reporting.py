@@ -16,6 +16,8 @@ PUBLIC = {
     "display_status": ("progress",),
     "gcode_move": ("speed_factor", "extrude_factor"),
     "fan": ("speed",),
+    "fan_generic cooling_fan": ("speed",),
+    "print_stats_manager": ("main_status", "current_step"),
     "fan_generic auxiliary_cooling_fan": ("speed",),
     "fan_generic chamber_circulation_fan": ("speed",),
     "temperature_fan adaptive_board_fan": ("temperature", "target", "speed"),

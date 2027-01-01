@@ -361,6 +361,41 @@ independent of `printer.objects.subscribe`. The subscription trigger is a
 bridge convention. The [stock research](../../docs/firmware/FIRMWARE-2.1.1.md#local-moonraker-and-agent-integration)
 establishes the message format. The stock live trigger remains unverified.
 
+### Live print phases
+
+The commissioned companion registers a Klipper object called
+`print_stats_manager` alongside `print_stats`. Read it through
+`printer.objects.query` or subscribe to `main_status` and `sub_status`
+like the [QIDIStudio device view](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L904-L930).
+The companion derives display phases from preparation, SD temperature
+waits, Box feeding, recovery, material changes and the active job.
+
+| Operation | Example main status | Example sub-status |
+| --- | --- | --- |
+| Cold preparation | `meshing` | `Probing` |
+| Bed or chamber wait | `bed_heating`, `chamber_heating` | `Heating` |
+| New material warming or cooling | `extruder_heating`, `extruder_cooling` | `Heating`, `Cooling` |
+| Replacement and purge | `filament_load`, `purging` | `Loading`, `Purging` |
+| SD printing or pause | `printing`, `pausing` | `Printing`, `Paused` |
+
+Use `print_stats.state`, `webhooks.state` and the operator's guard and
+heater checks for actual machine state. The phase labels cannot establish
+readiness or authorise any action. For example, a stopped job can show
+`ready` with `Stopped` because the stock phase vocabulary has no error
+state. `current_step` stays zero as in the 2.1.3 status module.
+
+Trusted local macros can use `SET_PRINT_MAIN_STATUS MAIN_STATUS=homing
+SUB_STATUS=Homing`, `SET_PRINT_SUB_STATUS SUB_STATUS=Probing`,
+`PUSH_PRINT_STATUS` and `POP_PRINT_STATUS`. The [implementation](print_status.py)
+accepts the 24 stock phase names. A main change clears the message by
+default. `KEEP_SUB=1` retains it. As in 2.1.3, popping restores the saved
+main phase while retaining the current message. Both saved lists are
+available as `main_status_stack` and `sub_status_stack`. The companion
+limits nesting to 32 and messages to 128 printable characters. A new SD
+selection or a change between active and inactive state clears overrides
+and stacks. Active service operations and pauses take priority over labels.
+The bridge does not expose arbitrary status writes.
+
 ### QIDIStudio plate previews
 
 The [device view](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L938-L956)
@@ -606,7 +641,7 @@ Keep the machine in sight. Closing the browser does not turn off heaters
 or cancel a move. Check all targets and actual state before leaving.
 
 The [command handler](manual.py) recognises complete gestures from the
-2.1.3 dashboard. Klipper checks the service, job, sample age, pause and
+2.1.3 dashboard and [QIDIStudio's local controls](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/PrinterTaskDispatcher.cpp#L114-L138). Klipper checks the service, job, sample age, pause and
 accessory state under its command lock. It rejects unrelated commands,
 extra lines, stale selections and repeated samples. A rejected or timed-out
 request may need local inspection. Do not replay it automatically.
@@ -628,6 +663,12 @@ waits, Box jobs and reset requests are rejected. Klipper's native move
 filter first observes five extrusion changes. Buffered motion can finish
 and the selected part may receive more material before skipping begins.
 Non-motion commands can still run. Cancel the whole job if needed.
+
+QIDIStudio reads `fan_generic cooling_fan.speed` and writes
+`SET_FAN_SPEED FAN=cooling_fan SPEED=0.70`. Both use the existing part
+fan. The bridge also accepts Studio's three-line `G91`, `G1 E-10 F300`,
+`G90` gesture with a signed integer distance. It rebuilds the move with
+explicit relative extrusion under the same limits as dashboard `M83`.
 
 Manual moves preserve the G-code modes and overrides, and bound nominal
 travel to 30 seconds per request. Tuning may wait for the current SD line

@@ -961,6 +961,7 @@ def exercise(work, process, guarded):
             objects=dict.fromkeys(["gcode_move", "fan", "extruder", "print_stats"]),
         )["status"]
         assert report["print_stats"]["state"] == "printing"
+        assert status()["print_stats_manager"]["main_status"] == "printing"
         assert abs(report["gcode_move"]["speed_factor"] - 0.95) < 0.001
         assert abs(report["gcode_move"]["extrude_factor"] - 0.98) < 0.001
         assert abs(report["fan"]["speed"] - 179 / 255) < 0.01
@@ -1015,12 +1016,29 @@ def exercise(work, process, guarded):
         assert view()["toolhead"]["position"][1] == home_y + 1
         print("Verified dashboard absolute and relative jog", flush=True)
         gesture("SET_PIN PIN=caselight VALUE=1")
-        gesture("M106 S179")
+        gesture("SET_FAN_SPEED FAN=cooling_fan SPEED=0.70")
         gesture("SET_FAN_SPEED FAN=auxiliary_cooling_fan SPEED=0.5")
         gesture("SET_FAN_SPEED FAN=chamber_circulation_fan SPEED=1")
         wait(lambda: view()["output_pin caselight"]["value"] == 1)
         wait(lambda: view()["fan_generic chamber_circulation_fan"]["speed"] == 1)
-        assert abs(view()["fan"]["speed"] - 179 / 255) < 0.01
+        assert abs(view()["fan"]["speed"] - 178 / 255) < 0.01
+        studio = slicer_request(
+            work, "/printer/objects/query?fan_generic%20cooling_fan=speed&fan=speed"
+        )
+        fan = studio["result"]["status"]
+        assert fan["fan"] == fan["fan_generic cooling_fan"]
+        api(
+            work,
+            "gcode/script",
+            script="SET_PRINT_MAIN_STATUS MAIN_STATUS=homing SUB_STATUS=Homing\nPUSH_PRINT_STATUS\nSET_PRINT_MAIN_STATUS MAIN_STATUS=meshing SUB_STATUS=Probing",
+        )
+        labels = status()["print_stats_manager"]
+        assert labels["main_status_stack"] == ["homing"] and labels["sub_status"] == "Probing"
+        api(work, "gcode/script", script="POP_PRINT_STATUS")
+        labels = status()["print_stats_manager"]
+        assert labels["main_status"] == "homing" and labels["sub_status"] == "Probing"
+        api(work, "gcode/script", script="SET_PRINT_MAIN_STATUS MAIN_STATUS=ready")
+        print("Verified QIDIStudio part fan and macro status stack", flush=True)
         assert abs(view()["fan_generic auxiliary_cooling_fan"]["speed"] - 0.5) < 0.01
         for pin in (0, 2, 3):
             gesture(f"M107 P{pin}")
@@ -1046,7 +1064,18 @@ def exercise(work, process, guarded):
             "gcode_position",
         ):
             assert after[field] == before[field], (field, before, after)
-        gesture("M83\nG1 E-10 F300")
+        gesture("G91\nG1 E-10 F300\nG90")
+        wait(lambda: view()["idle_timeout"]["state"] == "Ready")
+        restored = view()["gcode_move"]
+        for field in (
+            "absolute_coordinates",
+            "absolute_extrude",
+            "speed_factor",
+            "extrude_factor",
+            "gcode_position",
+        ):
+            assert restored[field] == before[field]
+        print("Verified QIDIStudio relative retract and mode restoration", flush=True)
         gesture("TURN_OFF_HEATERS")
         wait(ready)
         assert view()["gcode_move"]["position"][3] == before["position"][3]
@@ -1118,6 +1147,7 @@ def exercise(work, process, guarded):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 task = pool.submit(printctl.operate, work, action, work / "test.gcode")
                 wait(lambda: (work / "first-probe").exists())
+                assert status()["print_stats_manager"]["main_status"] == "meshing"
                 assert not api(work, "plus4/ownership", action="seal")["sealed"]
                 assert printctl.operate(work, "abort-prepare") == {
                     "phase": "stopping",
@@ -1294,6 +1324,7 @@ def exercise(work, process, guarded):
                 phases.add(phase)
                 if phase == "material_wait" and not (work / "material-slip").exists():
                     assert data["extruder"]["target"] == 215
+                    assert data["print_stats_manager"]["main_status"] == "extruder_heating"
                     assert data["print_stats"]["state"] == "paused"
                     report = panel_cycle(work, session, 17)
                     assert any(
@@ -1758,6 +1789,7 @@ def exercise(work, process, guarded):
             if (work / "dashboard-break").exists():
                 wait(lambda: status()["heater_bed"]["target"] == 50)
                 assert status()["plus4_handover"]["thermal_wait"] is not None
+                assert status()["print_stats_manager"]["main_status"] == "bed_heating"
                 stop = (
                     "/printer/print/cancel"
                     if (work / "dashboard-cancel").exists()

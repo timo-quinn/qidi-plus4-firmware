@@ -322,3 +322,26 @@ def test_agent_broadcast_delivery_boundaries(monkeypatch):
     record["bound"] = False
     with pytest.raises(ValueError):
         mqtt_bridge.Broker(server, None, False, rules)
+
+
+def test_focus_print_phase_and_fan_alias_do_not_send_macro_text(monkeypatch):
+    def query(work, method, *, objects, timeout):
+        assert objects["print_stats_manager"] == ["main_status", "current_step"]
+        assert "fan_generic cooling_fan" not in objects
+        return {
+            "status": {
+                "fan": {"speed": 0.7},
+                "print_stats_manager": {"main_status": "printing", "current_step": 0},
+            }
+        }
+
+    monkeypatch.setattr(bridge.printctl, "request", query)
+    assert bridge.sample()["status"]["fan_generic cooling_fan"] == {"speed": 0.7}
+    assert bridge.reporting.selection(
+        {"fan_generic cooling_fan": [], "print_stats_manager": []}
+    ) == {
+        "fan_generic cooling_fan": ("speed",),
+        "print_stats_manager": ("main_status", "current_step"),
+    }
+    with pytest.raises(ValueError):
+        bridge.reporting.selection({"print_stats_manager": ["sub_status"]})

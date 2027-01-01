@@ -144,6 +144,7 @@ def test_no_arbitrary_scripts_or_unsafe_arguments(script):
     [
         ("M106 S179", "M106 P0 S179"),
         ("M107", "M106 P0 S0"),
+        ("SET_FAN_SPEED FAN=cooling_fan SPEED=0.70", "M106 P0 S178"),
         ("SET_FAN_SPEED FAN=auxiliary_cooling_fan SPEED=0.5", "M106 P2 S128"),
         ("SET_FAN_SPEED FAN=chamber_circulation_fan SPEED=1", "M106 P3 S255"),
         ("SET_HEATER_TEMPERATURE HEATER=chamber TARGET=42", "M141 S42"),
@@ -380,3 +381,35 @@ def test_reject_ambiguous_or_unsafe_object_exclusion(objects, case):
 def test_no_raw_exclusion_commands(tail):
     with pytest.raises(ValueError):
         manual.decode("EXCLUDE_OBJECT " + tail)
+
+
+@pytest.mark.parametrize("amount", ["10", "-10"])
+def test_studio_relative_extrusion_is_rebuilt_with_explicit_e_mode(amount):
+    gesture = "G91\nG1 E" + amount + " F300\nG90"
+    bench = Bench()
+    with pytest.raises(ValueError, match="hot external-spool"):
+        bench.invoke(gesture)
+    assert not bench.scripts
+    bench.now += 0.1
+    bench.state["extruder"].update(can_extrude=True, target=210, temperature=210)
+    bench.device.slot = "slot0"
+    with pytest.raises(ValueError, match="hot external-spool"):
+        bench.invoke(gesture)
+    assert not bench.scripts
+    bench.now += 0.1
+    bench.device.slot = None
+    bench.invoke(gesture)
+    assert bench.scripts == [
+        "SAVE_GCODE_STATE NAME=plus4_manual",
+        "M220 S100\nM221 S100\nM83\nG1 E" + amount + " F300",
+        "RESTORE_GCODE_STATE NAME=plus4_manual",
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["E1 F300\nG28", "E1 F300.1", "E101 F300", "E0 F300", "E1 X10 F300", "E-2 F300\nM104 S220"],
+)
+def test_refuse_other_studio_extrusion_scripts(line):
+    with pytest.raises(ValueError):
+        manual.decode("G91\nG1 " + line + "\nG90")

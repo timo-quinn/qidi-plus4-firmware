@@ -728,6 +728,7 @@ class Interrupts:
     def __init__(self, printer, preparation):
         self.printer = printer
         self.preparation = preparation
+        self.heating = None
         self.cancelled = False
         printer.register_event_handler("klippy:ready", self.ready)
 
@@ -751,21 +752,30 @@ class Interrupts:
             original = gcode.register_command(command, None)
             if original is None:
                 raise self.printer.config_error("Missing temperature command " + command)
-            gcode.register_command(command, self.wrap(original))
+            gcode.register_command(command, self.wrap(original, command))
 
     def check(self):
         if self.cancelled:
             raise self.printer.command_error("SD temperature wait interrupted")
 
-    def wrap(self, original):
+    def wrap(self, original, command):
         def run(gcmd):
             if not self.sd.is_cmd_from_sd() or self.sd.current_file is None:
                 return original(gcmd)
+            if command == "TEMPERATURE_WAIT":
+                self.heating = {
+                    "heater_generic chamber": "chamber_heating",
+                    "heater_bed": "bed_heating",
+                    "extruder": "extruder_heating",
+                }.get(gcmd.get("SENSOR", ""))
+            else:
+                self.heating = "extruder_heating" if command == "M109" else "bed_heating"
             self.device.thermal_wait = self.printer.get_reactor().monotonic()
             try:
                 original(gcmd)
                 self.check()
             finally:
+                self.heating = None
                 self.device.thermal_wait = None
                 self.cancelled = False
 
@@ -844,8 +854,10 @@ class Interrupts:
 def register(printer, profile):
     if __package__:
         from .manual import Manual
+        from .print_status import PrintStatus
     else:
         from manual import Manual
+        from print_status import PrintStatus
 
     # Hold the same mutex as virtual SD and gcode/script from the final idle
     # observation until process exit. Never wait behind an in-flight command.
@@ -873,6 +885,7 @@ def register(printer, profile):
     last_remote = -1
     preparation = Preparation(printer)
     interrupts = Interrupts(printer, preparation)
+    printer.add_object("print_stats_manager", PrintStatus(printer, interrupts))
 
     def clear_finished(req):
         # Native SDCARD_RESET_FILE can pause and close a live selection.
