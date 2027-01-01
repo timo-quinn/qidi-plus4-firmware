@@ -447,3 +447,235 @@ def test_eject_invalid_request_never_starts(change, cause):
             evidence={},
         )
     assert c.phase == "idle" and not c.commands
+
+
+@pytest.fixture
+def inserting(change):
+    c = change
+    c.profile["park_mm"] = 0.25
+    c.profile["lanes"]["slot1"] = {
+        "step_mm": 0.25,
+        "path_max_mm": 1,
+        "total_max_mm": 6,
+        "gap_mm": 0.5,
+    }
+    c.automatic["insert_mm"] = {"slot1": 0.75}
+    c.devices.tags = c.devices.loader = None
+    c.insertion = station.InsertWatch()
+    box = c.lookup(colours.BOX)
+    box.data["present"][1] = False
+    c.guard._observe = lambda *a, **k: ({}, [], [box.data["path_changes"]], [])
+    c.hardware["heaters"].turn_off_all_heaters = lambda: c.commands.append("off")
+    from contextlib import nullcontext
+
+    lock = nullcontext()
+    lock.test = lambda: False
+    c.gcode.get_mutex = lambda: lock
+    c.tool.wait_moves = lambda: None
+    c.reactor.pause = lambda t: None
+
+    def tick(n=1):
+        for i in range(n):
+            c.guard.last += 0.25
+            c.reactor.monotonic = lambda: c.guard.last
+            c.poll(c.guard.last)
+
+    def edge():
+        box.data["present"][1] = True
+        box.data["lane_changes"][1] += 1
+        box.changed = c.guard.last
+
+    return c, box.data, tick, edge
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "boot",
+        "stale",
+        "bounce",
+        "multiple",
+        "busy",
+        "unmeasured",
+        "armed",
+        "motion",
+        "reconnect",
+        "encoder",
+        "path",
+        "inlet",
+        "selected",
+        "offline",
+    ],
+)
+def test_insert_requires_isolated_new_lane_after_idle(inserting, cause):
+    c, box, tick, edge = inserting
+    if cause != "boot":
+        tick(10)
+    edge()
+    if cause == "stale":
+        c.guard.last += 2
+    if cause == "bounce":
+        box["lane_changes"][1] += 2
+    if cause == "multiple":
+        box["lane_changes"][2] += 1
+        box["present"][2] = True
+    if cause == "busy":
+        c.printer.idle = False
+    if cause == "unmeasured":
+        c.automatic["insert_mm"] = {"slot0": 1}
+    if cause == "armed":
+        c.guard.slot = "slot0"
+    if cause == "motion":
+        c.tool.data["print_time"] += 1
+    if cause == "reconnect":
+        c.guard.epoch = object()
+    if cause == "encoder":
+        box["motion_edges"] += 1
+    if cause == "path":
+        box["path_changes"] += 2
+    if cause == "inlet":
+        c.lookup(colours.SWITCH).data["filament_detected"] = True
+    if cause == "selected":
+        c.sd.current_file = object()
+    if cause == "offline":
+        box["online"] = False
+    tick()
+    c.printer.idle = True
+    c.sd.current_file = c.guard.slot = None
+    box["online"] = True
+    c.lookup(colours.SWITCH).data["filament_detected"] = False
+    tick(24)
+    assert c.phase == "idle" and not c.station and not c.commands
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "ok",
+        "miss",
+        "jam",
+        "unseen",
+        "back_slip",
+        "bounce",
+        "inlet",
+        "replaced",
+        "abort",
+        "stop",
+        "hot",
+        "epoch",
+        "late",
+        "rebound",
+        "delayed",
+    ],
+)
+def test_insert_parks_after_three_measured_switch_cycles(inserting, cause):
+    c, box, tick, edge = inserting
+    moves, power = [], []
+
+    def move(target, **kwargs):
+        moves.append(target)
+        if cause == "abort":
+            c.abort = True
+        if cause == "epoch":
+            c.guard.epoch = object()
+        if cause == "hot":
+            c.lookup("extruder").data["target"] = 190
+        if cause == "replaced":
+            box["lane_changes"][0] += 2
+        if cause == "late":
+            c.guard.last += 2
+        if cause == "inlet":
+            c.lookup(colours.SWITCH).data["filament_detected"] = True
+        if cause != "unseen" and (cause != "back_slip" or len(moves) <= 2):
+            box["motion_edges"] += 1
+        path = target >= 0.5 and cause != "miss" or cause == "jam" and len(moves) > 2
+        if path != box["path_occupied"]:
+            box["path_changes"] += 3 if cause == "bounce" else 1
+            box["path_occupied"] = path
+
+    c.hardware["plus4_handover plus4_lane1"] = SimpleNamespace(
+        do_move=move, do_enable=power.append, do_set_position=lambda n: None
+    )
+    tick(10)
+    edge()
+    tick(6)
+    assert c.phase == "box_insert_wait" and not moves and c.operation_slot() == "slot1"
+    if cause == "stop":
+        c.abort = True
+    if cause == "delayed":
+        c.guard.last += 2
+    tick(4)
+    if cause in ("ok", "rebound"):
+        assert c.phase == "box_insert_settle" and box["path_changes"] == 11
+        if cause == "rebound":
+            box["motion_edges"] += 1
+    tick(24)
+    assert not c.station and c.guard.slot is None
+    assert c.phase == ("idle" if cause == "ok" else "fault")
+    assert c.fault_slot == (None if cause == "ok" else "slot1")
+    assert c.commands == ([] if cause == "ok" else ["off"])
+    assert moves == (
+        [0.25, 0.5, 0.25, 0] * 3
+        if cause in ("ok", "rebound")
+        else {
+            "miss": [0.25, 0.5, 0.75],
+            "jam": [0.25, 0.5, 0.25, 0],
+            "unseen": [0.25, 0.5],
+            "back_slip": [0.25, 0.5, 0.25],
+            "stop": [],
+            "delayed": [],
+            "bounce": [0.25, 0.5],
+        }.get(cause, [0.25])
+    )
+    assert power == ([False] if moves else [])
+
+
+@pytest.mark.parametrize(
+    "cause", ["reader", "busy", "pending", "swapped", "job", "motion", "timeout"]
+)
+def test_insert_rechecks_ownership_after_stationary_read(inserting, cause):
+    c, box, tick, edge = inserting
+
+    def scan(task, now):
+        if cause == "reader":
+            raise ValueError("reader failed")
+        if cause == "swapped":
+            box["lane_changes"][1] += 2
+        if cause == "motion":
+            c.tool.data["print_time"] += 1
+        if cause == "pending":
+            c.tools.pending = "T0"
+        if cause == "job":
+            c.sd.current_file = object()
+        if cause == "timeout":
+            c.guard.last += 2
+
+    c.devices.tags = SimpleNamespace(inserted=scan)
+    power = []
+    c.hardware["plus4_handover plus4_lane1"] = SimpleNamespace(do_enable=power.append)
+    tick(10)
+    edge()
+    tick(3)
+    if cause == "busy":
+        lock = c.gcode.get_mutex()
+        lock.test = lambda: True
+        tick()
+        lock.test = lambda: False
+    tick(16)
+    assert c.phase == "fault" and c.fault_phase == "box_insert_wait"
+    assert not power and c.commands == ["off"]
+
+
+def test_insert_ambiguous_stationary_reader_never_queries_or_assigns(inserting):
+    c, _box, tick, edge = inserting
+    reader = printing.StationaryTags.__new__(printing.StationaryTags)
+    reader.mapping = "1122"
+    reader.settings = {"insert": True}
+    reader.labels = {}
+    reader.events = SimpleNamespace(reset=lambda: None)
+    reader.scan = lambda *a, **kw: pytest.fail("Ambiguous aerial")
+    tick(10)
+    edge()
+    tick()
+    reader.inserted(c.station, c.guard.last)
+    assert not reader.labels

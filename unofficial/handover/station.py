@@ -1,4 +1,4 @@
-"""Attended Box service away from the SD worker, on the Klippy reactor."""
+"""Box lane service away from the SD worker, on the Klippy reactor."""
 
 if __package__:
     from . import printing, runout
@@ -425,3 +425,214 @@ class Station:
                     return
             c.phase = "idle"
             c.station = None
+
+
+def insert_ready(c, now):
+    guard = c.guard
+    return (
+        guard.slot is None
+        and guard.reason is None
+        and guard.last is not None
+        and 0 <= now - guard.last <= 1
+        and not guard.pause.pause_command_sent
+        and c.sd.current_file is None
+        and not c.tools.pending
+        and c.devices.preparation["phase"] in ("idle", "complete", "started")
+        and (not c.devices.loader or c.devices.loader.phase == "idle")
+        and printing.idle(c.printer)
+    )
+
+
+class InsertWatch:
+    """Only consider a single rising edge across consecutive cold idle samples."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.baseline = None
+
+    def observe(self, c, now):
+        if not insert_ready(c, now):
+            self.reset()
+            return
+        try:
+            _, paths, changes, _ = c.guard._observe(now, require_filament=False)
+        except ValueError:
+            self.reset()
+            return
+        monitor = c.lookup(BOX)
+        box = monitor.get_status(now)
+        if (
+            paths
+            or changes != [box["path_changes"]]
+            or box["online"] is not True
+            or monitor.changed is None
+            or monitor.changed > now
+            or c.lookup("filament_switch_sensor filament").get_status(now)["filament_detected"]
+            is not False
+        ):
+            self.reset()
+            return
+        evidence = printing.box_evidence(box, c.tool.get_status(now)["print_time"], None)
+        current = (evidence, c.guard.epoch, c.tools.mapping.copy())
+        if self.baseline is None or not 0 <= now - self.last <= 0.75:
+            self.since = now
+        elif current != self.baseline:
+            if self.last - self.since >= 2 and self.last <= monitor.changed:
+                for slot in c.automatic["insert_mm"]:
+                    lane = int(slot[-1])
+                    if not evidence["present"][lane]:
+                        continue
+                    old = printing.box_evidence(box, evidence["print_time"], None)
+                    old["present"][lane] = False
+                    old["lane_changes"][lane] -= 1
+                    if (old, *current[1:]) == self.baseline:
+                        self.reset()
+                        c.station = Insertion(c, slot, now, evidence)
+                        return
+            self.since = now
+        self.last = now
+        self.baseline = current
+
+
+class Insertion:
+    """Cold tip positioning only. No toolhead, heat or extrusion commands."""
+
+    def __init__(self, c, slot, now, evidence):
+        self.c, self.slot, self.evidence = c, slot, evidence
+        self.epoch = c.guard.epoch
+        self.mapping = c.tools.mapping.copy()
+        self.edges = evidence["motion_edges"]
+        self.started = self.last = now
+        self.transitions = 0
+        c.reset_start()
+        c.file = None
+        c.origin = c.dest = slot
+        c.before = evidence["path_changes"]
+        c.counters = evidence["lane_changes"]
+        c.last = now
+        c.phase = "box_insert_wait"
+
+    def restore(self):
+        # No G-code state was saved. Motor release belongs to position_tip.
+        pass
+
+    def check(self):
+        c = self.c
+        now = c.reactor.monotonic()
+        require(
+            not c.abort
+            and 0 <= now - self.last < 2
+            and now - self.started < 1200
+            and c.guard.epoch is self.epoch
+            and c.guard.slot is None
+            and c.guard.reason is None
+            and c.guard.last is not None
+            and 0 <= now - c.guard.last <= 1
+            and c.printer.get_state_message()[1] == "ready"
+            and not c.guard.pause.is_paused
+            and not c.guard.pause.pause_command_sent
+            and c.guard.stats.get_status(now)["state"] in ("standby", "complete", "cancelled")
+            and c.sd.current_file is None
+            and not c.sd.is_active()
+            and not c.tools.pending
+            and c.tools.mapping == self.mapping
+            and c.tools.m600.get_status(now)["pending"] is False
+            and printing.cold(c.printer, now),
+            "Box insertion interrupted or expired",
+        )
+        self.last = now
+        data, path, inlet, changes = c.inputs(now)
+        moving = c.phase in ("box_insert", "box_insert_back")
+        require(
+            not inlet
+            and data["present"] == self.evidence["present"]
+            and changes in (self.transitions, self.transitions + int(moving))
+            and path == bool(changes % 2)
+            and data["motion_edges"] >= self.edges
+            and (moving or self.edges == data["motion_edges"]),
+            "Unexpected filament movement during insertion",
+        )
+        self.edges = data["motion_edges"]
+        self.transitions = changes
+        return path
+
+    def position_tip(self):
+        c = self.c
+        printing.check_insert(c.profile)
+        lane = c.profile["lanes"][self.slot]
+        motor = c.lookup("plus4_handover plus4_lane" + self.slot[-1])
+        step = printing.mm(lane["step_mm"])
+        gap = printing.mm(lane["gap_mm"])
+        park = printing.mm(c.profile["park_mm"])
+        position = 0
+
+        def move(delta):
+            nonlocal position
+            position += delta
+            motor.do_move(float(position), speed=4.0, accel=20.0, sync=True)
+            c.tool.wait_moves()
+            c.reactor.pause(c.reactor.monotonic() + 0.15)
+            return self.check()
+
+        def seek(forward, limit):
+            c.phase = "box_insert" if forward else "box_insert_back"
+            baseline = self.edges
+            travel = last_edge = 0
+            while travel < limit:
+                amount = min(step, limit - travel)
+                travel += amount
+                require(travel - last_edge <= gap, "Insertion encoder stalled")
+                previous = self.edges
+                path = move(amount if forward else -amount)
+                if self.edges > previous:
+                    last_edge = travel
+                if path == forward:
+                    require(self.edges > baseline, "Insertion switch without motion")
+                    return
+            raise ValueError("Insertion travel limit reached")
+
+        try:
+            motor.do_set_position(0)
+            self.check()
+            for attempt in range(3):
+                approach = lane["path_max_mm"] if attempt else c.automatic["insert_mm"][self.slot]
+                seek(True, printing.mm(approach))
+                seek(False, gap)
+                remaining = park
+                while remaining:
+                    amount = min(remaining, step)
+                    require(not move(-amount), "Path occupied during parking")
+                    remaining -= amount
+        finally:
+            motor.do_enable(False)
+        c.phase = "box_insert_settle"
+        self.arrived = c.reactor.monotonic()
+
+    def advance(self):
+        c = self.c
+        self.check()
+        now = self.last
+        if c.phase == "box_insert_settle":
+            if now - self.arrived >= 2:
+                c.phase = "idle"
+                c.station = None
+            return
+        self.check_start()
+        if now - self.started < 2:
+            return
+        if c.devices.tags:
+            c.devices.tags.inserted(self, now)
+            self.check()
+            self.check_start()
+        self.position_tip()
+
+    def check_start(self):
+        c = self.c
+        require(
+            self.last - self.started < 5
+            and insert_ready(c, self.last)
+            and c.tool.get_status(self.last)["print_time"] == self.evidence["print_time"],
+            "Printer changed before insertion",
+        )

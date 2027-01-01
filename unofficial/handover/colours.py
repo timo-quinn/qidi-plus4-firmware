@@ -276,14 +276,18 @@ class Colours:
     reload_override = None
     preference = None
     station = None
+    insertion = None
     resuming = False
-    fault_id = fault_phase = None
+    fault_id = fault_phase = fault_slot = None
 
     def __init__(self, config, devices):
         self.devices = devices
         self.profile = json.loads(config.get("colours"))
         self.path = ServicePath(self.profile["service"])
         self.automatic = self.profile.get("automatic")
+        if self.automatic and "insert_mm" in self.automatic:
+            printing.check_insert(self.profile)
+            self.insertion = station.InsertWatch()
         if self.automatic and "eject_mm" in self.automatic:
             printing.check_eject(self.profile)
         if self.automatic and "standalone" in self.automatic:
@@ -410,6 +414,7 @@ class Colours:
             "phase": self.phase,
             "auto_reload": self.auto_reload,
             "standalone": "standalone" in (self.automatic or {}),
+            "insert_slots": sorted((self.automatic or {}).get("insert_mm", {})),
             "eject_slots": sorted((self.automatic or {}).get("eject_mm", {})),
             "operation_slot": self.operation_slot(),
             "automatic": bool(self.automatic),
@@ -428,6 +433,7 @@ class Colours:
             "reason": self.reason,
             "fault_id": self.fault_id,
             "fault_phase": self.fault_phase,
+            "fault_slot": self.fault_slot,
             "using_spares": {
                 k: v for k, v in self.tools.mapping.items() if self.profile["tools"][k] != v
             }
@@ -852,6 +858,7 @@ class Colours:
             previous, last = now, sample
             self.reactor.pause(now + 0.2)
         self.gcode.run_script_from_command("PLUS_FOUR_BOX_DISARM")
+        self.fault_slot = None
         self.file = self.ticket = self.fault_id = self.fault_phase = self.reason = None
         self.abort = False
         self.completed = self.recoveries = 0
@@ -859,6 +866,7 @@ class Colours:
         self.phase = "idle"
 
     def latch(self, exc):
+        self.fault_slot = self.station.slot if self.station else None
         self.fault_phase = self.phase
         self.fault_id = uuid.uuid4().hex
         self.reason = str(exc) if isinstance(exc, ValueError) else "Service operation failed"
@@ -883,6 +891,16 @@ class Colours:
 
     def poll(self, eventtime):
         now = self.reactor.monotonic()
+        if self.insertion:
+            if self.phase == "box_insert_wait" and self.gcode.get_mutex().test():
+                # A command overlapping the settling period invalidates the request.
+                self.abort = True
+            if self.phase not in ("idle", "ended") or self.gcode.get_mutex().test():
+                self.insertion.reset()
+            else:
+                with self.gcode.get_mutex():
+                    self.insertion.observe(self, now)
+                return now + 0.2
         if self.phase in ("idle", "ended", "fault") or self.gcode.get_mutex().test():
             return now + 0.2
         if self.station:

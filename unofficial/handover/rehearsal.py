@@ -82,6 +82,10 @@ def load_config(config):
 
             reload_store.Preference(directory, config.get("profile"), "tag-boot").write(True)
             printer.add_object("plus4_box_rfid reader1", reader)
+        if Path("standalone").read_text().startswith("standalone-insert"):
+            from . import reload_store
+
+            reload_store.Preference(directory, config.get("profile"), "tag-insert").write(True)
         devices.tags.activate(config.get("profile"), directory)
 
         def insert_tag(gcmd):
@@ -112,6 +116,13 @@ def load_config(config):
                 reactor = printer.get_reactor()
                 box = printer.lookup_object(MONITOR)
                 switch = printer.lookup_object(SWITCH).runout_helper
+                if devices.colours.phase in ("box_insert", "box_insert_back"):
+                    stuck = Path("standalone").read_text() == "standalone-insert-stuck"
+                    path = target >= 0.5 and not stuck
+                    box.on_sample(
+                        reactor.monotonic(), ((box.sample ^ 0x20) & ~0x10) | (0 if path else 0x10)
+                    )
+                    return
                 if devices.colours.phase == "box_eject":
                     assert target < 0
                     stuck = Path("standalone").read_text() == "standalone-eject-stuck"
@@ -344,6 +355,8 @@ def load_config(config):
                 bits = 0x33  # Both primary lanes absent, only T1 has a spare
             if auto and auto.get("runout"):
                 bits = 0x30 if "slot3" in devices.colours.profile["lanes"] else 0x38
+            if auto and "insert_mm" in auto:
+                bits |= 2
             box.on_sample(epoch, bits if auto else 0x2C)
             printer.lookup_object(SWITCH).runout_helper.filament_present = not auto
             if (Path.cwd() / "standalone").exists() and Path(
@@ -1450,6 +1463,65 @@ def exercise(work, process, guarded):
                 )
                 print("Verified standalone", command, phases, flush=True)
 
+            if case.startswith("standalone-insert"):
+                time.sleep(1)
+                before = status()[MONITOR]
+                assert before["present"] == [True, False, False, False]
+                api(work, "gcode/script", script="SIMULATE_INSERT_TAG")
+                phases = set()
+
+                def inserted():
+                    data = status()
+                    colour = data["plus4_handover"]["colour"]
+                    assert data["extruder"]["target"] == data["heater_bed"]["target"] == 0
+                    assert data["plus4_box_guard"]["state"] == "disarmed"
+                    phase = colour["phase"]
+                    if (
+                        phase == "box_insert_wait"
+                        and "box_insert_wait" not in phases
+                        and case == "standalone-insert-abort"
+                    ):
+                        assert (
+                            slicer_request(work, "/printer/multi_color_controller/flow_stop", {})[
+                                "result"
+                            ]
+                            == "ok"
+                        )
+                    phases.add(phase)
+                    return phase == "fault" or ("box_insert_settle" in phases and phase == "idle")
+
+                wait(inserted, 20)
+                data = status()
+                colour = data["plus4_handover"]["colour"]
+                assert colour["insert_slots"] == ["slot1"]
+                assert colour["fault_slot"] == (None if case == "standalone-insert" else "slot1")
+                assert "box_insert_wait" in phases
+                if case == "standalone-insert-abort":
+                    assert colour["fault_phase"] == "box_insert_wait", colour
+                    assert not (work / "reader-count").exists()
+                else:
+                    assert (work / "reader-count").read_text() == "11"
+                    assert set(data["plus4_handover"]["reader_labels"]) == {"1"}
+                    if case == "standalone-insert-stuck":
+                        assert (
+                            colour["fault_phase"] == "box_insert"
+                            and "travel limit" in colour["reason"]
+                        ), colour
+                    else:
+                        assert (
+                            colour["phase"] == "idle"
+                            and data[MONITOR]["path_changes"] == before["path_changes"] + 6
+                        ), colour
+                        assert not data[MONITOR]["path_occupied"] and data[MONITOR]["present"] == [
+                            True,
+                            True,
+                            False,
+                            False,
+                        ]
+                        time.sleep(3)
+                        assert (work / "reader-count").read_text() == "11"
+                print("Verified insert", case, phases, flush=True)
+                return
             if case == "standalone-tags-boot":
                 wait(lambda: len(status()["plus4_handover"]["reader_labels"]) == 2, 6)
                 assert status()["plus4_handover"]["reader_settings"] == {
@@ -2456,6 +2528,9 @@ STATION_CASES = (
     "standalone-eject",
     "standalone-eject-panel",
     "standalone-eject-stuck",
+    "standalone-insert",
+    "standalone-insert-stuck",
+    "standalone-insert-abort",
     "standalone-tags",
     "standalone-tags-boot",
     "standalone-abort",
@@ -2608,6 +2683,9 @@ def simulate(payload, work, guarded):
             if (work / "standalone").exists():
                 if (work / "standalone").read_text() == "standalone-switch":
                     options["colours"]["automatic"]["purge_by_tool_mm"] = {"T1": {"T0": 2}}
+                if (work / "standalone").read_text().startswith("standalone-insert"):
+                    lanes["slot1"]["total_max_mm"] = 7
+                    options["colours"]["automatic"]["insert_mm"] = {"slot1": 0.75}
                 if (work / "standalone").read_text().startswith("standalone-eject"):
                     options["colours"]["automatic"]["eject_mm"] = {"slot1": 0.75}
                 options["colours"]["automatic"]["standalone"] = {
@@ -2685,7 +2763,7 @@ def simulate(payload, work, guarded):
                 (work / guarded).touch()
     config = candidate.print_config(work, profile, BOX, SHA, **options)
     if (work / "standalone").exists() and (work / "standalone").read_text().startswith(
-        "standalone-tags"
+        ("standalone-tags", "standalone-insert")
     ):
         with config.open("a") as f:
             f.write("reader_map: 1212\nautomatic_tags: True\n")
@@ -2851,6 +2929,9 @@ def simulate(payload, work, guarded):
                 "standalone-panel": {("PB9", 1): 236, ("PB9", 0): 176},
                 "standalone-eject": {("PB9", 0): 118},
                 "standalone-eject-stuck": {("PB9", 0): 176},
+                "standalone-insert": {("PB9", 1): 354, ("PB9", 0): 354},
+                "standalone-insert-stuck": {("PB9", 1): 176},
+                "standalone-insert-abort": {},
                 "standalone-tags": {},
                 "standalone-tags-boot": {},
                 "standalone-eject-panel": {("PB9", 1): 236, ("PB9", 0): 294},

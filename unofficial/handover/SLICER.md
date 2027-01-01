@@ -731,6 +731,13 @@ and boot reads (161987–162000). Its renderer assigns pictures 402/403
 to `b3` and `b4` (105473–105560). A changed setting or paired panel
 invalidates an old touch. Neither switch authorises spool movement.
 
+The separately commissioned [automatic insertion](README.md#automatic-spool-insertion)
+uses the same stationary reader before its first move. Check
+`plus4_handover.colour.insert_slots` for enabled lanes. Page 114 shows
+the operation on the selected lane even in read-only mode. The
+client flow stop also works during the initial two-second wait.
+The reader setting alone never enables this motion.
+
 #### Import and label a spool
 
 Pass `--filament-presets /path/to/filament-0.4.json` to expose a validated
@@ -794,11 +801,19 @@ and preserves `color_rgb_str` as a list. See the
 #### Box page on the 2.1.3 panel
 
 With `--panel-files` and one connected Box, open Controls and tap the
-Box button. The view defaults to read-only. It hides empty lanes and marks present spools
+Box button. The view defaults to read-only. It normally hides empty lanes
+and marks present spools
 without a current label with `?`. It checks the label against fresh sensor
 counters independently of the bridge. Tap Back to return to Controls.
 A missing catalogue or lost Box ends the view. [Stationary tag reads](#read-a-stationary-spool)
 require separate commissioning. The external spool selector remains unsupported.
+
+The read-only view also follows standalone service operations. During
+insertion the lane cycles through `Wait`, `Insert` and `Park`. A latched
+service fault marks the affected lane with `Check` on red even if the
+spool has been removed. The field identifies the interrupted operation.
+Check the lane switch separately for current presence. Neither a touch
+nor a page change clears the fault.
 
 For attended service, first commission the [standalone route](#standalone-box-controls)
 and meet the same cold, idle and positioning requirements. Add

@@ -1468,3 +1468,26 @@ def test_only_measured_standalone_lanes_can_eject(reserve):
         auto["eject_mm"] = bad
         with pytest.raises(ValueError, match="eject"):
             printing.check_colours(p, MACHINE, BOX, "slot2")
+
+
+def test_insert_needs_measured_lane_and_room_for_three_passes(reserve):
+    p = read(reserve)
+    auto = p["automatic"]
+    auto["insert_mm"] = {"slot2": 0.75}
+    with pytest.raises(ValueError, match="insert"):
+        printing.check_colours(p, MACHINE, BOX, "slot2")
+    p["lanes"]["slot2"]["total_max_mm"] = 5.75
+    printing.check_colours(p, MACHINE, BOX, "slot2")
+    for value in (
+        None,
+        {},
+        True,
+        {"slot1": 0.25},
+        {"slot2": True},
+        {"slot2": 0.2},
+        {"slot2": 0.76},
+        {"slot2": float("nan")},
+    ):
+        auto["insert_mm"] = value
+        with pytest.raises(ValueError, match="insert"):
+            printing.check_colours(p, MACHINE, BOX, "slot2")

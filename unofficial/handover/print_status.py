@@ -39,6 +39,10 @@ PREPARING = {
 }
 CHANGING = {
     "box_start": ("ready", "Service travel"),
+    "box_insert_wait": ("completing", "Checking spool"),
+    "box_insert": ("filament_load", "Inserting"),
+    "box_insert_back": ("filament_unload", "Parking"),
+    "box_insert_settle": ("completing", "Checking path"),
     "box_eject": ("filament_unload", "Ejecting"),
     "box_eject_settle": ("completing", "Checking release"),
     "box_feed": ("filament_load", "Loading"),

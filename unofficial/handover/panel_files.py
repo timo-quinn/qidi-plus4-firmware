@@ -358,6 +358,10 @@ def box_available(status):
 
 BOX_PROGRESS = {
     "box_start": "Start",
+    "box_insert_wait": "Wait",
+    "box_insert": "Insert",
+    "box_insert_back": "Park",
+    "box_insert_settle": "Wait",
     "box_eject": "Eject",
     "box_eject_settle": "Wait",
     "box_feed": "Feed",
@@ -485,16 +489,19 @@ class BoxSelection:
         view = self.snapshot(status, catalog)
         previous, self.view = self.view, view
         widget = report.get("widget")
-        if catalog.box_route:
-            colour = status["plus4_handover"].get("colour") or {}
-            phase = colour.get("phase")
-            slot = colour.get("operation_slot")
-            if phase == "fault" and colour.get("fault_phase") in BOX_PROGRESS:
-                self.selected = self.request = None
-                return (None, "Check")
-            if phase in BOX_PROGRESS and slot in ("slot0", "slot1", "slot2", "slot3"):
-                self.selected = self.request = None
-                return (int(slot[-1]), BOX_PROGRESS[phase])
+        # Status remains visible on a read-only panel. Only snapshot() can
+        # authorise a selection, and it refuses every active or faulted phase.
+        colour = status["plus4_handover"].get("colour") or {}
+        phase = colour.get("phase")
+        slot = colour.get("operation_slot")
+        lanes = ("slot0", "slot1", "slot2", "slot3")
+        if phase == "fault" and colour.get("fault_phase") in BOX_PROGRESS:
+            self.selected = self.request = None
+            failed = colour.get("fault_slot")
+            return (lanes.index(failed) if failed in lanes else None, "Check")
+        if phase in BOX_PROGRESS and slot in lanes:
+            self.selected = self.request = None
+            return (lanes.index(slot), BOX_PROGRESS[phase])
         if self.request:
             lane, request = self.request
             if catalog.response[:1] == [request] and len(catalog.response) == 2:
@@ -567,14 +574,19 @@ def box_lines(status, materials, notice=None):
             r, g, b = bytes.fromhex(value[2][1:])
             background = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
             foreground = 0 if 299 * r + 587 * g + 114 * b >= 128000 else 65535
+        visible = box["present"][lane]
         if notice and notice[0] in (None, lane):
             label = notice[1]
+            if label == "Check":
+                background, foreground = 63488, 65535
+                # A lost spool must not hide its own fault.
+                visible = visible or notice[0] == lane
         lines.extend(
             (
                 f"{field}.bco={background}",
                 f"{field}.pco={foreground}",
                 f'{field}.txt="{label}"',
-                f"vis {field},{int(box['present'][lane])}",
+                f"vis {field},{int(visible)}",
             )
         )
     return lines

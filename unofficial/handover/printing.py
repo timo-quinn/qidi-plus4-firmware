@@ -164,6 +164,24 @@ def check_runout(auto, service):
     )
 
 
+def check_insert(profile):
+    limits = profile["automatic"]["insert_mm"]
+    require(isinstance(limits, dict) and limits, "Expected measured insert limits")
+    for slot, distance in limits.items():
+        lane = profile["lanes"].get(slot)
+        require(
+            lane
+            and type(distance) in (int, float)
+            and 0.25 <= lane["step_mm"] <= 1
+            and lane["step_mm"] <= distance <= 250
+            and mm(distance)
+            + 2 * mm(lane["path_max_mm"])
+            + 3 * (mm(lane["gap_mm"]) + mm(profile["park_mm"]))
+            <= mm(lane["total_max_mm"]),
+            "Invalid lane insert limit or insufficient travel for three passes",
+        )
+
+
 def check_eject(profile):
     auto = profile["automatic"]
     limits = auto["eject_mm"]
@@ -209,6 +227,7 @@ def check_colours(profile, machine, box, slot):
                 "end_unload",
                 "standalone",
                 "eject_mm",
+                "insert_mm",
                 "prepare",
                 "purge_by_tool_mm",
                 "materials",
@@ -271,6 +290,8 @@ def check_colours(profile, machine, box, slot):
             "insufficient travel for two switches and parking",
         )
 
+    if "insert_mm" in profile.get("automatic", {}):
+        check_insert(profile)
     if "eject_mm" in profile.get("automatic", {}):
         check_eject(profile)
     if "purge_by_tool_mm" in profile.get("automatic", {}):
@@ -693,13 +714,18 @@ class StationaryTags:
 
         p.register_event_handler("klippy:ready", ready)
 
-    def available(self):
+    def available(self, insertion=None):
         d = self.devices
         return (
             d.preparation["phase"] in ("idle", "complete", "started")
             and (
                 not d.colours
-                or d.colours.phase in ("idle", "ended")
+                or (
+                    d.colours.phase in ("idle", "ended")
+                    or insertion is not None
+                    and d.colours.station is insertion
+                    and d.colours.phase == "box_insert_wait"
+                )
                 and not d.colours.tools.pending
             )
             and (not d.loader or d.loader.phase == "idle")
@@ -834,7 +860,20 @@ class StationaryTags:
             sample, lane, req.get_dict("evidence"), req.get_client_connection().is_closed
         )
 
-    def scan(self, sample, lane, evidence, closed):
+    def inserted(self, task, now):
+        if not self.settings or not self.settings["insert"]:
+            return
+        self.events.reset()
+        lane = int(task.slot[-1])
+        if any(
+            task.evidence["present"][i] and i != lane and r == self.mapping[lane]
+            for i, r in enumerate(self.mapping)
+        ):
+            return
+        result = self.scan(now, lane, task.evidence, lambda: task.c.abort, insertion=task)
+        self.labels[str(lane)] = dict(result, counter=task.evidence["lane_changes"][lane])
+
+    def scan(self, sample, lane, evidence, closed, *, insertion=None):
         p = self.printer
         lookup = p.lookup_object
         index = self.mapping[lane]
@@ -850,7 +889,7 @@ class StationaryTags:
             require(
                 not closed()
                 and 0 <= now - sample < 2
-                and self.available()
+                and self.available(insertion)
                 and guard.epoch is epoch
                 and guard.slot is None
                 and guard.reason is None

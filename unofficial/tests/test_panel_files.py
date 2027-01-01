@@ -865,3 +865,28 @@ def test_reader_only_selection_cannot_move_a_lane(widget):
         assert selection.request is None
     else:
         assert selection.message(3, widget)[3:5] == ["panel-box-tag", "slot1"]
+
+
+def test_read_only_panel_shows_insert_and_keeps_fault_after_lane_loss(slots):
+    tick, status = slots
+    colour = status["plus4_handover"]["colour"] = {
+        "phase": "box_insert_wait",
+        "operation_slot": "slot1",
+    }
+    assert b't6.txt="Wait"' in tick(35, 13, 114)[1]
+    for phase, label in [
+        ("box_insert", "Insert"),
+        ("box_insert_back", "Park"),
+        ("box_insert_settle", "Wait"),
+    ]:
+        colour["phase"] = phase
+        assert f't6.txt="{label}"'.encode() in tick(114, 12)[1]
+    status["plus4_box box1"]["present"][1] = False
+    colour.update(
+        phase="fault", operation_slot=None, fault_slot="slot1", fault_phase="box_insert_back"
+    )
+    frames = tick(114, 3)[1]
+    assert b't6.txt="Check"' in frames and b"vis t6,1" in frames and b"t6.bco=63488" in frames
+    assert b't13.txt="?"' in frames and b"vis t5,0" in frames
+    colour.update(phase="idle", fault_slot=None, fault_phase=None)
+    assert b"vis t6,0" in tick(114, 12)[1]

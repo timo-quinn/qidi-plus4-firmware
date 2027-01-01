@@ -899,6 +899,45 @@ The 2.1.3 controller routes `EJECT_FILAMENT_CONTROL` through
 uses its own travel limits and retains switch supervision throughout.
 Physical release, spool winding and switch timing remain unverified.
 
+### Automatic spool insertion
+
+**Enabling this feature authorises motor movement when you insert filament.**
+It is off by default. Keep hands clear of the rollers. Only enable it for
+attended tests after [measuring each lane](../HARDWARE.md#evidence-required-to-replace-the-simulated-fixtures).
+The [stock insertion path](../../docs/firmware/FIRMWARE-2.1.3-CONTROLLER.md)
+can run a lane home from a callback. Here the callback only records inputs.
+The independent host checks the polled Box on the Klippy reactor. The
+low-level `auto_insert` field stays false.
+
+In a commissioned automatic colour plan, `automatic.insert_mm` maps each
+eligible physical lane (`slot0` through `slot3`) to its measured maximum
+first approach from the presence switch to the shared switch, in mm.
+Omit untested lanes. The limit must be at least one `step_mm` and at most
+250 mm. Each of the next two approaches uses `path_max_mm` from the
+parked position. Each reverse stroke has at most `gap_mm` to clear the
+switch and continues a further `park_mm`. The sum of all six maximum
+strokes including the three parking distances must fit `total_max_mm`.
+Keep the feature off if the encoder cannot register movement on both
+sides of each switch transition within these limits.
+
+The host needs two seconds of cold idle observations with a clear
+disarmed path and no selected file. A single new lane presence edge
+reserves the controller for another two seconds of checks. An already
+present spool, simultaneous changes, lost observations or changes while
+busy cannot queue a future start. An [enabled stationary read](SLICER.md#automatic-stationary-reads)
+runs before motion if the reader has only this spool. A failed query
+stops the operation. A shared reader with another spool skips identification.
+
+Only the chosen lane moves, in measured increments at 4 mm/s with
+20 mm/s² acceleration. Each approach and release needs new encoder
+evidence. After the third release and retreat the motor turns off and
+the controller checks for two stable seconds. The guard remains disarmed.
+The printer inlet must stay clear. No print, heating, toolhead movement
+or extrusion is requested. Use `abort-change --yes` or the client flow stop
+to interrupt. An in-flight increment can finish. A fault prevents
+automatic retries. Inspect the tip position and clear the path before
+[resetting the fault](#recover-from-a-colour-fault).
+
 ### Automatic spare lanes
 
 With `T0` and `T1` on `slot0` and `slot1`, choose one of these assignments
