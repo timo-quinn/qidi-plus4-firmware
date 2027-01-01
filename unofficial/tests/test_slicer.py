@@ -205,6 +205,79 @@ def test_store_start_and_control(client):
     assert calls == [("start", JOB), ("pause", None), ("resume", None), ("cancel", None)]
 
 
+def test_job_mapping_per_start_and_sparse_tools(client):
+    request, calls, status, server = client
+    status["plus4_handover"].update(lanes=[1, 0], colour={"automatic": True})
+    job = JOB.replace(b"M83\n", b"M83\r\n t0  ;T1\r\nG1 X1\nT1\nT0\n")
+    assert request("/server/files/upload", upload(job))[0] == 201
+    api = "/printer/print/start"
+    start = {"filename": "Cube 1.gcode"}
+    swap = dict(start, consumable=[0, 1, -1])
+    assert request(api, swap)[0] == 400
+    server.job_mapping = True
+    assert request(api, swap)[0] == 200
+    assert calls.pop() == (
+        "start-auto",
+        job.replace(b"t0", b"t1").replace(b"\nT1\nT0", b"\nT0\nT1"),
+    )
+    assert request(api, start)[0] == 200
+    assert calls.pop() == ("start-auto", job)
+    assert status["plus4_handover"]["lanes"] == [1, 0]
+    sparse = JOB.replace(b"M83", b"T15")
+    assert request("/server/files/upload", upload(sparse))[0] == 201
+    pick = dict(start, consumable=json.dumps([-1] * 15 + [0]))
+    assert request("/server/jsonrpc", rpc("printer.print.start", pick))[1]["result"] == "ok"
+    assert calls == [("start-auto", sparse.replace(b"T15", b"T1"))]
+
+
+def test_job_mapping_refuses_ambiguous_or_incomplete_assignments(client, monkeypatch):
+    request, calls, status, server = client
+    server.job_mapping = True
+    api = "/printer/print/start"
+    start = {"filename": "Cube 1.gcode", "consumable": [0, 1]}
+    assert request("/server/files/upload", upload())[0] == 201
+    assert request(api, start)[0] == 409
+    state = status["plus4_handover"]
+    state.update(lanes=[1, 0], colour={"automatic": True})
+    for body in (
+        b"",
+        b"T2",
+        b"G1 X1\nT1",
+        b"T00",
+        b"T0\nN1 T1",
+        b"T0\nT1 P2",
+        b"T0\nT16",
+        b"T1\nT0\rT1",
+    ):
+        assert request("/server/files/upload", upload(JOB.replace(b"M83", body)))[0] == 201
+        assert request(api, start)[0] in (400, 409)
+    job = JOB.replace(b"M83", b"T0\nT1")
+    assert request("/server/files/upload", upload(job))[0] == 201
+    for bad in (
+        None,
+        True,
+        [],
+        [True, 0],
+        [1, 1],
+        [0, 2],
+        [1],
+        [-1, 0],
+        [0, 1] + [-1] * 15,
+        "[0,",
+        {},
+    ):
+        assert request(api, dict(start, consumable=bad))[0] in (400, 409)
+    original = printctl.operate
+
+    def changed(*args, **kwargs):
+        state["lanes"].reverse()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(printctl, "operate", changed)
+    assert request(api, start)[0] == 409
+    assert not calls
+
+
 def test_select_plate_and_automatic_profile(client):
     request, calls, status, _ = client
     status["plus4_handover"]["colour"] = {"automatic": True}

@@ -972,6 +972,14 @@ def remote_start(work, lanes):
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("Metadata/plate_1.gcode", b"NOT_A_JOB")
         job = (work / "test.gcode").read_bytes()
+        if lanes:
+            # The downloaded plate numbers its tools in reverse order. The
+            # simulated printer still expects the original physical sequence.
+            assert lanes == [0, 1] and b"\nT0\n" in job and b"\nT1\n" in job
+            job = b"".join(
+                {b"T0\n": b"T1\n", b"T1\n": b"T0\n"}.get(line, line)
+                for line in job.splitlines(keepends=True)
+            )
         if (work / "remote-controls").exists():
             job = job.replace(b"M600\n", b"PAUSE\n")
         z.writestr("Metadata/plate_2.gcode", job)
@@ -1001,6 +1009,7 @@ def remote_start(work, lanes):
             "library": library,
             "control": True,
             "job_origin": origin,
+            "job_mapping": bool(lanes),
             "job_ca": cert,
             "reconnect_job": True,
         }
@@ -1016,7 +1025,7 @@ def remote_start(work, lanes):
                         "uid": "example-712",
                         "fileurl": origin + "/model.3mf",
                         "filename": "test.3mf",
-                        "consumable": lanes,
+                        "consumable": lanes[::-1],
                         "plateindex": "2",
                     }
                     conn.request(

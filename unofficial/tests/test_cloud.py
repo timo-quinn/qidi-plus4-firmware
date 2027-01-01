@@ -277,6 +277,28 @@ def test_failed_job_never_dispatches(source, bench, reason):
         assert not server.library.items(True)
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_remote_job_mapping_binds_lanes_before_download(source, bench, changed):
+    state = bench.state["plus4_handover"]
+    state.update(slot="slot1", lanes=[1, 0], colour={"automatic": True})
+    source.body = JOB.replace(b"M83", b"T0\nT1")
+    source.release.clear()
+    with bench.server(source.origin, source.ca, job_mapping=True) as server:
+        job = params(source.origin, consumable="[0,1]")
+        assert bridge_rpc.Session(server).call("printer.print.start", job) == "ok"
+        assert source.opened.wait(3)
+        if changed:
+            state["lanes"].reverse()
+        source.release.set()
+        server.cloud.worker.join(8)
+        if changed:
+            assert server.cloud.status()["jobState"] == "failed"
+            assert not bench.called
+        else:
+            assert server.cloud.status()["jobState"] == "started"
+            assert bench.called[0][:2] == ("start-auto", JOB.replace(b"M83", b"T1\nT0"))
+
+
 def test_rpc_plate_and_consumables(source, bench):
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="

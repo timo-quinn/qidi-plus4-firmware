@@ -20,10 +20,10 @@ from urllib.parse import urlsplit
 
 if __package__:
     from . import printctl
-    from .job_library import MAX_JOB, RESERVE, Failure, validate_parts
+    from .job_library import MAX_JOB, RESERVE, Assignment, Failure, consumables, validate_parts
 else:
     import printctl
-    from job_library import MAX_JOB, RESERVE, Failure, validate_parts
+    from job_library import MAX_JOB, RESERVE, Assignment, Failure, consumables, validate_parts
 
 
 def origin(value):
@@ -44,15 +44,13 @@ def origin(value):
     return parsed
 
 
-def selection(base, params, lanes):
+def selection(base, params, lanes, automatic=None):
     name = params.get("filename")
     uid = params.get("uid")
     url = params.get("fileurl")
     plate = params.get("plateindex", "1")
     extract = params.get("need_extract", True)
-    mapping = params.get("consumable", [])
-    if isinstance(mapping, str):
-        mapping = json.loads(mapping)
+    mapping = consumables(params.get("consumable", []), 16 if automatic else 4)
     if not (
         set(params) <= {"filename", "uid", "plateindex", "need_extract", "fileurl", "consumable"}
         and isinstance(uid, str)
@@ -71,22 +69,16 @@ def selection(base, params, lanes):
         and (type(extract) is bool or extract in ("true", "false"))
         and (name.lower().endswith(".3mf") or str(plate) == "1")
         and (not name.lower().endswith(".3mf") or extract in (True, "true"))
-        and isinstance(mapping, list)
-        and len(mapping) <= 4
-        and all(type(lane) is int and -1 <= lane <= 3 for lane in mapping)
     ):
         raise Failure(400, "Invalid remote print request")
     validate_parts([name])
     target = url[len(base.geturl()) :]
     if target.startswith("//") or any(p in (".", "..") for p in urlsplit(target).path.split("/")):
         raise Failure(400, "Invalid job path")
-    # Never rewrite a commissioned mapping. Unassigned suffixes are harmless
-    # only outside the active profile.
-    while mapping and mapping[-1] == -1:
-        mapping = mapping[:-1]
-    if mapping != lanes:
+    assignment = Assignment(automatic, mapping) if automatic else None
+    if not assignment and mapping != lanes:
         raise Failure(409, "Consumables must match the commissioned tool order")
-    return {"filename": name, "plateIndex": str(plate), "uid": uid}, target
+    return {"filename": name, "plateIndex": str(plate), "uid": uid}, target, assignment
 
 
 def baseline(report):
@@ -238,10 +230,16 @@ class Jobs:
         # Called under the server's file/queue lock.
         if self.busy() or self.server.closing.is_set():
             raise Failure(409, "Remote request in progress")
-        job, target = selection(self.base, params, report["status"]["plus4_handover"]["lanes"])
+        state = report["status"]["plus4_handover"]
+        automatic = self.server.job_mapping and (state.get("colour") or {}).get("automatic")
+        job, target, self.assignment = selection(
+            self.base, params, state["lanes"], state if automatic else None
+        )
         self.initial = baseline(report)
         self.server.queue.check_claims()
         self.mode = self.server.mode()
+        if self.assignment and self.mode != "start-auto":
+            raise Failure(409, "Print mode changed")
         self.profile = self.server.profile(self.mode, idle=True)
         with self.server.library.connect() as db:
             if not db.execute(
@@ -349,7 +347,7 @@ class Jobs:
                         path, self.job["plateIndex"], plate, details=True
                     )
                     path = plate
-                path, (metadata, images) = server.prepare_file(path, self.mode)
+                path, (metadata, images) = server.prepare_file(path, self.mode, self.assignment)
                 if cover:
                     images.insert(0, cover)
                 png = next((data for _, _, data in images if data.startswith(b"\x89PNG")), None)
@@ -372,6 +370,8 @@ class Jobs:
                     ):
                         raise Failure(409, "Print profile changed")
                     latest = server.snapshot()
+                    if self.assignment:
+                        self.assignment.verify(latest["status"]["plus4_handover"])
                     if baseline(latest) != self.initial:
                         raise Failure(409, "Printer changed")
                     remote.update(sample=latest["eventtime"], print_time=self.initial[3])

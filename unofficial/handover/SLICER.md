@@ -93,6 +93,30 @@ saved job, history and queue intact.
 An acknowledgement only confirms dispatch. Verify motion, heater targets
 and printer state locally. Keep an independent physical stop available.
 
+### Per-job Box assignments
+
+Enable `--job-mapping` with `--control` on an automatic Box profile.
+Supply `consumable` on `POST /printer/print/start` or `printer.print.start`
+as a JSON array or its JSON string encoding. The stock remote handler
+uses this field for downloaded jobs. The bridge also accepts it on
+explicit local starts. For example, `[1,0]` assigns file T0 to slot1
+and file T1 to slot0, regardless of the commissioned tool order.
+Use `-1` for unused tools through T15. Each used tool needs a distinct
+commissioned primary lane on the first Box. Spare lanes remain under
+the existing refill policy. An external spool uses no assignment.
+
+Only the private SD copy changes. The bridge translates bare tool commands
+after import, records the assignment in staged history and checks the live
+profile again before dispatch. Select the first tool before motion.
+Files with line numbers, missing assignments or parameterised tool commands
+are refused. The usual physical tool, material temperature and directional
+purge checks apply to the translated sequence. Choose compatible materials
+and check the actual spools. A lane number cannot establish filament identity.
+Local Studio uploads still have to pass import against the commissioned
+temperatures in the original tool order. Remote Studio imports check the
+requested order. Queue starts and immediate print-on-upload use the original
+order. A later local start without the field also uses the original order.
+
 ### Stock local print options
 
 The bridge recognises [the local start parameters and flow stop route](../../docs/firmware/FIRMWARE-2.1.1.md#cloud-print-requests)
@@ -102,7 +126,8 @@ prepared plate. Either extraction setting uses that same copy. Omit
 `plateindex` to print the stored selection. If supplied, the one-based
 index must match. Plain G-code uses index 1. Older 3MF entries without
 a recorded selection need a fresh upload to verify an explicit index.
-Remote URLs and cloud identifiers require the separate [remote start](#remote-start) configuration below. A client cannot remap lanes.
+Remote URLs and cloud identifiers require the separate [remote start](#remote-start) configuration below.
+For automatic Box jobs, see [per-job assignments](#per-job-box-assignments).
 
 In control mode, `printer.multi_color_controller.flow_stop` and its HTTP
 equivalent use the current Klippy sample and service instance to interrupt
@@ -233,7 +258,8 @@ For example, submit this JSON to `POST /printer/print/start` or as the
   do not replace or enter the local library.
 - Supply the commissioned primary slot numbers in tool order, beginning
   with T0. Omit `consumable` for an external spool. A trailing `-1`
-  denotes an unused position. Conflicting mappings are refused. Automatic
+  denotes an unused position. The default refuses changes to that order.
+  [Per-job assignments](#per-job-box-assignments) can change the order for one print. Automatic
   spare selection and all existing feed and change checks remain active.
 - `ok` acknowledges admission. Read `GET /server/cloud/job` or
   `server.cloud.job` for the last transfer of this session. A live client

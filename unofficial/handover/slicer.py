@@ -53,6 +53,7 @@ if __package__:
     from .job_library import (
         MAX_JOB,
         RESERVE,
+        Assignment,
         Failure,
         Library,
         Queue,
@@ -87,6 +88,7 @@ else:
     from job_library import (
         MAX_JOB,
         RESERVE,
+        Assignment,
         Failure,
         Library,
         Queue,
@@ -571,6 +573,7 @@ class Server(ThreadingHTTPServer):
         port=17125,
         control=False,
         studio_profile=False,
+        job_mapping=False,
         studio_box_status=False,
         library=None,
         camera_source=None,
@@ -779,6 +782,9 @@ class Server(ThreadingHTTPServer):
         self.panel_response = []
         self.panel_stamp = -1
         self.studio_profile = studio_profile
+        if job_mapping and not control:
+            raise ValueError("--job-mapping requires --control")
+        self.job_mapping = job_mapping
         self.studio_box_status = studio_box_status
         self.instance = None
         self.endstop_lock = threading.Lock()
@@ -1608,6 +1614,7 @@ class Server(ThreadingHTTPServer):
         before_dispatch=None,
         plate=None,
         level_panel=None,
+        assignment=None,
     ):
         self.queue.check_claims()
         self.history.observe(self.snapshot(history=True), force=True)
@@ -1624,13 +1631,22 @@ class Server(ThreadingHTTPServer):
             raise Failure(409, "Upload changed")
 
         def staged(source):
+            if assignment:
+                assignment.verify(self.snapshot()["status"]["plus4_handover"])
+                if self.profile(mode) != profile:
+                    raise Failure(409, "Print profile changed")
             if self.usb and library is self.usb.library:
                 self.usb.verify(name, metadata["uuid"])
             if before_dispatch:
                 before_dispatch()
             self.history.stage(source, metadata)
 
-        with library.select(name, self.profile(mode), metadata["uuid"]) as path:
+        profile = self.profile(mode)
+        with library.select(name, profile, metadata["uuid"]) as path:
+            if assignment:
+                require(self.job_mapping and mode == "start-auto")
+                assignment.verify(self.snapshot()["status"]["plus4_handover"])
+                path = assignment.translate(path, metadata)
             if mode != self.mode():
                 raise Failure(409, "Print mode changed")
             with self.queue.dispatch(ticket) if ticket else contextlib.nullcontext():
@@ -1753,7 +1769,7 @@ class Server(ThreadingHTTPServer):
         if self.usb and usb.reserved(name):
             raise Failure(403, "USB is read only")
 
-    def prepare_file(self, path, mode):
+    def prepare_file(self, path, mode, assignment=None):
         metadata = inspect_job(path)
         if self.studio_profile:
             translated = path.with_suffix(".translated")
@@ -1764,8 +1780,14 @@ class Server(ThreadingHTTPServer):
                 colour = self.snapshot()["status"]["plus4_handover"]["colour"] or {}
                 if colour.get("materials"):
                     hotends = {tool: row["hotend"] for tool, row in colour["materials"].items()}
+                    if assignment:
+                        hotends = {
+                            f"T{i}": hotends[f"T{key}"] for i, key in assignment.tools.items()
+                        }
             studio.translate(path, translated, mode, hotends=hotends)
             path = translated
+        if assignment:
+            path = assignment.translate(path, metadata[0])
         return path, metadata
 
     def prepare_upload(self, library, name, path, plate="1", details=None):
@@ -2602,7 +2624,9 @@ class Server(ThreadingHTTPServer):
             extract = params.get("need_extract", True)
             plate = params.get("plateindex", "1")
             require(
-                set(params) <= {"filename", "fileurl", "uid", "plateindex", "need_extract"}
+                set(params)
+                <= {"filename", "fileurl", "uid", "plateindex", "need_extract", "consumable"}
+                and ("consumable" not in params or self.job_mapping)
                 and isinstance(params.get("filename"), str)
                 and params.get("fileurl", "") == ""
                 and params.get("uid", "native") == "native"
@@ -2611,7 +2635,13 @@ class Server(ThreadingHTTPServer):
                 and re.fullmatch(r"[1-9][0-9]{0,3}", str(plate))
             )
             with self.exclusive():
-                self.start(params["filename"], plate=str(plate) if "plateindex" in params else None)
+                self.start(
+                    params["filename"],
+                    plate=str(plate) if "plateindex" in params else None,
+                    assignment=Assignment(report["status"]["plus4_handover"], params["consumable"])
+                    if "consumable" in params
+                    else None,
+                )
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
@@ -3179,6 +3209,11 @@ def main():
         action="store_true",
         help="Translate supported Plus4 machine and tool-change sequences on every upload",
     )
+    parser.add_argument(
+        "--job-mapping",
+        action="store_true",
+        help="Allow per-job assignments to commissioned automatic Box lanes",
+    )
     parser.add_argument("--library", type=Path, help="Retain jobs in a dedicated private directory")
     parser.add_argument(
         "--camera", help="Use the local mjpg-streamer (mjpeg) or a /dev/videoN MJPEG camera"
@@ -3507,6 +3542,7 @@ def serve(args, work, key, expected):
         expected_instance=expected,
         control=args.control,
         studio_profile=args.studio_profile,
+        job_mapping=args.job_mapping,
         studio_box_status=args.studio_box_status,
         library=args.library,
         camera_source=args.camera,

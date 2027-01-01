@@ -28,6 +28,92 @@ RESERVE = 32 * 1024**2
 MAX_JOB = 256 * 1024**2
 
 
+def consumables(value, limit=16):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            raise Failure(400, "Invalid consumable list") from None
+    if not (
+        isinstance(value, list)
+        and len(value) <= limit
+        and all(type(v) is int and -1 <= v <= 3 for v in value)
+    ):
+        raise Failure(400, "Invalid consumable list")
+    while value and value[-1] == -1:
+        value = value[:-1]
+    return value
+
+
+class Assignment:
+    """Bind file tools to commissioned primary lanes for one private SD copy."""
+
+    def __init__(self, state, requested):
+        self.lanes = self.profile(state)
+        self.requested = tuple(consumables(requested))
+        used = [v for v in self.requested if v >= 0]
+        if not used or len(set(used)) != len(used) or not set(used) <= set(self.lanes):
+            raise Failure(409, "Select distinct commissioned primary lanes")
+        self.tools = {i: self.lanes.index(v) for i, v in enumerate(self.requested) if v >= 0}
+
+    @staticmethod
+    def profile(state):
+        lanes = state.get("lanes")
+        if not (
+            (state.get("colour") or {}).get("automatic") is True
+            and isinstance(lanes, list)
+            and 2 <= len(lanes) <= 4
+            and all(type(v) is int and 0 <= v <= 3 for v in lanes)
+            and len(set(lanes)) == len(lanes)
+        ):
+            raise Failure(409, "Expected an automatic Box profile")
+        return tuple(lanes)
+
+    def verify(self, state):
+        if self.profile(state) != self.lanes:
+            raise Failure(409, "Box assignment changed")
+
+    def translate(self, path, metadata):
+        # Only bare tool commands change. The ordinary SD admission checks
+        # still validate the resulting physical sequence and material targets.
+        size = path.stat().st_size
+        if not 0 < size <= MAX_JOB or shutil.disk_usage(path.parent).free < size + RESERVE:
+            raise Failure(507, "Insufficient runtime storage")
+        target = path.with_suffix(".mapped.gcode")
+        selected = False
+        with path.open("rb") as source, target.open("xb") as out:
+            for line in iter(lambda: source.readline(65537), b""):
+                if len(line) > 65536 or not line.endswith(b"\n") or b"\r" in line[:-2]:
+                    raise Failure(400, "Invalid mapped job line")
+                command = line.partition(b";")[0].strip()
+                if command:
+                    if not command.isascii():
+                        raise Failure(400, "Expected ASCII commands")
+                    tool = re.fullmatch(rb"[tT]([0-9]|1[0-5])", command)
+                    if tool:
+                        physical = self.tools.get(int(tool[1]))
+                        if physical is None:
+                            raise Failure(409, "Missing tool assignment")
+                        line = line.replace(command, command[:1] + str(physical).encode(), 1)
+                        selected = True
+                    elif re.match(rb"[TN](?![A-Z_])", command.upper()):
+                        raise Failure(400, "Expected unnumbered commands and bare tools")
+                    elif not selected and command.split()[0].upper() not in (
+                        b"PRINT_START",
+                        b"SET_PRINT_STATS_INFO",
+                        b"G90",
+                        b"M82",
+                        b"M83",
+                        b"M73",
+                    ):
+                        raise Failure(409, "Select a tool before motion")
+                out.write(line)
+            if not selected:
+                raise Failure(409, "Missing tool selection")
+        metadata.update(consumable=list(self.requested), size=target.stat().st_size)
+        return target
+
+
 def estimate(data):
     """Read the slicer's estimate in seconds without interpreting print commands."""
     for field in (
