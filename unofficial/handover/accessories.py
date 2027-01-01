@@ -379,14 +379,19 @@ def panel_session():
         def _events(self, port, events, prefix=b""):
             # The pinned session lacks some Controls buttons. Pass all
             # other complete or partial events back to its normal decoder.
-            if self.page == 35 and not prefix and port.in_waiting:
+            release = getattr(self, "fan_release", None)
+            self.fan_release = None
+            if (self.page == 35 or release) and not prefix and port.in_waiting:
                 from unofficial.screen.protocol import END
 
                 prefix = port.read(1)
                 if prefix == bytes([0x65]):
                     prefix += port.read(6)
+                    if prefix == release and not port.in_waiting:
+                        prefix = b""
                     if (
-                        prefix[:2] == bytes([101, 35])
+                        self.page == 35
+                        and prefix[:2] == bytes([101, 35])
                         and len(prefix) == 7
                         and prefix[2] in (6, 7, 8, 9, 13, 35, 37)
                         and prefix[3:4] in (b"\x00", b"\x01")
@@ -484,6 +489,157 @@ class AutomaticTitle:
         return getattr(self.port, name)
 
 
+def fan_press(events, page, widget):
+    if not events:
+        return False
+    first = events[0]
+    return (
+        first.get("kind") == "touch"
+        and first["page"] == page
+        and first["widget"] == widget
+        and first["type_id"] == 1
+        and events in ([first], [first, dict(first, type_id=0)])
+    )
+
+
+def fan_events(port):
+    from unofficial.screen.protocol import END, decode
+
+    events = []
+    while port.in_waiting:
+        head = port.read(1)
+        if not events and head == bytes([113]):
+            data = head + port.read(7)
+            if (
+                len(data) == 8
+                and data[1] == 35
+                and data[2] in (22, 23, 24)
+                and data.endswith(END)
+                and not port.in_waiting
+            ):
+                # The stock slider uses a Controls setting even on the fan page.
+                return [dict(decode(data[:-3]), page=58)]
+            raise ValueError("Unexpected fan slider")
+        if head != bytes([101]) or len(events) >= 2:
+            raise ValueError("Unexpected fan gesture")
+        data = head + port.read(6)
+        if not events and data == bytes([101, 35, 22, 0]) + END and not port.in_waiting:
+            break
+        if (
+            len(data) != 7
+            or data[1] != 58
+            or data[2] not in (0, 1, 2, 3, 6, 7, 8, 9, 22, 33, 34, 35, 36, 37)
+            or data[3] not in (0, 1)
+            or not data.endswith(END)
+        ):
+            raise ValueError("Invalid fan page event")
+        intent = {35: "files.open", 37: "settings.open"}.get(data[2], "fan.touch")
+        events.append(
+            {"kind": "touch", "page": 58, "widget": data[2], "type_id": data[3], "intent": intent}
+        )
+    return events
+
+
+def fan_page(session, port, work, stop, current, sample=None):
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END, PAGE_QUERY
+    from unofficial.screen.status import render
+
+    previous, before = session.confirmed, session.stamp
+    if sample:
+        events = fan_events(port)
+        session.stamp, _, _ = sample(before)
+    else:
+        events = []
+        session.drag_until = 0
+        session.drag_view = None
+    status = current["status"]
+
+    def write(frame):
+        if stop.is_set() or port.in_waiting or bench.monotonic() >= current["deadline"]:
+            raise ValueError("Interrupted fan refresh")
+        if port.write(frame) != len(frame):
+            raise OSError("Incomplete fan frame")
+
+    if not sample:
+        write(b"page 58" + END)
+    write(PAGE_QUERY)
+    if port.read(5) != bytes([102, 58]) + END:
+        raise ValueError("Unconfirmed fan page")
+    session.page = 58
+    session.confirmed = status.get("plus4_panel")
+    report = {
+        "page": 58,
+        "properties": 0,
+        "action": None,
+        "initialized": False,
+        "sleeping": False,
+        "box": None,
+        "events": [e["kind"] for e in events],
+    }
+    if previous != session.confirmed or session.stamp - before > 2:
+        events = []
+    session.gestures = events
+    catalog = panel_files.read(work, status)
+    back = fan_press(events, 58, 22)
+    if not catalog or not catalog.manual_route or back or fan_press(events, 58, 33):
+        destination = (
+            17
+            if session.confirmed["job"]
+            else 35
+            if back and catalog and catalog.manual_route
+            else 3
+        )
+        page, count = bench._refresh(
+            port,
+            session.panel,
+            status,
+            deadline=current["deadline"],
+            stop=stop,
+            seen=session.seen,
+            session=session,
+            navigate=destination,
+        )
+        if back or fan_press(events, 58, 33):
+            session.fan_release = bytes([101, 58, events[0]["widget"], 0]) + END
+        session.gestures = []
+        return dict(report, page=page, properties=count)
+
+    if fan_press(events, 58, 9):
+        session.drag_until = session.stamp + 4
+    # Page 58 reuses the six temperature fields from Controls.
+    frames = render(status, 35, panel="2.1.3")
+    if len(frames) != 9:
+        raise ValueError("Missing fan or heater reading")
+    for frame in frames[:6]:
+        write(frame)
+        report["properties"] += 1
+    for index, name in enumerate(manual.HEATERS.values()):
+        heating = status.get(name, {}).get("target", 0) > 0
+        for line in (
+            f"b{index}.picc={115 if heating else 114}",
+            f"b{index}.picc2={118 if heating else 116}",
+            f"n{index}.pco={63488 if heating else 65535}",
+        ):
+            write(line.encode("ascii") + END)
+            report["properties"] += 1
+    if session.stamp >= session.drag_until or (events and events[0]["kind"] == "setting"):
+        for i, name in enumerate(manual.PANEL_FANS):
+            speed = status.get(name, {}).get("speed")
+            if type(speed) not in (float, int) or not 0 <= speed <= 1:
+                raise ValueError("Missing commissioned fan")
+            pct = int(speed * 100)
+            for line in (
+                f"h{i}.val={pct}",
+                f"n{i + 6}.val={pct}",
+                f"b{i + 6}.picc={134 if speed else 131}",
+                f"b{i + 6}.picc2={136 if speed else 135}",
+            ):
+                write(line.encode("ascii") + END)
+                report["properties"] += 1
+    return report
+
+
 class HeaterButtons:
     """Remember a typed preset only while its page and acknowledgements agree."""
 
@@ -525,7 +681,7 @@ def controls(session, port, work, stop, report, current, previous, before):
     old = getattr(session, "controls_view", None)
     session.controls_view = None
     page = report["page"]
-    if page not in (3, 35) or not report["properties"] or not session.confirmed:
+    if page not in (3, 35, 58) or not report["properties"] or not session.confirmed:
         return
     status = current["status"]
     data = status.get("plus4_handover", {})
@@ -540,7 +696,8 @@ def controls(session, port, work, stop, report, current, previous, before):
     ):
         return
     targets = tuple(status.get(name, {}).get("target") for name in manual.HEATERS.values())
-    view = (catalog.manual_route, session.confirmed, page, stamp, targets)
+    speeds = tuple(status.get(name, {}).get("speed") for name in manual.PANEL_FANS)
+    view = (catalog.manual_route, session.confirmed, page, stamp, targets, speeds)
     continuous = (
         old is not None
         and old[:3] == view[:3]
@@ -553,6 +710,20 @@ def controls(session, port, work, stop, report, current, previous, before):
     session.buttons.observe(targets, catalog.response, session.stamp)
     session.controls_view = view
     events = getattr(session, "gestures", [])
+    if page == 58:
+        # While a finger is down the display is intentionally not refreshed.
+        # Compare against the start of the edit, even across several polls.
+        if fan_press(events, 58, 9):
+            session.drag_view = view if continuous and old == view else False
+        elif session.drag_view is not None:
+            if not continuous or old != view or session.drag_view != view:
+                session.drag_view = False
+            if events and events[0]["kind"] == "setting":
+                allowed = session.drag_view == view and session.stamp < session.drag_until
+                session.drag_view = None
+                session.drag_until = 0
+                if not allowed:
+                    return
     widget = value = None
     if continuous and not report["action"] and events and events[0].get("page") == page:
         first = events[0]
@@ -569,6 +740,9 @@ def controls(session, port, work, stop, report, current, previous, before):
                     widget, value = widget - 4, 0
             elif widget in (0, 1, 2):
                 value = session.buttons.toggle(widget, targets[widget])
+            elif page == 58:
+                if widget in (6, 7, 8):
+                    widget, value = widget + 16, 0 if speeds[widget - 6] else 100
             elif widget in (6, 7, 8, 9):
                 session.distance = manual.DISTANCES[widget - 6]
             elif widget in (10, 11):
@@ -603,6 +777,8 @@ def controls(session, port, work, stop, report, current, previous, before):
     ):
         return
     target = targets[widget] if op.kind == "heat" else 0
+    if op.kind == "fan":
+        target = speeds[widget - 22]
     if type(target) not in (int, float) or interrupted():
         return
     session.last_action = session.stamp
@@ -749,11 +925,30 @@ def cycle(session, port, work, stop):
     if getattr(session, "browser", None) is not None:
         return panel_files.refresh(session, display, work, stop, sample)
     confirmed = session.confirmed
-    report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
+    if session.page == 58:
+        report = fan_page(session, display, work, stop, current, sample)
+    else:
+        report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
+        if (
+            report["page"] == 35
+            and report["properties"]
+            and confirmed
+            and confirmed == session.confirmed
+            and 0 < session.stamp - before <= 2
+            and getattr(session, "controls_view", None)
+            and fan_press(session.gestures, 35, 22)
+        ):
+            catalog = panel_files.read(work, current["status"])
+            if (
+                catalog
+                and catalog.manual_route
+                and session.controls_view[:3] == (catalog.manual_route, confirmed, 35)
+            ):
+                report = fan_page(session, display, work, stop, current)
     quiet_button(session, port, work, stop, report, current, confirmed, before)
     controls(session, port, work, stop, report, current, confirmed, before)
     if (
-        report["page"] in (3, 35)
+        report["page"] in (3, 35, 58)
         and report["properties"]
         and confirmed
         and confirmed == session.confirmed

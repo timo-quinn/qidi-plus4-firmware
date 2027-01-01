@@ -169,6 +169,8 @@ targets, extruded 10 mm with a simulated hot external spool and verified
 that motor release after cooling cleared all homed axes. Separate socket
 and session tests cover selection lifetime, changed targets, missing
 acknowledgements, immediate Off and rejection of stale motion samples.
+Fan page tests cover three switches, numeric sliders, a change during
+a drag and late releases after switching pages.
 
 In the stock Fluidd **System** view, Chromium displayed the selected
 Ethernet fixture and omitted an unselected Wi-Fi interface. Both

@@ -1236,8 +1236,14 @@ turn off the heaters.
   acknowledged both requests and the observed targets agree. Typing zero
   clears the selection. Home can switch heaters off only. Check the target
   on Controls after each change.
-* Part, auxiliary and circulation fan settings accept 0–100%. Wait at
-  least two seconds between manual commands. A heater Off request can
+* Open **Fans** from Controls. Each button switches its own fan between
+  stopped and full speed. Use the sliders to set part, auxiliary and
+  circulation fans to 0–100%. The panel shows whole percentages, so a
+  rounded motor setting can display one percentage point lower. While
+  dragging, the fan display holds its last reading for up to four seconds.
+  If the speed changes elsewhere or the edit expires, check the refreshed
+  values and start again. Use the fan icon to return to Controls.
+* Wait at least two seconds between manual commands. A heater Off request can
   follow immediately. The bridge checks the paired instance and idle
   job again and Klipper checks the sampled motion clock under its lock.
 * Release motors on Home or Controls only when cold and stationary with
@@ -1247,7 +1253,9 @@ turn off the heaters.
 The 2.1.3 `xindi` click handler maps page 35 buttons 6–9 to both move
 and filament distance, 10–11 to home and release, and 14–21 to signed
 axis and filament moves. Its separate numeric handler uses little-endian
-values on widgets 0–2 and 22–24. The companion rejects out-of-range
+values on widgets 0–2 and 22–24. Page 58 uses buttons 6–8 for the fans
+and button 9 to suspend updates during a slider edit. Its sliders send
+the page 35 settings for widgets 22–24. The companion rejects out-of-range
 temperatures and does not supply a default preheat or move distance.
 These mappings have been replayed offline. Actual panel input, motor
 release under load and heater response still require attended qualification.

@@ -584,7 +584,9 @@ def panel_cycle(work, session, page, touch=None, destination=None, *, setting=No
     if setting is not None:
         widget, value = setting
         reply["events_hex"] = (
-            bytes([113, page, widget]) + value.to_bytes(2, "little") + b"\xff" * 3
+            bytes([113, 35 if page == 58 else page, widget])
+            + value.to_bytes(2, "little")
+            + b"\xff" * 3
         ).hex()
     elif touch is not None:
         reply["events_hex"] = f"65{page:02x}{touch:02x}01ffffff"
@@ -1473,6 +1475,36 @@ def exercise(work, process, guarded):
             wait(ready)
             assert view()["toolhead"]["homed_axes"] == ""
             print("Verified page 35 motor release clears homing", flush=True)
+            from .manual import PANEL_FANS
+
+            def speeds():
+                state = view()
+                return [state[name]["speed"] for name in PANEL_FANS]
+
+            wait(lambda: speeds() == [0, 0, 0])
+            controls.refresh_panel()
+            panel_cycle(work, session, 35)
+            assert panel_cycle(work, session, 35, 22, 58)["page"] == 58
+            for widget in (6, 7, 8):
+                for turn_on in (True, False):
+                    time.sleep(2.05)
+                    controls.refresh_panel()
+                    frames = panel_cycle(work, session, 58)["frames"]
+                    assert (
+                        f"h{widget - 6}.val={0 if turn_on else 100}".encode() + b"\xff" * 3
+                        in frames
+                    )
+                    controls.panel_response = []
+                    if turn_on:
+                        panel_cycle(work, session, 58, widget)
+                    else:
+                        panel_cycle(work, session, 58, setting=(widget + 16, 0))
+                    wait(lambda: bool(controls.panel_response))
+                    assert controls.panel_response[1] == "accepted", controls.panel_response
+                    expected = [int(turn_on and i == widget) for i in (6, 7, 8)]
+                    wait(lambda expected=expected: speeds() == expected)
+            assert panel_cycle(work, session, 58, 22, 35)["page"] == 35
+            print("Verified page 58 independent fan switches and slider stops", flush=True)
         return
 
     def panel_prepare(bridge, cancel=False):

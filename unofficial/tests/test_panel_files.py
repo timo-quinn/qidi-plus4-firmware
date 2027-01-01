@@ -1265,6 +1265,7 @@ def test_open_tabs_from_controls(replay, widget, page):
     controls_status(status)
     assert tick(3, 34, 35)[0] == 35
     assert tick(35, widget, page)[0] == page
+    assert tick(page, bytes([101, 35, widget, 0]) + END)[0] == page
 
 
 @pytest.mark.parametrize("replay", ["manual"], indirect=True)
@@ -1307,3 +1308,82 @@ def test_panel_heater_toggle_requires_confirmed_local_target(replay, monkeypatch
     if reply == "accepted":
         assert packets.pop()[4] == {"widget": 0, "value": 205, "target": 0}
     assert not packets
+
+
+@pytest.mark.parametrize("replay", ["manual"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="local panel datagrams")
+def test_fan_page_buttons_sliders_and_return(replay, monkeypatch):
+    tick, server, status = replay
+    controls_status(status)
+    status["extruder"]["target"] = 200
+    packets = []
+    monkeypatch.setattr(
+        accessories.panel_files, "send_box", lambda work, route, msg: packets.append(msg[4])
+    )
+    tick(3, 34, 35)
+    page, frames = tick(35, 22, 58)
+    assert page == 58 and b"h0.val=0" in frames and b"b6.picc=131" in frames
+    assert b"n3.val=200" in frames and b"n0.pco=63488" in frames
+    tick(58, bytes([101, 35, 22, 0]) + END)
+    for number, name in enumerate(
+        ("fan", "fan_generic auxiliary_cooling_fan", "fan_generic chamber_circulation_fan")
+    ):
+        tick(58, 6 + number)
+        assert packets.pop() == {"widget": 22 + number, "value": 100, "target": 0}
+        status[name]["speed"] = 1.0
+        _, frames = tick(58)
+        assert (
+            f"h{number}.val=100".encode() in frames and f"b{6 + number}.picc=134".encode() in frames
+        )
+        tick(58, 6 + number)
+        assert packets.pop() == {"widget": 22 + number, "value": 0, "target": 1}
+        status[name]["speed"] = 0.0
+        tick(58)
+        assert not any(f.startswith(b"h0.") for f in tick(58, 9)[1])
+        tick(58, bytes([113, 35, 22 + number, 40, 0]) + END)
+        assert packets.pop() == {"widget": 22 + number, "value": 40, "target": 0}
+        tick(58)
+    status["fan"]["speed"] = 0.25
+    tick(58, 6)
+    tick(58, bytes([101, 58, 6, 0]) + END)
+    assert not packets
+    tick(58, 9)
+    status["fan"]["speed"] = 0.75
+    tick(58)
+    tick(58)
+    tick(58, bytes([113, 35, 22, 30, 0]) + END)
+    assert not packets
+    assert tick(58, 22, 35)[0] == 35
+    assert tick(35, bytes([101, 58, 22, 0]) + END)[0] == 35
+    tick(35, 17)
+    assert not packets
+    assert tick(35, 22, 58)[0] == 58
+    server.panel_manual = False
+    server.refresh_panel()
+    assert tick(58, 6, 3)[0] == 3
+    assert not packets
+
+
+@pytest.mark.parametrize("replay", ["manual"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="local panel datagrams")
+@pytest.mark.parametrize(
+    "packet",
+    [
+        bytes([113, 35, 0, 210, 0]) + END,
+        bytes([113, 58, 22, 40, 0]) + END,
+        bytes([113, 35, 22, 50, 0]) + END + bytes([101, 58, 6, 1]) + END,
+        bytes([101, 35, 7, 1]) + END,
+        bytes([101, 58, 7, 2]) + END,
+        bytes([101, 58, 7, 1]),
+    ],
+)
+def test_wrong_fan_page_packets_never_dispatch(replay, monkeypatch, packet):
+    tick, _, status = replay
+    controls_status(status)
+    monkeypatch.setattr(
+        accessories.panel_files, "send_box", lambda *args: pytest.fail("unexpected command")
+    )
+    tick(3, 34, 35)
+    assert tick(35, 22, 58)[0] == 58
+    with pytest.raises(ValueError, match="fan"):
+        tick(58, packet)

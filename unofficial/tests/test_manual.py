@@ -450,6 +450,8 @@ def test_panel_controls_reuse_manual_dispatch(widget, value, script):
     bench.state["plus4_panel"] = {"profile": "2.1.3", "instance": "b" * 32, "job": 0}
     if widget in (20, 21):
         bench.state["extruder"].update(can_extrude=True, temperature=210, target=210)
+    for name in ("fan", "fan_generic auxiliary_cooling_fan", "fan_generic chamber_circulation_fan"):
+        bench.state[name] = {"speed": 0}
     bench.handler = manual.Manual(bench).panel
     bench.invoke(None, panel="b" * 32, gesture={"widget": widget, "value": value, "target": 0})
     assert script in "\n".join(bench.scripts)
@@ -488,6 +490,8 @@ def test_panel_controls_reject_other_commands(widget, value):
         "disconnected",
         "swap",
         "active",
+        "changed-fan",
+        "missing-fan",
         "newer-off",
         "new-target",
         "queued",
@@ -517,6 +521,10 @@ def test_panel_control_lost_conditions_refuse_without_side_effects(change):
         bench.state["plus4_panel"]["instance"] = "c" * 32
     if change == "active":
         bench.active = True
+    if change in ("changed-fan", "missing-fan"):
+        widget, value = 22, 100
+        if change == "changed-fan":
+            bench.state["fan"] = {"speed": 0.5}
     if change == "newer-off":
         bench.panel_last = 42
     if change == "new-target":

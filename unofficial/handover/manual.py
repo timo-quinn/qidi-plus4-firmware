@@ -102,6 +102,7 @@ def number(value):
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
+PANEL_FANS = ("fan", "fan_generic auxiliary_cooling_fan", "fan_generic chamber_circulation_fan")
 DISTANCES = (1, 10, 50, 100)
 AXES = {
     14: ("Y", 1),
@@ -177,6 +178,10 @@ class Manual:
                 heater = self.lookup(HEATERS[op.name], None)
                 if not heater or (op.value != 0 and heater.get_status(now)["target"] != target):
                     raise ValueError("Unavailable heater or changed target")
+            elif op.kind == "fan":
+                fan = self.lookup(PANEL_FANS[gesture["widget"] - 22], None)
+                if not fan or not 0 <= target <= 1 or fan.get_status(now)["speed"] != target:
+                    raise ValueError("Unavailable fan or changed speed")
             elif target != 0:
                 raise ValueError("Unexpected target")
             self.apply(req, op)

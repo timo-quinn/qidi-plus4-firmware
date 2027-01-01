@@ -676,6 +676,13 @@ SETTINGS_PAGES = (*SETTINGS_TABS.values(), 51, 52)
 
 # Origin, widget and confirmed destination of a delayed release.
 NAV_RELEASES = {
+    (3, 35, 4),
+    (35, 35, 4),
+    (35, 37, 29),
+    (35, 37, 32),
+    (58, 35, 4),
+    (58, 37, 29),
+    (58, 37, 32),
     (3, 1, 62),
     (3, 37, 29),
     (3, 37, 32),
