@@ -289,7 +289,8 @@ or cloud reporting is enabled by provisioning it.
 
 The optional [slicer bridge](SLICER.md) provides a loopback API for
 trusted job uploads, an optional persistent library with previews, queue,
-history, live WebSocket status and limited controls in commissioned mode.
+history, live WebSocket status, optional [camera access](SLICER.md#live-camera)
+and limited controls in commissioned mode.
 The operator starts it separately. It never changes the resident unit's
 Unix-only socket restriction. Keep the stock network services stopped.
 

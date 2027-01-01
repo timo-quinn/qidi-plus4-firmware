@@ -720,3 +720,72 @@ def test_browser_posts_require_matching_loopback_origin_and_key(client):
     assert post("http://localhost:12345") == 403
     assert post("null") == 403
     assert calls == [("pause", None)]
+
+
+def test_camera_discovery_snapshot_and_stream(client):
+    from unofficial.handover import camera
+
+    request, calls, _, server = client
+    server.control = False
+    assert request("/server/webcams/list") == (200, {"result": {"webcams": []}})
+    assert request("/webcam/?action=snapshot")[0] == 404
+    jpeg = b"\xff\xd8\xff\xe0" + bytes(50) + b"\xff\xd9"
+
+    def feed(stop):
+        while not stop.is_set():
+            yield jpeg
+            stop.wait(0.01)
+
+    device = camera.Camera(feed)
+    server.camera = device
+    server.resources.callback(device.close)
+    [cam] = request("/server/jsonrpc", rpc("server.webcams.list"))[1]["result"]["webcams"]
+    assert request("/server/webcams/item?uid=" + cam["uid"])[1]["result"]["webcam"] == cam
+    assert request("/server/webcams/test?name=" + cam["name"], {})[1]["result"][
+        "snapshot_reachable"
+    ]
+    assert request(cam["snapshot_url"], key="wrong")[0] == 401
+    assert request(cam["snapshot_url"]) == (200, jpeg)
+    assert request("/webcam/?action=snapshot&url=other")[0] == 400
+    ticket = request("/access/oneshot_token")[1]["result"]
+    path = cam["stream_url"] + "&token=" + ticket
+    conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        assert response.status == 200 and "multipart/x-mixed-replace" in response.getheader(
+            "Content-Type"
+        )
+        for _ in range(2):
+            assert response.readline().startswith(b"--")
+            assert response.readline() == b"Content-Type: image/jpeg\r\n"
+            assert int(response.readline().split(b":")[1]) == len(jpeg)
+            assert response.readline() == b"\r\n"
+            assert response.read(len(jpeg) + 2) == jpeg + b"\r\n"
+    finally:
+        conn.close()
+    conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+    try:
+        conn.request("GET", path)
+        assert conn.getresponse().status == 401
+    finally:
+        conn.close()
+    assert not calls
+
+
+def test_invalid_camera_never_returns_html_or_stream_control(client):
+    from unofficial.handover import camera
+
+    request, calls, _, server = client
+    device = camera.Camera(lambda stop: iter([b"<html>not a snapshot</html>"]))
+    server.camera = device
+    server.resources.callback(device.close)
+    assert request("/webcam/?action=snapshot")[0] == 503
+    assert request("/webcam/?action=command")[0] == 400
+    assert (
+        request("/server/webcams/item", {"name": "url", "snapshot_url": "http://external.invalid"})[
+            0
+        ]
+        == 404
+    )
+    assert not calls

@@ -161,6 +161,7 @@ def prepare(
             "job_library.py",
             "job_history.py",
             "bridge_rpc.py",
+            "camera.py",
             "reporting.py",
             "studio.py",
             "premount.sh",

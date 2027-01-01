@@ -79,7 +79,7 @@ Connect to `ws://127.0.0.1:10088/websocket` over the same tunnel. Use
 `127.0.0.1` or `localhost` as the host. Browser origins must match that
 host and port. Send the key in the upgrade header or authenticate within
 ten seconds using `server.connection.identify` with `client_name`,
-`version`, `type`, `url` and `api_key`. No URL credential is accepted.
+`version`, `type`, `url` and `api_key`. The API key is never accepted in a URL.
 Never store a key in client source or a shared log.
 
 For example, send this after authentication to request an initial snapshot
@@ -111,6 +111,43 @@ can be disconnected when its notification buffer fills.
 Only the documented subset is available. There is no raw Klippy bridge,
 unrestricted script execution, access-token service or hosted dashboard.
 The bridge does not offer full Fluidd or QIDIStudio device sessions.
+
+### Live camera
+
+Camera access is disabled by default. The optional `--camera` argument
+accepts one of two local sources. Choose one that is already available to
+the unprivileged bridge account.
+
+- `--camera mjpeg` reads JPEG snapshots from `127.0.0.1:8080/?action=snapshot`.
+  The [firmware lineage](../../analysis/firmware/lineage/patches/v1_8_2-moonraker-untracked-readable.patch)
+  records this mjpg-streamer convention. Any compatible local source can
+  supply the endpoint. The bridge follows no redirects.
+- `--camera /dev/video0` reads MJPEG directly from a free V4L2 device
+  using system FFmpeg. Choose the actual device number on the bench.
+  The bridge does not stop another camera owner or change permissions.
+
+[Moonraker webcam discovery](https://moonraker.readthedocs.io/en/latest/external_api/webcams/)
+is available through `GET /server/webcams/list`, `GET /server/webcams/item`
+and `POST /server/webcams/test` and the equivalent JSON-RPC methods.
+Select by `uid` or `name=Plus4`. Source changes require a local restart.
+Discovery advertises a nominal 16:9 view. The original image dimensions
+are preserved. A test checks for a fresh JPEG envelope, without decoding
+the pixels or certifying the physical camera.
+
+Use `GET /webcam/?action=snapshot` for a JPEG or `?action=stream` for
+multipart MJPEG. Up to two requests can share the reader. It releases the
+source after three idle seconds during normal frame delivery. A stalled
+source times out. The bridge serves no cached image older than half a
+second. An independent camera server may have its own buffering and access
+rules. Enabling the bridge does not secure that separate service.
+
+For a client unable to set headers, request a single-use
+[access ticket](https://moonraker.readthedocs.io/en/latest/external_api/authorization/)
+with `GET /access/oneshot_token` or `access.oneshot_token` on an authenticated
+session. Append `token` as a query parameter to **one** camera, job download
+or WebSocket request within five seconds. A WebSocket ticket grants the
+same permissions as the issuing bridge. Keep URLs private and issue a new
+ticket on reconnect. Never put the API key in a URL.
 
 ### Retaining jobs across sessions
 

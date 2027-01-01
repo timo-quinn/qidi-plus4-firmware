@@ -16,6 +16,8 @@ else:
 LIMIT = 64 * 1024
 READ = {
     "server.info",
+    "server.webcams.list",
+    "access.oneshot_token",
     "server.config",
     "printer.info",
     "printer.objects.list",
@@ -40,6 +42,8 @@ CONTROL = {
     "server.job_queue.jump",
 }
 SPECIAL = {
+    "server.webcams.get_item": ("GET", "/server/webcams/item"),
+    "server.webcams.test": ("POST", "/server/webcams/test"),
     "server.files.get_directory": ("GET", "/server/files/directory"),
     "server.history.get_job": ("GET", "/server/history/job"),
     "server.history.delete_job": ("DELETE", "/server/history/job"),

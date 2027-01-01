@@ -20,12 +20,13 @@ from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 if __package__:
-    from . import bridge_rpc, printctl, studio
+    from . import bridge_rpc, camera, printctl, studio
     from .job_history import History
     from .job_library import MAX_JOB, RESERVE, Failure, Library, Queue, inspect_job
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bridge_rpc
+    import camera
     import printctl
     import studio
     from job_history import History
@@ -174,7 +175,17 @@ class Server(ThreadingHTTPServer):
 
     daemon_threads = False
 
-    def __init__(self, work, key, *, port=17125, control=False, studio_profile=False, library=None):
+    def __init__(
+        self,
+        work,
+        key,
+        *,
+        port=17125,
+        control=False,
+        studio_profile=False,
+        library=None,
+        camera_source=None,
+    ):
         if not re.fullmatch("[a-f0-9]{64}", key):
             raise ValueError("Use a private 32-byte hexadecimal API key")
         self.key, self.work, self.control = key, work, control
@@ -185,8 +196,12 @@ class Server(ThreadingHTTPServer):
         self.connections = threading.BoundedSemaphore(12)
         self.sockets = threading.BoundedSemaphore(4)
         self.events = bridge_rpc.Notifications()
+        self.camera = camera.configured(camera_source)
+        self.tickets = camera.Tickets()
         self.closing = threading.Event()
         self.resources = contextlib.ExitStack()
+        if self.camera:
+            self.resources.callback(self.camera.close)
         try:
             self.inbox = tempfile.TemporaryDirectory(dir=work)
             self.resources.callback(self.inbox.cleanup)
@@ -390,7 +405,19 @@ class Server(ThreadingHTTPServer):
     def invoke(self, method, path, params):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         report = self.snapshot()
+        if method == "POST" and path == "/server/webcams/test":
+            if not self.camera:
+                raise Failure(404, "Camera disabled")
+            return self.camera.describe(params, test=True)
         if method == "GET":
+            if path == "/access/oneshot_token":
+                require(not params)
+                return self.tickets.issue()
+            if path == "/server/webcams/list":
+                require(not params)
+                return {"webcams": [camera.INFO] if self.camera else []}
+            if path == "/server/webcams/item" and self.camera:
+                return self.camera.describe(params)
             if path == "/printer/info":
                 state = report["status"]["webhooks"]
                 return {
@@ -410,7 +437,8 @@ class Server(ThreadingHTTPServer):
                 state = report["status"]["webhooks"]["state"]
                 return {
                     "moonraker_version": VERSION,
-                    "components": ["klippy_apis", "file_manager", "history", "job_queue"],
+                    "components": ["klippy_apis", "file_manager", "history", "job_queue"]
+                    + (["webcam"] if self.camera else []),
                     "failed_components": [],
                     "registered_directories": ["gcodes"],
                     "warnings": ["Independent Plus4 bridge with a limited command set"],
@@ -572,7 +600,22 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         keys = self.headers.get_all("X-Api-Key", [])
         authorized = len(keys) == 1 and hmac.compare_digest(keys[0].encode(), server.key.encode())
-        upgrade = self.command == "GET" and self.path == "/websocket"
+        url = urlsplit(self.path)
+        require(not url.scheme and not url.netloc and not url.fragment)
+        params = unique(parse_qsl(url.query, keep_blank_values=True, max_num_fields=64))
+        path = url.path
+        upgrade = self.command == "GET" and path == "/websocket"
+        if (
+            self.command == "GET"
+            and not keys
+            and "token" in params
+            and (upgrade or path in ("/webcam", "/webcam/") or path.startswith(FILES))
+        ):
+            authorized = server.tickets.consume(params.pop("token"))
+            if not authorized:
+                raise Failure(401, "Invalid ticket")
+        if upgrade:
+            require(not params)
         if not authorized and (keys or not upgrade):
             raise Failure(401, "API key required")
         hosts = self.headers.get_all("Host", [])
@@ -587,11 +630,12 @@ class Handler(BaseHTTPRequestHandler):
             raise Failure(403, "Unsupported transport")
         if upgrade:
             return bridge_rpc.websocket(self, authorized)
-        url = urlsplit(self.path)
-        require(not url.scheme and not url.netloc and not url.fragment)
-        params = unique(parse_qsl(url.query, keep_blank_values=True, max_num_fields=64))
-        path = url.path
         if self.command == "GET":
+            if path in ("/webcam", "/webcam/"):
+                if not server.camera:
+                    raise Failure(404, "Camera disabled")
+                server.snapshot()
+                return server.camera.serve(self, params)
             if path == "/api/version":
                 server.snapshot()
                 return 200, {
@@ -622,9 +666,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return None
             return 200, response
-        if self.command != "GET" and not server.control:
-            raise Failure(403, "Read-only bridge")
         if self.command == "POST" and path == "/server/files/upload":
+            if not server.control:
+                raise Failure(403, "Read-only bridge")
             server.snapshot()
             require(
                 not params and length and self.headers.get_content_type() == "multipart/form-data"
@@ -671,6 +715,9 @@ def main():
         help="Require and translate the supported Plus4 0.4 mm machine sequence",
     )
     parser.add_argument("--library", type=Path, help="Retain jobs in a dedicated private directory")
+    parser.add_argument(
+        "--camera", help="Use the local mjpg-streamer (mjpeg) or a /dev/videoN MJPEG camera"
+    )
     args = parser.parse_args()
     work = printctl.WORK
     if os.geteuid() == 0 or work.stat().st_uid != os.geteuid() or work.stat().st_mode & 0o077:
@@ -679,7 +726,12 @@ def main():
 
     key = secrets.token_hex(32)
     with Server(
-        work, key, control=args.control, studio_profile=args.studio_profile, library=args.library
+        work,
+        key,
+        control=args.control,
+        studio_profile=args.studio_profile,
+        library=args.library,
+        camera_source=args.camera,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")
