@@ -54,6 +54,7 @@ printing.provision(root,profile,sys.argv[1],machine,req["box"],panel="2.1.3",slo
     colours=dict(tools={"T0":"slot0","T1":"slot1"},lanes=lanes,service=service,hotend=205,park_mm=0.25,automatic=dict(release_mm=0.5,engage_mm=0.5,spares={"T1":["slot2","slot3"]},motion_distance=10,purge_by_tool_mm={"T0":{"T1":2}},
         materials={"T0":dict(filament_id="PLA01",hotend=205,min_temp=190,max_temp=220,purge_mm=1),
                    "T1":dict(filament_id="PLA02",hotend=215,min_temp=200,max_temp=230,purge_mm=1.5)},
+        standalone=dict(area=[8,8,25,25],travel_z=4),
         transit=dict(area=[8,8,25,25],travel_z=4),end_unload=dict(area=[8,8,25,25],travel_z=4),
         runout=dict(area=[8,8,25,25],travel_z=4,path_max_mm=1,tail_min_mm=0.5,tail_max_mm=1.5))))
 req.update(sha256=sys.argv[1],profile=printing.digest((root/printing.MANIFEST).read_bytes()))
@@ -82,7 +83,7 @@ def stop(self,port,baud,*args):
     assert "extras.plus4_handover" in sys.modules
     if os.environ.get("PRINT_MODE")=="1":
         assert "extras.plus4_job" in sys.modules
-        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories","print_status","feed","extras.manual_stepper","colours","reload_store","extras.plus4_tools"} <= sys.modules.keys()
+        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories","print_status","feed","extras.manual_stepper","colours","station","reload_store","extras.plus4_tools"} <= sys.modules.keys()
         import unofficial.screen.session, serial
         assert Path("/run/plus4-diagnostics/klippy.sock").is_socket()
         print("Commissioned ARM64 job module and socket active",flush=True)

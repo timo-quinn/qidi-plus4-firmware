@@ -49,6 +49,13 @@ def check():
         assert call("handover-status") == state
         assert not c.snapshot()
         assert resident.record(c)["phase"] == "running"
+    if printing:
+        # Both service state and the administrator ledger use the same
+        # persistent guest disk, with separate ownership and permissions.
+        from reload_store import DIRECTORY
+
+        assert (DIRECTORY / (bench.PROFILE + ".reload")).read_bytes() == b"0\n"
+        print("RELOAD_PERSISTED", stage, flush=True)
     if printing and stage == "resume":
         bench.CASE.write_text("busy")
         try:
@@ -76,7 +83,7 @@ if __name__ == "__main__":
                 assert resident.record(c)["phase"] == "clean"
                 print("POWER_PASS late", flush=True)
                 time.sleep(70)
-            subprocess.run(["/bin/umount", str(resident.DISK)], check=True)
+            subprocess.run(["/bin/umount", str(resident.DISK.parent)], check=True)
         else:
             check()
     except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError):

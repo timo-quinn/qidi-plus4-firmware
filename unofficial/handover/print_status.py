@@ -38,6 +38,16 @@ PREPARING = {
     "feed": ("filament_load", "Loading"),
 }
 CHANGING = {
+    "box_start": ("ready", "Service travel"),
+    "box_feed": ("filament_load", "Loading"),
+    "box_settle": ("filament_load", "Checking path"),
+    "box_heat": ("extruder_heating", "Nozzle temp"),
+    "box_purge": ("purging", "Purging"),
+    "box_cut": ("filament_unload", "Cutting"),
+    "box_withdraw": ("filament_unload", "Unloading"),
+    "box_clear": ("filament_unload", "Checking clear"),
+    "box_return": ("completing", "Returning"),
+    "box_done": ("completing", "Finishing"),
     "initial_feed": ("filament_load", "Loading"),
     "initial_stable": ("filament_load", "Checking path"),
     "heating": ("print_start", "Starting"),

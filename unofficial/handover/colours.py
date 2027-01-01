@@ -10,11 +10,12 @@ from typing import NamedTuple
 from unofficial.printer.service import ServicePath
 
 if __package__:
-    from . import printing, reload_store, runout
+    from . import printing, reload_store, runout, station
 else:
     import printing
     import reload_store
     import runout
+    import station
 
 BOX = "plus4_box box1"
 SWITCH = "filament_switch_sensor filament"
@@ -274,6 +275,7 @@ class Colours:
     recoveries = 0
     reload_override = None
     preference = None
+    station = None
     resuming = False
     fault_id = fault_phase = None
 
@@ -282,6 +284,8 @@ class Colours:
         self.profile = json.loads(config.get("colours"))
         self.path = ServicePath(self.profile["service"])
         self.automatic = self.profile.get("automatic")
+        if self.automatic and "standalone" in self.automatic:
+            printing.check_transit(self.automatic["standalone"], self.profile["service"])
         if self.automatic and "purge_by_tool_mm" in self.automatic:
             printing.colour_lanes(self.profile)
             printing.check_purges(self.profile)
@@ -329,6 +333,8 @@ class Colours:
         self.native_resume(gcmd)
 
     def operation_slot(self):
+        if self.station:
+            return self.station.requested if self.phase == "box_start" else self.station.slot
         # A motor operation and an armed, loaded path have separate lifetimes.
         if self.phase in (
             "cutting",
@@ -401,6 +407,7 @@ class Colours:
         return {
             "phase": self.phase,
             "auto_reload": self.auto_reload,
+            "standalone": "standalone" in (self.automatic or {}),
             "operation_slot": self.operation_slot(),
             "automatic": bool(self.automatic),
             "materials": {
@@ -440,13 +447,28 @@ class Colours:
             if self.phase in ("idle", "ended", "fault", "printing"):
                 raise req.error("No active tool change")
             self.abort = True
+            if self.station:
+                self.lookup("heaters").turn_off_all_heaters()
             req.send(self.status())
             return
         mutex = self.gcode.get_mutex()
         if mutex.test():
             raise req.error("Command in progress")
         with mutex:
-            if action == "auto-reload":
+            if action in ("box-load", "box-unload"):
+                if req.get_client_connection().is_closed():
+                    raise req.error("Box service client disconnected")
+                try:
+                    self.station = station.Station(
+                        self,
+                        req.get_str("slot"),
+                        action == "box-load",
+                        req.get_float("print_time"),
+                        now,
+                    )
+                except ValueError as exc:
+                    raise req.error(str(exc)) from exc
+            elif action == "auto-reload":
                 try:
                     self.set_reload(req.get_str("enable"), now)
                 except ValueError as exc:
@@ -749,8 +771,7 @@ class Colours:
         self.stroke("cut")
         self.phase = "end_withdrawing"
         self.deadline = self.reactor.monotonic() + 1200
-        with expected_withdrawal(self.lookup(SWITCH).runout_helper):
-            self.clear_edges = self.drive(self.origin, False)
+        self.clear_edges = self.withdraw()
         self.phase = "end_clear"
         start = self.reactor.monotonic()
         self.deadline = start + 30
@@ -771,6 +792,10 @@ class Colours:
         self.unloaded_slot = self.origin
         self.devices.slot = self.profile["tools"]["T0"]
         self.tools.mapping = self.profile["tools"].copy()
+
+    def withdraw(self):
+        with expected_withdrawal(self.lookup(SWITCH).runout_helper):
+            return self.drive(self.origin, False)
 
     def reset_fault(self, client):
         """Clear the latch without motor, heater, file selection or resume commands."""
@@ -840,6 +865,18 @@ class Colours:
         now = self.reactor.monotonic()
         if self.phase in ("idle", "ended", "fault") or self.gcode.get_mutex().test():
             return now + 0.2
+        if self.station:
+            with self.gcode.get_mutex():
+                try:
+                    self.station.advance()
+                except Exception as exc:  # noqa: BLE001 - fail closed on any reactor or motion error
+                    self.latch(exc)
+                    try:
+                        self.lookup("heaters").turn_off_all_heaters()
+                        self.station.restore()
+                    finally:
+                        self.station = None
+            return self.reactor.monotonic() + 0.2
         if self.sd.current_file is not self.file or self.file is None:
             self.phase = "ended"
             self.ticket = self.file = None
@@ -1067,6 +1104,8 @@ class Colours:
             self.prompt("check_cut")
 
     def check(self):
+        if self.station:
+            return self.station.check()
         from extras.plus4_job import _stamp
 
         # Klipper's wrapped fileno() yields to the reactor. Guard polls,
@@ -1347,7 +1386,8 @@ class Colours:
             default = materials[self.owner(self.dest)]["purge_mm"]
         if not table:
             return default
-        return table.get(self.owner(self.origin), {}).get(self.owner(self.dest), default)
+        source = self.station.previous if self.station and self.station.previous else self.origin
+        return table.get(self.owner(source), {}).get(self.owner(self.dest), default)
 
     def stroke(self, stage):
         previous = self.path.points["entry"]
@@ -1355,7 +1395,7 @@ class Colours:
             self.check()
             self.at(previous)
             if amount and self.automatic:
-                self.pull(point, self.purge_length(amount))
+                (self.station or self).pull(point, self.purge_length(amount))
                 previous = point
                 continue
             while True:

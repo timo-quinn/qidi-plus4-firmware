@@ -383,8 +383,11 @@ class BoxView:
                 return {}
             slot = guard.get("slot")
             loaded = None
+            phase = (service.get("colour") or {}).get("phase") or ""
             if (
                 box
+                and phase != "fault"
+                and not phase.startswith("box_")
                 and guard.get("state") == "armed"
                 and guard.get("latched") is False
                 and slot in ("slot0", "slot1", "slot2", "slot3")

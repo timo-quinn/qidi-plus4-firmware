@@ -1127,7 +1127,7 @@ def test_decimal_encoder_limit_never_allows_an_extra_step():
     assert rig.moves == [0.3, 0.6, 0.9] and rig.disabled
 
 
-@pytest.mark.parametrize("name", ["end_unload", "prepare"])
+@pytest.mark.parametrize("name", ["end_unload", "prepare", "standalone"])
 def test_automatic_service_requires_explicit_measured_route(reserve, name):
     doc = json.loads(reserve.read_text())
     assert name not in read(reserve)["automatic"]

@@ -178,6 +178,7 @@ def check_colours(profile, machine, box, slot):
                 "runout",
                 "transit",
                 "end_unload",
+                "standalone",
                 "prepare",
                 "purge_by_tool_mm",
                 "materials",
@@ -203,7 +204,7 @@ def check_colours(profile, machine, box, slot):
         )
         if "runout" in auto:
             check_runout(auto, profile["service"])
-        for name in ("transit", "end_unload", "prepare"):
+        for name in ("transit", "end_unload", "prepare", "standalone"):
             if name in auto:
                 check_transit(auto[name], profile["service"])
     tools = profile["tools"]
@@ -838,6 +839,10 @@ class Interrupts:
         ):
             raise req.error("Stale or unrelated interrupt")
         interrupted = self.stop_wait(req, stamp)
+        if device.colours and device.colours.phase == "box_heat" and stamp >= device.colours.last:
+            device.colours.abort = True
+            self.heaters.turn_off_all_heaters()
+            interrupted = True
         if action == "breakmacro":
             if self.preparation.started is not None and stamp >= self.preparation.started:
                 self.preparation.cancel = True
@@ -877,7 +882,11 @@ def register(printer, profile):
             if not sealed:
                 mutex.lock()
             try:
-                ok = idle(printer)
+                # The standalone controller releases the mutex while waiting
+                # for the guard and Klipper idle timer to settle.
+                device = printer.lookup_object("plus4_handover")
+                colour = getattr(device, "colours", None)
+                ok = getattr(colour, "station", None) is None and idle(printer)
                 if ok and action == "seal":
                     sealed = True
             except (KeyError, TypeError, ValueError, AttributeError):

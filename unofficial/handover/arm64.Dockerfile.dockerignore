@@ -9,6 +9,7 @@
 !unofficial/handover/colours.py
 !unofficial/handover/reload_store.py
 !unofficial/handover/runout.py
+!unofficial/handover/station.py
 !unofficial/handover/provision.py
 !unofficial/handover/plus4-boot.service
 !unofficial/handover/plus4-resident.service

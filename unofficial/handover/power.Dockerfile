@@ -10,7 +10,7 @@ COPY --from=guest /etc/ /vm/etc/
 WORKDIR /vm
 RUN ln -s usr/bin bin && ln -s usr/lib lib && ln -s usr/lib64 lib64 && ln -s usr/sbin sbin && mkdir -p usr/local/lib/plus4-handover dev proc sys run tmp var/log var/lib root home/mks && chmod 1777 tmp && touch etc/machine-id
 RUN apt-get update && apt-get install -y --no-install-recommends e2fsprogs
-COPY remote_agent.py handover/printing.py handover/resident.py handover/control.py handover/bench.py handover/power.py handover/premount.sh usr/local/lib/plus4-handover/
+COPY remote_agent.py handover/reload_store.py handover/printing.py handover/resident.py handover/control.py handover/bench.py handover/power.py handover/premount.sh usr/local/lib/plus4-handover/
 COPY handover/*.service etc/systemd/system/
 RUN <<'SH'
 set -eu
@@ -30,7 +30,8 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=ROOT=/dev/vda
 ExecStart=/bin/sh /usr/local/lib/plus4-handover/premount.sh
-ExecStart=/bin/mount /dev/vda /var/lib/plus4-handover
+ExecStart=/bin/mount /dev/vda /var/lib
+ExecStart=/bin/mkdir -p -m 0700 /var/lib/plus4-handover
 ExecStop=/usr/bin/python3 -IB /usr/local/lib/plus4-handover/power.py unmount
 StandardOutput=journal+console
 EOF
@@ -43,7 +44,6 @@ StandardOutput=journal+console
 ExecStart=/usr/bin/python3 -IB /usr/local/lib/plus4-handover/power.py
 EOF
 for name in fixture-disk plus4-boot power-test; do ln -s "../$name.service" multi-user.target.wants/; done
-mkdir -p /vm/var/lib/plus4-handover
 SH
 ARG PRINT_MODE=0
 RUN --network=none <<'SH'

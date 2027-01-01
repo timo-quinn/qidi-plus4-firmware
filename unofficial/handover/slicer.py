@@ -86,6 +86,7 @@ else:
 CHUNK = 65536
 MAX_FIELDS = 8192
 VERSION = "plus4-independent"
+BOX_SERVICE = {"LOAD_FILAMENT_CONTROL": "box-load", "UNLOAD_FILAMENT_CONTROL": "box-unload"}
 ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
 ACTIVE_PLATE = re.compile(r"/server/files/\.temp/plate_([1-9][0-9]{0,3}|)\.png")
@@ -1187,6 +1188,12 @@ class Server(ThreadingHTTPServer):
             if path == "/printer/gcode/help":
                 require(not params)
                 commands = self.console.help(self.control)
+                colour = report["status"]["plus4_handover"].get("colour") or {}
+                if self.control and self.manual_controls and colour.get("standalone") is True:
+                    commands["LOAD_FILAMENT_CONTROL"] = (
+                        "Feed, heat, purge and wipe a commissioned lane"
+                    )
+                    commands["UNLOAD_FILAMENT_CONTROL"] = "Heat, cut and withdraw the guarded lane"
                 if self.control and type(box_view.reload_setting(report["status"])) is bool:
                     commands[box_view.RELOAD] = "Allow commissioned spare lanes for this profile"
                 if self.control and self.box_view.presets:
@@ -1467,6 +1474,37 @@ class Server(ThreadingHTTPServer):
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
+                if params["script"].upper().startswith(tuple(BOX_SERVICE)):
+                    if not self.manual_controls:
+                        raise Failure(403, "Manual Box service is disabled")
+                    match = re.fullmatch(
+                        r"(LOAD_FILAMENT_CONTROL|UNLOAD_FILAMENT_CONTROL)[ \t]+SLOT=([0-3])",
+                        params["script"].upper(),
+                        re.ASCII,
+                    )
+                    require(match)
+                    colour = report["status"]["plus4_handover"].get("colour") or {}
+                    if colour.get("standalone") is not True:
+                        raise Failure(409, "No commissioned manual Box route")
+                    slot = "slot" + match[2]
+                    with self.exclusive():
+                        accepted = printctl.request(
+                            self.work,
+                            "plus4/colour",
+                            action=BOX_SERVICE[match[1]],
+                            instance=self.instance,
+                            slot=slot,
+                            sample=report["eventtime"],
+                            print_time=report["status"]["toolhead"]["print_time"],
+                            timeout=3,
+                        )
+                        if (
+                            accepted.get("phase") != "box_start"
+                            or accepted.get("operation_slot") != slot
+                        ):
+                            raise Failure(409, "Box operation refused")
+                    self.console.record(match[1] + " SLOT=" + match[2])
+                    return "ok"
                 if params["script"].upper().startswith(box_view.RELOAD):
                     match = re.fullmatch(
                         box_view.RELOAD + r'[ \t]+ENABLE=("?)([01])\1',

@@ -15,6 +15,16 @@ from typing import NamedTuple
 WORK = Path("/run/plus4-diagnostics")
 START = ("start", "start-colour", "start-auto")
 MOVING = (
+    "box_start",
+    "box_feed",
+    "box_settle",
+    "box_heat",
+    "box_purge",
+    "box_cut",
+    "box_withdraw",
+    "box_clear",
+    "box_return",
+    "box_done",
     "end_parking",
     "end_cutting",
     "end_withdrawing",

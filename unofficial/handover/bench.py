@@ -31,6 +31,16 @@ def candidate():
         raise SystemExit(1)
     listener = None
     if (ctl.STATE / "device").exists() and "profile" in ctl.read("device"):
+        args = Path("/proc/cmdline").read_text().split()
+        if "printmode=1" in args:
+            import reload_store
+
+            preference = reload_store.Preference(reload_store.DIRECTORY, PROFILE)
+            if "scenario=activate" in args:
+                assert preference.read() is None
+                preference.write(False)
+            assert preference.read() is False
+            assert not os.access("/var/lib/plus4-handover", os.W_OK)
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(ctl.printing.SOCKET)
         listener.listen()

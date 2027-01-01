@@ -157,6 +157,7 @@ def prepare(
             "colours.py",
             "reload_store.py",
             "runout.py",
+            "station.py",
             "control.py",
             "resident.py",
             "printing.py",

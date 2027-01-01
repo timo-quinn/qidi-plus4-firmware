@@ -1867,3 +1867,33 @@ def test_service_status_precedes_macro_labels_and_resets(gate):
     assert manager.get_status(1)["main_status"] == "printing"
     gate.obj["print_stats"]["state"] = "error"
     assert manager.get_status(1)["sub_status"] == "Stopped"
+
+
+def test_standalone_service_cannot_be_sealed_between_motor_steps(gate):
+    gate.device.colours = SimpleNamespace(station=object())
+    assert not gate.call("seal")["idle"]
+    assert not gate.locked
+    gate.device.colours.station = None
+    assert gate.call("seal")["sealed"]
+
+
+@pytest.mark.parametrize("action", ["breakmacro", "breakheater"])
+def test_standalone_nozzle_interrupt_stops_heat_and_blocks_engagement(gate, action):
+    stopped = []
+    gate.printer.lookup_object("heaters").turn_off_all_heaters = lambda: stopped.append(True)
+    gate.device.loader = None
+    gate.device.colours = SimpleNamespace(phase="box_heat", last=0.5, abort=False)
+    gate.handlers["klippy:ready"]()
+    replies = []
+    for stamp in (0.1, 1):
+        gate.handlers["plus4/interrupt"](
+            SimpleNamespace(
+                get_str={"instance": MACHINE, "action": action}.__getitem__,
+                get_float=lambda _, stamp=stamp: stamp,
+                error=ValueError,
+                send=replies.append,
+            )
+        )
+        assert replies[-1]["wait_interrupted"] is (stamp == 1)
+        assert gate.device.colours.abort is (stamp == 1)
+    assert stopped == [True]

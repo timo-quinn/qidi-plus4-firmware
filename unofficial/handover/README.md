@@ -796,6 +796,51 @@ before station travel. After the wipe, the controller reverses the route
 and checks the saved pause and coordinates before resuming the job.
 Repeating the active tool skips the entire trip.
 
+### Standalone Box loading and unloading
+
+**Simulation only.** This option enables attended loading, replacement
+and unloading without a print. It requires the automatic profile above,
+a separately measured route and [manual control in the slicer bridge](SLICER.md#standalone-box-controls).
+The service can move the head, operate the cutter, drive a lane and
+heat the nozzle after one accepted command. Stay at the printer with
+an independent stop available.
+
+Add a `standalone` object inside `automatic` only after measuring
+`area` as `[min_x, min_y, max_x, max_y]` and `travel_z` in millimetres.
+Verify that the entire lift, crossing, descent and return are clear
+for every allowed starting position. Both the current tool position and
+the service entry must be inside the area and at least 1 mm below the
+travel height. This permission is independent of `prepare`, `transit`
+and `end_unload`. Keep the bed clear and confirm homing, Z tilt, mesh,
+feed calibration, cutter clearance, compatible material and purge limits
+first. The bridge cannot verify physical clearance or blade operation.
+
+The [controller](station.py) rechecks the motion timestamp, mapping,
+path counters, spool presence and guard before leaving the start point.
+The route uses the same segmented travel as a print change. The three
+operations use the following sequence.
+
+- An empty path load advances to the inlet with both switch transitions
+  and encoder evidence. After the guard settles, the controller arms
+  the lane, heats to its commissioned target, engages the extruder,
+  checks for independent pull, purges and wipes.
+- An unload requires the active guard and an unchanged lane identity.
+  It heats the nozzle, cuts, checks paired release, withdraws and parks
+  the tip. The controller waits for a clear path before returning.
+- A load of a different lane first withdraws the guarded strand.
+  The controller keeps the original lane counters through the cut and
+  requires a confirmed path release before starting the requested drive.
+  It uses the new material target and the directional purge budget.
+  Only the requested lane is eligible, even with automatic reload on.
+
+On success the controller switches off the heaters, returns to the
+original XYZ position and restores the logical extrusion coordinate.
+A load leaves the guard armed. Unload the lane before starting a job
+that expects an empty path. A fault stops the sequence and requests
+heater shutdown. No return move or retry runs after a fault. Inspect
+the tool position, both filament paths, cutter, guard and heater
+targets before [resetting the fault](#recover-from-a-colour-fault).
+
 ### Automatic spare lanes
 
 With `T0` and `T1` on `slot0` and `slot1`, choose one of these assignments
@@ -1180,6 +1225,10 @@ during the lift and a final position outside the measured area.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic
-Klippy socket and busy-job refusal. None of these tests validates physical
+Klippy socket and busy-job refusal. The guest mounts the disposable disk
+at `/var/lib` so both the root handover record and the separate service-owned
+`plus4-box` state directory survive reboots. Each boot checks that the
+disabled automatic reload preference is still present, including after
+both simulated power cuts and revocation. None of these tests validates physical
 motion, heating, the 90-second startup deadline on the printer or a
 real power interruption.

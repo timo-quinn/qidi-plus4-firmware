@@ -3240,3 +3240,65 @@ def test_stock_auto_reload_rejects_extra_code_and_missing_commission(material_cl
     for suffix in ("", "2", "01", "True", '"1', '1"', "1 ENABLE=0", "1\nM112", "1;G28", "1\n"):
         assert request(path, {"script": script + suffix})[0] == 400
     assert not calls
+
+
+@pytest.mark.parametrize("command,action", [("LOAD", "box-load"), ("UNLOAD", "box-unload")])
+def test_qidistudio_standalone_box_requests_require_manual_and_route(
+    material_client, monkeypatch, command, action
+):
+    request, calls, state, server = material_client
+    original = printctl.request
+
+    def dispatch(work, method, **params):
+        if method != "plus4/colour":
+            return original(work, method, **params)
+        calls.append(params)
+        return {"phase": "box_start", "operation_slot": "slot1"}
+
+    monkeypatch.setattr(printctl, "request", dispatch)
+    state["toolhead"] = {"print_time": 11.25}
+    name = command + "_FILAMENT_CONTROL"
+    path = "/printer/gcode/script"
+    script = {"script": name + " SLOT=1"}
+    colour = state["plus4_handover"]["colour"] = {
+        "phase": "idle",
+        "automatic": True,
+        "standalone": True,
+    }
+    assert request(path, script)[0] == 403
+    assert name not in request("/printer/gcode/help")[1]["result"]
+    server.manual_controls = True
+    colour["standalone"] = False
+    assert request(path, script)[0] == 409
+    colour["standalone"] = True
+    assert request(path, script, key="wrong")[0] == 401
+    assert name in request("/printer/gcode/help")[1]["result"]
+    for extra in ("16", "01", "-1", "4", "1\nM112", "1 SLOT=0", "1;G1 E1", ""):
+        assert request(path, {"script": name + " SLOT=" + extra})[0] == 400
+    assert not calls
+    assert request("/server/jsonrpc", rpc("printer.gcode.script", script))[1]["result"] == "ok"
+    assert calls == [
+        {
+            "action": action,
+            "slot": "slot1",
+            "sample": 42,
+            "instance": "session",
+            "print_time": 11.25,
+            "timeout": 3,
+        }
+    ]
+
+
+@pytest.mark.parametrize("phase", ["box_heat", "box_purge", "fault", "idle"])
+def test_guarded_inlet_alone_does_not_confirm_standalone_engagement(material_client, phase):
+    request, _, state, _ = material_client
+    state["plus4_box_guard"].update(state="armed", slot="slot1")
+    state["plus4_box box1"]["path_occupied"] = True
+    state["filament_switch_sensor filament"]["filament_detected"] = True
+    state["plus4_handover"]["colour"] = {
+        "phase": phase,
+        "standalone": True,
+        "operation_slot": "slot1",
+    }
+    view = request(BOX_QUERY)[1]["result"]["status"]
+    assert view["box_extras"]["loaded_slot"] == ("slot1" if phase == "idle" else None)

@@ -556,6 +556,29 @@ malformed record disables substitution. After a storage failure,
 check the directory and reapply the setting successfully before a
 restart. A previous value may still be on disk.
 
+#### Standalone Box controls
+
+With `--control --manual` and the [standalone route](README.md#standalone-box-loading-and-unloading),
+all authenticated bridge clients can use [QIDIStudio's local Box commands](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/PrinterTaskDispatcher.cpp#L196-L213)
+via `printer.gcode.script` or `POST /printer/gcode/script`. Use a cold,
+stationary, homed, trammed and meshed printer with no selected file.
+Check for stable Box inputs. The following examples use lane B.
+
+| Script | Operation |
+| --- | --- |
+| `LOAD_FILAMENT_CONTROL SLOT=1` | Load the commissioned lane. If another lane is guarded, this also authorises cutting and withdrawing that strand first. |
+| `UNLOAD_FILAMENT_CONTROL SLOT=1` | Cut and withdraw the guarded lane. The spool remains in the Box. |
+
+Supply one decimal slot from 0 to 3. A duplicate load, a different
+unload lane or an uncommissioned slot is refused. Spool ejection and
+external slot 16 are unsupported. A successful reply accepts the
+operation for execution on the printer. **Closing the client does not
+cancel it.** Follow `multi_color_controller.operation`,
+`print_stats_manager`, `box_extras.loaded_slot` and the local
+`plus4_handover.colour` status. A load is reported only after completion.
+To interrupt the operation use [flow stop](#stock-local-print-options)
+or `printctl.py abort-change --yes`. Queued moves may still finish.
+
 #### Import and label a spool
 
 Pass `--filament-presets /path/to/filament-0.4.json` to expose a validated
@@ -696,6 +719,7 @@ request may need local inspection. Do not replay it automatically.
 | Jog | One absolute or relative X, Y or Z move after homing. Relative travel is limited to 100 mm. Position checks account for the current G-code origin. Moves stay at or above zero within the configured limits. XY speed is capped at 100 mm/s and Z at 10 mm/s. Chamber heating requires Z below 270 mm. |
 | Extrude and retract | Relative E only on an idle external-spool profile. Both the target and the measured temperature must be in the configured extrusion range and Klipper must permit extrusion. Maximum 100 mm at up to 10 mm/s. |
 | Temperatures | Set hotend, bed and installed chamber targets on calibrated PID heaters. Hotend and bed must stay below the configured maximum and below 370 °C and 125 °C respectively. Chamber requests use `M141` with a 65 °C limit and the homing and clearance checks. While printing, only verified external-spool jobs accept positive changes and hotend targets must stay in the extrusion range. Use `TURN_OFF_HEATERS` when idle. |
+| Box | [Standalone loading, lane changes and unloading](#standalone-box-controls) require a commissioned standalone route. |
 | Fans and light | Part, auxiliary and circulation fan settings use the printer's existing `M106` routing. Only the binary `caselight` output is addressable. |
 | Speed and flow | During a verified running print, speed accepts 50–100% and flow accepts 90–100%, matching the paired panel. Pause, faults and active Box changes prevent tuning. |
 | Skip a part | During a verified external-spool print, `EXCLUDE_OBJECT NAME=LID.STL_1` excludes one known part by name. Leave at least one other part active. The dashboard must supply the uppercase Klipper name using letters, digits, `_`, `.`, `+` or `-` within 128 characters. |

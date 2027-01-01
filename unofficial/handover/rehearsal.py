@@ -81,7 +81,7 @@ def load_config(config):
                 switch = printer.lookup_object(SWITCH).runout_helper
                 # Remove from the inlet before releasing the shared path.
                 path = target > 0 or target == -0.25
-                if devices.colours.phase == "end_withdrawing":
+                if devices.colours.phase in ("end_withdrawing", "box_withdraw"):
                     assert target < 0
                     stuck = (Path.cwd() / "end-blocked").exists()
                     switch.note_filament_present(reactor.monotonic(), stuck)
@@ -89,7 +89,7 @@ def load_config(config):
                         path = True
                 else:
                     switch.filament_present = target >= 0.5
-                if devices.colours.phase in ("priming", "purging"):
+                if devices.colours.phase in ("priming", "purging", "box_purge"):
                     switch.filament_present = True
                 box.on_sample(
                     reactor.monotonic(),
@@ -268,7 +268,11 @@ def load_config(config):
         else:
             tool.set_position([10, 10, 1, 0], homing_axes="xyz")
 
-        if preparing or (Path.cwd() / "studio-auto").exists():
+        if (
+            preparing
+            or (Path.cwd() / "studio-auto").exists()
+            or (Path.cwd() / "standalone").exists()
+        ):
             # Advance only the file-output clock for acknowledged motion.
             # The Studio final park has a long round trip to the cutter.
             wait_moves = tool.wait_moves
@@ -303,6 +307,18 @@ def load_config(config):
                 bits = 0x30 if "slot3" in devices.colours.profile["lanes"] else 0x38
             box.on_sample(epoch, bits if auto else 0x2C)
             printer.lookup_object(SWITCH).runout_helper.filament_present = not auto
+            if (Path.cwd() / "standalone").exists() and Path(
+                "standalone"
+            ).read_text() == "standalone-loss":
+                c = devices.colours
+
+                def lose_target(now):
+                    if c.phase == "box_heat" and c.station.previous:
+                        box.on_sample(c.reactor.monotonic(), box.sample | 1)
+                        return c.reactor.NEVER
+                    return now + 0.1
+
+                c.reactor.register_timer(lose_target, c.reactor.NOW)
             if (Path.cwd() / "end-rebound").exists():
                 c = devices.colours
                 observed = None
@@ -399,6 +415,11 @@ def load_config(config):
                     if len(target) < 4 or target[3] is None:
                         return
                     phase = devices.colours.phase
+                    if (
+                        phase == "box_cut"
+                        and tuple(target[:2]) == devices.colours.path.points["cut"]
+                    ):
+                        Path("cut-visited").touch()
                     if phase == "end_parking" and (Path.cwd() / "end-abort").exists():
                         # File-output wait_moves does not sleep for the lift.
                         reactor = printer.get_reactor()
@@ -412,7 +433,7 @@ def load_config(config):
                     ):
                         assert target[2] > 1.5
                         box.on_sample(printer.get_reactor().monotonic(), box.sample | 2)
-                    if phase in ("priming", "purging"):
+                    if phase in ("priming", "purging", "box_purge"):
                         drained = 0
                     if phase == "draining" and target[3] > previous:
                         assert target[:3] == [10, 15, 1]
@@ -427,8 +448,10 @@ def load_config(config):
                             printer.lookup_object(SWITCH).runout_helper.filament_present = False
                     if (
                         target[3] > previous
-                        and phase in ("priming", "purging")
-                        and not (phase == "purging" and (Path.cwd() / "no-grip").exists())
+                        and phase in ("priming", "purging", "box_purge")
+                        and not (
+                            phase in ("purging", "box_purge") and (Path.cwd() / "no-grip").exists()
+                        )
                     ):
                         box.on_sample(printer.get_reactor().monotonic(), box.sample ^ 0x20)
 
@@ -511,7 +534,9 @@ def slicer_request(work, path, body=None, *, studio=False):
         control=True,
         studio_profile=studio,
         library=library,
-        manual_controls=(work / "dashboard-manual").exists() or (work / "dashboard-tune").exists(),
+        manual_controls=(work / "dashboard-manual").exists()
+        or (work / "dashboard-tune").exists()
+        or (work / "standalone").exists(),
     ) as server:
         thread = threading.Thread(target=server.handle_request)
         thread.start()
@@ -1241,6 +1266,128 @@ def exercise(work, process, guarded):
         return
     if guarded in AUTOMATIC:
         time.sleep(2.5)
+        if (work / "standalone").exists():
+            case = (work / "standalone").read_text()
+            abort = case == "standalone-abort"
+            slip = case == "standalone-slip"
+            blocked = case == "standalone-blocked"
+            loss = case == "standalone-loss"
+
+            def service(command, lane=1):
+                script = command + "_FILAMENT_CONTROL SLOT=" + str(lane)
+                targets = []
+                reply = slicer_request(work, "/printer/gcode/script", {"script": script})
+                assert reply["result"] == "ok"
+                phases = set()
+
+                def done():
+                    data = status()
+                    colour = data["plus4_handover"]["colour"]
+                    phase = colour["phase"]
+                    if phase == "fault":
+                        assert colour["fault_phase"] == {
+                            "standalone-abort": "box_heat",
+                            "standalone-slip": "box_purge",
+                            "standalone-blocked": "box_withdraw",
+                            "standalone-loss": "box_heat",
+                        }.get(case), colour
+                        return True
+                    if phase == "box_heat":
+                        target = data["extruder"]["target"]
+                        if not targets or targets[-1] != target:
+                            targets.append(target)
+                    if phase == "box_heat" and phase not in phases:
+                        assert targets[0] == 215
+                        assert data["print_stats_manager"]["main_status"] == "extruder_heating"
+                        if abort:
+                            assert (
+                                slicer_request(
+                                    work, "/printer/multi_color_controller/flow_stop", {}
+                                )["result"]
+                                == "ok"
+                            )
+                    phases.add(phase)
+                    return phase == "idle"
+
+                wait(done, 45)
+                data = status()
+                assert ("box_heat" in phases or (loss and lane == 0)) and data["extruder"][
+                    "target"
+                ] == 0
+                assert data["virtual_sdcard"]["file_path"] is None
+                assert data["print_stats"]["state"] == "standby"
+                if abort or slip or (blocked and command == "UNLOAD") or (loss and lane == 0):
+                    colour = data["plus4_handover"]["colour"]
+                    assert colour["phase"] == "fault" and colour["fault_id"]
+                    if loss:
+                        assert "spool changed" in colour["reason"].lower(), colour
+                        assert not (work / "cut-visited").exists()
+                    if slip:
+                        assert "pull" in colour["reason"].lower(), colour
+                    if blocked:
+                        assert "release" in colour["reason"], colour
+                    view = slicer_request(work, "/printer/objects/query?box_extras=loaded_slot")
+                    assert view["result"]["status"]["box_extras"]["loaded_slot"] is None
+                    print("Verified standalone service fault", case, colour["reason"], flush=True)
+                    return
+                assert data["toolhead"]["position"][:3] == [10, 10, 1]
+                assert (
+                    abs(
+                        api(work, "objects/query", objects={"gcode_move": ["gcode_position"]})[
+                            "status"
+                        ]["gcode_move"]["gcode_position"][3]
+                    )
+                    < 0.0001
+                )
+                view = slicer_request(work, "/printer/objects/query?box_extras=loaded_slot")[
+                    "result"
+                ]["status"]
+                assert targets == ([215, 205] if lane == 0 else [215])
+                assert view["box_extras"]["loaded_slot"] == (
+                    "slot" + str(lane) if command == "LOAD" else None
+                )
+                assert data["plus4_box_guard"]["state"] == (
+                    "armed" if command == "LOAD" else "disarmed"
+                )
+                print("Verified standalone", command, phases, flush=True)
+
+            service("LOAD")
+            if not abort and not slip:
+                time.sleep(2.5)
+                for action, slot in (("box-load", "slot1"), ("box-unload", "slot0")):
+                    report = api(
+                        work,
+                        "objects/query",
+                        objects={"plus4_handover": ["instance"], "toolhead": ["print_time"]},
+                    )
+                    try:
+                        api(
+                            work,
+                            "plus4/colour",
+                            action=action,
+                            slot=slot,
+                            sample=report["eventtime"],
+                            instance=report["status"]["plus4_handover"]["instance"],
+                            print_time=report["status"]["toolhead"]["print_time"],
+                        )
+                    except RuntimeError:
+                        assert status()["plus4_handover"]["colour"]["phase"] == "idle"
+                    else:
+                        raise AssertionError("Accepted duplicate load or wrong unload lane")
+                if case == "standalone-switch" or loss:
+                    service("LOAD", 0)
+                    if loss:
+                        return
+                    assert (work / "cut-visited").exists()
+                    assert status()["plus4_box_guard"]["slot"] == "slot0"
+                    # T1 engage and purge, one paired release, T0 engage and directional purge.
+                    raw = status()["toolhead"]["position"][3]
+                    assert abs(raw - (0.5 + 1.5 - 0.25 + 0.5 + 2)) < 0.0001, raw
+                    return
+                service("UNLOAD")
+                if not blocked:
+                    assert status()["plus4_handover"]["colour"]["unloaded_slot"] == "slot1"
+            return
         if guarded == "spare":
 
             def reload_state():
@@ -2010,6 +2157,15 @@ def exercise(work, process, guarded):
     print("Verified final idle seal", flush=True)
 
 
+STATION_CASES = (
+    "standalone",
+    "standalone-abort",
+    "standalone-slip",
+    "standalone-blocked",
+    "standalone-switch",
+    "standalone-loss",
+)
+
 MATERIAL_CASES = {
     "material-studio": "studio-auto",
     "material-recovery": "change-loss",
@@ -2020,6 +2176,14 @@ MATERIAL_CASES = {
 
 
 def simulate(payload, work, guarded):
+    if guarded in STATION_CASES:
+        (work / "standalone").write_text(guarded)
+        if guarded == "standalone-blocked":
+            (work / "end-blocked").touch()
+        if guarded == "standalone-slip":
+            (work / "no-grip").touch()
+        (work / "materials").touch()
+        guarded = "auto"
     if guarded == "reload-off":
         (work / guarded).touch()
         guarded = "spare"
@@ -2138,6 +2302,13 @@ def simulate(payload, work, guarded):
                         "max_temp": 230,
                         "purge_mm": 1.5,
                     },
+                }
+            if (work / "standalone").exists():
+                if (work / "standalone").read_text() == "standalone-switch":
+                    options["colours"]["automatic"]["purge_by_tool_mm"] = {"T1": {"T0": 2}}
+                options["colours"]["automatic"]["standalone"] = {
+                    "area": [8, 8, 25, 25],
+                    "travel_z": 4,
                 }
             if (work / "prepare").exists():
                 options["colours"]["automatic"]["prepare"] = {
@@ -2365,6 +2536,15 @@ def simulate(payload, work, guarded):
             expected.update({("PC14", 1): 472, ("PB9", 0): 176, ("PC12", 1): 236, ("PC8", 1): 236})
         if guarded in ("active-loss", "blocked-tail", "change-blocked", "spare-bounce", "outside"):
             expected = {("PC14", 1): 236}
+        if (work / "standalone").exists():
+            expected = {
+                "standalone": {("PB9", 1): 236, ("PB9", 0): 176},
+                "standalone-abort": {("PB9", 1): 118},
+                "standalone-slip": {("PB9", 1): 236},
+                "standalone-blocked": {("PB9", 1): 236, ("PB9", 0): 118},
+                "standalone-loss": {("PB9", 1): 236},
+                "standalone-switch": {("PB9", 1): 236, ("PB9", 0): 176, ("PC14", 1): 236},
+            }[(work / "standalone").read_text()]
         if (work / "reload-off").exists():
             expected = {}
         assert steps == expected, steps
@@ -2383,6 +2563,7 @@ if __name__ == "__main__":
     for guarded in (
         *AUTOMATIC,
         *MATERIAL_CASES,
+        *STATION_CASES,
         "reload-off",
         "colour",
         False,
