@@ -47,6 +47,7 @@ class Catalog(NamedTuple):
     icons: bool = False
     tool_lists: object = None
     pairing: object = None
+    network_test: object = None
 
 
 def publish(
@@ -72,6 +73,7 @@ def publish(
     icons=False,
     job_mapping=False,
     pairing=None,
+    network_test=None,
 ):
     tool_lists = {} if job_mapping else None
 
@@ -131,6 +133,7 @@ def publish(
                 icons,
                 tool_lists,
                 pairing,
+                network_test,
             ),
         ],
         ensure_ascii=False,
@@ -193,6 +196,21 @@ def read(work, status):
             and not (catalog.network and "wlan0" in catalog.network)
             or not panel_wifi.valid(catalog.wifi)
             or type(catalog.icons) is not bool
+            or catalog.network_test is not None
+            and not (
+                catalog.network
+                and isinstance(catalog.network_test, list)
+                and len(catalog.network_test) == 5
+                and re.fullmatch(r"tmp[a-z0-9_]{8}", catalog.network_test[0])
+                and isinstance(catalog.network_test[1], list)
+                and 1 <= len(catalog.network_test[1]) <= 2
+                and set(catalog.network_test[1]) <= set(catalog.network)
+                and re.fullmatch(r"(?:[a-f0-9]{32})?", catalog.network_test[2])
+                and all(
+                    v is None or type(v) is int and -1 <= v <= 30000
+                    for v in catalog.network_test[3:]
+                )
+            )
             or catalog.pairing is not None
             and not (
                 catalog.network
@@ -272,6 +290,8 @@ class Browser:
         self.pair_route = None
         self.pair_id = None
         self.pair_button = None
+        self.test_button = None
+        self.test_id = None
         self.notice = None
         self.until = 0
         self.route = None
@@ -935,7 +955,7 @@ def box_lines(status, materials, notice=None):
 
 
 SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32}
-SETTINGS_PAGES = (*SETTINGS_TABS.values(), 28, 51, 52, 105, 107, *panel_wifi.PAGES)
+SETTINGS_PAGES = (*SETTINGS_TABS.values(), 28, 51, 52, 105, 106, 107, *panel_wifi.PAGES)
 ADJUST_PAGES = (95, 14, 15, 16, 61)
 
 
@@ -965,6 +985,8 @@ NAV_RELEASES = {
     (62, 8, 22),
     (62, 20, 28),
     (62, 20, 105),
+    (62, 22, 106),
+    (106, 9, 62),
     (105, 8, 107),
     (105, 9, 62),
     (107, 1, 105),
@@ -986,7 +1008,7 @@ NAV_RELEASES = {
     (133, 2, 114),
 } | {
     (source, key, target)
-    for source in SETTINGS_TABS.values()
+    for source in (*SETTINGS_TABS.values(), 105, 106)
     for key, target in (*SETTINGS_TABS.items(), (35, 4))
     if source != target
 }
@@ -1111,6 +1133,46 @@ def pairing_page(browser, catalog, session, work, source, widget, write, confirm
     return 28, count
 
 
+def diagnostic_target(browser, catalog):
+    selected = getattr(browser, "interface", None)
+    test = catalog.network_test
+    if test and selected in test[1] and catalog.network.get(selected):
+        return test[0], selected, catalog.network[selected]
+    return None
+
+
+def latency_lines(browser, catalog):
+    _, interface, _ = browser.test_button
+    _, _, request, router, server = catalog.network_test
+    if request != browser.test_id:
+        router = server = None
+    if time.monotonic() >= browser.until:
+        router = router if router is not None else -1
+        server = server if server is not None else -1
+    yield f"q0.picc={355 if router is None else 356}"
+    yield "vis t3,1"
+    yield "vis t11,0"
+    if interface == "wlan0":
+        network = catalog.wifi["connected"] if catalog.wifi else None
+        yield f't10.txt="WIFI: {network or "wlan0"}"'
+    yield f"vis t10,{int(interface == 'wlan0')}"
+    yield f"vis t12,{int(interface == 'eth0')}"
+    for index, value, pending, label, field, fault in (
+        (0, router, 6, 7, 9, 16),
+        (1, server, 13, 14, 15, 17),
+    ):
+        running = value is None and (not index or router is not None)
+        ok = value is not None and value > 0
+        yield f"vis gm{index},{int(running)}"
+        yield f"vis t{pending},{int(running)}"
+        yield f"vis t{fault},{int(value == -1)}"
+        if ok:
+            yield f't{field}.txt="({value}ms)"'
+        yield f"vis t{label},{int(ok)}"
+        yield f"vis t{field},{int(ok)}"
+    yield f"vis t8,{int(router is not None)}"
+
+
 def settings_lines(page, browser, catalog, widget):
     if page == 32:
         # The base package and the paired HMI have different version numbers.
@@ -1119,6 +1181,8 @@ def settings_lines(page, browser, catalog, widget):
         yield f't6.txt="Base {printing.BASE_VERSION}"'
     elif page == 62:
         yield from network_lines(browser, catalog, widget)
+    elif page == 106:
+        yield from latency_lines(browser, catalog)
 
 
 def network_lines(browser, catalog, widget):
@@ -1130,6 +1194,8 @@ def network_lines(browser, catalog, widget):
             (name for name in ("wlan0", "eth0") if addresses.get(name)), next(iter(addresses))
         )
     browser.interface = selected
+    browser.test_button = diagnostic_target(browser, catalog)
+    yield f"vis b22,{int(browser.test_button is not None)}"
     ip = addresses[selected]
     yield f't7.txt="{ip or "NULL"}"'
     yield f"vis t11,{int(not ip)}"
@@ -1150,7 +1216,12 @@ def network_lines(browser, catalog, widget):
         browser.pair_button = (catalog.pairing[:3], selected, ip)
         yield "b20.picc=312"
     yield f"vis b20,{int(browser.pair_button is not None)}"
-    for item in ("t3", "t6", "b10", "b21"):
+    linked = bool(catalog.pairing and catalog.pairing[2] == "paired")
+    if linked:
+        yield f't6.txt="{catalog.pairing[3][:14]}"'
+    yield f"vis t6,{int(linked)}"
+    yield f"vis t3,{int(browser.pair_button is not None and not linked)}"
+    for item in ("b10", "b21"):
         yield f"vis {item},0"
     for index, name in ((6, "wlan0"), (7, "eth0")):
         yield f"vis b{index},{int(name in addresses)}"
@@ -1432,13 +1503,41 @@ def browse(
                     work, session.browser.pair_route, stop_pairing(session.browser, session.stamp)
                 )
         settings_valid = False
+    network_tab = (
+        settings_valid
+        and source in (105, 106)
+        and (widget in (0, 3, 4, 34, 35) or (widget == 2 and bool(catalog.diagnostics_route)))
+    )
+    if source == 106 and (
+        network_tab
+        or not settings_valid
+        or not catalog.network
+        or not session.browser.test_button
+        or status["plus4_handover"].get("panel") != "connected"
+        or widget == 33
+    ):
+        if session.browser.test_button:
+            send_box(
+                work,
+                session.browser.test_button[0],
+                [
+                    uuid.uuid4().hex,
+                    session.stamp,
+                    session.browser.panel,
+                    "network-back",
+                    session.browser.test_id,
+                ],
+            )
+        session.browser.test_id = None
+        settings_valid = network_tab
     if source == 15:
         if not settings_valid:
             report["abort_mesh"] = session.browser.request
         elif widget != 6:
             widget = None
     tab = settings_valid and (
-        (adjusting and source not in (15, 16))
+        network_tab
+        or (adjusting and source not in (15, 16))
         or (source in SETTINGS_TABS.values() and not session.browser.request)
     )
     controls = tab and widget == 34
@@ -1509,7 +1608,7 @@ def browse(
             if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
                 raise ValueError("Interrupted levelling request")
             send_box(work, browser.route, message)
-    elif source in (28, 105, 107) or (
+    elif (source in (28, 105, 107) and not network_tab) or (
         source == 62
         and widget == 20
         and catalog.pairing
@@ -1530,7 +1629,39 @@ def browse(
         page = source
         browser = session.browser
         message = None
-        if source in panel_wifi.PAGES or (
+        route = catalog.wifi_route
+        if network_tab:
+            page = SETTINGS_TABS[widget]
+            browser.pair_id = browser.pair_route = None
+        elif source == 106:
+            if (
+                widget == 9
+                or browser.test_button != diagnostic_target(browser, catalog)
+                or catalog.response == [browser.test_id, "declined"]
+            ):
+                page = 62
+                route = browser.test_button[0]
+                message = [
+                    uuid.uuid4().hex,
+                    session.stamp,
+                    browser.panel,
+                    "network-back",
+                    browser.test_id,
+                ]
+                browser.test_id = None
+        elif (
+            source == 62
+            and widget == 22
+            and browser.test_button
+            and browser.test_button == diagnostic_target(browser, catalog)
+            and status["plus4_handover"].get("panel") == "connected"
+        ):
+            page = 106
+            route, interface, ip = browser.test_button
+            browser.test_id = uuid.uuid4().hex
+            browser.until = time.monotonic() + 15
+            message = [browser.test_id, session.stamp, browser.panel, "network-test", interface, ip]
+        elif source in panel_wifi.PAGES or (
             source == 62
             and widget == 8
             and catalog.wifi_route
@@ -1581,8 +1712,8 @@ def browse(
         count = len(lines)
         if message:
             if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
-                raise ValueError("Interrupted wireless request")
-            send_box(work, catalog.wifi_route, message)
+                raise ValueError("Interrupted network request")
+            send_box(work, route, message)
     elif box_page:
         page = source
         widget = report.get("widget")

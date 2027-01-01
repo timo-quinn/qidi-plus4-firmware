@@ -587,6 +587,7 @@ class Server(ThreadingHTTPServer):
         panel_reload=False,
         panel_diagnostics=None,
         panel_network=False,
+        panel_network_test=None,
         wifi=False,
         wifi_save=False,
         wifi_forget=False,
@@ -734,12 +735,15 @@ class Server(ThreadingHTTPServer):
             raise ValueError(
                 "Panel pairing requires panel network, control, device reporting and a read-only broker"
             )
+        if panel_network_test and not (panel_network and control):
+            raise ValueError("--panel-network-test requires --panel-network and --control")
         self.model_config = dashboard.model_config(
             model_config,
             private=(
                 None if panel_pairing and not os.path.lexists(mqtt_profile) else mqtt_profile,
                 device_report_profile,
                 panel_pairing,
+                panel_network_test,
                 notifier_profile,
                 *regions.values(),
             ),
@@ -777,7 +781,8 @@ class Server(ThreadingHTTPServer):
             )
         self.wifi = panel_wifi.Controller(work, wifi_save, forget=wifi_forget) if wifi else None
         self.panel_socket = (
-            panel_pairing is not None
+            panel_network_test is not None
+            or panel_pairing is not None
             or wifi
             or panel_adjust
             or panel_manual
@@ -905,6 +910,14 @@ class Server(ThreadingHTTPServer):
             self.broker = None
             self.reporter = None
             self.pairing = None
+            self.network_test = None
+            if panel_network_test:
+                if __package__:
+                    from .device_report import NetworkTest
+                else:
+                    from device_report import NetworkTest
+                self.network_test = NetworkTest(panel_network_test, network_interfaces)
+                self.resources.callback(self.network_test.close)
             if panel_pairing:
                 if __package__:
                     from .pairing import Controller
@@ -996,6 +1009,13 @@ class Server(ThreadingHTTPServer):
                 icons=bool(self.pictures and self.pictures.icons),
                 job_mapping=self.job_mapping and self.panel_start,
                 pairing=self.pairing.snapshot() if self.pairing else None,
+                network_test=[
+                    Path(self.inbox.name).name,
+                    self.network_test.interfaces,
+                    *self.network_test.result,
+                ]
+                if self.network_test
+                else None,
                 wifi_route=Path(self.inbox.name).name if self.wifi else "",
                 wifi=self.wifi.snapshot
                 if self.wifi and time.monotonic() < self.wifi.until
@@ -1060,6 +1080,26 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action == "network-back":
+            test = self.network_test
+            require(test and args == [test.result[0]] and test.result[0] and panel == test.panel)
+            test.cancelled.set()
+            return
+        if action == "network-test":
+            require(self.network_test and len(args) == 2 and stamp > self.panel_stamp)
+
+            def current():
+                try:
+                    state = self.check_panel(panel, stamp, permission=True, max_age=15)
+                    return state["plus4_handover"].get("panel") == "connected"
+                except Failure:
+                    return False
+
+            status = self.check_panel(panel, stamp, permission=True)
+            require(status["plus4_handover"].get("panel") == "connected")
+            self.network_test.start(request, panel, *args, current)
+            self.panel_stamp = stamp
+            return
         if action in (
             "pair-open",
             "pair-live",
@@ -3552,6 +3592,11 @@ def main():
         help="Show selected wlan0 and eth0 IPv4 addresses on the 2.1.3 panel",
     )
     parser.add_argument(
+        "--panel-network-test",
+        type=Path,
+        help="Allow an idle panel gateway and TLS timing check using this private profile",
+    )
+    parser.add_argument(
         "--panel-wifi",
         action="store_true",
         help="Allow initial WPA2 setup on an empty dedicated wlan0 supplicant",
@@ -3649,6 +3694,7 @@ def serve(args, work, key, expected):
         panel_reload=args.panel_reload,
         panel_diagnostics=args.panel_diagnostics,
         panel_network=args.panel_network,
+        panel_network_test=args.panel_network_test,
         wifi=args.panel_wifi,
         wifi_save=args.panel_wifi_save,
         wifi_forget=args.panel_wifi_forget,

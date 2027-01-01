@@ -2345,6 +2345,40 @@ The optional [Link pairing flow](REPORTING.md#pair-a-link-account-from-the-panel
 requires a separate authorised signer, HTTPS service and pinned broker.
 Changing LAN mode remains unavailable.
 
+### Panel network diagnostics
+
+To enable the test on page 62, add `--control --panel-network`,
+`--network-interface eth0` or `--network-interface wlan0` and
+`--panel-network-test /absolute/path/to/test.json`. Use a private
+[device report profile](REPORTING.md#periodic-https-device-reports)
+listing only enabled interfaces. This option uses the profile's HTTPS
+origin and trust roots independently of reporting and account pairing.
+Choose a service you have permission to contact. Install `iproute2`
+and `iputils-ping` on the Linux bridge host.
+
+From idle Home, open Network, choose an interface with an IPv4 address
+and tap the test button. Page 106 displays two independent results.
+
+* The router result measures one IPv4 echo to the selected interface's
+  default gateway. Missing or ambiguous routes, blocked echoes and
+  missing permissions can all cause failure.
+* The server result measures connection setup including name resolution
+  and TLS certificate verification from the selected local address.
+  Linux chooses the route. No HTTP request or credentials are sent.
+  A successful handshake does not verify account or service availability.
+
+Back or a change of settings tab cancels further checks. A running operation may finish. The bridge
+discards the result if the address or printer session changes. Wait five
+seconds between starts. The panel stops waiting after 15 seconds.
+This does not change the firewall, routing or network configuration.
+
+The 2.1.3 xindi export maps Network button 22 to page 106 in
+`decompiled.c` lines 159497–159499 and Back to button 9 at 160817–160819.
+Lines 56233–56487 and 56623–57104 show the two delay fields, activity
+indicators, failure labels and interface display. The bridge uses an
+operator-selected TLS endpoint for the second measurement. Replays
+used synthetic routes and a loopback TLS service.
+
 ### Panel Wi-Fi setup
 
 For first-time setup on a dedicated Linux host, add

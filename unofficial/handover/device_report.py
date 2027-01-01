@@ -2,12 +2,15 @@
 
 import contextlib
 import http.client
+import ipaddress
 import json
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -100,6 +103,115 @@ def sync_parent(path):
         os.fsync(directory)
     finally:
         os.close(directory)
+
+
+def gateway_latency(interface):
+    """One echo to the selected interface's unique current IPv4 gateway."""
+    tools = "/usr/sbin:/sbin:/usr/bin:/bin"
+    ip, ping = (shutil.which(name, path=tools) for name in ("ip", "ping"))
+    if not ip or not ping or interface not in ("eth0", "wlan0"):
+        raise ValueError
+    routes = json.loads(
+        subprocess.check_output(
+            [ip, "-json", "-4", "route", "show", "default", "dev", interface],
+            timeout=1,
+            stderr=subprocess.DEVNULL,
+        )
+    )
+    if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
+        raise ValueError
+    route = routes[0]
+    if (
+        route.get("dst") != "default"
+        or route.get("dev", interface) != interface
+        or not isinstance(route.get("gateway"), str)
+    ):
+        raise ValueError("Expected one IPv4 gateway for the selected interface")
+    gateway = ipaddress.IPv4Address(route["gateway"])
+    if gateway.is_unspecified or gateway.is_multicast or gateway.is_loopback or gateway.is_reserved:
+        raise ValueError
+    output = subprocess.check_output(
+        [ping, "-4", "-n", "-c", "1", "-W", "1", "-I", interface, str(gateway)],
+        env={"LC_ALL": "C"},
+        timeout=2,
+        stderr=subprocess.DEVNULL,
+    )
+    match = re.search(rb"\btime[=<]([0-9]{1,4}(?:\.[0-9]+)?) ms", output)
+    if not match:
+        raise ValueError
+    return max(1, round(float(match[1])))
+
+
+class NetworkTest(Settings):
+    """An attended measurement. No HTTP request, identity or credentials."""
+
+    def __init__(self, path, interfaces):
+        super().__init__(path)
+        if not set(self.interfaces) <= {"eth0", "wlan0"}.intersection(interfaces):
+            raise ValueError("Choose enabled panel interfaces for --panel-network-test")
+        self.worker = None
+        self.result = ("", None, None)
+        self.cancelled = threading.Event()
+        self.next_test = 0
+
+    def start(self, request, panel, interface, ip, guard):
+        if (
+            interface not in self.interfaces
+            or not isinstance(ip, str)
+            or time.monotonic() < self.next_test
+            or (self.worker and self.worker.is_alive())
+        ):
+            raise ValueError
+        self.next_test = time.monotonic() + 5
+        self.cancelled.clear()
+        self.panel = panel
+        self.result = (request, None, None)
+        self.worker = threading.Thread(
+            target=self.measure, args=(request, interface, ip, guard), daemon=True
+        )
+        self.worker.start()
+
+    def measure(self, request, interface, ip, guard):
+        def current():
+            if self.cancelled.is_set():
+                return False
+            current_ip = address(dashboard.links([interface]), [interface])
+            return current_ip and current_ip[1] == ip and guard() and not self.cancelled.is_set()
+
+        try:
+            if not current():
+                return
+            try:
+                router = gateway_latency(interface)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                router = -1
+            if not current():
+                return
+            self.result = (request, router, None)
+            start = time.monotonic()
+            try:
+                with contextlib.closing(
+                    http.client.HTTPSConnection(
+                        self.base.hostname,
+                        self.base.port,
+                        context=self.tls,
+                        timeout=3,
+                        source_address=(ip, 0),
+                    )
+                ) as conn:
+                    conn.connect()
+                elapsed = max(1, round((time.monotonic() - start) * 1000))
+            except (OSError, ValueError, http.client.HTTPException):
+                elapsed = -1
+            if current():
+                self.result = (request, router, elapsed if elapsed <= 30000 else -1)
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+            return
+
+    def close(self):
+        self.cancelled.set()
+        if self.worker:
+            self.worker.join(timeout=4)
 
 
 class Reporter(Settings):

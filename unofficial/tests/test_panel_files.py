@@ -1302,7 +1302,7 @@ def test_read_only_network_page_uses_fresh_approved_ips(replay, monkeypatch):
     server.refresh_panel()
     assert b't7.txt="NULL"' in tick(62)[1]
     assert b't7.txt="192.0.2.3"' in tick(62, 6)[1]
-    for widget in (2, 8, 10, 20, 21):
+    for widget in (2, 8, 10, 20, 21, 22):
         assert tick(62, widget)[0] == 62
     assert tick(62, 33, 3)[0] == 3
     assert not server.panel_response

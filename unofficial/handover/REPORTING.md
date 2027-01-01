@@ -67,7 +67,8 @@ to the [slicer bridge](SLICER.md#network-view-on-the-213-panel).
    current network and callback result before accepting credentials.
    If the process is interrupted after the callback, check the account at
    the provider before retrying. A local failure cannot undo a server action.
-3. On success, page 105 shows a short nickname or `Linked`. The bridge
+3. On success, page 105 shows a short nickname or `Linked`. Network
+   also displays the first 14 characters of this label. The bridge
    creates the private MQTT file without replacing any existing file,
    starts read-only reporting and reuses that file on restart. The bearer
    token is never saved. Job commands, broker controls, extra queries,
@@ -108,7 +109,7 @@ The bridge checks any echoed serial and user ID and validates
 session is provisioned.
 
 The 2.1.3 xindi export in `decompiled.c` covers the common headers
-(7333–7447), Network and QR drawing (49956–50247, 50818–50943,
+(7333–7447), Network and QR drawing (49956–50247, 50621–50683, 50818–50943,
 51757–51816), page transitions (159431–159489, 160721–160851),
 stream handlers (130311–130890), binding requests (144738–145646)
 and QR fragment including the spelling `regin` (145882–145938).

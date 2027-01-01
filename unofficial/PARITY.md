@@ -280,9 +280,16 @@ output directory and a write failure. A separate Python 3.7 container
 wrote and read the report on an isolated tmpfs mount. Physical media,
 the panel artwork and error-page access remain unverified.
 
+[Page 106 replays](handover/SLICER.md#panel-network-diagnostics) separated
+router and server timing, gateway failure and certificate rejection.
+Leaving or changing address during the first measurement suppressed
+the second. Physical gateway timing and the panel layout remain unverified.
+
 Page 62 replays switched from a synthetic wireless address to a wired
 address, removed the wired link, checked the cleared value and returned
-Home. The panel receives no MAC address or wireless network name.
+Home. The default view omits MAC addresses, network names and account
+labels. With pairing enabled a linked nickname appears on Network and
+Account. The Wi-Fi option can display the connected network name.
 Settings tests followed a delayed release into page 32, checked the
 base version and disabled update actions, opened pages 31 and 21 and
 returned to Network, Controls and Files. A separate replay switched

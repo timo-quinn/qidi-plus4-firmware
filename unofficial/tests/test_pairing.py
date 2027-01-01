@@ -396,6 +396,10 @@ def test_link_panel_to_broker(bench, fault, capsys, monkeypatch):
             cycle(105, 8, 107)
             cycle(107, 1, 105)
             assert not mqtt_report.revocation(bench.mqtt).exists()
+            cycle(105, 4, 32)
+            assert b't6.txt="private"\xff\xff\xff' in cycle(32, 1, 62)
+            cycle(62, 20, 105)
+            assert b't6.txt="private"\xff\xff\xff' in cycle(105, 9, 62)
             worker = threading.Thread(target=server.serve_forever, args=(0.02,))
             worker.start()
             try:
@@ -435,7 +439,7 @@ def test_link_panel_to_broker(bench, fault, capsys, monkeypatch):
                 cycle(105, 8, 107)
                 cycle(107, 0, 105)
                 wait(lambda: server.pairing.phase == "revoked")
-                cycle(105, None, 62)
+                assert b"vis t6,0\xff\xff\xff" in cycle(105, None, 62)
                 assert not server.broker.online
                 assert mqtt_report.revocation(bench.mqtt).is_file()
             finally:
@@ -500,3 +504,130 @@ def test_pairing_permissions_and_late_activation(bench):
         finally:
             server.shutdown()
             worker.join()
+
+
+@pytest.mark.parametrize("outcome", ["ok", "router", "tls", "back", "changed", "tab"])
+def test_network_diagnostics_without_account(bench, monkeypatch, outcome):
+    # Use the loopback HTTPS endpoint without sending any application data.
+    profile = bench.settings["device_report_profile"]
+    options = {"panel_network_test": profile, "network_interfaces": ["eth0"], "port": 0}
+    with pytest.raises(ValueError, match="panel-network-test"):
+        slicer.Server(bench.work, "b" * 64, panel_network=True, **options)
+    with pytest.raises(ValueError, match="panel-network-test"):
+        slicer.Server(bench.work, "b" * 64, control=True, **options)
+    if outcome == "tls":
+        settings = json.loads(profile.read_text())
+        del settings["ca"]
+        profile.write_text(json.dumps(settings))
+    links = slicer.dashboard.links(["eth0"])
+    address = links["eth0"]["ip_addresses"][0]
+    address["address"] = "127.0.0.1"
+    monkeypatch.setattr(slicer.dashboard, "links", lambda interfaces: links)
+    seen = []
+    waiting = threading.Event()
+    resume = threading.Event()
+
+    def router(interface):
+        seen.append(interface)
+        waiting.set()
+        assert resume.wait(4)
+        if outcome == "router":
+            raise OSError
+        return 12
+
+    monkeypatch.setattr(pairing.device_report, "gateway_latency", router)
+    with slicer.Server(bench.work, "b" * 64, control=True, panel_network=True, **options) as server:
+        session = accessories.panel_session()
+
+        def cycle(page, widget=None, target=None):
+            server.host.network_due = 0
+            server.refresh_panel()
+            return rehearsal.panel_cycle(bench.work, session, page, widget, target)["frames"]
+
+        cycle(3)
+        assert b"vis b22,1\xff\xff\xff" in cycle(3, 1, 62)
+        assert not seen
+        frames = cycle(62, 22, 106)
+        assert b"q0.picc=355\xff\xff\xff" in frames and b"vis t12,1\xff\xff\xff" in frames
+        try:
+            assert waiting.wait(2)
+            assert b"vis gm0,1\xff\xff\xff" in cycle(106)
+            if outcome in ("back", "tab"):
+                if outcome == "tab":
+                    cycle(106, 3, 31)
+                else:
+                    cycle(106, 9, 62)
+                wait(lambda: server.network_test.cancelled.is_set())
+            if outcome == "changed":
+                address["address"] = "192.0.2.4"
+        finally:
+            resume.set()
+        wait(lambda: not server.network_test.worker.is_alive())
+        assert seen == ["eth0"] and not bench.calls and not bench.signed
+        if outcome in ("back", "changed", "tab"):
+            if outcome == "changed":
+                cycle(106, None, 62)
+            assert server.network_test.result[2] is None
+            return
+        frames = cycle(106)
+        if outcome == "router":
+            assert b"vis t16,1\xff\xff\xff" in frames
+        else:
+            assert b't9.txt="(12ms)"\xff\xff\xff' in frames
+        if outcome == "tls":
+            assert b"vis t17,1\xff\xff\xff" in frames
+        else:
+            assert any(f.startswith(b't15.txt="(') and b"ms)" in f for f in frames)
+        assert b"vis gm1,0\xff\xff\xff" in frames
+        cycle(106, 9, 62)
+        assert not bench.mqtt.exists()
+
+
+def test_gateway_echo_uses_only_one_matching_default_route(monkeypatch):
+    checks = pairing.device_report
+    monkeypatch.setattr(checks.shutil, "which", lambda name, path: "/bin/" + name)
+    default = {"dst": "default", "dev": "wlan0", "gateway": "192.0.2.1"}
+    with patch.object(checks.subprocess, "check_output") as run:
+        for routes in (
+            [],
+            [default, default],
+            [dict(default, dev="eth0")],
+            [dict(default, dst="192.0.2.0/24")],
+            [dict(default, gateway="224.0.0.1")],
+            [dict(default, gateway="gateway.example")],
+            [dict(default, gateway="127.0.0.1")],
+        ):
+            run.return_value = json.dumps(routes).encode()
+            with pytest.raises(ValueError):
+                checks.gateway_latency("wlan0")
+            run.assert_called_once()
+            run.reset_mock()
+        for value, expected in ((b"time=2.84 ms", 3), (b"time<1 ms", 1)):
+            run.side_effect = [json.dumps([default]).encode(), b"from gateway: " + value]
+            assert checks.gateway_latency("wlan0") == expected
+            assert run.call_args_list[0][0][0] == [
+                "/bin/ip",
+                "-json",
+                "-4",
+                "route",
+                "show",
+                "default",
+                "dev",
+                "wlan0",
+            ]
+            assert run.call_args_list[1][0][0] == [
+                "/bin/ping",
+                "-4",
+                "-n",
+                "-c",
+                "1",
+                "-W",
+                "1",
+                "-I",
+                "wlan0",
+                "192.0.2.1",
+            ]
+            run.reset_mock()
+        run.side_effect = [json.dumps([default]).encode(), b"bad reply"]
+        with pytest.raises(ValueError):
+            checks.gateway_latency("wlan0")
