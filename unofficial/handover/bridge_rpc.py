@@ -119,6 +119,10 @@ def select_fields(params):
     return result
 
 
+class KlippyUnavailable(Failure):
+    """The private status query failed or belongs to a different instance."""
+
+
 class Notifications:
     """Never let a slow browser stall a file operation or print command."""
 
@@ -126,6 +130,25 @@ class Notifications:
         self.lock = threading.RLock()
         self.listeners = {}
         self.agents = {}
+        self.klippy_state = None
+        self.klippy_sample = -1
+        self.last_disconnect = -1
+        self.generation = 0
+
+    def klippy(self, started, state):
+        # An older socket timeout must not supersede a more recent success.
+        with self.lock:
+            if started <= self.klippy_sample:
+                return state == self.klippy_state and started > self.last_disconnect
+            self.klippy_sample = started
+            previous, self.klippy_state = self.klippy_state, state
+            if previous is not None and previous != state:
+                if state == "disconnected":
+                    self.last_disconnect = started
+                    self.generation += 1
+                if state in ("ready", "shutdown", "disconnected"):
+                    self.publish("notify_klippy_" + state, None)
+            return True
 
     def count(self):
         with self.lock:
@@ -211,7 +234,9 @@ class Notifications:
                     if len(outbox) == outbox.maxlen:
                         self.listeners[session] = None
                     else:
-                        outbox.append({"jsonrpc": "2.0", "method": method, "params": [detail]})
+                        # Studio dispatches lifecycle events only when params is present.
+                        params = [] if detail is None else [detail]
+                        outbox.append({"jsonrpc": "2.0", "method": method, "params": params})
 
     def pending(self, session):
         with self.lock:
@@ -230,6 +255,7 @@ class Session:
         self.authorized = authorized
         self.identity = secrets.randbits(52)
         self.subscription = {}
+        self.generation = None
         self.stats_sample = None
         self.services = {}
         self.identified = False
@@ -335,6 +361,7 @@ class Session:
                 initial = {"eventtime": self.server.snapshot()["eventtime"], "status": {}}
             self.flush_at = None
             self.subscription = fields
+            self.generation = self.server.events.generation
             self.previous = initial["status"]
             return initial
         if method == "printer.objects.query":
@@ -418,7 +445,18 @@ class Session:
     def update(self):
         if not self.authorized or not self.subscription:
             return None
-        result = self.server.invoke("GET", "/printer/objects/query", self.subscription)
+        generation = self.server.events.generation
+        try:
+            result = self.server.invoke("GET", "/printer/objects/query", self.subscription)
+        except KlippyUnavailable:
+            # Keep the transport alive. Only poll the already bound instance.
+            self.flush_at = None
+            return None
+        if generation != self.server.events.generation:
+            return None
+        if self.generation != generation:
+            self.generation = generation
+            self.previous = {}
         changes = {}
         for name, values in result["status"].items():
             before = self.previous.get(name, {})
@@ -515,9 +553,13 @@ def websocket(handler, authorized):
                     protocol.send_text(json.dumps(reply, allow_nan=False).encode())
             if now >= refresh:
                 refresh = now + 0.5
+                # Queue any lifecycle edge from this sample before its object update.
+                update = client.update()
                 for notice in server.events.pending(client):
                     protocol.send_text(json.dumps(notice, allow_nan=False).encode())
-                for event in (client.update(), client.stats_update(), client.service_update()):
+                if client.generation != server.events.generation:
+                    update = None
+                for event in (update, client.stats_update(), client.service_update()):
                     if event:
                         protocol.send_text(json.dumps(event, allow_nan=False).encode())
             for data in protocol.data_to_send():

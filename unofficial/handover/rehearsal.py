@@ -1822,14 +1822,26 @@ def exercise(work, process, guarded):
             info = slicer_request(work, "/printer/objects/query?print_stats=uid")
             assert info["result"]["status"]["print_stats"]["uid"] == "example-712"
         if (work / "dashboard-stop").exists():
-            stopped = slicer_request(
-                work,
-                "/server/jsonrpc",
-                {"jsonrpc": "2.0", "method": "printer.emergency_stop", "id": 42},
-            )
-            assert stopped.get("result") == "ok", stopped
-            wait(lambda: api(work, "info")["state"] == "shutdown")
-            assert not api(work, "plus4/ownership", action="inspect")["idle"]
+            from . import bridge_rpc
+            from .slicer import Server
+
+            with Server(work, "f" * 64, port=0) as bridge:
+                observer = bridge_rpc.Session(bridge, live=True)
+                bridge.events.connect(observer)
+                stopped = slicer_request(
+                    work,
+                    "/server/jsonrpc",
+                    {"jsonrpc": "2.0", "method": "printer.emergency_stop", "id": 42},
+                )
+                assert stopped.get("result") == "ok", stopped
+                wait(lambda: api(work, "info")["state"] == "shutdown")
+                assert not api(work, "plus4/ownership", action="inspect")["idle"]
+                info = observer.call("server.info", {})
+                assert info["klippy_connected"] and info["klippy_state"] == "shutdown", info
+                assert bridge.events.pending(observer) == [
+                    {"jsonrpc": "2.0", "method": "notify_klippy_shutdown", "params": []}
+                ]
+                print("Verified Klippy shutdown notification to a second bridge", flush=True)
             print("Verified dashboard request triggered Klipper shutdown", flush=True)
             return
         paused = status()

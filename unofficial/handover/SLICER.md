@@ -330,6 +330,29 @@ is refused while the first is pending. Batch requests remain sequential.
 Identified Fluidd and QIDI Tech sessions get a follow-up status update
 after an isolated change so the client redraws even when the printer is quiet.
 
+### Klipper connection events
+
+Authenticated WebSocket sessions receive `notify_klippy_shutdown`,
+`notify_klippy_disconnected` and `notify_klippy_ready` when the bridge
+observes a transition. The event names follow the 2.1.3 Moonraker
+registrations in `server.py`. Stock Moonraker can omit `params` when
+there are no arguments. The bridge sends `"params": []` because
+[QIDIStudio checks that the field exists](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1867-L1910)
+before updating its device view or requesting a new subscription.
+
+Check `server.info` for the initial state. A reachable Klipper in
+shutdown still reports `klippy_connected: true`. An unavailable status
+socket reports `klippy_connected: false` and `klippy_state: "disconnected"`.
+This indicates loss of communication. Check the printer before retrying
+an operation. No command is replayed on reconnect.
+
+The bridge keeps the client connection and subscription across temporary
+loss of the private Klippy socket. If the **same service instance**
+returns, the next successful status update includes all requested fields.
+A new instance requires restarting the bridge and using its new key.
+The old bridge cannot adopt a replacement service. Monitoring is sampled,
+so brief changes between observations may go unseen.
+
 ### Agent events and service status
 
 An authenticated WebSocket can identify once. In `--control` mode use

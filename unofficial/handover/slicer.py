@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import hmac
 import io
+import itertools
 import json
 import math
 import os
@@ -484,6 +485,8 @@ class Server(ThreadingHTTPServer):
         self.config_view = None
         self.catalog = dashboard.Catalog(filament_catalog) if filament_catalog else None
         self.box_view = box_view.BoxView(filament_presets)
+        self.events = bridge_rpc.Notifications()
+        self.status_queries = itertools.count()
         initial = self.snapshot()
         self.host = dashboard.Host()
         self.host.observe()
@@ -492,7 +495,6 @@ class Server(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.connections = threading.BoundedSemaphore(12)
         self.sockets = threading.BoundedSemaphore(4)
-        self.events = bridge_rpc.Notifications()
         self.console = dashboard.Console(self.events, manual.HELP if manual_controls else None)
         self.camera = camera.configured(camera_source)
         self.tickets = camera.Tickets()
@@ -682,11 +684,8 @@ class Server(ThreadingHTTPServer):
         # polling and disk I/O off the accept and emergency control paths.
         while not stop.wait(0.5 if self.recorder else 1):
             try:
-                sample = printctl.request(
-                    self.work,
-                    "objects/query",
-                    timeout=3,
-                    objects={
+                sample = self.read_status(
+                    {
                         **dict.fromkeys(TEMPERATURES),
                         box_view.MONITOR: None,
                         "filament_switch_sensor filament": None,
@@ -699,8 +698,6 @@ class Server(ThreadingHTTPServer):
                 self.history.observe(sample)
                 self.temperatures.observe(sample)
                 self.host.observe()
-                if sample["status"]["plus4_handover"]["instance"] != self.instance:
-                    return
                 self.box_view.observe(sample, monitor=True)
                 try:
                     self.refresh_panel()
@@ -712,6 +709,9 @@ class Server(ThreadingHTTPServer):
                         self.recorder.observe(sample["status"], lambda: self.snapshot()["status"])
                     except (Failure, OSError, ValueError, KeyError, RuntimeError):
                         self.recorder.error = "Capture unavailable. Check camera and storage."
+            except bridge_rpc.KlippyUnavailable as exc:
+                if exc.status == 409:
+                    return
             except Failure:
                 return
             except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
@@ -769,20 +769,31 @@ class Server(ThreadingHTTPServer):
             view.item for view in (self.config_view, self.catalog, self.box_view.presets) if view
         ]
 
-    def snapshot(self):
-        report = printctl.request(
-            self.work,
-            "objects/query",
-            timeout=3,
-            objects=dict.fromkeys(OBJECTS)
-            if self.config_view
-            else dict(dict.fromkeys(OBJECTS), configfile=["config", "settings"]),
-        )
+    def read_status(self, objects):
+        started = next(self.status_queries)
+        try:
+            report = printctl.request(self.work, "objects/query", timeout=3, objects=objects)
+        except (OSError, RuntimeError) as exc:
+            self.events.klippy(started, "disconnected")
+            raise bridge_rpc.KlippyUnavailable(503, "Print service unavailable") from exc
         status = report["status"]
         instance = status.get("plus4_handover", {}).get("instance")
         if not instance or self.instance not in (None, instance):
-            raise Failure(409, "Restart the bridge for this print service")
-        self.instance = instance
+            self.events.klippy(started, "disconnected")
+            raise bridge_rpc.KlippyUnavailable(409, "Restart the bridge for this print service")
+        if not self.events.klippy(started, status["webhooks"]["state"]):
+            raise bridge_rpc.KlippyUnavailable(503, "Status superseded by a connection change")
+        if self.instance is None:
+            self.instance = instance
+        return report
+
+    def snapshot(self):
+        report = self.read_status(
+            dict.fromkeys(OBJECTS)
+            if self.config_view
+            else dict(dict.fromkeys(OBJECTS), configfile=["config", "settings"])
+        )
+        status = report["status"]
         source = status.get("configfile")
         if source and not self.config_view:
             self.config_view = dashboard.ConfigView(source)
@@ -1039,6 +1050,42 @@ class Server(ThreadingHTTPServer):
             **args,
         )
 
+    def server_info(self):
+        try:
+            state = self.snapshot()["status"]["webhooks"]["state"]
+        except bridge_rpc.KlippyUnavailable:
+            state = "disconnected"
+        return {
+            "moonraker_version": VERSION,
+            "components": [
+                "klippy_apis",
+                "octoprint_compat",
+                "extensions",
+                "file_manager",
+                "history",
+                "job_queue",
+                "database",
+                "machine",
+                "proc_stats",
+                "data_store",
+            ]
+            + (["webcam"] if self.camera else [])
+            + (["timelapse"] if self.recorder else []),
+            "failed_components": [],
+            "registered_directories": ["gcodes"]
+            + (["config"] if self.config_items() else [])
+            + (["timelapse", "timelapse_frames"] if self.recorder else []),
+            "warnings": ["Independent Plus4 bridge with a limited command set"]
+            + (
+                ["USB scan incomplete. Check job formats, limits and storage."]
+                if self.usb and self.usb.skipped
+                else []
+            ),
+            "websocket_count": self.events.count(),
+            "klippy_connected": state != "disconnected",
+            "klippy_state": state,
+        }
+
     def invoke(self, method, path, params):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
@@ -1070,6 +1117,8 @@ class Server(ThreadingHTTPServer):
             if reply.get("shutdown") is not True:
                 raise Failure(503, "Verify printer shutdown")
             return "ok"
+        if method == "GET" and path == "/server/info":
+            return self.server_info()
         if method == "GET" and path == "/server/extensions/list":
             require(not params)
             return self.events.list_agents()
@@ -1192,38 +1241,6 @@ class Server(ThreadingHTTPServer):
                             "gcode_store_size": self.console.limit,
                         },
                     }
-                }
-            if path == "/server/info":
-                state = report["status"]["webhooks"]["state"]
-                return {
-                    "moonraker_version": VERSION,
-                    "components": [
-                        "klippy_apis",
-                        "octoprint_compat",
-                        "extensions",
-                        "file_manager",
-                        "history",
-                        "job_queue",
-                        "database",
-                        "machine",
-                        "proc_stats",
-                        "data_store",
-                    ]
-                    + (["webcam"] if self.camera else [])
-                    + (["timelapse"] if self.recorder else []),
-                    "failed_components": [],
-                    "registered_directories": ["gcodes"]
-                    + (["config"] if self.config_items() else [])
-                    + (["timelapse", "timelapse_frames"] if self.recorder else []),
-                    "warnings": ["Independent Plus4 bridge with a limited command set"]
-                    + (
-                        ["USB scan incomplete. Check job formats, limits and storage."]
-                        if self.usb and self.usb.skipped
-                        else []
-                    ),
-                    "websocket_count": self.events.count(),
-                    "klippy_connected": True,
-                    "klippy_state": state,
                 }
             if path in ("/printer/objects/list", "/printer/objects/query"):
                 projected = {}

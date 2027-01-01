@@ -3081,3 +3081,98 @@ def test_studio_subscribes_to_print_phase_and_part_fan(client):
         != 200
     )
     assert not calls
+
+
+def test_studio_klippy_lifecycle_and_resubscription(client, monkeypatch):
+    connect = pytest.importorskip("websockets.sync.client").connect
+    request, calls, state, server = client
+    original = printctl.request
+    offline = threading.Event()
+
+    def query(*args, **kwargs):
+        if offline.is_set():
+            raise ConnectionRefusedError
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(printctl, "request", query)
+    url = f"ws://127.0.0.1:{server.server_port}/websocket"
+    with connect(url, additional_headers={"X-Api-Key": KEY}, proxy=None) as ws:
+
+        def receive():
+            return json.loads(ws.recv(timeout=3))
+
+        def notify(name):
+            assert receive() == {"jsonrpc": "2.0", "method": "notify_klippy_" + name, "params": []}
+
+        fields = {"objects": {"print_stats": ["state"]}}
+        ws.send(json.dumps(rpc("printer.objects.subscribe", fields)))
+        assert receive()["result"]["status"]["print_stats"] == {"state": "printing"}
+        state["webhooks"]["state"] = "shutdown"
+        notify("shutdown")
+        assert request("/server/info")[1]["result"]["klippy_state"] == "shutdown"
+        offline.set()
+        notify("disconnected")
+        info = request("/server/info")[1]["result"]
+        assert info["klippy_state"] == "disconnected" and not info["klippy_connected"]
+        assert request("/printer/print/resume", {})[0] == 503
+        assert not calls
+        state["webhooks"]["state"] = "ready"
+        state["print_stats"]["state"] = "paused"
+        offline.clear()
+        notify("ready")
+        assert receive()["params"][0] == {"print_stats": {"state": "paused"}}
+        ws.send(json.dumps(rpc("printer.objects.subscribe", fields)))
+        assert receive()["result"]["status"]["print_stats"] == {"state": "paused"}
+        state["plus4_handover"]["instance"] = "replacement"
+        notify("disconnected")
+        assert request("/printer/print/resume", {})[0] == 409
+        assert not calls
+
+
+def test_lifecycle_suppresses_duplicate_late_and_unauthenticated_notifications(client):
+    _, _, _, server = client
+    events = server.events
+    live = slicer.bridge_rpc.Session(server, live=True)
+    guest = slicer.bridge_rpc.Session(server, live=True, authorized=False)
+    events.connect(live)
+    events.connect(guest)
+    stamp = next(server.status_queries)
+    events.klippy(stamp, "shutdown")
+    events.klippy(stamp - 1, "disconnected")
+    events.klippy(next(server.status_queries), "shutdown")
+    assert events.pending(guest) == []
+    assert events.pending(live) == [
+        {"jsonrpc": "2.0", "method": "notify_klippy_shutdown", "params": []}
+    ]
+
+
+def test_late_success_cannot_republish_status_after_service_replacement(client, monkeypatch):
+    request, calls, status, server = client
+    original = printctl.request
+
+    def query(*args, **kwargs):
+        if threading.current_thread().name == "lagging":
+            old = original(*args, **kwargs)
+            old = dict(old, status=dict(old["status"], plus4_handover={"instance": "session"}))
+            started.set()
+            assert release.wait(5)
+            return old
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(printctl, "request", query)
+    started, release = threading.Event(), threading.Event()
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    stream.call("printer.objects.subscribe", {"objects": {"print_stats": ["state"]}})
+    status["print_stats"]["state"] = "paused"
+    results = []
+    thread = threading.Thread(name="lagging", target=lambda: results.append(stream.update()))
+    thread.start()
+    try:
+        assert started.wait(2)
+        status["plus4_handover"]["instance"] = "replacement"
+        assert request("/server/info")[1]["result"]["klippy_connected"] is False
+    finally:
+        release.set()
+        thread.join(5)
+    assert results == [None]
+    assert not calls
