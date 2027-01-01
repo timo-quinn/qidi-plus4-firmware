@@ -20,10 +20,51 @@ def require(value, message):
         raise ValueError(message)
 
 
+def trace_source(machine, box, slot):
+    return digest(json.dumps([machine, box, slot], separators=(",", ":")).encode())
+
+
+def check_feed(feed, machine, box, slot):
+    require(
+        isinstance(feed, dict)
+        and set(feed)
+        == {
+            "machine",
+            "box",
+            "slot",
+            "rotation_distance",
+            "invert_dir",
+            "path_max_mm",
+            "total_max_mm",
+            "gap_mm",
+            "step_mm",
+            "trace_sha256",
+        }
+        and slot in ("slot0", "slot1", "slot2", "slot3")
+        and (feed["machine"], feed["box"], feed["slot"]) == (machine, box, slot)
+        and type(feed["invert_dir"]) is bool
+        and isinstance(feed["trace_sha256"], str)
+        and re.fullmatch("[a-f0-9]{64}", feed["trace_sha256"]),
+        "expected a trace and calibration for this machine, Box and lane",
+    )
+    require(
+        all(
+            type(feed[k]) in (int, float)
+            for k in ("rotation_distance", "step_mm", "path_max_mm", "total_max_mm", "gap_mm")
+        )
+        and 10 <= feed["rotation_distance"] <= 20
+        and 0.25 <= feed["step_mm"] <= 2
+        and feed["step_mm"] <= feed["gap_mm"] <= 30
+        and feed["step_mm"] <= feed["path_max_mm"] <= 250
+        and feed["path_max_mm"] + feed["step_mm"] <= feed["total_max_mm"] <= 1600,
+        "invalid feed calibration or travel limits",
+    )
+
+
 def accessories(doc):
     require(
         isinstance(doc, dict)
-        and not set(doc) - {"mode", "host", "machine", "box", "settings", "panel", "slot"},
+        and not set(doc) - {"mode", "host", "machine", "box", "settings", "panel", "slot", "feed"},
         "unknown commissioning field",
     )
     if "panel" in doc:
@@ -32,7 +73,12 @@ def accessories(doc):
         require(
             doc["slot"] in ("slot0", "slot1", "slot2", "slot3"), "expected one retained Box lane"
         )
-    return {key: doc[key] for key in ("panel", "slot") if key in doc}
+    if "feed" in doc:
+        check_feed(doc["feed"], doc["machine"], doc["box"], doc.get("slot"))
+    options = {key: doc[key] for key in ("panel", "slot", "feed") if key in doc}
+    if "slot" in doc:
+        options["source"] = trace_source(doc["machine"], doc["box"], doc["slot"])
+    return options
 
 
 def validate(data, profile, host, machine, box):
@@ -64,7 +110,7 @@ def validate(data, profile, host, machine, box):
     return settings
 
 
-def provision(root, source, host, machine, box, *, panel=None, slot=None):
+def provision(root, source, host, machine, box, *, panel=None, slot=None, feed=None):
     from .. import printer, remote_agent
 
     require(remote_agent.BOX.fullmatch(box), "unknown retained Box")
@@ -81,6 +127,8 @@ def provision(root, source, host, machine, box, *, panel=None, slot=None):
         doc["panel"] = panel
     if slot is not None:
         doc["slot"] = slot
+    if feed is not None:
+        doc["feed"] = feed
     data = (json.dumps(doc, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
     validate(data, digest(data), host, machine, box)
     (root / MANIFEST).write_bytes(data)

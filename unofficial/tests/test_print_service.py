@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 from unofficial import printer
-from unofficial.handover import accessories, candidate, printctl, printing
+from unofficial.handover import accessories, candidate, printctl, printing, provision
+from unofficial.handover.feed import Loader
 from unofficial.handover.feed_rehearsal import BOX as MONITOR
 from unofficial.handover.feed_rehearsal import SWITCH, Feed
 
@@ -433,7 +434,7 @@ def test_trace_load_is_read_only_and_aborts_on_changed_conditions(
     from copy import deepcopy
 
     state = feeder.obj
-    state["plus4_handover"] = {"instance": "a" * 32, "slot": "slot1"}
+    state["plus4_handover"] = {"instance": "a" * 32, "slot": "slot1", "trace_source": "d" * 64}
     clock = [10.0]
 
     def query(work, method, objects, timeout):
@@ -540,3 +541,298 @@ def test_guard_only_accepts_the_commissioned_lane():
     correct = SimpleNamespace(get={"SLOT": "slot2"}.get)
     command(correct)
     assert confirmed == [correct]
+
+
+def calibration():
+    return {
+        "machine": MACHINE,
+        "box": BOX,
+        "slot": "slot2",
+        "rotation_distance": 13.6,
+        "invert_dir": True,
+        "path_max_mm": 8,
+        "total_max_mm": 40,
+        "gap_mm": 4,
+        "step_mm": 1,
+        "trace_sha256": "c" * 64,
+    }
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("machine", "a" * 32),
+        ("box", "other"),
+        ("slot", "slot1"),
+        ("rotation_distance", float("nan")),
+        ("step_mm", 0),
+        ("gap_mm", True),
+        ("total_max_mm", 8),
+        ("invert_dir", 1),
+        ("path_max_mm", float("inf")),
+        ("trace_sha256", ""),
+        ("unknown", 5),
+    ],
+)
+def test_reject_unsafe_feed_manifest(profile, key, value):
+    doc = json.loads(profile)
+    doc.update(slot="slot2", feed=dict(calibration(), **{key: value}))
+    data = json.dumps(doc).encode()
+    with pytest.raises(ValueError):
+        printing.validate(data, printing.digest(data), HOST, MACHINE, BOX)
+
+
+def test_feed_only_enables_selected_pins(profile, tmp_path):
+    doc = json.loads(profile)
+    doc.update(slot="slot2", feed=calibration())
+    data = json.dumps(doc).encode()
+    sha = printing.digest(data)
+    settings = printing.validate(data, sha, HOST, MACHINE, BOX)
+    cfg = candidate.print_config(
+        tmp_path, settings, BOX, sha, **printing.accessories(doc)
+    ).read_text()
+    assert cfg.count("[plus4_handover plus4_lane") == 1 and "plus4_lane2]" in cfg
+    assert "dir_pin: !mcu_box1:PC11" in cfg and "step_pin: mcu_box1:PC12" in cfg
+    assert "manual_stepper" not in cfg
+
+
+@pytest.fixture
+def loader(feeder):
+    from copy import deepcopy
+
+    p = feeder.printer
+    clock = [10.0]
+
+    def pause(until):
+        clock[0] = until
+
+    p.get_reactor = lambda: SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    lookup = p.lookup_object
+    feeder.drive.do_set_position = lambda x: None
+
+    def find(name):
+        if name == "plus4_handover plus4_lane1":
+            return feeder.drive
+        if name == MONITOR:
+            return SimpleNamespace(changed=1, get_status=lambda _: deepcopy(feeder.obj[name]))
+        return lookup(name)
+
+    p.lookup_object = find
+    cfg = SimpleNamespace(
+        get_printer=lambda: p, get=lambda _: json.dumps(dict(calibration(), slot="slot1"))
+    )
+    feeder.loader = Loader(cfg, "slot1", "owner")
+    feeder.clock = clock
+    feeder.client = SimpleNamespace(is_closed=lambda: False)
+    return feeder
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "abort",
+        "lost",
+        "counter",
+        "heat",
+        "swap",
+        "sensor",
+        "stall",
+        "path",
+        "total",
+        "timeout",
+        "early",
+        "no-edge",
+        "motor",
+    ],
+)
+def test_calibrated_load_latches_and_disables(loader, fault):
+    box = loader.obj[MONITOR]
+
+    def simulate(target, **params):
+        loader.steps.append(target)
+        if fault == "motor":
+            raise ValueError("stopped")
+        if fault == "abort":
+            loader.loader.cancel = True
+        if fault == "lost":
+            loader.client.is_closed = lambda: True
+        if fault == "heat":
+            loader.obj["heater_bed"]["target"] = 50
+        if fault == "swap":
+            box["lane_changes"][1] += 2
+        if fault == "counter":
+            box["path_changes"] += 2
+        if fault == "sensor":
+            loader.obj[SWITCH]["enabled"] = False
+        if fault == "early":
+            loader.obj[SWITCH]["filament_detected"] = True
+        if fault == "timeout":
+            loader.clock[0] += 2
+        if fault in ("path", "total"):
+            box["motion_edges"] += 1
+        if fault in ("total", "no-edge"):
+            box.update(path_changes=1, path_occupied=True)
+
+    loader.drive.do_move = simulate
+    with pytest.raises(ValueError):
+        loader.loader.run(loader.client)
+    assert loader.loader.phase == "fault"
+    limit = {"stall": 4, "path": 8, "total": 40}.get(fault, 1)
+    assert loader.steps == [*range(1, limit + 1), False]
+    with pytest.raises(ValueError):
+        loader.loader.run(loader.client)
+    assert len(loader.steps) == limit + 1
+
+
+def test_qualified_load_rejects_repeat_until_empty_reset(loader):
+    box = loader.obj[MONITOR]
+
+    def advance(target, **params):
+        box.update(path_occupied=True, path_changes=1, motion_edges=int(target))
+        loader.obj[SWITCH]["filament_detected"] = target == 2
+
+    loader.drive.do_move = advance
+    loader.loader.run(loader.client)
+    assert loader.loader.phase == "awaiting_confirmation" and loader.steps == [False]
+    with pytest.raises(ValueError):
+        loader.loader.run(loader.client, reset=True)
+    box.update(path_occupied=False, path_changes=2)
+    loader.obj[SWITCH]["filament_detected"] = False
+    loader.loader.run(loader.client, reset=True)
+    assert loader.loader.phase == "idle" and loader.steps == [False]
+
+
+@pytest.mark.parametrize(
+    "fault", ["digest", "counter", "slot", "gap", "encoder", "early", "short", "source", None]
+)
+def test_manual_trace_must_replay_one_uninterrupted_lane(loader, tmp_path, fault):
+    from copy import deepcopy
+
+    rows = []
+    for i in range(4):
+        status = {
+            n: deepcopy(loader.obj[n])
+            for n in (MONITOR, SWITCH, "webhooks", "pause_resume", "print_stats")
+        }
+        status[MONITOR].update(
+            trace_source=printing.trace_source(MACHINE, BOX, "slot1"),
+            path_changes=int(i >= 2),
+            path_occupied=i >= 2,
+            motion_edges=max(i - 1, 0),
+        )
+        status[SWITCH]["filament_detected"] = i == 3
+        rows.append({"now": i / 4, "sampled_at": i / 4, "status": status})
+    rows[0].update(slot="slot1", action="select")
+    rows[1].update(action="load")
+    if fault == "source":
+        rows[1]["status"][MONITOR]["trace_source"] = "f" * 64
+    if fault == "slot":
+        rows[0]["slot"] = "slot0"
+    if fault == "counter":
+        rows[2]["status"][MONITOR]["lane_changes"][1] = 2
+    if fault == "encoder":
+        rows[3]["status"][MONITOR]["motion_edges"] = 1
+    if fault == "early":
+        rows[2]["status"][SWITCH]["filament_detected"] = True
+    if fault == "gap":
+        rows[3].update(now=5, sampled_at=5)
+    if fault == "short":
+        rows.pop()
+    trace = tmp_path / "load.jsonl"
+    trace.write_text("\n".join(map(json.dumps, rows)))
+    values = dict(calibration(), slot="slot1", trace_sha256=printing.digest(trace.read_bytes()))
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps(values))
+    if fault == "digest":
+        trace.write_bytes(trace.read_bytes() + b"\n")
+    if fault:
+        with pytest.raises(ValueError):
+            provision.qualify(path, trace, MACHINE, BOX, "slot1")
+    else:
+        assert provision.qualify(path, trace, MACHINE, BOX, "slot1") == values
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "expiry",
+        "other_job",
+        "rearm",
+        "position",
+        "file",
+        "pause",
+        "manual",
+        "latch",
+        "offline",
+        "replay",
+        "valid",
+    ],
+)
+def test_touchscreen_permission_bound_to_one_pause(change):
+    from contextlib import nullcontext
+
+    issued = []
+    clock = [5.0]
+    devices = SimpleNamespace(state="connected", instance="service", slot="slot2")
+    mutex = nullcontext()
+    mutex.test = lambda: False
+    stats = SimpleNamespace(
+        print_start_time=2.0, last_pause_time=3.0, get_status=lambda _: {"state": "paused"}
+    )
+    sd = SimpleNamespace(current_file=object(), file_position=16, is_active=lambda: False)
+    guard = SimpleNamespace(slot=devices.slot, reason=None, epoch=object())
+    manual = {"pending": False}
+    objects = {
+        "webhooks": SimpleNamespace(register_endpoint=lambda *a: None),
+        "gcode": SimpleNamespace(get_mutex=lambda: mutex, run_script_from_command=issued.append),
+        "print_stats": stats,
+        "pause_resume": SimpleNamespace(is_paused=True, sd_paused=True, pause_command_sent=True),
+        "virtual_sdcard": sd,
+        "plus4_box_guard": guard,
+        "plus4_job": SimpleNamespace(get_status=lambda _: {"checked": True, "ok": True}),
+        "gcode_macro M600": SimpleNamespace(get_status=lambda _: manual),
+    }
+    printer = SimpleNamespace(
+        lookup_object=objects.__getitem__,
+        get_reactor=lambda: SimpleNamespace(monotonic=lambda: clock[0]),
+        get_state_message=lambda: ("ok", "ready"),
+    )
+    gate = accessories.ResumeGate(printer, devices)
+    params = {"job": 2000000, "sample": 4.9, "action": "permit", "instance": "service"}
+    req = SimpleNamespace(
+        get_str=params.__getitem__,
+        get_float=params.__getitem__,
+        get_int=params.__getitem__,
+        send=lambda result: None,
+        error=ValueError,
+    )
+    gate.handle(req)
+    params.update(action="resume", token=gate.status(5.0))
+    clock[0] = 6.0
+    if change == "expiry":
+        clock[0] = 20.0
+    if change == "other_job":
+        stats.print_start_time = 2.2
+    if change == "rearm":
+        guard.epoch = object()
+    if change == "position":
+        sd.file_position = 17
+    if change == "file":
+        sd.current_file = object()
+    if change == "pause":
+        stats.last_pause_time = 4.0
+    if change == "manual":
+        manual["pending"] = True
+    if change == "latch":
+        guard.reason = "changed"
+    if change == "offline":
+        devices.state = "fault"
+    if change != "replay":
+        params["sample"] = clock[0] - 0.1
+    if change == "valid":
+        gate.handle(req)
+        assert issued == ["RESUME"]
+        params["sample"] = 6.0
+    with pytest.raises(ValueError):
+        gate.handle(req)
+    assert issued == (["RESUME"] if change == "valid" else [])

@@ -25,7 +25,30 @@ def load_config(config):
         raise config.error("Simulation requires file output")
     printing.register(printer, config.get("profile"))
     devices = accessories.Accessories(config)
-    if devices.slot:
+    if devices.panel:
+        devices.state = "connected"
+    if devices.loader:
+
+        def replace(gcmd):
+            printer.lookup_object(MONITOR).on_sample(printer.get_reactor().monotonic(), 0x2E)
+
+        printer.lookup_object("gcode").register_command("SIMULATE_REFILL", replace)
+        motor = devices.loader.motor
+        move = motor.do_move
+
+        def inject(target, **kwargs):
+            move(target, **kwargs)
+            reactor = printer.get_reactor()
+            box = printer.lookup_object(MONITOR)
+            switch = printer.lookup_object(SWITCH).runout_helper
+            # Provide inputs separately from the actual step queue.
+            box.on_sample(reactor.monotonic(), 0x0E if target == 0.25 else 0x2E)
+            if target == 0.5:
+                switch.filament_present = True
+            reactor.pause(reactor.monotonic() + 0.3)
+
+        motor.do_move = inject
+    elif devices.slot:
         feed = Feed(printer, devices.slot)
 
         def load(gcmd):
@@ -130,9 +153,7 @@ def exercise(work, process, guarded):
         "sealed": False,
     }
     if guarded:
-        from unofficial.screen.session import _Session
-
-        session = _Session("2.1.3", "2.1.3", controls=True, initialize=True)
+        session = accessories.panel_session()
         assert panel_cycle(work, session, 3)["properties"] == 3
         assert panel_cycle(work, session, 3, 0)["action"] == "light"
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
@@ -148,15 +169,42 @@ def exercise(work, process, guarded):
         from unofficial.box.transport import Transport
 
         replay = Transport(max_age=2, stall_timeout=5, operation_timeout=10)
+        if guarded == "recover":
+            try:
+                api(work, "gcode/script", script="MANUAL_STEPPER STEPPER=plus4_lane0 MOVE=0.25")
+            except RuntimeError as exc:
+                assert "Klippy rejected" in str(exc)
+            else:
+                raise AssertionError("Direct drive command unexpectedly accepted")
+            time.sleep(2.2)
         trace = printctl.trace_load(work)
         assert replay.step(**next(trace))["phase"] == "selected"
         assert replay.step(**next(trace))["phase"] == "entering_path"
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(api, work, "gcode/script", script="SIMULATE_BOX_LOAD")
+            if guarded == "recover":
+                future = pool.submit(printctl.operate, work, "feed")
+            else:
+                future = pool.submit(api, work, "gcode/script", script="SIMULATE_BOX_LOAD")
             for row in trace:
                 result = replay.step(**row)
                 assert result["reason"] is None, result
-            future.result()
+                if guarded == "recover" and result["phase"] == "reaching_filament":
+                    assert not api(work, "plus4/ownership", action="inspect")["idle"]
+            response = future.result()
+            if guarded == "recover":
+                assert response == {"phase": "awaiting_confirmation", "reason": None, "mm": 0.5}, (
+                    response
+                )
+                try:
+                    printctl.operate(work, "feed")
+                except RuntimeError as exc:
+                    assert "Klippy rejected" in str(exc)
+                else:
+                    raise AssertionError("Duplicate cold load accepted")
+                print(
+                    "Verified commissioned cold load, raw motor refusal and duplicate refusal",
+                    flush=True,
+                )
         assert result["loaded_slot"] == "slot0"
         print("Verified passive trace replay of Box loading", flush=True)
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
@@ -165,7 +213,7 @@ def exercise(work, process, guarded):
         printctl.operate(work, "confirm-loaded")
         assert status()["plus4_box_guard"]["slot"] == "slot0"
         print("Verified automatic file-output feed, guard and touchscreen light", flush=True)
-    for end in ("cancel",) if guarded else ("resume", "cancel"):
+    for end in (guarded,) if guarded else ("resume", "cancel"):
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         printctl.operate(work, "start", work / "test.gcode")
         wait(lambda: status()["print_stats"]["state"] == "paused")
@@ -186,18 +234,30 @@ def exercise(work, process, guarded):
                 and b't5.txt="Check Box runout"\xff\xff\xff' in page["frames"]
             ), page
             print("Verified Box runout pause and touchscreen warning", flush=True)
-            assert panel_cycle(work, session, 17, 0, 53)["page"] == 53
-            assert status()["pause_resume"]["is_paused"]
-            assert panel_cycle(work, session, 53, 0)["action"] == "cancel"
-            print("Verified touchscreen cancellation with dialog", flush=True)
+            if guarded == "recover":
+                assert not panel_cycle(work, session, 17, 1)["action"]
+                assert status()["pause_resume"]["is_paused"]
+                api(work, "gcode/script", script="SIMULATE_REFILL")
+                wait(lambda: status()["idle_timeout"]["state"] in ("Idle", "Ready"))
+                time.sleep(2.6)
+                printctl.operate(work, "confirm-loaded")
+                assert printctl.operate(work, "permit-resume") == {"accepted": True}
+                assert not panel_cycle(work, session, 17)["action"]
+                assert panel_cycle(work, session, 17, 1)["action"] == "resume"
+                print("Verified operator-released touchscreen resume after refill", flush=True)
+            else:
+                assert panel_cycle(work, session, 17, 0, 53)["page"] == 53
+                assert status()["pause_resume"]["is_paused"]
+                assert panel_cycle(work, session, 53, 0)["action"] == "cancel"
+                print("Verified touchscreen cancellation with dialog", flush=True)
         else:
             printctl.operate(work, "resume-filament" if end == "resume" else "cancel")
-        expected = "complete" if end == "resume" else "cancelled"
+        expected = "complete" if end != "cancel" else "cancelled"
         wait(lambda expected=expected: status()["print_stats"]["state"] == expected)
         state = status()
         assert not state["virtual_sdcard"]["is_active"] and not state["pause_resume"]["is_paused"]
         assert state["extruder"]["target"] == state["heater_bed"]["target"] == 0
-        if end == "resume":
+        if end != "cancel":
             assert state["toolhead"]["position"][0] == 24
         print("SD preflight, start, extrusion, pause and", expected, flush=True)
 
@@ -224,8 +284,23 @@ def simulate(payload, work, guarded):
         },
     }
     options = {"slot": "slot0", "panel": "2.1.3"} if guarded else {}
-    config = candidate.print_config(work, profile, BOX, SHA, **options)
+    if guarded == "recover":
+        options["feed"] = {
+            "slot": "slot0",
+            "machine": "b" * 32,
+            "box": BOX,
+            "rotation_distance": 13.6,
+            "invert_dir": False,
+            "step_mm": 0.25,
+            "gap_mm": 1,
+            "path_max_mm": 1,
+            "total_max_mm": 2,
+            "trace_sha256": "c" * 64,
+        }
     if guarded:
+        options["source"] = printing.trace_source("b" * 32, BOX, "slot0")
+    config = candidate.print_config(work, profile, BOX, SHA, **options)
+    if guarded == "cancel":
         from unofficial.box.config import render_config
 
         drive = next(
@@ -246,7 +321,7 @@ def simulate(payload, work, guarded):
         payload / "host/klipper/klippy", host, ignore=shutil.ignore_patterns("*.so", "*.pyc")
     )
     (host / "extras/plus4_handover.py").write_text(
-        "from unofficial.handover.rehearsal import load_config\n"
+        "from unofficial.handover.rehearsal import load_config\nfrom unofficial.handover.feed import drive as load_config_prefix\n"
     )
     args = [
         sys.executable,
@@ -290,6 +365,6 @@ def simulate(payload, work, guarded):
 
 
 if __name__ == "__main__":
-    for guarded in (False, True):
+    for guarded in (False, "cancel", "recover"):
         with tempfile.TemporaryDirectory() as tmp:
             simulate(Path(sys.argv[1]).resolve(), Path(tmp), guarded)

@@ -3,6 +3,7 @@
 !unofficial/handover/control.py
 !unofficial/handover/candidate.py
 !unofficial/handover/accessories.py
+!unofficial/handover/feed.py
 !unofficial/handover/provision.py
 !unofficial/handover/plus4-boot.service
 !unofficial/handover/plus4-resident.service

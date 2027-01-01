@@ -20,6 +20,12 @@ def notify(value):
         stream.sendto(value, address)
 
 
+def load_config_prefix(config):
+    from feed import drive
+
+    return drive(config)
+
+
 def load_config(config):
     from unofficial.remote_agent import BOARDS
 
@@ -80,12 +86,12 @@ def load_config(config):
     return devices if profile else ready
 
 
-def print_config(work, settings, device, profile, *, panel=None, slot=None):
+def print_config(work, settings, device, profile, *, panel=None, slot=None, feed=None, source=None):
     from unofficial import printer
     from unofficial.stack import prepare, verify
 
-    # Keep the retained Box on the existing read-only diagnostics profile.
-    # Never pass it to the independent actuator or tool mapping renderer.
+    # Always verify the passive profile first. A separate calibration may
+    # add exactly one drive to the commissioned configuration below.
     measured = work / "measured"
     monitor = work / "monitor"
     config = work / "config"
@@ -99,9 +105,20 @@ def print_config(work, settings, device, profile, *, panel=None, slot=None):
         f.write("\n[include box.cfg]\n")
         if slot:
             f.write("[plus4_box_guard]\nobserve_motion: True\n")
+        if feed:
+            if __package__:
+                from .feed import section
+            else:
+                from feed import section
+            f.write(section(slot, feed))
         f.write("[plus4_handover]\nprofile: " + profile + "\n")
         if slot:
             f.write("slot: " + slot + "\n")
+            if source:
+                f.write("trace_source: " + source + "\n")
+        if feed:
+            limits = {k: feed[k] for k in ("step_mm", "gap_mm", "path_max_mm", "total_max_mm")}
+            f.write("feed: " + json.dumps(limits, allow_nan=False) + "\n")
         if panel:
             f.write("panel: " + panel + "\n")
     (work / "printer_data/gcodes").mkdir(parents=True)

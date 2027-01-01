@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 WORK = Path("/run/plus4-diagnostics")
+FEED = ("feed", "reset-feed", "abort-feed")
 COMMANDS = {
     "disarm": "PLUS_FOUR_BOX_DISARM",
     "home": "G28",
@@ -127,6 +128,33 @@ def free_bytes(directory):
 
 
 def operate(work, action, source=None):
+    if action == "permit-resume":
+        current = request(
+            work, "objects/query", objects={"plus4_handover": None, "plus4_panel": None}
+        )
+        return request(
+            work,
+            "plus4/panel_resume",
+            action="permit",
+            instance=current["status"]["plus4_handover"]["instance"],
+            job=current["status"]["plus4_panel"]["job"],
+            sample=current["eventtime"],
+            timeout=3,
+        )
+    if action in FEED:
+        current = request(work, "objects/query", objects={"plus4_handover": None})
+        service = current["status"]["plus4_handover"]
+        if not service.get("feed"):
+            raise ValueError("No calibrated loader")
+        return request(
+            work,
+            "plus4/feed",
+            action=action,
+            instance=service["instance"],
+            slot=service["slot"],
+            sample=current["eventtime"],
+            timeout=1210 if action == "feed" else 3,
+        )
     if action == "status":
         return request(work, "objects/query", objects=dict.fromkeys(OBJECTS))["status"]
     if action in ("home", "home-z", "tram", "mesh", "start"):
@@ -182,7 +210,7 @@ def trace_load(work):
         "print_stats": ["state"],
         "pause_resume": ["is_paused"],
         "virtual_sdcard": ["is_active", "file_path"],
-        "plus4_handover": ["slot", "instance"],
+        "plus4_handover": ["slot", "instance", "trace_source"],
         "plus4_box_guard": ["state", "latched"],
         box: None,
         switch: ["enabled", "filament_detected"],
@@ -218,6 +246,7 @@ def trace_load(work):
         ):
             raise ValueError("Expected a fresh, idle, disarmed Box session")
         owner, previous = identity, stamp
+        data[box]["trace_source"] = identity["trace_source"]
         row = {"now": now, "sampled_at": stamp, "status": data}
         if index < 2:
             slot = identity["slot"]
@@ -241,7 +270,16 @@ def trace_load(work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=["status", "trace-load", "start", "confirm-loaded", *COMMANDS]
+        "action",
+        choices=[
+            "status",
+            "trace-load",
+            "start",
+            "confirm-loaded",
+            "permit-resume",
+            *FEED,
+            *COMMANDS,
+        ],
     )
     parser.add_argument("--job", type=Path)
     parser.add_argument("--yes", action="store_true")

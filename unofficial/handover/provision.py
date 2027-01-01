@@ -16,7 +16,84 @@ HERE = Path(__file__).resolve().parent
 EXTRA = "host/klipper/klippy/extras/plus4_handover.py"
 
 
-def prepare(bundle, sha, out, *, profile=None, machine=None, box=None, panel=None, slot=None):
+def qualify(calibration, trace, machine, box, slot):
+    from ..box.inventory import unique_keys
+    from ..box.transport import Transport
+
+    if (
+        not calibration
+        or not trace
+        or calibration.stat().st_size > 4096
+        or trace.stat().st_size > 4194304
+    ):
+        raise ValueError("Supply bounded feed calibration and trace files together")
+    limits = json.loads(calibration.read_bytes(), object_pairs_hook=unique_keys)
+    data = trace.read_bytes()
+    printing.check_feed(limits, machine, box, slot)
+    if limits["trace_sha256"] != printing.digest(data):
+        raise ValueError("Feed trace digest mismatch")
+    plan = Transport(max_age=1, stall_timeout=30, operation_timeout=120)
+    counters = None
+    rows = data.splitlines()
+    if not 4 <= len(rows) <= 1200:
+        raise ValueError("Expected a complete manual load trace")
+    for i, line in enumerate(rows):
+        row = json.loads(line, object_pairs_hook=unique_keys)
+        action = ("select", "load")[i] if i < 2 else "observe"
+        expected = {"now", "sampled_at", "status"}
+        if i < 2:
+            expected.add("action")
+        if i == 0:
+            expected.add("slot")
+        printing.require(
+            set(row) == expected
+            and row.get("action", "observe") == action
+            and row.get("slot", slot) == slot,
+            "unexpected load trace request",
+        )
+        sample = row["status"]
+        box_state = sample["plus4_box box1"]
+        current = box_state.get("lane_changes")
+        printing.require(
+            isinstance(current, list)
+            and len(current) == 4
+            and all(type(n) is int and n >= 0 for n in current)
+            and (counters is None or counters == current)
+            and "path_changes" in box_state
+            and set(sample)
+            == {
+                "webhooks",
+                "print_stats",
+                "pause_resume",
+                "plus4_box box1",
+                "filament_switch_sensor filament",
+            }
+            and box_state.get("trace_source") == printing.trace_source(machine, box, slot),
+            "mismatched trace source, missing counters or changed spool during load",
+        )
+        counters = current
+        result = plan.step(**row)
+        printing.require(
+            not result["reason"] and (result["phase"] == "loaded") == (i == len(rows) - 1),
+            "expected ordered, uninterrupted path and inlet evidence",
+        )
+    printing.require(result["loaded_slot"] == slot, "wrong loaded lane")
+    return limits
+
+
+def prepare(
+    bundle,
+    sha,
+    out,
+    *,
+    profile=None,
+    machine=None,
+    box=None,
+    panel=None,
+    slot=None,
+    calibration=None,
+    trace=None,
+):
     if out.exists() or out.is_symlink():
         raise FileExistsError("Use a new output directory")
     if not bundle.is_file() or bundle.stat().st_size > agent.MAX_BYTES:
@@ -49,6 +126,7 @@ def prepare(bundle, sha, out, *, profile=None, machine=None, box=None, panel=Non
         for name in (
             "candidate.py",
             "accessories.py",
+            "feed.py",
             "control.py",
             "resident.py",
             "printing.py",
@@ -62,12 +140,15 @@ def prepare(bundle, sha, out, *, profile=None, machine=None, box=None, panel=Non
             shutil.copyfile(HERE / name, root / name)
         shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
         shutil.copyfile(root / "candidate.py", tree / EXTRA)
-        if any(item is not None for item in (profile, machine, box, panel, slot)):
+        if any(
+            item is not None for item in (profile, machine, box, panel, slot, calibration, trace)
+        ):
             if not all((profile, machine, box)):
                 raise ValueError(
                     "Print provisioning requires a commissioned profile, machine ID and Box"
                 )
-            printing.provision(root, profile, sha, machine, box, panel=panel, slot=slot)
+            feed = qualify(calibration, trace, machine, box, slot) if calibration or trace else None
+            printing.provision(root, profile, sha, machine, box, panel=panel, slot=slot, feed=feed)
         for path in root.rglob("*"):
             executable = (
                 path.is_relative_to(tree) and path.relative_to(tree).as_posix() in agent.EXECUTABLES
@@ -88,6 +169,8 @@ if __name__ == "__main__":
     parser.add_argument("--box")
     parser.add_argument("--panel", choices=["2.1.3"])
     parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])
+    parser.add_argument("--feed-calibration", type=Path)
+    parser.add_argument("--feed-trace", type=Path)
     args = parser.parse_args()
     prepare(
         args.bundle,
@@ -98,6 +181,8 @@ if __name__ == "__main__":
         box=args.box,
         panel=args.panel,
         slot=args.box_slot,
+        calibration=args.feed_calibration,
+        trace=args.feed_trace,
     )
     result = {"version": control.VERSION, "sha256": args.sha256, "installed": False}
     if args.commissioned_profile:

@@ -184,9 +184,10 @@ By default the print service takes over all three controller links,
 reads the Box inputs and expects a single externally loaded spool.
 An optional [accessory profile](#box-and-panel-options) adds single-lane
 runout supervision and a local touchscreen session. Moonraker and QIDI
-cloud services remain offline. The service has no Box motor, cutter,
-purge sequence or cloud upload. Automatic feeding runs only in the
-file-output rehearsal.
+cloud services remain offline. A separate [calibrated cold load](#calibrated-cold-load)
+can advance one selected lane up to the inlet switch on an attended bench.
+There is no automatic extruder engagement, cutter, purge sequence, tool
+change or cloud upload. Physical feeding remains unverified.
 
 **Bench verification required.** This code has only been exercised with
 simulated hardware. Independently verify the board, probe, Z reference,
@@ -245,8 +246,8 @@ features. Older profiles keep their original behaviour.
 
 * `--box-slot slot0` selects lane A on the retained Box. Slots 1 through 3
   select B through D. The independent host uses the existing polled inputs
-  and [runout guard](../box/README.md#supervised-runout-pause). No driver
-  pins are added. Verify switch polarity and path identity on an isolated
+  and [runout guard](../box/README.md#supervised-runout-pause). This flag
+  alone adds no driver pins. Verify switch polarity and path identity on an isolated
   bench. A physical load needs operator confirmation at every startup.
   A lane or path change, filament loss or monitoring gap can latch the
   guard. Check that a pause actually occurred. Heater targets may remain
@@ -265,8 +266,14 @@ features. Older profiles keep their original behaviour.
 The [paired controls](../screen/README.md#paired-controls-on-213) include
 pause and a separate cancellation dialog. Initialization requires a panel
 ready event while idle. A touch cannot confirm a loaded spool, move
-filament, resume a paused job or select a new file. The worker never
-retries an uncertain action. Check the actual job state after a timeout.
+filament or select a new file. To resume an ordinary supervised pause,
+first check the printer and clearances and re-arm the lane if needed.
+Use `permit-resume --yes` once. This authorizes the paired panel for
+15 seconds without moving the printer. Wait for a fresh printing-page
+refresh and press pause/resume once. The permission applies to the same
+pause, file position, job and guard arming only. It expires after one
+attempt. Manual M600 changes still require `resume-filament`. A lost
+response may mean the action took effect. Check status before retrying.
 
 ### Local operator controls
 
@@ -281,10 +288,14 @@ They accept raw Klipper commands beyond this helper's checks.
 | --- | --- |
 | `home`, `tram`, `home-z`, `mesh` | Separate attended preparation steps. Verify each result before continuing. |
 | `trace-load` | Record manual loading as JSONL, without arming or moving anything. |
+| `feed` | Begin a calibrated, cold feed to the inlet. Keep this client connected. |
+| `abort-feed` | Request a stop between increments from a second local session. |
+| `reset-feed` | After inspection and manual clearance, release the one-shot feed latch. |
 | `confirm-loaded` | After manually checking the configured lane, path and inlet, arm the guard with two seconds of stable evidence. Repeat after clearing a runout. |
 | `disarm` | Clear supervision while idle after cancellation or completion. |
 | `start --job FILE` | Copy a trusted job to temporary storage and request native SD preflight. |
 | `pause`, `resume` | Pause or resume a supervised job. |
+| `permit-resume` | Allow one paired touchscreen resume for an ordinary paused job with an armed lane. |
 | `resume-filament` | Confirm a completed manual M600 change and request resume. |
 | `cancel`, `cooldown` | Request cancellation or the profile stop macro. Verify targets and actual temperatures. |
 
@@ -312,6 +323,59 @@ Recordings can miss events between samples. Even a successful replay
 cannot establish motor direction, distance per step, permissible travel,
 drive force, nozzle engagement or cutter clearance. Confirm the physical
 load independently. No trace enables an actuator or qualifies a printer.
+
+### Calibrated cold load
+
+**Experimental bench code.** Do not enable motor output on an unverified
+device. First verify the machine following the [Klipper checks](https://www.klipper3d.org/Config_checks.html).
+Separately verify the drive mapping, enable polarity, direction, free
+travel, step scale, filament path, encoder spacing, switch order and
+stopping clearance on the actual mechanism. Keep an independent physical
+stop available. Neither the trace nor a software timeout establishes that
+the motor can turn safely. A feed stops at the printer switch and does
+not establish that the extruder grips the filament.
+
+Use a manual `trace-load` capture from the matching guarded profile
+without motor output. Add both `--feed-trace FILE.jsonl` and
+`--feed-calibration FILE.json` to the offline provisioner with the same
+`--box-slot`. The trace needs this version of the companion to include
+the machine, Box and slot fingerprint. The provisioner replays the
+sequence with a one-second freshness bound, a 30-second encoder timeout
+and a 120-second operation limit. It keeps the digest and limits in the
+approved profile. Keep both input files private.
+
+Calibration is one JSON object with exactly these fields. Values must
+come from independent measurements. The ranges are software ceilings.
+
+| Fields | Meaning |
+| --- | --- |
+| `machine`, `box`, `slot` | The exact machine ID, persistent Box path and lane from commissioning. |
+| `trace_sha256` | Lowercase SHA-256 of the complete JSONL file, including line endings. |
+| `invert_dir`, `rotation_distance` | Boolean direction inversion and measured millimetres per rotation (10–20) at 16 microsteps. |
+| `step_mm`, `gap_mm` | Distance per increment (0.25–2) and maximum travel without an encoder edge (one increment to 30 mm). |
+| `path_max_mm`, `total_max_mm` | Maximum travel from the starting position to the shared path (up to 250 mm) and to the inlet (at least another increment, up to 1600 mm total). |
+
+Only the commissioned lane receives a stepper definition. The standard
+manual stepper, jog and forced-move commands cannot operate it. A separate
+private socket request starts the load. Boot, insertion, print start,
+runout and touchscreen gestures never start feeding.
+
+With the lane present, both paths clear, guard disarmed and printer idle
+and cool, `feed --yes` advances at 4 mm/s with 20 mm/s² acceleration.
+Each increment completes before another is requested. The controller
+checks sensor order, counters, independent encoder progress at each
+switch, travel budgets, job and heater state, client connection and a
+20-minute deadline. Loss of supervision or `abort-feed --yes` stops
+further increments when control returns. Already queued motion can finish.
+The controller attempts to disable the drive on every exit. Check the
+reported phase, actual motion and motor state independently.
+
+At `awaiting_confirmation`, check the complete load and finish engagement
+manually before `confirm-loaded --yes`. A fault requires inspection,
+manual clearance and `reset-feed --yes` with stable empty paths. There
+is no automatic reverse, retry or recovery of a partially fed spool.
+A disconnect or reboot discards the in-memory latch. Inspect the path
+before issuing any new request.
 
 ### Print recovery
 
@@ -409,8 +473,11 @@ quarter-millimetre increments, verifies the resulting 118 steps on PC14,
 replays the recorded switches, confirms the loaded lane and simulates
 runout before another extrusion. It checks the actual pause, touchscreen
 warning, two-touch cancellation and cold idle seal. The default fixture
-emits no Box step packets. The [feed fixture](feed_rehearsal.py) refuses
-live transports and is excluded from the provisioned service.
+emits no Box step packets. The original [feed fixture](feed_rehearsal.py)
+remains file-only and excluded from provisioning. A third case exercises
+the [commissioned loader](feed.py) over the real private socket with
+synthetic switch inputs and file-output MCUs. It verifies the same packets,
+runout, replacement, re-arming, one-time touchscreen resume and completion.
 The second build uses the bundled ARM64 runtime with both accessories
 and intercepts its first serial connection. The third runs the print
 service recovery protocol in the power-cycle guest with a synthetic

@@ -39,7 +39,9 @@ req=json.loads(device.read_bytes())
 profile=Path("/tmp/fixture")
 printer.render(profile,stage="commission",part_fan="stock",x_offset=0,y_offset=0,z_offset=1,
                calibration={"extruder":{"pid_kp":10,"pid_ki":1,"pid_kd":20},"heater_bed":{"pid_kp":30,"pid_ki":2,"pid_kd":40}})
-printing.provision(root,profile,sys.argv[1],Path("/etc/machine-id").read_text().strip(),req["box"],panel="2.1.3",slot="slot0")
+printing.provision(root,profile,sys.argv[1],Path("/etc/machine-id").read_text().strip(),req["box"],panel="2.1.3",slot="slot0",
+    feed=dict(machine=Path("/etc/machine-id").read_text().strip(),box=req["box"],slot="slot0",
+    invert_dir=False,rotation_distance=13.6,step_mm=0.25,path_max_mm=1,total_max_mm=2,gap_mm=1,trace_sha256="a"*64))
 req.update(sha256=sys.argv[1],profile=printing.digest((root/printing.MANIFEST).read_bytes()))
 device.write_text(json.dumps(req))
 PY
@@ -66,7 +68,7 @@ def stop(self,port,baud,*args):
     assert "extras.plus4_handover" in sys.modules
     if os.environ.get("PRINT_MODE")=="1":
         assert "extras.plus4_job" in sys.modules
-        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories"} <= sys.modules.keys()
+        assert {"extras.plus4_box_guard","extras.plus4_panel","accessories","feed","extras.manual_stepper"} <= sys.modules.keys()
         import unofficial.screen.session, serial
         assert Path("/run/plus4-diagnostics/klippy.sock").is_socket()
         print("Commissioned ARM64 job module and socket active",flush=True)

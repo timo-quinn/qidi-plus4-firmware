@@ -15,9 +15,18 @@ class Accessories:
     def __init__(self, config):
         self.instance = uuid.uuid4().hex
         self.slot = config.get("slot", None)
+        self.source = config.get("trace_source", None)
         self.panel = config.get("panel", None)
         self.state = "starting" if self.panel else "disabled"
         self.stop = threading.Event()
+        self.resume = None
+        self.loader = None
+        if config.get("feed", None):
+            if __package__:
+                from .feed import Loader
+            else:
+                from feed import Loader
+            self.loader = Loader(config, self.slot, self.instance)
         printer = config.get_printer()
         if self.slot:
             # Keep the packaged guard's stability, recovery and SD checks.
@@ -30,9 +39,15 @@ class Accessories:
             def confirm(gcmd):
                 if gcmd.get("SLOT") != self.slot:
                     raise gcmd.error("Check the commissioned Box lane")
+                if self.loader and self.loader.phase == "fault":
+                    raise gcmd.error("Inspect the failed feed and clear the path first")
                 arm(gcmd)
+                if self.loader:
+                    self.loader.phase = "confirmed"
 
             gcode.register_command(command, confirm)
+        if self.panel and self.slot:
+            self.resume = ResumeGate(printer, self)
         if self.panel:
             if self.panel != "2.1.3":
                 raise config.error("Expected a confirmed 2.1.3 panel")
@@ -40,7 +55,14 @@ class Accessories:
                 printer.register_event_handler(event, self.stop.set)
 
     def get_status(self, eventtime):
-        return {"slot": self.slot, "panel": self.state, "instance": self.instance}
+        return {
+            "slot": self.slot,
+            "trace_source": self.source,
+            "panel": self.state,
+            "instance": self.instance,
+            "feed": self.loader.status() if self.loader else None,
+            "resume": self.resume.status(eventtime) if self.resume else None,
+        }
 
     def start(self):
         if self.panel:
@@ -53,9 +75,7 @@ class Accessories:
         try:
             import serial
 
-            from unofficial.screen.session import _Session
-
-            session = _Session(self.panel, self.panel, controls=True, initialize=True)
+            session = panel_session()
             # ExecStartPre checks for existing owners as root. Keep the UART
             # exclusive until disconnect and let ExecStartPost verify our PID.
             with serial.Serial(
@@ -78,9 +98,105 @@ class Accessories:
             logging.getLogger(__name__).exception("Panel disconnected")
 
 
+class ResumeGate:
+    """One short-lived operator release tied to one paused SD worker."""
+
+    def __init__(self, printer, devices):
+        self.printer = printer
+        self.devices = devices
+        self.token = None
+        self.identity = None
+        self.expires = 0
+        self.last = -1
+        printer.lookup_object("webhooks").register_endpoint("plus4/panel_resume", self.handle)
+
+    def paused(self, now):
+        lookup = self.printer.lookup_object
+        stats = lookup("print_stats")
+        pause = lookup("pause_resume")
+        sd = lookup("virtual_sdcard")
+        guard = lookup("plus4_box_guard")
+        job = lookup("plus4_job").get_status(now)
+        if (
+            self.devices.state != "connected"
+            or self.printer.get_state_message()[1] != "ready"
+            or stats.get_status(now)["state"] != "paused"
+            or stats.last_pause_time is None
+            or stats.print_start_time is None
+            or sd.is_active()
+            or sd.current_file is None
+            or pause.is_paused is not True
+            or pause.sd_paused is not True
+            or pause.pause_command_sent is not True
+            or lookup("gcode_macro M600").get_status(now)["pending"] is not False
+            or guard.slot != self.devices.slot
+            or guard.reason is not None
+            or job.get("checked") is not True
+            or job.get("ok") is not True
+        ):
+            return None
+        return (
+            stats.print_start_time,
+            stats.last_pause_time,
+            sd.current_file,
+            sd.file_position,
+            guard.epoch,
+        )
+
+    def status(self, now):
+        if self.token and (now >= self.expires or self.paused(now) != self.identity):
+            self.token = self.identity = None
+        return self.token
+
+    def handle(self, req):
+        gcode = self.printer.lookup_object("gcode")
+        mutex = gcode.get_mutex()
+        if mutex.test():
+            raise req.error("Printer busy")
+        with mutex:
+            now = self.printer.get_reactor().monotonic()
+            action = req.get_str("action")
+            sample = req.get_float("sample")
+            identity = self.paused(now)
+            if (
+                not identity
+                or req.get_str("instance") != self.devices.instance
+                or req.get_int("job") != int(identity[0] * 1e6)
+                or not self.last < sample <= now
+                or now - sample >= 2
+                or sample < identity[1]
+            ):
+                raise req.error("Stale or unavailable paused job")
+            self.last = sample
+            if action == "permit":
+                self.token = uuid.uuid4().hex
+                self.identity = identity
+                self.expires = now + 15
+            elif action == "resume" and req.get_str("token") == self.status(now):
+                self.token = self.identity = None
+                # Keep the packaged file, sensor, homing and temperature checks.
+                gcode.run_script_from_command("RESUME")
+            else:
+                raise req.error("Invalid or expired resume permission")
+        req.send({"accepted": True})
+
+
+def panel_session():
+    from unofficial.screen.session import _Session
+
+    class PairedSession(_Session):
+        def _events(self, port, events, prefix=b""):
+            super()._events(port, events, prefix)
+            self.gestures = events
+
+    return PairedSession("2.1.3", "2.1.3", controls=True, initialize=True)
+
+
 def cycle(session, port, work, stop):
     from unofficial.screen import bench
     from unofficial.screen.status import OBJECTS
+
+    data = {}
 
     def sample(previous):
         # The pinned Klippy chelper timestamps samples and validates actions
@@ -90,7 +206,9 @@ def cycle(session, port, work, stop):
             work,
             "objects/query",
             timeout=0.75,
-            objects=dict.fromkeys((*OBJECTS, "plus4_panel", "output_pin caselight")),
+            objects=dict.fromkeys(
+                (*OBJECTS, "plus4_panel", "output_pin caselight", "plus4_handover")
+            ),
         )
         stamp = result["eventtime"]
         deadline_origin = time.monotonic()
@@ -99,6 +217,7 @@ def cycle(session, port, work, stop):
         # Direct Klipper queries include {} for each absent requested object.
         # Omit those placeholders so the passive chamber probe is visible.
         status = {name: obj for name, obj in result["status"].items() if obj != {}}
+        data.update(status.get("plus4_handover", {}))
         if status.get("plus4_panel", {}).get("profile") != "2.1.3":
             raise ValueError("Missing commissioned panel endpoint")
         return stamp, status, deadline_origin + bench._MAX_AGE - (now - min(started, stamp))
@@ -109,4 +228,49 @@ def cycle(session, port, work, stop):
         if printctl.request(work, "plus4/panel", timeout=1.5, event=event) != {"accepted": True}:
             raise ValueError("Panel event refused")
 
-    return session.cycle(port, sample, stop=stop, dispatch=dispatch)
+    previous = getattr(session, "release", None)
+    session.release = None
+    before = session.stamp
+    report = session.cycle(port, sample, stop=stop, dispatch=dispatch)
+    # Only a fresh, isolated press between two confirmed print-page samples.
+    # A permission issued after the touch cannot cause motion.
+    panel = session.confirmed
+    if (
+        report["page"] == 17
+        and report["properties"]
+        and panel
+        and panel["job"] > 0
+        and data.get("resume")
+        and not report["action"]
+    ):
+        session.release = (panel, data["instance"], data["resume"])
+        gestures = getattr(session, "gestures", [])
+        press = {
+            "kind": "touch",
+            "page": 17,
+            "widget": 1,
+            "type_id": 1,
+            "intent": "print.pause_resume",
+        }
+        if (
+            previous == session.release
+            and 0 < session.stamp - before <= 2
+            and gestures in ([press], [press, dict(press, type_id=0)])
+            and not port.in_waiting
+            and not stop.is_set()
+        ):
+            session.release = None
+            result = printctl.request(
+                work,
+                "plus4/panel_resume",
+                timeout=2,
+                action="resume",
+                instance=data["instance"],
+                job=panel["job"],
+                token=data["resume"],
+                sample=session.stamp,
+            )
+            if result != {"accepted": True}:
+                raise ValueError("Resume refused")
+            report["action"] = "resume"
+    return report
