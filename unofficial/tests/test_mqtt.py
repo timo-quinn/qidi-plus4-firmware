@@ -3,8 +3,6 @@
 import json
 import os
 import queue
-import shutil
-import socket
 import subprocess
 import threading
 import time
@@ -116,66 +114,8 @@ def test_sample_never_queries_arbitrary_fields(monkeypatch):
 
 
 @pytest.fixture
-def broker(tmp_path):
-    if os.name != "posix" or not all(
-        shutil.which(cmd) for cmd in ("mosquitto", "openssl", "mosquitto_passwd")
-    ):
-        pytest.skip("Needs local Mosquitto and OpenSSL")
-    import pwd
-
-    pytest.importorskip("paho.mqtt.client")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    ca = tmp_path / "cert.pem"
-    key = tmp_path / "key.pem"
-    passwords = tmp_path / "users"
-    subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            str(key),
-            "-out",
-            str(ca),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=IP:127.0.0.1",
-        ],
-        check=True,
-        timeout=10,
-        stderr=subprocess.PIPE,
-    )
-    subprocess.run(
-        ["mosquitto_passwd", "-b", "-c", str(passwords), "fixture", "disposable"],
-        check=True,
-        timeout=10,
-    )
-    config = tmp_path / "broker.conf"
-    config.write_text(
-        f"user {pwd.getpwuid(os.getuid()).pw_name}\nlistener {port} 127.0.0.1\ncertfile {ca}\nkeyfile {key}\npassword_file {passwords}\nallow_anonymous false\n"
-    )
-    with subprocess.Popen(["mosquitto", "-c", str(config)]) as proc:
-        try:
-            deadline = time.monotonic() + 5
-            while True:
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=1):
-                        break
-                except OSError:
-                    assert proc.poll() is None and time.monotonic() < deadline
-                    time.sleep(0.05)
-            yield profile(port=port, ca=str(ca))
-        finally:
-            proc.terminate()
-            proc.wait(5)
+def broker(loopback_broker):
+    return profile(**loopback_broker)
 
 
 def test_authenticated_tls_broker_round_trip(broker):
@@ -256,3 +196,75 @@ def test_isolated_script_entrypoint():
         timeout=10,
     )
     assert b"profile" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "valid",
+        "late",
+        "early",
+        "wrong_device",
+        "wrong_event",
+        "missing_id",
+        "off",
+        "offline",
+        "retained",
+        "other_topic",
+        "closing",
+    ],
+)
+def test_mqtt_job_admission_is_opt_in_fresh_and_targeted(monkeypatch, condition):
+    from unofficial.handover import mqtt_bridge, reporting
+
+    monkeypatch.setattr(bridge, "read", lambda path: profile())
+    calls = []
+    closing = threading.Event()
+    if condition == "closing":
+        closing.set()
+    server = SimpleNamespace(
+        cloud=True, control=True, closing=closing, invoke=lambda *args: calls.append(args) or "ok"
+    )
+    controller = mqtt_bridge.Broker(server, None, condition != "off")
+    controller.online = condition != "offline"
+    sent = []
+    client = SimpleNamespace(
+        publish=lambda topic, payload, **kw: sent.append((topic, json.loads(payload)))
+    )
+    session = reporting.Session(client, serial="test-printer", version="1", ver="1")
+    session.connect(shard="test", user="example")
+    sent.clear()
+    frame = {
+        "serialNumber": "test-printer",
+        "event": "ack" if condition == "wrong_event" else "request",
+        "ts": int(time.time() * 1000),
+        "data": {
+            "id": "A1",
+            "method": "printer.print.start",
+            "params": {"fileurl": "https://job.example/private"},
+        },
+    }
+    if condition == "late":
+        frame["ts"] -= 11000
+    if condition == "early":
+        frame["ts"] += 5000
+    if condition == "wrong_device":
+        frame["serialNumber"] = "another"
+    if condition == "missing_id":
+        del frame["data"]["id"]
+    bridge.receive(
+        session,
+        "d/fixture",
+        SimpleNamespace(
+            topic="other" if condition == "other_topic" else "d/fixture",
+            retain=condition == "retained",
+            payload=json.dumps(frame).encode(),
+        ),
+        controller,
+    )
+    if condition == "valid":
+        assert len(calls) == len(sent) == 1
+        assert sent[0][1]["event"] == "ack" and sent[0][1]["action"] == "printer.print.start"
+        assert "private" not in str(sent)
+    else:
+        assert not calls and not sent

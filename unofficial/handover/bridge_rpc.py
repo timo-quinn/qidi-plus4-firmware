@@ -17,6 +17,7 @@ LIMIT = 64 * 1024
 READ = {
     "server.info",
     "server.cloud.job",
+    "server.mqtt.mqtt_status",
     "server.temperature_store",
     "server.webcams.list",
     "machine.timelapse.lastframeinfo",

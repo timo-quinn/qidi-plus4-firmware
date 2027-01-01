@@ -246,3 +246,18 @@ def test_job_identity_and_focused_hardware_status(session, value, expected):
     assert broker.sent[0][1]["data"]["status"] == wanted
     assert broker.sent[1][1]["data"]["job"]["uid"] == expected
     assert "private" not in str(broker.sent)
+
+
+def test_renew_adjusts_cadence_without_replacing_fields_or_corrupting_expiry(session):
+    s, broker = session
+    token = s.focus("focus.start", {"expireAt": 1239000, "objects": {"extruder": []}})
+    assert s.report(token, 0, sample(100))
+    assert s.focus("focus.renew", {"intervalMs": 500, "fullSyncIntervalSec": 2}) is token
+    assert not s.report(token, 0.4, sample(110))
+    assert s.report(token, 0.5, sample(111))
+    assert broker.sent[-1][1]["data"]["status"] == {"extruder": {"temperature": 111}}
+    with pytest.raises(ValueError):
+        s.focus("focus.renew", {"expireAt": 0, "intervalMs": 0, "fullSyncIntervalSec": -1})
+    assert not s.report(token, 0.7, sample(112))
+    assert s.report(token, 2, sample(111))
+    assert broker.sent[-1][1]["data"]["status"]["extruder"]["target"] == 200

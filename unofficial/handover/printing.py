@@ -622,6 +622,72 @@ def register(printer, profile):
         finally:
             mutex.unlock(None, None, None)
 
+    def remote_control(req):
+        nonlocal last_remote
+        lookup = printer.lookup_object
+        device = lookup("plus4_handover")
+        sd = lookup("virtual_sdcard")
+        now = printer.get_reactor().monotonic()
+        stamp = req.get_float("sample")
+        action = req.get_str("action")
+        commands = {"pause": "PAUSE", "resume": "RESUME", "cancel": "CANCEL_PRINT"}
+        if (
+            action not in commands
+            or req.get_str("instance") != device.instance
+            or not last_remote < stamp <= now
+            or now - stamp >= 2
+            or req.get_client_connection().is_closed()
+            or printer.get_state_message()[1] != "ready"
+            or sd.current_file is None
+            or device.remote_job != (Path(sd.current_file.name).name, req.get_str("uid"))
+        ):
+            raise req.error("Remote job is not selected")
+        last_remote = stamp
+        colours = device.colours
+        if colours and colours.phase != "printing":
+            if (
+                action != "cancel"
+                or colours.phase in ("idle", "fault", "ended")
+                or colours.file is not sd.current_file
+            ):
+                raise req.error("Colour operation in progress")
+            # The exchange owns the lock and samples this flag between moves.
+            colours.abort = True
+            req.send({"accepted": action})
+            return
+        if mutex.test():
+            raise req.error("Printer busy")
+        mutex.lock()
+        try:
+            state = lookup("print_stats").get_status(now)["state"]
+            pause = lookup("pause_resume")
+            if action == "pause" and (
+                state != "printing" or not sd.is_active() or pause.pause_command_sent
+            ):
+                raise req.error("No running print")
+            if action == "resume":
+                if (
+                    state != "paused"
+                    or sd.is_active()
+                    or not pause.is_paused
+                    or not pause.sd_paused
+                    or not pause.pause_command_sent
+                    or lookup("gcode_macro M600").get_status(now)["pending"] is not False
+                ):
+                    raise req.error("Not an ordinary pause")
+                if device.slot:
+                    guard = lookup("plus4_box_guard").get_status(now)
+                    if (
+                        guard["state"] != "armed"
+                        or guard["latched"] is not False
+                        or guard["slot"] != device.slot
+                    ):
+                        raise req.error("Check the Box locally")
+            lookup("gcode").run_script_from_command(commands[action])
+            req.send({"accepted": action})
+        finally:
+            mutex.unlock(None, None, None)
+
     def frame(gcmd):
         # Record an SD marker only. No I/O, motion, or wait in Klippy.
         sd = printer.lookup_object("virtual_sdcard")
@@ -635,6 +701,7 @@ def register(printer, profile):
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_start", remote_start)
+    printer.lookup_object("webhooks").register_endpoint("plus4/remote_control", remote_control)
     printer.lookup_object("webhooks").register_endpoint("plus4/remote_barrier", remote_barrier)
     printer.lookup_object("webhooks").register_endpoint(
         "plus4/prepare", Preparation(printer).handle

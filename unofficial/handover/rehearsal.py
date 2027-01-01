@@ -574,7 +574,10 @@ def remote_start(work, lanes):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("Metadata/plate_1.gcode", b"NOT_A_JOB")
-        z.writestr("Metadata/plate_2.gcode", (work / "test.gcode").read_bytes())
+        job = (work / "test.gcode").read_bytes()
+        if (work / "remote-controls").exists():
+            job = job.replace(b"M600\n", b"PAUSE\n")
+        z.writestr("Metadata/plate_2.gcode", job)
     body = buf.getvalue()
 
     class Source(BaseHTTPRequestHandler):
@@ -1083,6 +1086,24 @@ def exercise(work, process, guarded):
         printctl.operate(work, "confirm-loaded")
         assert status()["plus4_box_guard"]["slot"] == "slot0"
         print("Verified automatic file-output feed, guard and touchscreen light", flush=True)
+
+    def remote_control(action, allowed):
+        current = api(work, "objects/query", objects={"plus4_handover": ["instance"]})
+        try:
+            result = api(
+                work,
+                "plus4/remote_control",
+                action=action,
+                uid="example-712",
+                instance=current["status"]["plus4_handover"]["instance"],
+                sample=current["eventtime"],
+            )
+        except RuntimeError as exc:
+            assert not allowed and "Klippy rejected" in str(exc), exc
+        else:
+            assert allowed and result == {"accepted": action}, result
+        print("Verified remote control", action, allowed, flush=True)
+
     for end in (guarded,) if guarded else ("resume", "cancel"):
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         if not guarded and end == "cancel":
@@ -1188,6 +1209,9 @@ def exercise(work, process, guarded):
                 and 0 <= view["display_status"]["progress"] <= 1
             )
             reporting_check(work)
+            if (work / "remote").exists():
+                remote_control("cancel", False)
+                assert status()["pause_resume"]["is_paused"]
             history = slicer_request(work, "/server/history/list", studio=True)["result"]["jobs"]
             active = [record for record in history if record["status"] == "in_progress"]
             assert (
@@ -1206,7 +1230,12 @@ def exercise(work, process, guarded):
             assert result["result"]["status"]["print_stats"] == {"state": "paused"}
             slicer_cancel(work)
             print("Verified slicer upload, paused progress and cancellation", flush=True)
+        elif (work / "remote-controls").exists():
+            remote_control("resume", True)
         else:
+            if (work / "remote").exists():
+                remote_control("resume", False)
+                assert status()["pause_resume"]["is_paused"]
             printctl.operate(work, "resume-filament")
         expected = "complete" if end != "cancel" else "cancelled"
         wait(lambda expected=expected: status()["print_stats"]["state"] == expected)
@@ -1234,6 +1263,9 @@ def exercise(work, process, guarded):
 
 
 def simulate(payload, work, guarded):
+    if guarded == "remote-controls":
+        (work / "remote-controls").touch()
+        guarded = "remote"
     if guarded in ("remote", "remote-auto"):
         (work / "remote").touch()
         guarded = "auto" if guarded == "remote-auto" else False
@@ -1520,6 +1552,7 @@ if __name__ == "__main__":
         "recover",
         "prepare",
         "remote",
+        "remote-controls",
         "remote-auto",
     ):
         with tempfile.TemporaryDirectory() as tmp:

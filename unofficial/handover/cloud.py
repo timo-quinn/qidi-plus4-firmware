@@ -116,6 +116,7 @@ class Jobs:
         self.tls = ssl.create_default_context(cafile=str(ca) if ca else None)
         self.lock = threading.Lock()
         self.worker = None
+        self.job = {}
         self.current = {}
         self.pending = False
         self.stopped = -1
@@ -156,12 +157,14 @@ class Jobs:
                 "INSERT OR IGNORE INTO cloud_requests(uid) VALUES(?)", (job["uid"],)
             ).rowcount:
                 raise Failure(409, "Job ID already received")
-        self.job = job
         self.deadline = time.monotonic() + 600
         self.progress = 0
         with self.lock:
             if received <= self.stopped or self.server.closing.is_set():
                 raise Failure(409, "Start interrupted")
+            # Change ownership together with pending, before notifying clients.
+            # The last published status may still describe the previous job.
+            self.job = job
             self.cancelled.clear()
             self.pending = True
         self.publish("downloading", 0)
@@ -175,8 +178,10 @@ class Jobs:
             self.publish("failed", 0, failCause="Download unavailable")
             raise
 
-    def cancel(self):
+    def cancel(self, uid=None):
         with self.lock:
+            if uid is not None and uid != self.job.get("uid"):
+                raise Failure(409, "Different cloud request")
             self.stopped = time.monotonic()
             if self.pending:
                 self.cancelled.set()

@@ -121,8 +121,9 @@ For example, submit this JSON to `POST /printer/print/start` or as the
   Always verify the result before approaching or restarting the machine.
 
 The [reporter](REPORTING.md) uses the remote job UID when Klipper
-selects the exact staged file. The bridge does not publish download URLs
-to WebSocket clients or the broker. The local TLS fixture and packaged
+selects the exact staged file. Use [broker job requests](REPORTING.md#broker-job-requests)
+for opt-in MQTT control. The bridge excludes download URLs from status
+notifications and acknowledgements. The local TLS fixture and packaged
 printer replays exercise this contract without connecting to QIDI.
 Vendor account provisioning and end-to-end client acceptance remain open.
 

@@ -3,10 +3,12 @@
 import io
 import json
 import os
+import queue
 import shutil
 import ssl
 import subprocess
 import threading
+import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -31,8 +33,12 @@ def bench(tmp_path, monkeypatch):
         "plus4_handover": {"instance": "a" * 32, "slot": None, "colour": None, "lanes": []},
     }
     called = []
+    controls = []
 
     def query(work, method, **kw):
+        if method == "plus4/remote_control":
+            controls.append(kw)
+            return {"accepted": kw["action"]}
         if method == "plus4/ownership":
             return {"profile": "c" * 64, "idle": True, "sealed": False}
         assert method == "objects/query"
@@ -49,7 +55,7 @@ def bench(tmp_path, monkeypatch):
     library = tmp_path / "library"
     library.mkdir(mode=0o700)
 
-    def server(origin, ca=None, control=True):
+    def server(origin, ca=None, control=True, **options):
         return slicer.Server(
             tmp_path,
             "a" * 64,
@@ -58,9 +64,10 @@ def bench(tmp_path, monkeypatch):
             job_origin=origin,
             job_ca=ca,
             library=library,
+            **options,
         )
 
-    return SimpleNamespace(server=server, state=state, called=called)
+    return SimpleNamespace(server=server, state=state, called=called, controls=controls)
 
 
 def params(origin, **changes):
@@ -331,3 +338,110 @@ def test_large_job_keeps_terminal_event_available(source, bench):
         events = server.events.pending(session)
         assert events[-1]["params"][0]["jobState"] == "started"
         assert events[0]["params"][0]["progress"] == "downloading_0%"
+
+
+def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_broker):
+    import paho.mqtt.client as mqtt
+
+    record = dict(
+        loopback_broker,
+        host="127.0.0.1",
+        client_id="device",
+        username="fixture",
+        password="disposable",
+        serial="bench",
+        version="2",
+        ver="v1",
+        shard="test",
+        user="operator",
+        bound=True,
+        mapping={"standby": ["summary", "idle"]},
+        focus_topic="d/device",
+    )
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+    observer = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="app")
+    observer.tls_set(ca_certs=record["ca"])
+    observer.username_pw_set("fixture", "disposable")
+    inbox = queue.Queue()
+    ready = threading.Event()
+    observer.on_connect = lambda c, *args: c.subscribe("up/test", qos=1)
+    observer.on_subscribe = lambda *args: ready.set()
+    observer.on_message = lambda c, u, m: inbox.put(json.loads(m.payload))
+    observer.connect(record["host"], record["port"])
+    observer.loop_start()
+
+    def request(method, args, number):
+        frame = {
+            "serialNumber": "bench",
+            "ts": int(time.time() * 1000),
+            "event": "request",
+            "data": {"jsonrpc": "2.0", "id": number, "method": method, "params": args},
+        }
+        observer.publish("d/device", json.dumps(frame), qos=1).wait_for_publish(3)
+        while True:
+            result = inbox.get(timeout=6)
+            if result.get("event") == "ack":
+                assert result["serialNumber"] == "bench" and result["data"]["id"] == number
+                assert "private" not in str(result)
+                return result["data"]
+
+    try:
+        assert ready.wait(4)
+        with bench.server(source.origin, source.ca, mqtt_profile=path, mqtt_jobs=True) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+            thread.start()
+            try:
+                assert inbox.get(timeout=5) == {"server": "online"}
+                assert server.invoke("GET", "/server/mqtt/mqtt_status", {}) == {
+                    "mqtt_status": "online"
+                }
+                assert (
+                    request("printer.gcode.script", {"script": "G28"}, 1)["error"]["code"] == -32601
+                )
+                assert request("printer.print.start", {"filename": "local.gcode"}, 2)["error"]
+                assert not source.requests
+                job = params(source.origin)
+                assert request("printer.print.start", job, 3)["result"] == "ok"
+                assert finish(server)["jobState"] == "started"
+                assert request("server.cloud.job", {}, 4)["result"]["uid"] == "job-71"
+                assert request("printer.print.start", job, 5)["error"]
+                assert request("printer.print.cancel", {"uid": "wrong"}, 6)["error"]
+                scope = {"uid": "job-71"}
+                assert request("printer.print.pause", scope, 7)["result"] == "ok"
+                assert request("printer.print.pause", scope, 7)["error"]
+                assert request("printer.print.resume", scope, 8)["result"] == "ok"
+                assert request("printer.print.cancel", scope, 9)["result"] == "ok"
+                assert [req["action"] for req in bench.controls] == ["pause", "resume", "cancel"]
+                assert all(
+                    req["uid"] == scope["uid"] and req["instance"] == "a" * 32
+                    for req in bench.controls
+                )
+                assert len(source.requests) == len(bench.called) == 1
+            finally:
+                server.shutdown()
+                thread.join(5)
+                assert not thread.is_alive()
+    finally:
+        observer.disconnect()
+        observer.loop_stop()
+
+
+def test_old_cancel_cannot_cross_transfer_publication(source, bench, monkeypatch):
+    with bench.server(source.origin, source.ca) as server:
+        jobs = server.cloud
+        assert server.invoke("POST", START, params(source.origin)) == "ok"
+        assert finish(server)["jobState"] == "started"
+        publish = jobs.publish
+
+        def before_publish(state, progress, **fields):
+            if state == "downloading" and progress == 0:
+                with pytest.raises(Failure):
+                    jobs.cancel("job-71")
+            publish(state, progress, **fields)
+
+        monkeypatch.setattr(jobs, "publish", before_publish)
+        assert server.invoke("POST", START, params(source.origin, uid="job-72")) == "ok"
+        assert finish(server)["jobState"] == "started"
+        assert len(bench.called) == 2

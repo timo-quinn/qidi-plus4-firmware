@@ -1,10 +1,10 @@
-# Read-only status reporting
+# MQTT reporting and remote print requests
 
 [reporting.py](reporting.py) implements the report lifecycle described in
 the [2.1.3 MQTT comparison](../../docs/firmware/FIRMWARE-2.1.3-MQTT.md).
 The handover includes the library and an optional TLS client,
 [`mqtt_report.py`](mqtt_report.py). Nothing connects automatically.
-The client reads selected Klippy fields and accepts only requests for
+The standalone client reads selected Klippy fields and accepts only requests for
 status updates. It has no job control, G-code execution, account
 enrolment or broker discovery.
 
@@ -76,6 +76,52 @@ the session and missing work states stop the process. Ctrl+C requests
 offline presence and a clean disconnect. Like 2.1.3 it sets no last will,
 so abrupt loss can leave stale presence at the broker.
 
+## Broker job requests
+
+Run the [slicer bridge](SLICER.md#remote-start) with `--mqtt-profile`
+to share the reporter with the bridge. This reads the profile once and
+keeps the same commissioned Klipper instance across reconnects. Restart
+the bridge to change the binding. Stop the standalone client first.
+`GET /server/mqtt/mqtt_status` and `server.mqtt.mqtt_status` return
+`mqtt_status` set to `online` or `offline` for this connection.
+
+The separate `--mqtt-jobs` option gives publishers on the assigned
+`d/<device>` topic authority to start, pause, resume and cancel remote
+jobs, **including heating and motion**. Only use it on a supervised
+bench with restricted publishers, a trusted broker, accurate clocks and a
+dedicated [job origin](SLICER.md#remote-start). The broker and subscribers
+on the device topic can see the download URL. Do not retain commands.
+The bridge ignores messages marked retained on delivery. Broker access
+controls must also prevent unauthorised live publishes.
+
+```sh
+"$HOME/plus4-reporter/bin/python" -IB /usr/local/lib/plus4-handover/slicer.py \
+  --control --library "$HOME/plus4-jobs" --job-origin https://jobs.example \
+  --mqtt-profile "$HOME/plus4-report.json" --mqtt-jobs
+```
+
+For the independent profile send an `event` of `request`, the assigned
+`serialNumber` and a `ts` in epoch milliseconds, at most ten seconds old
+or one second ahead. Put the JSON-RPC object in `data` and use a distinct
+`id` per operation. The bridge sends a QoS 1 `ack` to `up/<shard>` with
+the method in `action` and the correlated result or error in `data`.
+
+| Method | Parameters and limits |
+| --- | --- |
+| `printer.print.start` | Same as the HTTPS start example. A local filename alone is refused. The reply acknowledges admission only. |
+| `server.cloud.job` | No parameters. The latest transfer status omits the filename. |
+| `server.mqtt.mqtt_status` | No parameters. Reports the broker connection state. |
+| `printer.print.pause`, `printer.print.resume`, `printer.print.cancel` | Only `uid` for the current remote request in this bridge session. Request IDs are consumed per UID in the library, even on refusal after admission. |
+
+A pending cancellation stops the download. After dispatch, Klipper checks
+the service, sample time, selected SD file and job identity. Resume only
+applies to an ordinary pause. It cannot confirm a filament change or
+clear a Box fault. During an active colour exchange, cancellation signals
+the exchange to stop at a check between operations. Confirm the actual
+printer state after every command. After bridge restart use local controls
+for an already running job. Arbitrary scripts and file management are
+unavailable on the broker.
+
 ## Session interface
 
 1. Construct `Session` with a connected client, an authorised identity
@@ -121,6 +167,8 @@ uses virtual SD progress when the display object is absent. Neither the
 job UID nor the display message is available through focus.
 The first nonempty sample bypasses rate limiting. Later samples
 send changed fields, periodic full snapshots and explicit full requests.
+Renewal can adjust expiry, interval and full sync period together without
+resetting the selected objects or the last reported values.
 
 ## Evidence and limits
 
@@ -132,6 +180,17 @@ epoch millisecond timestamp and interpret `expireAt` as epoch milliseconds,
 `intervalMs` as milliseconds and `fullSyncIntervalSec` as seconds.
 Confirm expiry units, version values, identity, state mappings and
 presence payloads against an authorised service before deployment.
+
+The [2.1.3 routine index](../../analysis/firmware/2.1.3/mqtt-routines.csv)
+covers the MQTT dispatcher. The static export assigns the device request
+topic and shard response route in `decompiled.c` lines 69132–69201 and
+4346–4418. `coroutines.c` lines 46181–47133 show dispatch, the `ack`
+wrapper and nested request fields. Lines 48830–48960 cover renewal
+timing. The request event, timestamp checks, mandatory UID for controls,
+action value and error conventions here are independent assumptions.
+[Bridge tests](../tests/test_cloud.py) use a loopback TLS broker, HTTPS
+source and a simulated printer endpoint. They check acknowledgement IDs,
+duplicate refusal, print controls and transfer cancellation races.
 
 [Session tests](../tests/test_reporting.py) use an in-memory client.
 The [print replay](rehearsal.py) samples a paused virtual SD job in packaged

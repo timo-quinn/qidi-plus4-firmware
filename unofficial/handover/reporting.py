@@ -220,7 +220,10 @@ class Session:
         elif action == "focus.full":
             self.full = True
         elif action == "focus.renew":
-            self.expires = number(params, "expireAt", self.expires)
+            expires = number(params, "expireAt", self.expires)
+            interval = number(params, "intervalMs", round(self.interval * 1000))
+            period = number(params, "fullSyncIntervalSec", self.period)
+            self.expires, self.interval, self.period = expires, interval / 1000, period
         else:
             raise ValueError("Unsupported focus action")
         return self.token

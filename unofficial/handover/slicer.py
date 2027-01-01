@@ -289,7 +289,11 @@ class Server(ThreadingHTTPServer):
         usb_directory=None,
         job_origin=None,
         job_ca=None,
+        mqtt_profile=None,
+        mqtt_jobs=False,
     ):
+        if mqtt_jobs and not mqtt_profile:
+            raise ValueError("Broker job requests require a private MQTT profile")
         if job_origin is not None and (not control or library is None):
             raise ValueError("Remote printing requires control and a persistent private library")
         if job_ca is not None and not job_origin:
@@ -343,6 +347,13 @@ class Server(ThreadingHTTPServer):
             self.cloud = cloud.Jobs(self, job_origin, job_ca) if job_origin is not None else None
             if self.cloud:
                 self.resources.callback(self.cloud.close)
+            self.broker = None
+            if mqtt_profile:
+                if __package__:
+                    from .mqtt_bridge import Broker
+                else:
+                    from mqtt_bridge import Broker
+                self.broker = Broker(self, mqtt_profile, mqtt_jobs)
             self.queue = Queue(self.library)
             self.history = History(self.library, self.instance)
             self.history.observe(initial, force=True)
@@ -506,16 +517,26 @@ class Server(ThreadingHTTPServer):
             if self.usb
             else None
         )
+        broker = (
+            threading.Thread(target=self.broker.run, args=(stop,), daemon=True)
+            if self.broker
+            else None
+        )
         if media:
             media.start()
+        if broker:
+            broker.start()
         monitor.start()
         try:
             super().serve_forever(poll_interval)
         finally:
+            self.closing.set()
             stop.set()
             monitor.join()
             if media:
                 media.join()
+            if broker:
+                broker.join()
 
     def server_close(self):
         self.closing.set()
@@ -738,6 +759,9 @@ class Server(ThreadingHTTPServer):
     def invoke(self, method, path, params):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
+        if method == "GET" and path == "/server/mqtt/mqtt_status":
+            require(not params)
+            return {"mqtt_status": "online" if self.broker and self.broker.online else "offline"}
         if (
             method == "POST"
             and self.control
@@ -1264,6 +1288,12 @@ def main():
         "--job-origin", help="Allow reviewed remote starts from one trusted HTTPS origin"
     )
     parser.add_argument("--job-ca", type=Path, help="Private CA for the job origin")
+    parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
+    parser.add_argument(
+        "--mqtt-jobs",
+        action="store_true",
+        help="Also accept fresh remote job requests on the assigned topic",
+    )
     args = parser.parse_args()
     if args.panel_start and not args.control:
         parser.error("--panel-start requires --control")
@@ -1286,6 +1316,8 @@ def main():
         usb_directory=args.usb,
         job_origin=args.job_origin,
         job_ca=args.job_ca,
+        mqtt_profile=args.mqtt_profile,
+        mqtt_jobs=args.mqtt_jobs,
     ) as server:
         keyfile = Path(server.inbox.name) / "api-key"
         keyfile.write_text(key, encoding="ascii")

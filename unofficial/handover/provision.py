@@ -167,6 +167,7 @@ def prepare(
             "camera.py",
             "timelapse.py",
             "reporting.py",
+            "mqtt_bridge.py",
             "mqtt_report.py",
             "studio.py",
             "premount.sh",

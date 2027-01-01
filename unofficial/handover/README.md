@@ -281,9 +281,10 @@ response may mean the action took effect. Check status before retrying.
 
 ### Status reporting
 
-[Read-only reporting](REPORTING.md) includes an optional TLS client for
-a separately provisioned MQTT broker. The operator starts it separately.
-Provisioning the companion leaves all reporting disabled.
+[MQTT reporting](REPORTING.md) includes a standalone read-only TLS client
+for a separately provisioned broker. The slicer bridge can run the same
+reporter with optional [remote job controls](REPORTING.md#broker-job-requests).
+Provisioning the companion leaves both reporting and controls disabled.
 
 ### Slicer connections
 
@@ -952,11 +953,12 @@ A fourth job changes from `T0` to `T1` and back, including a repeated
 packets on both lanes and verifies absolute extrusion after both purges.
 A wrong entry coordinate must cancel without a cutter move and leave
 heater targets at zero.
-Two additional cases use a temporary loopback HTTPS service and a
-synthetic certificate. Both request plate 2 over the authenticated bridge.
-One checks the remote UID during a pause and the local fallback on the
-next job. The other checks automatic changes and decoded Box packets
-using the requested primary lanes. The replay requires OpenSSL.
+Three cases use a temporary loopback HTTPS service and a synthetic
+certificate to request plate 2 over the authenticated bridge. Two check
+the remote UID, ordinary resume, refusal at a filament prompt and
+rejection of an old cancellation on the next local job. The third checks
+automatic changes and decoded Box packets using the requested primary
+lanes. The replay requires OpenSSL.
 
 The automatic cases start from an empty path without any confirmation
 requests. They check both drives' step packets and the paired touchscreen

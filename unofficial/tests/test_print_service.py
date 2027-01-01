@@ -1175,3 +1175,77 @@ def test_private_remote_start_rechecks_idle_and_binds_identity(gate, condition):
             start(req)
         assert not commands
     assert bool(gate.locked) == (condition == "busy")
+
+
+@pytest.mark.parametrize(
+    ("action", "condition", "command"),
+    [
+        ("pause", "ok", "PAUSE"),
+        ("resume", "ok", "RESUME"),
+        ("cancel", "ok", "CANCEL_PRINT"),
+        ("pause", "another", None),
+        ("pause", "wrong_uid", None),
+        ("pause", "busy", None),
+        ("resume", "manual", None),
+        ("resume", "latched", None),
+        ("resume", "inactive", None),
+        ("cancel", "local", None),
+        ("resume", "stale", None),
+        ("cancel", "exchange", "ABORT"),
+    ],
+)
+def test_remote_control_checks_exact_selected_job(gate, action, condition, command):
+    device = gate.device
+    device.remote_job = None if condition == "local" else ("tmpjob.gcode", "request-74")
+    device.colours = None
+    gate.obj["print_stats"]["state"] = "paused" if action == "resume" else "printing"
+    gate.obj["gcode_macro M600"]["pending"] = condition == "manual"
+    paused = action == "resume" and condition != "inactive"
+    sd = SimpleNamespace(
+        is_active=lambda: action != "resume",
+        current_file=SimpleNamespace(
+            name="/tmp/other.gcode" if condition == "another" else "/tmp/tmpjob.gcode"
+        ),
+    )
+    pause = SimpleNamespace(is_paused=paused, sd_paused=paused, pause_command_sent=paused)
+    lookup = gate.printer.lookup_object
+    gate.printer.lookup_object = lambda name: {"virtual_sdcard": sd, "pause_resume": pause}.get(
+        name, lookup(name)
+    )
+    if condition == "latched":
+        device.slot = "slot1"
+        gate.obj["plus4_box_guard"] = {"latched": True, "state": "runout", "slot": "slot1"}
+    if condition == "exchange":
+        device.colours = SimpleNamespace(phase="cutting", abort=False, file=sd.current_file)
+    if condition in ("busy", "exchange"):
+        gate.locked.append(True)
+    params = {
+        "instance": MACHINE,
+        "sample": 0.9 if condition != "stale" else -5,
+        "action": action,
+        "uid": "request-74" if condition != "wrong_uid" else "another",
+    }
+    commands = []
+    gate.gcode.run_script_from_command = commands.append
+    replies = []
+    req = SimpleNamespace(
+        get_str=params.__getitem__,
+        get_float=params.__getitem__,
+        error=ValueError,
+        send=replies.append,
+        get_client_connection=lambda: SimpleNamespace(is_closed=lambda: False),
+    )
+    handle = gate.handlers["plus4/remote_control"]
+    if command:
+        handle(req)
+        assert replies == [{"accepted": action}]
+        if command == "ABORT":
+            assert device.colours.abort and not commands
+        else:
+            assert commands == [command] and not gate.locked
+        with pytest.raises(ValueError):
+            handle(req)
+    else:
+        with pytest.raises(ValueError):
+            handle(req)
+        assert not commands

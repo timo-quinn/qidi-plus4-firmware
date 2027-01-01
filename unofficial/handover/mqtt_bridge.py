@@ -1,0 +1,137 @@
+"""Optional broker session for the commissioned bridge. No general RPC forwarding."""
+
+import json
+import re
+import sqlite3
+import ssl
+import sys
+import time
+
+if __package__:
+    from . import mqtt_report, printctl
+    from .job_library import Failure
+else:
+    import mqtt_report
+    import printctl
+    from job_library import Failure
+
+
+class Broker:
+    def __init__(self, server, path, jobs):
+        self.server = server
+        self.profile = mqtt_report.read(path)
+        if jobs and (not self.profile.get("focus_topic") or not server.cloud or not server.control):
+            raise ValueError(
+                "Broker job requests need a bound device topic and a trusted job origin"
+            )
+        self.jobs = jobs
+        self.online = False
+
+    def sample(self):
+        sample = mqtt_report.sample(self.server.work)
+        if sample["status"]["plus4_handover"]["instance"] != self.server.instance:
+            raise ValueError("Print service changed")
+        return sample
+
+    def run(self, stop):
+        delay = 2
+        while not stop.is_set():
+            try:
+                mqtt_report.connected(self.profile, stop, self.sample, broker=self)
+            except (ImportError, PermissionError, ssl.SSLError, ValueError, KeyError):
+                print(
+                    "MQTT disabled. Check Paho, TLS, permissions and the commissioned service.",
+                    file=sys.stderr,
+                )
+                return
+            except (RuntimeError, OSError):
+                stop.wait(delay)
+                delay = min(delay * 2, 60)
+            finally:
+                self.online = False
+
+    def handle(self, session, frame):
+        if not self.jobs or not self.online or self.server.closing.is_set():
+            return
+        stamp = frame.get("ts")
+        rpc = frame.get("data")
+        if not (
+            frame.get("event") == "request"
+            and frame.get("serialNumber") == self.profile["serial"]
+            and type(stamp) is int
+            and -1000 <= int(time.time() * 1000) - stamp <= 10000
+            and isinstance(rpc, dict)
+        ):
+            return
+        identity = rpc.get("id")
+        method = rpc.get("method")
+        args = rpc.get("params", {})
+        if not (
+            (type(identity) is int and abs(identity) < 2**53)
+            or (isinstance(identity, str) and re.fullmatch("[A-Za-z0-9_.:-]{1,128}", identity))
+        ):
+            return
+        if not isinstance(method, str) or not re.fullmatch("[a-z_.]{1,80}", method):
+            return
+        reply = {"jsonrpc": "2.0", "id": identity}
+        try:
+            if rpc.get("jsonrpc", "2.0") != "2.0" or not isinstance(args, dict):
+                raise Failure(-32602, "Invalid request")
+            reply["result"] = self.dispatch(method, args, identity)
+        except Failure as exc:
+            reply["error"] = {
+                "code": -32602 if exc.status == 400 else exc.status,
+                "message": "Request refused",
+            }
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            reply["error"] = {"code": -32602, "message": "Invalid parameters"}
+        except (KeyError, sqlite3.Error, RuntimeError, OSError):
+            reply["error"] = {"code": -32603, "message": "Check printer status"}
+        payload = session.envelope("ack", reply)
+        payload["action"] = method
+        session.publish(session.up, payload, qos=1)
+
+    def control(self, action, args, identity):
+        uid = args.get("uid")
+        if (
+            set(args) != {"uid"}
+            or not isinstance(uid, str)
+            or uid == "native"
+            or uid != self.server.cloud.status().get("uid")
+        ):
+            raise Failure(409, "Different remote job")
+        with self.server.library.connect() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS cloud_controls (uid TEXT, request TEXT, PRIMARY KEY(uid,request))"
+            )
+            if not db.execute(
+                "INSERT OR IGNORE INTO cloud_controls VALUES(?,?)", (uid, json.dumps(identity))
+            ).rowcount:
+                raise Failure(409, "Duplicate request")
+        if action == "cancel" and self.server.cloud.cancel(uid):
+            return "ok"
+        sample = self.sample()
+        printctl.request(
+            self.server.work,
+            "plus4/remote_control",
+            instance=self.server.instance,
+            uid=uid,
+            sample=sample["eventtime"],
+            action=action,
+            timeout=3,
+        )
+        return "ok"
+
+    def dispatch(self, method, args, identity):
+        if method in ("printer.print.pause", "printer.print.resume", "printer.print.cancel"):
+            return self.control(method.rsplit(".", 1)[1], args, identity)
+        if method == "printer.print.start":
+            if not args.get("fileurl"):
+                raise Failure(400, "Expected remote job")
+            return self.server.invoke("POST", "/printer/print/start", args)
+        if method == "server.cloud.job" and not args:
+            info = self.server.cloud.status()
+            return {k: v for k, v in info.items() if k != "filename"}
+        if method == "server.mqtt.mqtt_status" and not args:
+            return {"mqtt_status": "online"}
+        raise Failure(-32601, "Unsupported broker operation")

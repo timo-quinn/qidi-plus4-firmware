@@ -114,21 +114,24 @@ def sample(work=printctl.WORK):
     return report
 
 
-def receive(session, topic, message):
-    """Only the provisioned topic can request a filtered status subscription."""
+def receive(session, topic, message, broker=None):
+    """Standalone sessions accept focus only. Job admission requires the bridge."""
     if not topic or message.retain or message.topic != topic or len(message.payload) > 16384:
         return
     try:
         params = json.loads(message.payload.decode("utf8"), object_pairs_hook=unique)
         if isinstance(params, dict):
-            action = params.pop("action", None)
+            action = params.get("action")
             if action in FOCUS:
+                params.pop("action")
                 session.focus(action, params)
+            elif broker and session.up:
+                broker.handle(session, params)
     except (ValueError, TypeError, RecursionError):
         return
 
 
-def connected(profile, stop, query):
+def connected(profile, stop, query, *, broker=None):
     """One clean connection. Never replay queued reports across sessions."""
     import paho.mqtt.client as mqtt
 
@@ -166,7 +169,12 @@ def connected(profile, stop, query):
 
     client.on_connect = accepted
     client.on_subscribe = subscribed
-    client.on_message = lambda client, userdata, msg: receive(session, topic, msg)
+
+    def incoming(client, userdata, msg):
+        if not stop.is_set():
+            receive(session, topic, msg, broker)
+
+    client.on_message = incoming
     started = False
     try:
         client.connect(profile["host"], profile["port"], keepalive=30)
@@ -185,6 +193,8 @@ def connected(profile, stop, query):
                 if not started:
                     session.connect(shard=profile["shard"], user=profile["user"])
                     started = True
+                    if broker:
+                        broker.online = True
                 now = time.monotonic()
                 session.observe(now, sample_data, profile["mapping"], bound=profile["bound"])
                 due = now + 0.5
@@ -192,6 +202,8 @@ def connected(profile, stop, query):
                 session.poll(now)
         return started
     finally:
+        if broker:
+            broker.online = False
         try:
             if started and client.is_connected():
                 # Even a local state error may have reset the session's routes.
