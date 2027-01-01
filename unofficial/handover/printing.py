@@ -357,9 +357,15 @@ def accessories(doc):
             "colours",
             "box_environment",
             "reader_map",
+            "automatic_tags",
         },
         "unknown commissioning field",
     )
+    if "automatic_tags" in doc:
+        require(
+            doc["automatic_tags"] is True and "reader_map" in doc,
+            "Automatic tags need a reader map",
+        )
     if "reader_map" in doc:
         require(
             "slot" in doc and valid_readers(doc["reader_map"]), "Expected commissioned reader pairs"
@@ -379,7 +385,15 @@ def accessories(doc):
         check_colours(doc["colours"], doc["machine"], doc["box"], doc.get("slot"))
     options = {
         key: doc[key]
-        for key in ("panel", "slot", "feed", "colours", "box_environment", "reader_map")
+        for key in (
+            "panel",
+            "slot",
+            "feed",
+            "colours",
+            "box_environment",
+            "reader_map",
+            "automatic_tags",
+        )
         if key in doc
     }
     if "slot" in doc:
@@ -429,6 +443,7 @@ def provision(
     colours=None,
     box_environment=False,
     reader_map=None,
+    automatic_tags=False,
 ):
     from .. import printer, remote_agent
 
@@ -445,6 +460,9 @@ def provision(
     require(type(box_environment) is bool, "expected boolean Box sensor option")
     if box_environment:
         doc["box_environment"] = True
+    require(type(automatic_tags) is bool, "Expected a boolean tag permission")
+    if automatic_tags:
+        doc["automatic_tags"] = True
     if reader_map is not None:
         doc["reader_map"] = reader_map
     if panel is not None:
@@ -563,6 +581,74 @@ def valid_mesh(matrix, size):
     )
 
 
+class TagEvents:
+    """Consume startup or a single observed insertion at most once."""
+
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.starting = True
+        self.previous = None
+        self.pending = []
+        self.previous_time = None
+
+    def reset(self):
+        self.pending.clear()
+        self.previous = None
+        self.starting = False
+
+    def observe(self, now, box, settings, available):
+        if (
+            not available
+            or box.get("online") is not True
+            or box.get("path_occupied") is not False
+            or type(box.get("present")) is not list
+            or type(box.get("lane_changes")) is not list
+        ):
+            self.reset()
+            return None
+        present = tuple(box["present"])
+        counters = tuple(box["lane_changes"])
+        if len(present) != 4 or len(counters) != 4 or any(type(b) is not bool for b in present):
+            self.reset()
+            return None
+        current = (present, counters, box["path_changes"], box["motion_edges"])
+        previous = self.previous
+        self.previous = current
+        if self.previous_time is not None and not 0 <= now - self.previous_time <= 1.5:
+            self.reset()
+            previous = None
+            self.previous = current
+        self.previous_time = now
+        if current != previous:
+            self.pending.clear()
+            kind = "boot" if self.starting else "insert"
+            self.starting = False
+            if settings[kind]:
+                for i, r in enumerate(self.mapping):
+                    if not present[i] or any(
+                        present[j] for j, v in enumerate(self.mapping) if r == v and i != j
+                    ):
+                        continue
+                    if kind == "insert":
+                        if not previous or previous[0][i]:
+                            continue
+                        old = list(present)
+                        old[i] = False
+                        counts = list(counters)
+                        counts[i] -= 1
+                        if previous != (tuple(old), tuple(counts), *current[2:]):
+                            continue
+                    self.pending.append((now, kind, i))
+        if self.pending:
+            stamp, kind, lane = self.pending[0]
+            if not settings[kind] or not 0 <= now - stamp < 5:
+                self.pending.clear()
+            elif now - stamp >= 2:
+                self.pending.pop(0)
+                return lane
+        return None
+
+
 class StationaryTags:
     """One explicit lane on a commissioned, shared reader. No spool rotation."""
 
@@ -570,7 +656,151 @@ class StationaryTags:
         require(devices.slot and valid_readers(mapping), "Invalid Box reader mapping")
         self.printer, self.devices, self.mapping = printer, devices, mapping
         self.last = -1
+        self.settings = None
+        self.labels = {}
         printer.lookup_object("webhooks").register_endpoint("plus4/reader", self.handle)
+
+    def current_labels(self, now):
+        if self.labels:
+            box = self.printer.lookup_object("plus4_box box1").get_status(now)
+            for key, reading in list(self.labels.items()):
+                lane = int(key)
+                if (
+                    box["online"] is not True
+                    or box["present"][lane] is not True
+                    or box["lane_changes"][lane] != reading["counter"]
+                ):
+                    del self.labels[key]
+        return self.labels.copy()
+
+    def activate(self, profile, directory=None):
+        if __package__:
+            from . import reload_store
+        else:
+            import reload_store
+        self.preferences = {
+            key: reload_store.Preference(directory or reload_store.DIRECTORY, profile, "tag-" + key)
+            for key in ("boot", "insert")
+        }
+        self.settings = {key: item.read() is True for key, item in self.preferences.items()}
+        self.events = TagEvents(self.mapping)
+        p = self.printer
+        p.lookup_object("webhooks").register_endpoint("plus4/reader-setting", self.setting)
+
+        def ready():
+            reactor = p.get_reactor()
+            reactor.register_timer(self.poll, reactor.monotonic() + 1)
+
+        p.register_event_handler("klippy:ready", ready)
+
+    def available(self):
+        d = self.devices
+        return (
+            d.preparation["phase"] in ("idle", "complete", "started")
+            and (
+                not d.colours
+                or d.colours.phase in ("idle", "ended")
+                and not d.colours.tools.pending
+            )
+            and (not d.loader or d.loader.phase == "idle")
+            and not self.printer.lookup_object("pause_resume").pause_command_sent
+            and idle(self.printer)
+        )
+
+    def setting(self, req):
+        lookup = self.printer.lookup_object
+        mutex = lookup("gcode").get_mutex()
+        if mutex.test():
+            raise req.error("Printer busy")
+        mutex.lock()
+        try:
+            now = self.printer.get_reactor().monotonic()
+            stamp = req.get_float("sample")
+            name = req.get_str("setting")
+            value = req.get_str("enable")
+            require(
+                req.get_str("instance") == self.devices.instance
+                and self.last < stamp <= now
+                and now - stamp < 2
+                and name in self.preferences
+                and value in ("0", "1")
+                and not req.get_client_connection().is_closed(),
+                "Stale reader preference",
+            )
+            self.last = stamp
+            enabled = value == "1"
+            panel = req.get_str("panel", None)
+            if panel is not None:
+                require(
+                    self.devices.state == "connected"
+                    and lookup("plus4_panel").get_status(now)
+                    == {"profile": "2.1.3", "instance": panel, "job": 0}
+                    and self.settings[name] is not enabled,
+                    "Reader setting or panel changed",
+                )
+            if enabled:
+                guard = lookup("plus4_box_guard")
+                require(
+                    self.available()
+                    and guard.slot is None
+                    and guard.reason is None
+                    and not guard._observe(now, require_filament=False)[1]
+                    and lookup("filament_switch_sensor filament").get_status(now)[
+                        "filament_detected"
+                    ]
+                    is False,
+                    "Expected an idle printer with a clear path",
+                )
+            self.events.reset()
+            try:
+                self.preferences[name].write(enabled)
+            except OSError as exc:
+                self.settings[name] = False
+                raise ValueError("Check reader preference storage") from exc
+            self.settings[name] = enabled
+            req.send(self.settings.copy())
+        except ValueError as exc:
+            raise req.error(str(exc)) from exc
+        finally:
+            mutex.unlock(None, None, None)
+
+    def poll(self, eventtime):
+        import logging
+
+        p = self.printer
+        reactor = p.get_reactor()
+        now = reactor.monotonic()
+        lookup = p.lookup_object
+        mutex = lookup("gcode").get_mutex()
+        if p.get_state_message()[1] != "ready":
+            return reactor.NEVER
+        if not any(self.settings.values()) or mutex.test():
+            self.events.reset()
+            return now + 0.5
+        mutex.lock()
+        try:
+            box = lookup("plus4_box box1").get_status(now)
+            guard = lookup("plus4_box_guard")
+            available = (
+                guard.slot is None
+                and guard.reason is None
+                and self.available()
+                and lookup("filament_switch_sensor filament").get_status(now)["filament_detected"]
+                is False
+            )
+            lane = self.events.observe(now, box, self.settings, available)
+            if lane is not None:
+                evidence = box_evidence(box, lookup("toolhead").get_status(now)["print_time"], None)
+                result = self.scan(now, lane, evidence, lambda: False)
+                self.labels[str(lane)] = dict(result, counter=box["lane_changes"][lane])
+        except Exception as exc:  # noqa: BLE001 - optional reader failures cannot restart the printer
+            logging.getLogger(__name__).warning(
+                "Stationary reader unavailable (%s)", type(exc).__name__
+            )
+            self.events.reset()
+        finally:
+            mutex.unlock(None, None, None)
+        return reactor.monotonic() + 0.5
 
     def handle(self, req):
         mutex = self.printer.lookup_object("gcode").get_mutex()
@@ -587,7 +817,6 @@ class StationaryTags:
 
     def read(self, req):
         p, d = self.printer, self.devices
-        lookup = p.lookup_object
         sample = req.get_float("sample")
         slot = req.get_str("slot")
         require(
@@ -598,29 +827,30 @@ class StationaryTags:
         )
         self.last = sample
         lane = int(slot[-1])
+        self.labels.pop(str(lane), None)
+        if self.settings is not None:
+            self.events.reset()
+        return self.scan(
+            sample, lane, req.get_dict("evidence"), req.get_client_connection().is_closed
+        )
+
+    def scan(self, sample, lane, evidence, closed):
+        p = self.printer
+        lookup = p.lookup_object
         index = self.mapping[lane]
         reader = lookup("plus4_box_rfid reader" + index)
         require(reader.retained and reader.query is not None, "Reader not available")
         guard = lookup("plus4_box_guard")
         epoch = guard.epoch
-        evidence = req.get_dict("evidence")
         box = lookup("plus4_box box1")
 
         def check():
             now = p.get_reactor().monotonic()
             data = box.get_status(now)
             require(
-                not req.get_client_connection().is_closed()
+                not closed()
                 and 0 <= now - sample < 2
-                and d.preparation["phase"] in ("idle", "complete", "started")
-                and (
-                    not d.colours
-                    or d.colours.phase in ("idle", "ended")
-                    and not d.colours.tools.pending
-                )
-                and (not d.loader or d.loader.phase == "idle")
-                and not lookup("pause_resume").pause_command_sent
-                and idle(p)
+                and self.available()
                 and guard.epoch is epoch
                 and guard.slot is None
                 and guard.reason is None

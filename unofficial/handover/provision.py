@@ -119,6 +119,7 @@ def prepare(
     colours=None,
     box_environment=False,
     reader_map=None,
+    automatic_tags=False,
 ):
     if out.exists() or out.is_symlink():
         raise FileExistsError("Use a new output directory")
@@ -193,6 +194,7 @@ def prepare(
         shutil.copyfile(root / "candidate.py", tree / EXTRA)
         if (
             box_environment
+            or automatic_tags
             or reader_map is not None
             or any(
                 item is not None
@@ -213,6 +215,7 @@ def prepare(
                 panel=panel,
                 box_environment=box_environment,
                 reader_map=reader_map,
+                automatic_tags=automatic_tags,
                 slot=slot,
                 feed=feed,
                 colours=colours_from(colours, machine, box, slot) if colours else None,
@@ -242,6 +245,11 @@ if __name__ == "__main__":
         "--box-reader-map",
         help="Measured reader number for each lane A through D, two lanes per reader",
     )
+    parser.add_argument(
+        "--box-auto-tags",
+        action="store_true",
+        help="Allow opt-in stationary scans at startup and insertion",
+    )
     parser.add_argument("--panel", choices=["2.1.3"])
     parser.add_argument("--box-slot", choices=["slot0", "slot1", "slot2", "slot3"])
     parser.add_argument("--feed-calibration", type=Path)
@@ -258,6 +266,7 @@ if __name__ == "__main__":
         panel=args.panel,
         box_environment=args.box_environment,
         reader_map=args.box_reader_map,
+        automatic_tags=args.box_auto_tags,
         slot=args.box_slot,
         calibration=args.feed_calibration,
         trace=args.feed_trace,

@@ -3598,3 +3598,40 @@ def test_stock_read_rfid_projects_only_confirmed_labels(material_client, monkeyp
     del server.catalog.public["colordict"]["4"]
     assert request(path, cmd)[0] == 409
     assert info()["info_from_rfid"] == 0
+
+
+@pytest.mark.parametrize(
+    "setting,command,field",
+    [
+        ("insert", "SET_ENABLE_RFID_READ", "auto_read_rfid"),
+        ("boot", "SET_ENABLE_INIT_READ_RFID", "auto_init_detect"),
+    ],
+)
+def test_reader_settings_require_authority_and_host_confirmation(
+    material_client, monkeypatch, setting, command, field
+):
+    request, calls, status, server = material_client
+    original = printctl.request
+    options = {"insert": False, "boot": False}
+
+    def dispatch(work, method, **params):
+        if method != "plus4/reader-setting":
+            return original(work, method, **params)
+        calls.append(params)
+        options[params["setting"]] = params["enable"] == "1"
+        return options
+
+    monkeypatch.setattr(printctl, "request", dispatch)
+    cmd = {"script": command + ' ENABLE="1"'}
+    path = "/printer/gcode/script"
+    assert request(path, cmd)[0] == 403
+    server.manual_controls = True
+    assert request(path, cmd)[0] == 409
+    status["plus4_handover"]["reader_settings"] = options
+    for extra in ("2", "1 G28", "1\\nM112", "1 ENABLE=1", '"1'):
+        assert request(path, {"script": command + " ENABLE=" + extra})[0] == 400
+    assert not calls
+    assert command in request("/printer/gcode/help")[1]["result"]
+    assert request(path, cmd)[0] == 200
+    assert len(calls) == 1 and calls[0]["setting"] == setting
+    assert request(BOX_QUERY)[1]["result"]["status"]["multi_color_controller"][field] == 1

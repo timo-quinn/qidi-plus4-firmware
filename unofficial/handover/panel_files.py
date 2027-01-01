@@ -373,7 +373,7 @@ BOX_PROGRESS = {
 
 
 class BoxSettings:
-    """Page 133 renders only the confirmed spare-lane preference."""
+    """Page 133 renders only confirmed, commissioned preferences."""
 
     def __init__(self):
         self.view = self.pending = None
@@ -383,29 +383,37 @@ class BoxSettings:
         service = status["plus4_handover"]
         colour = service.get("colour") or {}
         enabled = colour.get("auto_reload") if colour.get("automatic") is True else None
-        # The stock RFID and automatic insertion buttons are not implemented.
-        lines = ["vis b3,0", "vis b4,0"]
-        previous, self.view = self.view, None
-        if type(enabled) is not bool:
-            return lines + ["vis b5,0"], None
-        image = 403 if enabled else 402
-        lines.extend([f"b5.picc={image}", f"b5.picc2={image}", "vis b5,1"])
-        panel = status["plus4_panel"]["instance"]
-        if (
-            catalog.reload_route
-            and service.get("panel") == "connected"
-            and colour.get("phase") in ("idle", "ended")
-            and status["virtual_sdcard"].get("file_path") is None
-        ):
-            self.view = (catalog.reload_route, panel, enabled)
+        tags = service.get("reader_settings") or {}
+        options = {
+            4: ("panel-tag-insert", tags.get("insert"), catalog.box_route),
+            5: ("panel-tag-boot", tags.get("boot"), catalog.box_route),
+            6: ("panel-reload", enabled, catalog.reload_route),
+        }
+        lines = []
+        previous, self.view = self.view, {}
+        for widget, (action, value, route) in options.items():
+            button = f"b{widget - 1}"
+            if type(value) is not bool:
+                lines.append(f"vis {button},0")
+                continue
+            image = 403 if value else 402
+            lines.extend([f"{button}.picc={image}", f"{button}.picc2={image}", f"vis {button},1"])
+            if (
+                route
+                and service.get("panel") == "connected"
+                and (service.get("colour") is None or colour.get("phase") in ("idle", "ended"))
+                and status["virtual_sdcard"].get("file_path") is None
+            ):
+                self.view[widget] = (route, status["plus4_panel"]["instance"], action, value)
         if self.pending:
             if catalog.response[:1] == [self.pending] or stamp >= self.until:
                 self.pending = None
             return lines, None
-        if self.view and previous == self.view and report.get("widget") == 6:
+        selected = self.view.get(report.get("widget"))
+        if selected and previous == self.view and not report.get("discard"):
             self.pending = uuid.uuid4().hex
             self.until = stamp + 5
-            return lines, [self.pending, stamp, panel, "panel-reload", enabled]
+            return lines, [self.pending, stamp, *selected[1:]]
         return lines, None
 
 
@@ -644,8 +652,8 @@ def browse(
             report.pop("widget", None)
         message = None
         if page == 133:
-            route = catalog.reload_route
             lines, message = session.browser.settings.update(status, catalog, report, session.stamp)
+            route = catalog.reload_route if widget == 6 else catalog.box_route
         else:
             route = catalog.box_route
             selection = session.browser.box

@@ -46,6 +46,8 @@ def load_config(config):
         printing.register(printer, profile)
         devices = Accessories(config)
         run_log.install(printer, devices.instance, profile)
+        if devices.tags and config.getboolean("automatic_tags", False):
+            devices.tags.activate(profile)
         if devices.colours:
             devices.colours.restore_reload(profile)
     elif not args.get("debuginput") or args.get("debugoutput") or args.get("apiserver"):
@@ -103,6 +105,7 @@ def print_config(
     colours=None,
     box_environment=False,
     reader_map=None,
+    automatic_tags=False,
 ):
     from unofficial import printer
     from unofficial.stack import prepare, verify
@@ -161,6 +164,8 @@ def print_config(
                 if not valid_readers(reader_map):
                     raise ValueError("Invalid reader map")
                 f.write("reader_map: " + reader_map + "\n")
+                if automatic_tags:
+                    f.write("automatic_tags: True\n")
             if source:
                 f.write("trace_source: " + source + "\n")
         if feed:

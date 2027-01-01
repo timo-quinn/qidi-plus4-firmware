@@ -505,6 +505,7 @@ class Server(ThreadingHTTPServer):
         self.config_view = None
         self.catalog = dashboard.Catalog(filament_catalog) if filament_catalog else None
         self.box_view = box_view.BoxView(filament_presets)
+        self.box_view.catalog = self.catalog
         self.events = bridge_rpc.Notifications()
         self.status_queries = itertools.count()
         initial = self.snapshot(history=True)
@@ -652,6 +653,27 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action in ("panel-tag-boot", "panel-tag-insert"):
+            require(len(args) == 1 and type(args[0]) is bool)
+            name = action.split("-")[-1]
+            with self.exclusive():
+                require(stamp > self.panel_stamp)
+                self.check_panel(
+                    panel, stamp, permission=self.panel_box_service and self.manual_controls
+                )
+                self.panel_stamp = stamp
+                result = printctl.request(
+                    self.work,
+                    "plus4/reader-setting",
+                    instance=self.instance,
+                    setting=name,
+                    panel=panel,
+                    enable="0" if args[0] else "1",
+                    sample=stamp,
+                    timeout=3,
+                )
+                require(result.get(name) is not args[0] and type(result.get(name)) is bool)
+            return
         if action == "panel-reload":
             require(len(args) == 1 and type(args[0]) is bool)
             with self.exclusive():
@@ -787,7 +809,13 @@ class Server(ThreadingHTTPServer):
                         "plus4_run_log": None,
                         "print_stats": None,
                         "webhooks": ["state"],
-                        "plus4_handover": ["instance", "timelapse", "slot", "colour"],
+                        "plus4_handover": [
+                            "instance",
+                            "timelapse",
+                            "slot",
+                            "colour",
+                            "reader_labels",
+                        ],
                     },
                 )
                 self.history.observe(sample)
@@ -1357,6 +1385,13 @@ class Server(ThreadingHTTPServer):
                         )
                 if self.control and type(box_view.reload_setting(report["status"])) is bool:
                     commands[box_view.RELOAD] = "Allow commissioned spare lanes for this profile"
+                if (
+                    self.control
+                    and self.manual_controls
+                    and report["status"]["plus4_handover"].get("reader_settings")
+                ):
+                    for name, setting in box_view.READERS.items():
+                        commands[name] = "Allow stationary tag reads at " + setting
                 if self.readers_available(report["status"]):
                     commands["READ_RFID"] = (
                         "Read one stationary spool on an unambiguous commissioned reader"
@@ -1639,6 +1674,39 @@ class Server(ThreadingHTTPServer):
         else:
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
+                if params["script"].upper().startswith(tuple(box_view.READERS)):
+                    if not self.manual_controls:
+                        raise Failure(403, "Manual Box service is disabled")
+                    match = re.fullmatch(
+                        r'(SET_ENABLE_RFID_READ|SET_ENABLE_INIT_READ_RFID)[ \t]+ENABLE=("?)([01])\2',
+                        params["script"],
+                        re.ASCII | re.IGNORECASE,
+                    )
+                    require(match)
+                    name = match[1].upper()
+                    setting = box_view.READERS[name]
+                    if (
+                        type(
+                            (report["status"]["plus4_handover"].get("reader_settings") or {}).get(
+                                setting
+                            )
+                        )
+                        is not bool
+                    ):
+                        raise Failure(409, "Automatic tag reads not commissioned")
+                    with self.exclusive():
+                        result = printctl.request(
+                            self.work,
+                            "plus4/reader-setting",
+                            instance=self.instance,
+                            setting=setting,
+                            enable=match[3],
+                            sample=report["eventtime"],
+                            timeout=3,
+                        )
+                        require(result.get(setting) is (match[3] == "1"))
+                    self.console.record(name + " ENABLE=" + match[3])
+                    return "ok"
                 if params["script"].upper().startswith("READ_RFID"):
                     match = re.fullmatch(
                         r"READ_RFID[ \t]+SLOT=([0-3])", params["script"], re.IGNORECASE | re.ASCII

@@ -22,6 +22,7 @@ class Accessories:
         self.preparation = {"phase": "idle", "step": None}
         self.timelapse = {"filename": None, "frame": 0}
         self.slot = config.get("slot", None)
+        self.tags = None
         self.reader_map = config.get("reader_map", None)
         self.source = config.get("trace_source", None)
         self.panel = config.get("panel", None)
@@ -81,7 +82,7 @@ class Accessories:
                 from .printing import StationaryTags
             else:
                 from printing import StationaryTags
-            StationaryTags(printer, self, self.reader_map)
+            self.tags = StationaryTags(printer, self, self.reader_map)
         if self.panel:
             self.resume = ResumeGate(printer, self)
             if self.panel != "2.1.3":
@@ -105,7 +106,11 @@ class Accessories:
         colour = self.colours.status() if self.colours else None
         # A separate Klippy query field keeps fault text, material definitions
         # and service tickets out of the reporter's inputs.
+        reader_settings = (
+            self.tags.settings.copy() if self.tags and self.tags.settings is not None else None
+        )
         activity = {
+            "reader_settings": reader_settings,
             "preparation": {"phase": self.preparation["phase"]},
             "feed": {"phase": feed["phase"]} if feed else None,
             "colour": {
@@ -122,6 +127,8 @@ class Accessories:
             "slot": self.slot,
             "trace_source": self.source,
             "reader_map": self.reader_map,
+            "reader_settings": reader_settings,
+            "reader_labels": self.tags.current_labels(eventtime) if self.tags else {},
             "panel": self.state,
             "instance": self.instance,
             "timelapse": self.timelapse.copy(),

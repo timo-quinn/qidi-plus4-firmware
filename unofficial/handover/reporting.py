@@ -280,6 +280,7 @@ class Session:
         inputs = {
             "slot": service.get("slot"),
             "colour": activity.get("colour"),
+            "reader_settings": activity.get("reader_settings"),
             "feed": activity.get("feed"),
             "preparation": activity.get("preparation", {}),
         }

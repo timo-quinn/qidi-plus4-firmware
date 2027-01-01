@@ -270,6 +270,11 @@ features. Older profiles keep their original behaviour.
   host uses its packaged retained-controller protocol adapter. A missing
   FM17550 command or incompatible controller can prevent startup. This
   option does not enable the independent MCU diagnostics or any drive.
+* `--box-auto-tags` with `--box-reader-map` permits separate
+  [stationary reads on startup and insertion](SLICER.md#automatic-stationary-reads).
+  Both switches start off. Enable them only for authorised spools with
+  verified antenna isolation. After enabling a switch, the printer can
+  read tags with the bridge closed. These switches never feed filament.
 * `--box-slot slot0` selects lane A on the retained Box. Slots 1 through 3
   select B through D. The independent host uses the existing polled inputs
   and [runout guard](../box/README.md#supervised-runout-pause). This flag

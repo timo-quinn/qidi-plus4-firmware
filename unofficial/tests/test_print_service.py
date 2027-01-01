@@ -1968,6 +1968,30 @@ def test_reader_configuration_requires_an_explicit_lane_pairing(profile, tmp_pat
         tmp_path, settings, BOX, sha, **printing.accessories(json.loads(data))
     )
     assert "reader_map: 1212" in path.read_text()
+    assert "automatic_tags" not in path.read_text()
+    with pytest.raises(ValueError):
+        printing.accessories({"slot": "slot1", "automatic_tags": True})
+    for invalid in ("True", 1, False):
+        with pytest.raises(ValueError):
+            printing.accessories({"slot": "slot1", "reader_map": "1212", "automatic_tags": invalid})
+    auto = tmp_path / "auto"
+    auto.mkdir()
+    printing.provision(
+        auto,
+        tmp_path / "profile",
+        HOST,
+        MACHINE,
+        BOX,
+        slot="slot1",
+        reader_map="1212",
+        automatic_tags=True,
+    )
+    auto_data = (auto / printing.MANIFEST).read_bytes()
+    assert printing.digest(auto_data) != sha
+    options = printing.accessories(json.loads(auto_data))
+    assert options["automatic_tags"] is True
+    enabled = candidate.print_config(auto, settings, BOX, printing.digest(auto_data), **options)
+    assert "automatic_tags: True" in enabled.read_text()
     config = (path.parent / "box.cfg").read_text()
     assert config.count("[plus4_box_rfid reader") == 2
     assert config.count("retained_protocol: True") == 2
@@ -2091,3 +2115,66 @@ def test_reader_binds_two_samples_to_idle_unambiguous_lane(gate, fault):
             2 if fault == "mismatch" else int(fault in ("counter", "late", "guard"))
         )
     assert not gate.locked
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "boot",
+        "insert",
+        "off",
+        "busy",
+        "bounce",
+        "double",
+        "late",
+        "reconnect",
+        "cancel",
+        "held",
+        "path",
+        "skip",
+    ],
+)
+def test_tag_events_require_fresh_unambiguous_idle_spool(cause):
+    events = printing.TagEvents("1122")
+    box = {
+        "online": True,
+        "present": [False, False, True, False],
+        "motion_edges": 4,
+        "lane_changes": [0, 0, 0, 0],
+        "path_occupied": False,
+        "path_changes": 3,
+    }
+    flags = {"boot": cause == "boot", "insert": cause != "off"}
+
+    def poll(now, idle=True):
+        return events.observe(now, box, flags, idle)
+
+    assert poll(0) is None
+    assert poll(1) is None
+    if cause == "boot":
+        assert poll(2.1) == 2
+        assert poll(4.2) is None
+        return
+    assert poll(2.1) is None
+    if cause == "held":
+        assert poll(3.1) is None
+        return
+    if cause == "reconnect":
+        box["online"] = False
+        assert poll(2.2) is None
+        box["online"] = True
+    box["present"][1] = True
+    box["lane_changes"][1] = 3 if cause == "bounce" else 1
+    if cause == "double":
+        box["present"][0] = True
+        box["lane_changes"][0] = 1
+    if cause == "path":
+        box["path_changes"] += 2
+    assert poll(3, cause != "busy") is None
+    if cause == "cancel":
+        flags["insert"] = False
+    if cause == "skip":
+        box["motion_edges"] += 1
+    assert poll(4) is None
+    assert poll(12 if cause == "late" else 5.2) == (1 if cause == "insert" else None)
+    assert poll(15) is None

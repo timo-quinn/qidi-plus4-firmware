@@ -76,6 +76,19 @@ def load_config(config):
     directory = Path.cwd() / "box-preferences"
     directory.mkdir(mode=0o700)
     run_log.install(printer, devices.instance, config.get("profile"), directory)
+    if devices.tags and config.getboolean("automatic_tags", False):
+        if Path("standalone").read_text() == "standalone-tags-boot":
+            from . import reload_store
+
+            reload_store.Preference(directory, config.get("profile"), "tag-boot").write(True)
+            printer.add_object("plus4_box_rfid reader1", reader)
+        devices.tags.activate(config.get("profile"), directory)
+
+        def insert_tag(gcmd):
+            box = printer.lookup_object(MONITOR)
+            box.on_sample(printer.get_reactor().monotonic(), box.sample & ~2)
+
+        printer.lookup_object("gcode").register_command("SIMULATE_INSERT_TAG", insert_tag)
     if devices.colours:
         devices.colours.restore_reload(config.get("profile"), directory)
     sensor = printer.lookup_object("aht10 box1", None)
@@ -1437,6 +1450,21 @@ def exercise(work, process, guarded):
                 )
                 print("Verified standalone", command, phases, flush=True)
 
+            if case == "standalone-tags-boot":
+                wait(lambda: len(status()["plus4_handover"]["reader_labels"]) == 2, 6)
+                assert status()["plus4_handover"]["reader_settings"] == {
+                    "boot": True,
+                    "insert": False,
+                }
+                assert (work / "reader-count").read_text() == "1111"
+                api(work, "gcode/script", script="SIMULATE_LOSS LANE=1")
+                assert set(status()["plus4_handover"]["reader_labels"]) == {"0"}
+                api(work, "gcode/script", script="SIMULATE_INSERT_TAG")
+                time.sleep(3)
+                assert (work / "reader-count").read_text() == "1111"
+                assert status()["extruder"]["target"] == 0
+                print("Verified stationary startup tags", flush=True)
+                return
             if case == "standalone-tags":
                 from .slicer import Server as Bridge
 
@@ -1480,6 +1508,42 @@ def exercise(work, process, guarded):
                     assert (work / "reader-count").read_text() == "1111"
                     assert status()["extruder"]["target"] == 0
                     assert status()["plus4_box_guard"]["state"] == "disarmed"
+                    bridge.panel_response = []
+                    bridge.refresh_panel()
+                    panel_cycle(work, session, 114, 20, 133)
+                    panel_cycle(work, session, 133, 4)
+                    wait(lambda: bridge.panel_response, 3)
+                    assert bridge.panel_response[1] == "accepted", bridge.panel_response
+                    assert (
+                        bridge.invoke(
+                            "POST",
+                            "/printer/gcode/script",
+                            {"script": 'SET_ENABLE_INIT_READ_RFID ENABLE="1"'},
+                        )
+                        == "ok"
+                    )
+                    assert status()["plus4_handover"]["reader_settings"] == {
+                        "boot": True,
+                        "insert": True,
+                    }
+                    assert (work / "box-preferences" / (SHA + ".tag-boot")).read_bytes() == b"1\n"
+                    time.sleep(0.7)
+                    api(work, "gcode/script", script="SIMULATE_LOSS LANE=1")
+                    time.sleep(0.7)
+                    api(work, "gcode/script", script="SIMULATE_INSERT_TAG")
+                    wait(lambda: (work / "reader-count").read_text() == "111111", 6)
+
+                    def auto_label():
+                        reply = bridge.invoke("GET", "/printer/objects/query", {"box_extras": ""})
+                        return (
+                            reply["status"]["box_extras"]["boxes"][0]["filament_info"][1][
+                                "info_from_rfid"
+                            ]
+                            == 1
+                        )
+
+                    wait(auto_label, 3)
+                    assert status()["extruder"]["target"] == 0
                     print("Verified stationary tags on QIDIStudio and panel", flush=True)
                 return
             if case.startswith("standalone-eject"):
@@ -2393,6 +2457,7 @@ STATION_CASES = (
     "standalone-eject-panel",
     "standalone-eject-stuck",
     "standalone-tags",
+    "standalone-tags-boot",
     "standalone-abort",
     "standalone-slip",
     "standalone-blocked",
@@ -2619,9 +2684,11 @@ def simulate(payload, work, guarded):
             if guarded in ("no-grip", "blocked-tail", "spare-bounce"):
                 (work / guarded).touch()
     config = candidate.print_config(work, profile, BOX, SHA, **options)
-    if (work / "standalone").exists() and (work / "standalone").read_text() == "standalone-tags":
+    if (work / "standalone").exists() and (work / "standalone").read_text().startswith(
+        "standalone-tags"
+    ):
         with config.open("a") as f:
-            f.write("reader_map: 1212\n")
+            f.write("reader_map: 1212\nautomatic_tags: True\n")
     if guarded == "cancel":
         from unofficial.box.config import render_config
 
@@ -2785,6 +2852,7 @@ def simulate(payload, work, guarded):
                 "standalone-eject": {("PB9", 0): 118},
                 "standalone-eject-stuck": {("PB9", 0): 176},
                 "standalone-tags": {},
+                "standalone-tags-boot": {},
                 "standalone-eject-panel": {("PB9", 1): 236, ("PB9", 0): 294},
                 "standalone-abort": {("PB9", 1): 118},
                 "standalone-slip": {("PB9", 1): 236},

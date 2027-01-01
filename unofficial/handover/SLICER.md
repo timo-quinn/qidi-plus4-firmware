@@ -611,8 +611,8 @@ These fields cannot authorise motion, heating or a recovery. Missing or
 invalid input never counts as an online Box. Dryer targets and timers
 remain null. The controller returns an empty `box_warning_info` list as
 in the stock V1 status constructor. Use `plus4_box_guard` for faults and
-the local service status for recovery. Automatic RFID scanning and the
-stock scheduler remain incomplete.
+the local service status for recovery. Rotating RFID scans and the stock
+scheduler remain incomplete.
 
 #### Automatic reload
 
@@ -676,7 +676,7 @@ The printer must be cold, idle and disarmed with no file selected, a clear
 path and inlet, and stable Box inputs. The host issues two reads under the
 Klipper command lock. It checks the original selection, tool timestamp,
 guard, switches and counters around both reads. The complete replies must
-agree. There is no rotation, automatic retry, tag write or boot scan.
+agree. Manual mode never rotates, retries, writes tags or schedules reads.
 
 The bridge receives only the material and palette numbers. It uses
 catalogue vendor 1 by [retained protocol convention](../../analysis/github-releases/qidi-klipper-1.7.0-box-source/box_rfid.py).
@@ -685,7 +685,8 @@ With optional `--filament-presets`, an exact vendor and name match adds
 the preset ID. Otherwise the ID is empty. Temperature ranges are catalogue
 labels only. The nested and flat views set `info_from_rfid` to 1. A
 manual label replaces the tag label. A rescan discards the previous tag
-label, and a lane change, offline Box or bridge restart clears it.
+label. A lane change or offline Box clears it. A bridge restart discards
+manual labels and can recover a current automatic reading from Klippy.
 Moving just a tag may leave every lane switch unchanged. Recheck the
 physical spool before printing. No scan can change the commissioned
 material, tool, temperature, drying or spare settings.
@@ -696,6 +697,39 @@ and tap RFID within ten seconds. The 2.1.3 dispatcher routes widgets
 selected lane (111823–111842). The selected lane and panel identity must
 still match after the scan. This operation works without commissioning
 a heated standalone service route. The bridge still needs manual controls.
+
+#### Automatic stationary reads
+
+Provision `--box-auto-tags` and the [measured reader map](README.md#box-and-panel-options).
+Both switches default to off. The independent host stores separate
+preferences under `/var/lib/plus4-box` for each commissioning digest.
+An absent or malformed preference leaves that switch off. A failed
+write disables that switch in memory. Check storage before restarting
+because the previous on-disk setting may still be present.
+
+Use `--control --manual` with the bridge. The [QIDIStudio commands](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/PrinterTaskDispatcher.cpp#L127-L130)
+accept `ENABLE="1"` or `ENABLE="0"` through `printer.gcode.script`.
+
+| Command | Confirmed controller field | Trigger when enabled |
+| --- | --- | --- |
+| `SET_ENABLE_RFID_READ` | `auto_read_rfid` | One observed insertion edge on an otherwise unchanged Box |
+| `SET_ENABLE_INIT_READ_RFID` | `auto_init_detect` | The first idle sample after the next commissioned Klippy startup |
+
+Only enable reads with a cold idle printer, no selected job and a clear
+disarmed path. Keep unrelated tags away. Use `--filament-catalog` to
+resolve labels. The host checks every half second and requires two
+stable seconds before dispatch. A busy printer, missed observations,
+ambiguous reader, changed inputs, disabled switch or expired five-second
+window discards pending work. A failed read does not trigger retries.
+The same stationary reader and validation rules apply. A person moving
+a tag without a switch transition can leave an old result in the display.
+Inspect the spool and request a manual refresh if unsure.
+
+With `--panel-box-service` the two reader switches also accept changes
+on page 133. The 2.1.3 dispatcher maps widgets 4 and 5 to insertion
+and boot reads (161987–162000). Its renderer assigns pictures 402/403
+to `b3` and `b4` (105473–105560). A changed setting or paired panel
+invalidates an old touch. Neither switch authorises spool movement.
 
 #### Import and label a spool
 
@@ -812,8 +846,8 @@ text locally. Physical appearance and touch timing still need bench checks.
 
 From the Box page, open Settings. The automatic reload switch shows the
 current [commissioned spare preference](#automatic-reload). It is hidden
-without a spare plan. The RFID and automatic insertion switches stay
-hidden. Return to the lane list using the Box button or to Controls
+without a spare plan. The two [RFID switches](#automatic-stationary-reads)
+remain hidden unless automatic stationary reads were commissioned. Return to the lane list using the Box button or to Controls
 using Back.
 
 For attended changes, use `--control --panel-reload`. This shares the

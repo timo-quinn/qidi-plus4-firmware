@@ -200,8 +200,9 @@ Select `multi_color_controller.box` for the complete 441-field dictionary.
 Allow room for the full response on the broker. The 16 KiB input limit
 applies only to inbound requests. The reporter builds the client objects
 from native sensor readings and a summary of the current operation. It
-reports the [reload setting](SLICER.md#automatic-reload) but cannot change
-it. By default `last_load_slot` reflects verified loads observed during
+reports the [reload setting](SLICER.md#automatic-reload) and both
+[reader settings](SLICER.md#automatic-stationary-reads). Subscribers
+cannot change them. By default `last_load_slot` reflects verified loads observed during
 reporting and assigned labels stay local. Fault descriptions,
 service tickets and commissioned material definitions always stay local.
 A missing or invalid lane sample cannot establish a load.

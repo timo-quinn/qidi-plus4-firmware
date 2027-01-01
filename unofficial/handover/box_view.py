@@ -17,6 +17,7 @@ else:
 
 FILE = "filament-0.4.json"
 RELOAD = "SET_ENABLE_AUTO_RELOAD"
+READERS = {"SET_ENABLE_RFID_READ": "insert", "SET_ENABLE_INIT_READ_RFID": "boot"}
 COMMAND = "UPDATE_FILAMENT_INFORMATION"
 ENDPOINT = "multi_color_controller/set_filament_info"
 MONITOR = "plus4_box box1"
@@ -305,6 +306,8 @@ class BoxView:
         self.presets = Presets(path) if path else None
         self.lock = threading.Lock()
         self.labels = {}
+        self.catalog = None
+        self.applied = {}
         self.external = None
         self.last_load = None
         self.last = -1
@@ -394,6 +397,25 @@ class BoxView:
                 for lane, (counter, _) in list(self.labels.items()):
                     if not box["present"][lane] or box["lane_changes"][lane] != counter:
                         del self.labels[lane]
+            if self.catalog and box:
+                for key, reading in service.get("reader_labels", {}).items():
+                    if key not in ("0", "1", "2", "3") or not isinstance(reading, dict):
+                        continue
+                    lane = int(key)
+                    counter = box["lane_changes"][lane]
+                    if (
+                        not box["present"][lane]
+                        or reading.get("counter") != counter
+                        or self.applied.get(lane) == counter
+                    ):
+                        continue
+                    self.applied[lane] = counter
+                    if lane not in self.labels:
+                        try:
+                            _, info = self.tag_label(self.catalog.public, lane, reading)
+                        except Failure:
+                            continue
+                        self.labels[lane] = (counter, info)
             if monitor:
                 return None
             if material is not None or tag is not None:
@@ -474,8 +496,8 @@ class BoxView:
             "box_count": int(bool(box)),
             "enable_box": int(bool(service.get("slot"))),
             "extruder_limit_state": detected,
-            "auto_init_detect": 0,
-            "auto_read_rfid": 0,
+            "auto_init_detect": int((service.get("reader_settings") or {}).get("boot") is True),
+            "auto_read_rfid": int((service.get("reader_settings") or {}).get("insert") is True),
             "auto_reload_detect": int(reload_setting(status) is True),
             "load_retry_num": 0,
         }

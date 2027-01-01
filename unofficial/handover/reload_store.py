@@ -11,17 +11,18 @@ DIRECTORY = Path("/var/lib/plus4-box")
 
 
 class Preference:
-    def __init__(self, directory, profile):
+    def __init__(self, directory, profile, setting="reload"):
         # systemd owns the parent and creates this private StateDirectory.
         info = directory.lstat()
         if (
-            not stat.S_ISDIR(info.st_mode)
+            setting not in ("reload", "tag-boot", "tag-insert")
+            or not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.geteuid()
             or stat.S_IMODE(info.st_mode) != 0o700
             or not re.fullmatch("[0-9a-f]{64}", profile)
         ):
             raise ValueError("Invalid Box preference directory or commission")
-        self.path = directory / (profile + ".reload")
+        self.path = directory / (profile + "." + setting)
         self.saved = None
 
     def read(self):
@@ -48,7 +49,9 @@ class Preference:
                         return self.saved
             finally:
                 os.close(fd)
-        logging.getLogger(__name__).warning("Invalid Box preference, disabling automatic reload")
+        logging.getLogger(__name__).warning(
+            "Invalid Box preference, disabling %s", self.path.suffix
+        )
         return False
 
     def write(self, enabled):
