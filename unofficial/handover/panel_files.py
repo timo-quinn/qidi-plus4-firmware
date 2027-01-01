@@ -41,6 +41,7 @@ class Catalog(NamedTuple):
     adjust_bed: int = 0
     wifi_route: str = ""
     wifi: object = None
+    icons: bool = False
 
 
 def publish(
@@ -63,6 +64,7 @@ def publish(
     adjust_bed=0,
     wifi_route="",
     wifi=None,
+    icons=False,
 ):
     with library.connect() as db:
         db.execute("BEGIN")
@@ -107,6 +109,7 @@ def publish(
                 adjust_bed,
                 wifi_route,
                 wifi,
+                icons,
             ),
         ],
         ensure_ascii=False,
@@ -168,6 +171,8 @@ def read(work, status):
             or catalog.wifi_route
             and not (catalog.network and "wlan0" in catalog.network)
             or not panel_wifi.valid(catalog.wifi)
+            or type(catalog.icons) is not bool
+            or (catalog.icons and not catalog.pictures)
             or type(catalog.adjust_bed) is not int
             or catalog.adjust_bed
             and not (catalog.adjust_route and printing.levelling_temperature(catalog.adjust_bed))
@@ -215,6 +220,17 @@ class Browser:
         self.box = BoxSelection()
         self.settings = BoxSettings()
         self.wifi = panel_wifi.View()
+        self.icons = panel_images.Icons()
+
+    def select(self, catalog, name, revision):
+        self.selection = (name, revision)
+        self.route = catalog.route
+        self.pictures = catalog.pictures
+        self.levelling = catalog.levelling
+        self.level = False
+        self.until = time.monotonic() + 60
+        self.notice = self.request = None
+        self.icons = panel_images.Icons()
 
     def available(self, catalog):
         name, revision = self.selection
@@ -341,13 +357,7 @@ class Browser:
             elif 0 <= widget < 6 and self.index * 6 + widget < len(rows):
                 name, revision = rows[self.index * 6 + widget]
                 if revision:
-                    self.selection = (self.folder + name, revision)
-                    self.route = catalog.route
-                    self.pictures = catalog.pictures
-                    self.levelling = catalog.levelling
-                    self.level = False
-                    self.until = time.monotonic() + 60
-                    self.notice = self.request = None
+                    self.select(catalog, self.folder + name, revision)
                     return self.preview(catalog)
                 else:
                     self.folder += name + "/"
@@ -360,6 +370,9 @@ class Browser:
         for tab in (6, 7):
             lines.extend((f"b{tab}.picc={normal}", f"b{tab}.picc2={pressed}"))
         shown = self.rows[self.index * 6 :][:6]
+        if catalog.icons and self.icons.visible and self.icons.view == (catalog.pictures, shown):
+            # Keep the overlay visible between polls of an unchanged list.
+            lines.pop(0)
         for row in range(6):
             if row < len(shown):
                 name, revision = shown[row]
@@ -701,6 +714,7 @@ ADJUST_PAGES = (95, 14, 15, 16, 61)
 # Origin, widget and confirmed destination of a delayed release.
 NAV_RELEASES = {
     (3, 35, 4),
+    (3, 3, 5),
     (3, 36, 95),
     (35, 36, 95),
     (58, 36, 95),
@@ -879,6 +893,94 @@ def adjust_lines(page, status, browser):
             yield f"q1.picc={pictures[step]}"
 
 
+def home(session, port, work, stop, report, current, pressed):
+    """Refresh a confirmed idle Home and bind a visible thumbnail to one local upload."""
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END
+
+    status = current["status"]
+    catalog = read(work, status)
+    previous = getattr(session, "home", None)
+    if not previous and not (catalog and catalog.pictures):
+        return
+    selection = (
+        next(((name, row[0]) for name, row in catalog.jobs.items() if "/" not in name), None)
+        if catalog and catalog.pictures
+        else None
+    )
+    identity = (
+        (catalog.pictures, selection, session.confirmed) if catalog and catalog.pictures else None
+    )
+    if pressed:
+        if (
+            selection
+            and previous
+            and previous[0] == identity
+            and previous[1]
+            and previous[1].visible
+        ):
+            return browse(
+                session,
+                port,
+                status,
+                current["deadline"],
+                stop,
+                report,
+                catalog,
+                True,
+                work,
+                home_selection=selection,
+            )
+        return
+    if report["events"]:
+        return
+
+    def send(command):
+        if port.in_waiting or stop.is_set() or bench.monotonic() + 0.25 >= current["deadline"]:
+            return False
+        frame = command + END
+        if port.write(frame) != len(frame):
+            raise OSError("Short Home write")
+        report["properties"] += 1
+        return True
+
+    light = status.get("output_pin caselight", {}).get("value")
+    if (
+        type(light) in (float, int)
+        and light in (0, 1)
+        and not (
+            send(f"b0.picc={11 + int(light)}".encode())
+            and send(f"b0.picc2={9 + int(light)}".encode())
+        )
+    ):
+        return
+    if not previous or previous[0] != identity:
+        session.home = (False, None)
+        name = label(selection[0]) if selection else ""
+        for command in (
+            b"vis q0,0",
+            b"vis cp0,0",
+            b"cp0.close()",
+            f't3.txt="{name}"'.encode("ascii"),
+        ):
+            if not send(command):
+                return
+        session.home = (
+            (
+                identity,
+                panel_images.Transfer(work / catalog.pictures, selection[1]) if selection else None,
+            )
+            if identity
+            else None
+        )
+    elif previous[1] and not previous[1].visible:
+        transfer = previous[1]
+        transfer.send(send)
+        report["picture_pending"] = bool(transfer.image)
+        if transfer.visible and not send(b"vis q0,1"):
+            session.home = (False, None)
+
+
 def browse(
     session,
     port,
@@ -893,6 +995,7 @@ def browse(
     box_page=False,
     settings_page=None,
     keyboard=None,
+    home_selection=None,
 ):
     from unofficial.screen import actions, bench
     from unofficial.screen.protocol import END, PAGE_QUERY
@@ -906,11 +1009,15 @@ def browse(
     materials_page = material_page(status) if box_page else None
     adjusting = settings_page in ADJUST_PAGES
     if opening:
+        session.home = None
         session.browser = Browser()
         if settings_page:
             session.browser.route = catalog.adjust_route if adjusting else catalog.diagnostics_route
             session.browser.panel = status["plus4_panel"]["instance"]
         destination = settings_page or (materials_page if box_page else 4)
+        if home_selection:
+            session.browser.select(catalog, *home_selection)
+            destination = 5
         write(f"page {destination}".encode("ascii") + END)
 
     def confirm(page):
@@ -1136,7 +1243,16 @@ def browse(
         for line in lines:
             write(line.encode("ascii") + END)
         count = len(lines)
-        if page == 5 and source != page:
+        if page == 4 and catalog.icons:
+
+            def interrupted():
+                return port.in_waiting or stop.is_set() or bench.monotonic() + 1.1 >= deadline
+
+            shown = browser.rows[browser.index * 6 :][:6]
+            count += browser.icons.refresh(
+                work / catalog.pictures, shown, port, write, interrupted, not report["events"]
+            )
+        elif page == 5 and (opening or source != page):
             browser.transfer = None
             if catalog.pictures:
                 write(b"vis cp0,0" + END)

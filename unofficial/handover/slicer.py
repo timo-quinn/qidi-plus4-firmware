@@ -577,6 +577,7 @@ class Server(ThreadingHTTPServer):
         recording=None,
         panel_files=False,
         panel_thumbnails=False,
+        panel_file_icons=False,
         panel_start=False,
         panel_levelling=False,
         panel_box_service=False,
@@ -769,6 +770,8 @@ class Server(ThreadingHTTPServer):
         if panel_network and not {"wlan0", "eth0"}.intersection(network_interfaces):
             raise ValueError("Panel network view requires eth0 or wlan0")
         self.panel_network = panel_network
+        if panel_file_icons and not panel_thumbnails:
+            raise ValueError("--panel-file-icons requires --panel-thumbnails")
         self.panel_files = panel_files or self.panel_socket or panel_thumbnails or panel_network
         self.panel_start = panel_start
         self.panel_levelling = panel_levelling
@@ -822,7 +825,9 @@ class Server(ThreadingHTTPServer):
             self.inbox = tempfile.TemporaryDirectory(dir=work)
             self.resources.callback(self.inbox.cleanup)
             self.pictures = (
-                panel_images.Publisher(Path(self.inbox.name)) if panel_thumbnails else None
+                panel_images.Publisher(Path(self.inbox.name), icons=panel_file_icons)
+                if panel_thumbnails
+                else None
             )
             self.library = Library(Path(self.inbox.name), library)
             self.accounts = None
@@ -942,6 +947,7 @@ class Server(ThreadingHTTPServer):
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
                 network=addresses,
+                icons=bool(self.pictures and self.pictures.icons),
                 wifi_route=Path(self.inbox.name).name if self.wifi else "",
                 wifi=self.wifi.snapshot
                 if self.wifi and time.monotonic() < self.wifi.until
@@ -3169,7 +3175,12 @@ def main():
     parser.add_argument(
         "--panel-thumbnails",
         action="store_true",
-        help="Enable panel browsing with 272-pixel image previews (requires Pillow)",
+        help="Enable panel browsing with Home and selected job previews (requires Pillow)",
+    )
+    parser.add_argument(
+        "--panel-file-icons",
+        action="store_true",
+        help="Bench only. Transfer 96-pixel file icons to panel RAM with --panel-thumbnails",
     )
     parser.add_argument(
         "--panel-start",
@@ -3480,6 +3491,7 @@ def serve(args, work, key, expected):
         recording=args.timelapse,
         panel_files=args.panel_files,
         panel_thumbnails=args.panel_thumbnails,
+        panel_file_icons=args.panel_file_icons,
         panel_start=args.panel_start,
         panel_box_service=args.panel_box_service,
         panel_reload=args.panel_reload,

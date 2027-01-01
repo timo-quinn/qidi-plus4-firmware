@@ -50,6 +50,10 @@ def replay(tmp_path, monkeypatch, request):
 
         class Display(_Transcript):
             def write(self, frame):
+                if frame.startswith(b"\x3a\xa1\xbb\x44"):
+                    frames.append(frame)
+                    self.pending = b"\xfd" + END
+                    return len(frame)
                 frames.append(frame[:-3])
                 assert frame.endswith(END)
                 return super().write(frame)
@@ -80,7 +84,8 @@ def replay(tmp_path, monkeypatch, request):
     control = level or getattr(request, "param", False) is True
     box = getattr(request, "param", False) == "box"
     reload_control = getattr(request, "param", False) == "reload"
-    pictures = getattr(request, "param", False) == "pictures"
+    icons = getattr(request, "param", False) == "icons"
+    pictures = getattr(request, "param", False) in ("pictures", "icons")
     if pictures:
         pytest.importorskip("PIL.Image")
     with slicer.Server(
@@ -89,6 +94,7 @@ def replay(tmp_path, monkeypatch, request):
         port=0,
         panel_files=True,
         panel_thumbnails=pictures,
+        panel_file_icons=icons,
         control=control or box or reload_control or logs or manual or adjust or wifi,
         wifi=wifi,
         wifi_forget=wifi,
@@ -398,6 +404,82 @@ def test_usb_tabs_preview_start_and_removal(replay, tmp_path, monkeypatch):
     server.refresh_panel()
     assert b't6.txt="NO USB"' in tick(5, 1, 4)[1]
     assert b't0.txt="jobs"' in tick(4, 6)[1]
+
+
+def publish_red(server, name="sample0.gcode"):
+    import io
+
+    image = pytest.importorskip("PIL.Image")
+    output = io.BytesIO()
+    image.new("RGB", (64, 64), (255, 0, 0)).save(output, "PNG")
+    server.library.publish(
+        name, server.work / "fixture", "test", ({}, [(64, 64, output.getvalue())])
+    )
+    server.refresh_panel()
+
+
+@pytest.mark.parametrize("replay", ["pictures"], indirect=True)
+def test_home_artwork_and_revision_bound_preview(replay):
+    tick, server, status = replay
+    publish_red(server)
+    status["output_pin caselight"] = {"value": 0}
+    frames = tick(3)[1]
+    assert b't3.txt="sample0.gcode"' in frames and b"cp0.close()" in frames
+    assert b"b0.picc=11" in frames
+    assert tick(3, 3)[0] == 3
+    status["output_pin caselight"]["value"] = 1
+    server.refresh_panel()
+    frames = tick(3)[1]
+    assert b"b0.picc=12" in frames and b"vis q0,1" in frames and b"vis cp0,1" in frames
+    assert not any(b"cp0" in frame for frame in tick(3)[1])
+    publish_red(server)
+    assert tick(3, 3)[0] == 3
+    assert b"cp0.close()" in tick(3)[1]
+    server.refresh_panel()
+    assert b"vis q0,1" in tick(3)[1]
+    page, frames = tick(3, 3, 5)
+    assert page == 5 and b't1.txt="sample0.gcode"' in frames and not server.panel_response
+    assert tick(5, 0, 4)[0] == 4
+    assert tick(4, 33, 3)[0] == 3
+    assert b"cp0.close()" in tick(3)[1]
+
+
+@pytest.mark.parametrize("replay", ["icons"], indirect=True)
+def test_file_icons_follow_the_visible_revision(replay):
+    tick, server, _ = replay
+    publish_red(server)
+    frames = tick(3, 35, 4)[1]
+    assert b'delfile "ram/file1.jpg"' in frames
+    server.refresh_panel()
+    frames = tick(4)[1]
+    assert any(frame.startswith(b'twfile "ram/file1.jpg",') for frame in frames)
+    packet = next(frame for frame in frames if frame.startswith(b"\x3a\xa1\xbb\x44"))
+    assert packet[12:14] == b"\xff\xd8" and packet[-4:-2] == b"\xff\xd9"
+    assert b"vis q1,1" in frames
+    frames = tick(4)[1]
+    assert not any(frame.startswith(b"twfile") for frame in frames)
+    assert b"vis q1,0" not in frames
+    publish_red(server)
+    assert b'delfile "ram/file1.jpg"' in tick(4)[1]
+    server.refresh_panel()
+    frames = tick(4, 10)[1]
+    assert not any(frame.startswith(b"twfile") for frame in frames)
+    assert b'delfile "ram/file1.jpg"' in frames
+
+
+@pytest.mark.parametrize("replay", ["icons"], indirect=True)
+def test_corrupt_icon_response_cannot_start_a_binary_write(replay):
+    from pathlib import Path
+
+    tick, server, _ = replay
+    publish_red(server)
+    tick(3, 35, 4)
+    folder = Path(server.inbox.name)
+    revision = (folder / "icon.request").read_bytes()
+    (folder / "icon.jpg").write_bytes(revision + b"page 17\xff\xff\xff")
+    frames = tick(4)[1]
+    assert not any(frame.startswith((b"twfile", b"page")) for frame in frames)
+    assert (folder / "icon.request").read_bytes() != revision
 
 
 @pytest.mark.parametrize("replay", ["pictures"], indirect=True)

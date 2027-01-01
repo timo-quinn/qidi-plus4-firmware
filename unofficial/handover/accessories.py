@@ -405,7 +405,7 @@ def panel_session():
             # other complete or partial events back to its normal decoder.
             release = getattr(self, "late_release", None)
             self.late_release = None
-            if (self.page == 35 or release) and not prefix and port.in_waiting:
+            if (self.page in (3, 35) or release) and not prefix and port.in_waiting:
                 from unofficial.screen.protocol import END
 
                 prefix = port.read(1)
@@ -414,20 +414,27 @@ def panel_session():
                     if prefix == release and not port.in_waiting:
                         prefix = b""
                     if (
-                        self.page == 35
-                        and prefix[:2] == bytes([101, 35])
-                        and len(prefix) == 7
-                        and prefix[2] in (3, 6, 7, 8, 9, 13, 35, 36, 37)
+                        len(prefix) == 7
+                        and (
+                            (
+                                self.page == 35
+                                and prefix[:2] == bytes([101, 35])
+                                and prefix[2] in (3, 6, 7, 8, 9, 13, 35, 36, 37)
+                            )
+                            or (self.page == 3 and prefix[:3] == bytes([101, 3, 3]))
+                        )
                         and prefix[3:4] in (b"\x00", b"\x01")
                         and prefix[4:] == END
                     ):
                         events.append(
                             {
                                 "kind": "touch",
-                                "page": 35,
+                                "page": self.page,
                                 "widget": prefix[2],
                                 "type_id": prefix[3],
-                                "intent": {
+                                "intent": "home.preview"
+                                if self.page == 3
+                                else {
                                     3: "heater.edit",
                                     13: "box.open",
                                     35: "files.open",
@@ -1224,6 +1231,8 @@ def cycle(session, port, work, stop):
     quiet_button(session, port, work, stop, report, current, confirmed, before)
     controls(session, port, work, stop, report, current, confirmed, before)
     open_keypad(session, display, stop, current, report, confirmed, before)
+    if report["page"] != 3 or not report["properties"] or not session.confirmed:
+        session.home = None
     if (
         report["page"] in (3, 35, 58)
         and report["properties"]
@@ -1276,6 +1285,12 @@ def cycle(session, port, work, stop):
                     box_page=box,
                     settings_page=page,
                 )
+        if report["page"] == 3:
+            opened = panel_files.home(
+                session, display, work, stop, report, current, pressed(3, "home.preview")
+            )
+            if opened:
+                return opened
     # Only a fresh, isolated press between two confirmed print-page samples.
     # A permission issued after the touch cannot cause motion.
     panel = session.confirmed

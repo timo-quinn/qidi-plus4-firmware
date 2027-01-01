@@ -1,16 +1,19 @@
-"""ColPic 3 for the paired 272-pixel preview. Conversion runs only in the bridge."""
+"""Paired ColPic and RAM JPEG artwork. Conversion runs only in the bridge."""
 
 import base64
 import io
 import re
 import struct
 import tempfile
+import time
 import zlib
 from collections import Counter
 from itertools import groupby
 from pathlib import Path
 
 SIDE = 272
+ICON = 96
+BLOCK = 2034
 MAX_IMAGE = 200 * 1024
 # TJC six-bit symbols start at '0', with '~' replacing the escape character.
 ALPHABET = bytes(range(48, 92)) + b"~" + bytes(range(93, 112))
@@ -54,7 +57,7 @@ def encode(pixels, width):
     return base64.b64encode(raw + bytes(3 - len(raw) % 3)).translate(SYMBOLS)
 
 
-def convert(data):
+def convert(data, *, icon=False):
     """Reject corrupt or oversized previews without rejecting the selected job."""
     from PIL import Image
 
@@ -65,11 +68,23 @@ def convert(data):
             w, h = image.size
             if max(w, h) > 1024 or getattr(image, "is_animated", False):
                 return b""
-            scale = SIDE / max(w, h)
+            side = ICON if icon else SIDE
+            scale = side / max(w, h)
             size = (max(1, round(w * scale)), max(1, round(h * scale)))
             resized = image.convert("RGBA").resize(size)
-            canvas = Image.new("RGB", (SIDE, SIDE))
-            canvas.paste(resized, ((SIDE - size[0]) // 2, (SIDE - size[1]) // 2), resized)
+            canvas = Image.new("RGB", (side, side))
+            canvas.paste(resized, ((side - size[0]) // 2, (side - size[1]) // 2), resized)
+            if icon:
+                # Fit one complete baseline JPEG in a single panel RAM packet.
+                for quality in (85, 65, 40, 30, 25):
+                    if quality <= 30:
+                        canvas = canvas.resize((48, 48)).resize((side, side))
+                    buffer = io.BytesIO()
+                    canvas.save(buffer, "JPEG", quality=quality, optimize=True)
+                    jpeg = buffer.getvalue()
+                    if len(jpeg) <= BLOCK and b"\xff\xff\xff" not in jpeg:
+                        return jpeg
+                return b""
             rgb = canvas.tobytes()
     except (
         Image.DecompressionBombError,
@@ -109,9 +124,9 @@ def read(path, limit):
 
 
 class Publisher:
-    """The bridge converts only the selected revision, keeping one transient image."""
+    """Keep one temporary response per artwork size, keyed by upload revision."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, *, icons=False):
         try:
             from PIL import Image
 
@@ -119,30 +134,39 @@ class Publisher:
         except ImportError as exc:
             raise ValueError("Panel thumbnails require Pillow in the bridge environment") from exc
         self.folder = folder
-        self.last = None
+        self.icons = icons
+        self.last = {}
 
     def refresh(self, library, media):
-        request = read(self.folder / "preview.request", 32)
-        if request == self.last or not re.fullmatch(b"[a-f0-9]{32}", request):
+        self.publish(library, media, "preview")
+        if self.icons:
+            self.publish(library, media, "icon")
+
+    def publish(self, library, media, kind):
+        request = read(self.folder / (kind + ".request"), 32)
+        if request == self.last.get(kind) or not re.fullmatch(b"[a-f0-9]{32}", request):
             return
         picture = b""
         for source in (library, media.library if media and media.online else None):
             if source is None:
                 continue
+            side = ICON if kind == "icon" else SIDE
             with source.connect() as db:
                 rows = db.execute(
                     "SELECT image FROM previews WHERE job=? AND length(image)<=? "
-                    "ORDER BY (width=272 AND height=272) DESC,width*height DESC LIMIT 4",
-                    (request.decode("ascii"), 384 * 1024),
+                    "ORDER BY (width=? AND height=?) DESC,width*height DESC LIMIT 4",
+                    (request.decode("ascii"), 384 * 1024, side, side),
                 ).fetchall()
             for (image,) in rows:
-                picture = convert(image)
+                picture = convert(image, icon=kind == "icon")
                 if picture:
                     break
             if picture:
                 break
-        replace(self.folder / "preview.colpic", request + picture)
-        self.last = request
+        replace(
+            self.folder / ("preview.colpic" if kind == "preview" else "icon.jpg"), request + picture
+        )
+        self.last[kind] = request
 
 
 def valid(image):
@@ -224,3 +248,122 @@ class Transfer:
             self.image = b""
             count += 1
         return count
+
+
+def crc16(data):
+    value = 0xFFFF
+    for byte in data:
+        value ^= byte
+        for _ in range(8):
+            value = (value >> 1) ^ (0xA001 if value & 1 else 0)
+    return struct.pack("<H", value)
+
+
+class InvalidIcon(ValueError):
+    pass
+
+
+def packet(jpeg):
+    if (
+        not 0 < len(jpeg) <= BLOCK
+        or not jpeg.startswith(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00")
+        or b"\xff\xc0\x00\x11\x08\x00\x60\x00\x60\x03" not in jpeg
+        or not jpeg.endswith(b"\xff\xd9")
+        or b"\xff\xff\xff" in jpeg
+    ):
+        raise InvalidIcon("Invalid file icon")
+    return (
+        bytes.fromhex("3aa1bb447ffffe01")
+        + struct.pack("<HH", 0, len(jpeg) + 2)
+        + jpeg
+        + crc16(jpeg)
+    )
+
+
+def upload(port, row, jpeg, interrupted):
+    from unofficial.screen.protocol import END
+
+    if type(row) is not int or not 0 <= row < 6:
+        raise ValueError("Invalid panel row")
+    payload = packet(jpeg)
+
+    def write(data):
+        if port.write(data) != len(data):
+            raise OSError("Short file icon write")
+
+    if interrupted():
+        return False
+    try:
+        write(f'twfile "ram/file{row}.jpg",{len(jpeg)}'.encode("ascii") + END)
+        time.sleep(0.105)
+        if interrupted():
+            raise ValueError("Interrupted panel RAM write")
+        write(payload)
+        reply = b""
+        until = time.monotonic() + 0.6
+        while len(reply) < 8 and time.monotonic() < until:
+            byte = port.read(1)
+            if not byte:
+                break
+            reply += byte
+            if reply.endswith(END):
+                if reply == b"\x05" + END or (reply[0] == 0xFD and len(reply) in (4, 7)):
+                    return True
+                break
+        raise ValueError("Unconfirmed panel RAM write")
+    except (ValueError, OSError):
+        # End binary mode before the session stops. Never retry an uncertain block.
+        write(bytes.fromhex("3aa1bb447ffffe00ffff0000") * 3)
+        raise
+
+
+class Icons:
+    """Only one visible row can have a pending RAM transfer."""
+
+    def __init__(self):
+        self.view = None
+        self.pending = []
+        self.visible = False
+        self.until = 0
+
+    def refresh(self, folder, rows, port, write, interrupted, quiet):
+        from unofficial.screen.protocol import END
+
+        view = (folder.name, rows)
+        if folder.is_symlink() or not folder.is_dir():
+            return 0
+        if self.view != view:
+            self.visible = False
+            self.view = view
+            self.pending = [
+                (i, revision.encode("ascii")) for i, (_, revision) in enumerate(rows) if revision
+            ]
+            for row in range(6):
+                write(f'delfile "ram/file{row}.jpg"'.encode("ascii") + END)
+            self.request(folder)
+            return 6
+        count = 0
+        if self.pending and quiet and not interrupted():
+            row, revision = self.pending[0]
+            result = read(folder / "icon.jpg", 32 + BLOCK)
+            if result.startswith(revision) and result[32:]:
+                try:
+                    if not upload(port, row, result[32:], interrupted):
+                        return 0
+                except InvalidIcon:
+                    pass
+                else:
+                    count += 2
+                    self.visible = True
+            if result.startswith(revision) or time.monotonic() >= self.until:
+                self.pending.pop(0)
+                self.request(folder)
+        if self.visible and not interrupted():
+            write(b"vis q1,1" + END)
+            count += 1
+        return count
+
+    def request(self, folder):
+        if self.pending:
+            replace(folder / "icon.request", self.pending[0][1])
+            self.until = time.monotonic() + 8

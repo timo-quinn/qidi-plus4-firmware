@@ -78,6 +78,56 @@ def test_multicolour_preview_is_bounded():
     assert len(set(actual)) >= 128
 
 
+def test_single_packet_jpeg_and_crc():
+    image = pytest.importorskip("PIL.Image")
+    source = io.BytesIO()
+    import random
+
+    data = random.Random(14)
+    image.frombytes("RGB", (96, 96), bytes(data.randrange(256) for _ in range(96 * 96 * 3))).save(
+        source, "PNG"
+    )
+    jpeg = panel_images.convert(source.getvalue(), icon=True)
+    assert image.open(io.BytesIO(jpeg)).size == (96, 96)
+    assert 0 < len(jpeg) <= 2034
+    assert panel_images.crc16(b"123456789") == b"\x37\x4b"
+    wire = panel_images.packet(jpeg)
+    assert wire[:10] == bytes.fromhex("3aa1bb447ffffe010000")
+    assert int.from_bytes(wire[10:12], "little") == len(jpeg) + 2
+    assert wire[12:-2] == jpeg and wire[-2:] == panel_images.crc16(jpeg)
+    for bad in (b"page 3", jpeg + b"extra", jpeg[:400] + b"\xff\xff\xff" + jpeg[400:], jpeg * 10):
+        with pytest.raises(ValueError):
+            panel_images.packet(bad)
+
+
+@pytest.mark.parametrize(
+    "reply", [b"", b"\x04", b"\x24", b"\xfd\x01", b"\x05", b"\xfd\x00\x00\x00"]
+)
+def test_icon_acknowledgement_or_abort(reply, monkeypatch):
+    from unofficial.screen.protocol import END
+    from unofficial.screen.session import _Transcript
+
+    image = pytest.importorskip("PIL.Image")
+    data = io.BytesIO()
+    image.new("RGB", (64, 64)).save(data, "PNG")
+    jpeg = panel_images.convert(data.getvalue(), icon=True)
+    writes = []
+    port = _Transcript({"events_hex": (reply + END if reply else b"").hex()})
+    port.write = lambda frame: writes.append(frame) or len(frame)
+    monkeypatch.setattr(
+        panel_images, "time", type("Clock", (), {"monotonic": lambda: 1, "sleep": lambda _: None})
+    )
+    assert not panel_images.upload(port, 0, jpeg, lambda: True) and not writes
+    if reply in (b"\x05", b"\xfd\x00\x00\x00"):
+        assert panel_images.upload(port, 0, jpeg, lambda: False)
+        assert len(writes) == 2
+    else:
+        with pytest.raises(ValueError, match="Unconfirmed"):
+            panel_images.upload(port, 0, jpeg, lambda: False)
+        assert len(writes) == 3 and writes[-1] == bytes.fromhex("3aa1bb447ffffe00ffff0000") * 3
+    assert writes[1] == panel_images.packet(jpeg)
+
+
 def test_fit_and_center_png_without_stretching():
     image = pytest.importorskip("PIL.Image")
     png = io.BytesIO()

@@ -637,6 +637,9 @@ def panel_cycle(work, session, page, touch=None, destination=None, *, setting=No
     class Panel(_Transcript):
         def write(self, frame):
             frames.append(frame)
+            if frame.startswith(bytes.fromhex("3aa1bb447ffffe01")):
+                self.pending = b"\x05\xff\xff\xff"
+                return len(frame)
             return super().write(frame)
 
     port = Panel(reply)
@@ -2886,12 +2889,26 @@ def exercise(work, process, guarded):
             png = base64.b64decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
             )
-            with Server(work, "a" * 64, port=0, panel_thumbnails=True) as browser:
+            with Server(
+                work, "a" * 64, port=0, panel_thumbnails=True, panel_file_icons=True
+            ) as browser:
+                browser.library.publish(
+                    "home.gcode", work / "test.gcode", "simulation", ({}, [(1, 1, png)])
+                )
                 browser.library.publish(
                     "parts/test.gcode", work / "test.gcode", "simulation", ({}, [(1, 1, png)])
                 )
                 browser.refresh_panel()
-                assert panel_cycle(work, session, 3, 35, 4)["page"] == 4
+                assert b't3.txt="home.gcode"' + END in panel_cycle(work, session, 3)["frames"]
+                browser.refresh_panel()
+                assert b"vis q0,1" + END in panel_cycle(work, session, 3)["frames"]
+                assert panel_cycle(work, session, 3, 3, 5)["page"] == 5
+                assert panel_cycle(work, session, 5, 0, 4)["page"] == 4
+                browser.refresh_panel()
+                icons = panel_cycle(work, session, 4)["frames"]
+                assert any(frame.startswith(b'twfile "ram/file1.jpg",') for frame in icons)
+                assert b"vis q1,1" + END in icons
+                print("Verified Home and file-list artwork with simulated RAM writes", flush=True)
                 page = panel_cycle(work, session, 4, 0)
                 assert any(frame.startswith(b't0.txt="test.gcode"') for frame in page["frames"])
                 assert panel_cycle(work, session, 4, 0, 5)["page"] == 5

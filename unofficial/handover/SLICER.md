@@ -2161,11 +2161,20 @@ probe trigger, a fresh selection and a complete print for each profile.
 ### Panel thumbnails
 
 Use `--panel-thumbnails` on the slicer bridge to include `--panel-files`
-and request an image on page 5. Install Pillow in the **bridge** Python
+and request images on Home and page 5. Install Pillow in the **bridge** Python
 environment, for example with `python -m pip install Pillow` in the
 dedicated environment above. Leave this option off for text-only viewing.
 It gives the display no permission to start jobs. Only use trusted job
 files and current image decoders.
+
+On idle Home, the companion shows the first top-level local job in name
+order, skipping folders and mounted media. It updates the case light
+button from the confirmed output. Tap a fully displayed picture to open
+that upload's preview. A file replacement invalidates the shortcut. The
+normal print button, permission checks and selection timeout still apply.
+The 2.1.3 `refresh_page_main` routine sets the light on `b0`, the file
+name on `t3` and the artwork on `cp0` with `q0`. The Home click handler
+checks the first file on button 3.
 
 After a confirmed selection, the panel requests the upload revision.
 The bridge prefers a 272 by 272 preview and otherwise tries the largest
@@ -2195,6 +2204,30 @@ channel. No stock encoder or conversion script is distributed.
 [Wire tests](../tests/test_panel_thumbnails.py) and a packaged Klippy
 replay check host output. Physical rendering, transfer timing and panel
 buffer capacity remain unverified.
+
+### File-list icons
+
+On an isolated bench, add `--panel-file-icons` to `--panel-thumbnails`
+to try the six page 4 slots. This separately enables binary transfers
+to the panel's temporary `ram/file0.jpg` through `ram/file5.jpg`.
+It clears those slots when the visible list changes. Leave the option
+off during normal operation until wire timing and display behaviour
+have been verified on the paired resource.
+
+The bridge prefers a 96 by 96 preview and creates a fresh baseline JPEG.
+It reduces detail as needed to fit one 2,034-byte payload. Empty rows,
+unsupported images and stale replies receive no upload. At most one row
+transfers per quiet refresh. A missing or unexpected acknowledgement
+after entering binary mode stops the panel session. The companion sends
+an abort sequence and does not resend the image. Check the screen before
+using the panel again.
+
+In the 2.1.3 export, lines 40700–40788 select the 96-pixel file artwork,
+153875–153930 assign the six RAM filenames and 154138–154274 describe
+the packet sequence. The [wire tests](../tests/test_panel_thumbnails.py)
+check the first packet, CRC-16, interruption and acknowledgement handling.
+The [packaged replay](rehearsal.py) uses a simulated display. It cannot
+verify the physical display's response framing or RAM capacity.
 
 ### Settings tabs on the 2.1.3 panel
 
