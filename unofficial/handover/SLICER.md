@@ -1029,6 +1029,43 @@ started a fresh copy. The packaged Klippy replay below the HTTP layer
 uses file output and no physical heat. Restart and configuration editing
 remain unavailable.
 
+### Print event notifications
+
+On Linux add `--notifier-profile /private/print-events.json` to the bridge.
+Use a private regular file owned by the service user, mode `0600`,
+outside the checkout, runtime and job library. For example, to send
+completion and error reports to a receiver you administer, use
+
+```json
+{
+  "url": "jsons://notify.example.invalid/plus4",
+  "events": ["complete", "error"]
+}
+```
+
+The companion implements the [Apprise JSON](https://appriseit.com/services/json/)
+HTTPS POST format with a fixed title `Plus4`, version `1.0`, type `info`
+and the event name as the message. Use `jsons://` with a DNS hostname
+or IPv4 address, optional port and simple path. The optional `ca` field
+selects an absolute CA certificate file in place of the system trust
+store. No URL credentials, query parameters, redirects, templates,
+attachments, arbitrary messages or changes through the API are supported.
+Only enable this for an endpoint allowed to see when you use the printer.
+
+Select `started`, `paused`, `resumed`, `complete`, `cancelled` and
+`error` individually or set `events` to `["*"]` for all six. A return
+to printing after pause counts as a resume if the filename matches and
+total duration has increased. The name, job ID and other print data
+stay local. The first sample establishes a baseline. A separate worker
+takes up to eight pending events and drops entries older than 30 seconds.
+Delivery is best effort. Polls can miss short transitions. A full queue,
+delivery failure or restart can lose events. There is no retry or replay.
+
+Authenticated clients can query `GET /server/notifiers/list` or
+`server.notifiers.list`. The list is empty by default. The optional
+`plus4` entry shows selected events with the address redacted. It uses
+its own receiver independently of the MQTT and cloud job options.
+
 ### Printer announcements
 
 The local `plus4` feed reports a stopped Box operation, a print history

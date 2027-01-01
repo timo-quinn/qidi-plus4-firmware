@@ -4713,3 +4713,115 @@ def test_announcements_wake_only_for_the_same_incident():
     announcements.dismiss({"entry_id": replacement["entry_id"]})
     announcements.wake(replacement["date"] + 3600)
     assert not announcements.entries(False)
+
+
+@pytest.mark.parametrize(
+    ("filename", "duration", "expected"),
+    [("a", 10, "resumed"), ("b", 10, "started"), ("a", 9, "started"), ("a", 0, "started")],
+)
+def test_notifier_observes_transitions_without_replaying_initial_job(
+    monkeypatch, filename, duration, expected
+):
+    from unofficial.handover import notifier
+
+    monkeypatch.setattr(
+        notifier.mqtt_report,
+        "private_json",
+        lambda _: {"url": "jsons://localhost", "events": ["*"]},
+    )
+
+    def sample(n, state, job="a", seconds=9):
+        return {
+            "eventtime": n,
+            "status": {"print_stats": {"state": state, "filename": job, "total_duration": seconds}},
+        }
+
+    messages = notifier.Notifier(None, sample(1, "printing"))
+    messages.observe(sample(2, "printing"))
+    messages.observe(sample(3, "paused"))
+    messages.observe(sample(2, "error"))
+    messages.observe(sample(4, "printing", filename, duration))
+    messages.observe(sample(5, "complete"))
+    messages.observe(sample(6, "standby"))
+    messages.observe(sample(7, "printing"))
+    messages.observe(sample(8, "cancelled"))
+    messages.observe(sample(9, "error"))
+    assert [messages.pending.get_nowait()[1] for _ in range(6)] == [
+        "paused",
+        expected,
+        "complete",
+        "started",
+        "cancelled",
+        "error",
+    ]
+    assert messages.pending.empty()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"url": "json://localhost"},
+        {"url": "jsons://user:pass@host"},
+        {"url": "jsons://host/../file"},
+        {"url": "jsons://host/notify?verify=no"},
+        {"events": []},
+        {"events": ["*", "error"]},
+        {"events": ["idle"]},
+        {"events": ["paused", "paused"]},
+        {"attach": "/tmp/private"},
+    ],
+)
+def test_notifier_rejects_invalid_profile(monkeypatch, change):
+    from unofficial.handover import notifier
+
+    monkeypatch.setattr(
+        notifier.mqtt_report,
+        "private_json",
+        lambda _: dict({"url": "jsons://localhost", "events": ["*"]}, **change),
+    )
+    with pytest.raises(ValueError):
+        notifier.Notifier(None, {})
+
+
+def test_notifier_routes_require_auth_even_while_disabled(client):
+    request, calls, _, _ = client
+    path = "/server/notifiers/list"
+    assert request(path, key="wrong")[0] == 401
+    assert request(path) == (200, {"result": {"notifiers": []}})
+    assert request("/server/jsonrpc", rpc("server.notifiers.list", {}))[1]["result"] == {
+        "notifiers": []
+    }
+    assert not calls
+
+
+def test_notifier_queue_stays_bounded_and_drops_expired_events(monkeypatch):
+    from unofficial.handover import notifier
+
+    monkeypatch.setattr(
+        notifier.mqtt_report,
+        "private_json",
+        lambda _: {"url": "jsons://localhost", "events": ["complete"]},
+    )
+
+    def sample(n, state):
+        return {"eventtime": n, "status": {"print_stats": {"state": state}}}
+
+    messages = notifier.Notifier(None, sample(1, "standby"))
+    for n in range(2, 42, 2):
+        messages.observe(sample(n, "printing"))
+        messages.observe(sample(n + 1, "complete"))
+    assert messages.pending.qsize() == 8
+    assert all(messages.pending.get_nowait()[1] == "complete" for _ in range(8))
+    stop = threading.Event()
+    posted = []
+
+    def post(event):
+        posted.append(event)
+        stop.set()
+        raise OSError("delivery unavailable")
+
+    monkeypatch.setattr(messages, "post", post)
+    messages.pending.put_nowait((notifier.time.monotonic() - 60, "paused"))
+    messages.pending.put_nowait((notifier.time.monotonic(), "complete"))
+    messages.run(stop)
+    assert posted == ["complete"]

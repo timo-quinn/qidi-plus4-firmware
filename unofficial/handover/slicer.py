@@ -527,6 +527,7 @@ class Server(ThreadingHTTPServer):
         reconnect_job=False,
         mqtt_profile=None,
         device_report_profile=None,
+        notifier_profile=None,
         mqtt_jobs=False,
         mqtt_materials=False,
         mqtt_agent_events=(),
@@ -598,6 +599,15 @@ class Server(ThreadingHTTPServer):
         self.events = bridge_rpc.Notifications()
         self.status_queries = itertools.count()
         initial = self.snapshot(history=True)
+        self.notifier = None
+        if notifier_profile:
+            if os.name != "posix":
+                raise ValueError("Notifications require private POSIX profiles")
+            if __package__:
+                from .notifier import Notifier
+            else:
+                from notifier import Notifier
+            self.notifier = Notifier(notifier_profile, initial)
         self.announcements = Announcements(self.events)
         self.announcements.observe(initial)
         self.host = dashboard.Host(network_interfaces)
@@ -946,6 +956,8 @@ class Server(ThreadingHTTPServer):
                         ],
                     },
                 )
+                if self.notifier:
+                    self.notifier.observe(sample)
                 self.announcements.observe(sample)
                 self.history.observe(sample)
                 self.temperatures.observe(sample)
@@ -989,6 +1001,10 @@ class Server(ThreadingHTTPServer):
             if self.broker
             else None
         )
+        notifications = None
+        if self.notifier:
+            notifications = threading.Thread(target=self.notifier.run, args=(stop,), daemon=True)
+            notifications.start()
         if media:
             media.start()
         if reporter:
@@ -1003,6 +1019,8 @@ class Server(ThreadingHTTPServer):
             stop.set()
             remote_stop.set()
             monitor.join()
+            if notifications:
+                notifications.join(timeout=6)
             if media:
                 media.join()
             if broker:
@@ -1435,6 +1453,7 @@ class Server(ThreadingHTTPServer):
                 "data_store",
                 "sensor",
             ]
+            + (["notifier"] if self.notifier else [])
             + (["webcam"] if self.camera else [])
             + (["timelapse"] if self.recorder else []),
             "failed_components": [],
@@ -1490,6 +1509,9 @@ class Server(ThreadingHTTPServer):
             return "ok"
         if method == "GET" and path == "/server/info":
             return self.server_info()
+        if method == "GET" and path == "/server/notifiers/list":
+            require(not params)
+            return {"notifiers": [self.notifier.public()] if self.notifier else []}
         if method == "GET" and path == "/server/announcements/feeds":
             require(not params)
             return {"feeds": ["plus4"]}
@@ -2523,6 +2545,7 @@ def main():
         type=Path,
         help="Opt in to periodic HTTPS device reports using an operator-provisioned origin",
     )
+    parser.add_argument("--notifier-profile", type=Path, help="Private HTTPS print event profile")
     parser.add_argument("--mqtt-profile", type=Path, help="Read-only MQTT reporting profile")
     parser.add_argument(
         "--mqtt-agent-event",
@@ -2598,6 +2621,7 @@ def main():
         job_ca=args.job_ca,
         reconnect_job=args.reconnect_job,
         mqtt_profile=args.mqtt_profile,
+        notifier_profile=args.notifier_profile,
         device_report_profile=args.device_report_profile,
         mqtt_jobs=args.mqtt_jobs,
         mqtt_materials=args.mqtt_materials,

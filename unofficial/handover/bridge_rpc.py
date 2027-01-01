@@ -18,6 +18,7 @@ LIMIT = 64 * 1024
 READ = {
     "server.info",
     "server.extensions.list",
+    "server.notifiers.list",
     "server.announcements.list",
     "server.announcements.feeds",
     "api.qidiclient.files.list",

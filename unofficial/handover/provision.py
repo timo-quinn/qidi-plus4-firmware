@@ -50,6 +50,7 @@ RUNTIME = (
     "mqtt_bridge.py",
     "mqtt_report.py",
     "device_report.py",
+    "notifier.py",
     "studio.py",
     "premount.sh",
     "initramfs-hook.sh",

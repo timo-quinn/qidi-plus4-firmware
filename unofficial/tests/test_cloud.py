@@ -755,3 +755,61 @@ def test_bound_status_report_isolated_failure_and_revocation(
         finally:
             stop.set()
             worker.join(5)
+
+
+def test_print_notifier_delivers_only_selected_changes(tmp_path, source, bench):
+    profile = tmp_path / "notice.json"
+    profile.write_text(
+        json.dumps(
+            {
+                "url": source.origin.replace("https:", "jsons:") + "/notify",
+                "events": ["started", "complete"],
+                "ca": str(source.ca),
+            }
+        )
+    )
+    profile.chmod(0o600)
+    with bench.server(source.origin, source.ca, notifier_profile=profile) as server:
+        info = server.invoke("GET", "/server/notifiers/list", {})
+        assert info["notifiers"] == [
+            {
+                "name": "plus4",
+                "url": "jsons://redacted",
+                "events": ["started", "complete"],
+                "title": "Plus4",
+                "body": None,
+                "body_format": "text",
+                "attach": None,
+            }
+        ]
+        assert "notifier" in server.server_info()["components"]
+        source.status = 302
+        bench.state["print_stats"].update(
+            state="printing", filename="private.gcode", total_duration=4
+        )
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+        thread.start()
+        try:
+            for _ in range(100):
+                if source.requests:
+                    break
+                time.sleep(0.05)
+            assert len(source.requests) == 1
+            assert server.invoke("GET", "/server/info", {})["klippy_connected"]
+            bench.state["print_stats"].update(state="complete")
+            for _ in range(100):
+                if len(source.requests) >= 2:
+                    break
+                time.sleep(0.05)
+        finally:
+            server.shutdown()
+            thread.join(8)
+            assert not thread.is_alive()
+    assert [url for url, _, _ in source.requests] == ["/notify", "/notify"]
+    assert [event for _, event, _ in source.requests] == [
+        {"version": "1.0", "title": "Plus4", "type": "info", "message": name}
+        for name in ("started", "complete")
+    ]
+    for _, _, headers in source.requests:
+        assert not {"authorization", "x-api-key"} & {h.lower() for h in headers}
+    assert not bench.called and not bench.controls
