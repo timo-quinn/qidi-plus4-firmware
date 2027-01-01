@@ -101,9 +101,10 @@ def read(path):
 
 
 def sample(work=printctl.WORK):
-    fields = {
-        name: list(keys) for name, keys in reporting.PUBLIC.items() if name in printctl.OBJECTS
-    }
+    fields = {name: list(keys) for name, keys in reporting.PUBLIC.items()}
+    # The job route uses the supplied ID, never the local filename. Keep
+    # this identifier out of the user-selectable focus fields.
+    fields["print_stats"].append("uid")
     fields["plus4_handover"] = ["instance"]
     return printctl.request(work, "objects/query", objects=fields, timeout=3)
 

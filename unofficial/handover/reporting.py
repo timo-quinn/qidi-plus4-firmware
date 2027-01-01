@@ -14,6 +14,24 @@ PUBLIC = {
     "print_stats": ("state", "total_duration", "print_duration", "filament_used", "info"),
     "virtual_sdcard": ("progress", "is_active", "file_position", "file_size"),
     "display_status": ("progress",),
+    "gcode_move": ("speed_factor", "extrude_factor"),
+    "fan": ("speed",),
+    "fan_generic auxiliary_cooling_fan": ("speed",),
+    "fan_generic chamber_circulation_fan": ("speed",),
+    "temperature_fan adaptive_board_fan": ("temperature", "target", "speed"),
+    **{
+        "temperature_sensor " + name: ("temperature",)
+        for name in (
+            "chamber_guard",
+            "chamber_probe",
+            "mainboard_mcu",
+            "toolhead_mcu",
+            "host",
+            "box1",
+            "heater_temp_a_box1",
+            "heater_temp_b_box1",
+        )
+    },
     "pause_resume": ("is_paused",),
     "webhooks": ("state",),
     "toolhead": ("position", "homed_axes"),
@@ -105,7 +123,7 @@ class Session:
         if event == "summary":
             data["bind"] = bound
         elif event == "jobState":
-            data["job"] = {"uid": uid or "", "failCause": fail_cause or ""}
+            data["job"] = {"uid": uid or "native", "failCause": fail_cause or ""}
         self.current = ((event, state, online, bound if event == "summary" else None), data)
         self.due = now + 1
         self.deadline = None

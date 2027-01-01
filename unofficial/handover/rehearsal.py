@@ -553,7 +553,16 @@ def reporting_check(work):
 
     session = Session(Broker(), serial="example", version="sim", ver="test", clock=lambda: 100)
     session.connect(shard="test", user="viewer")
-    session.focus("focus.start", {"expireAt": 110000, "objects": {"print_stats": ["state"]}})
+    session.focus(
+        "focus.start",
+        {
+            "expireAt": 110000,
+            "objects": {
+                "print_stats": ["state"],
+                "temperature_sensor chamber_probe": ["temperature"],
+            },
+        },
+    )
     for now in (0, 1, 1.1):
         status = sample(work)
         assert "filename" not in status["status"]["print_stats"]
@@ -561,11 +570,14 @@ def reporting_check(work):
     session.close()
     assert len(sent) == 4
     assert sent[1][0] == "u/viewer" and sent[1][1]["data"]["status"] == {
-        "print_stats": {"state": "paused"}
+        "print_stats": {"state": "paused"},
+        "temperature_sensor chamber_probe": {"temperature": 22.0},
     }
-    assert sent[2][0] == "up/test" and sent[2][1]["data"]["job"]["uid"] == "" and sent[2][2] == 1
+    assert (
+        sent[2][0] == "up/test" and sent[2][1]["data"]["job"]["uid"] == "native" and sent[2][2] == 1
+    )
     assert sent[3] == ("up/test", {"server": "offline"}, 0, True)
-    print("Verified focused status and paused job summary without UID", flush=True)
+    print("Verified focused temperatures and native job summary without a cloud UID", flush=True)
 
 
 def exercise(work, process, guarded):

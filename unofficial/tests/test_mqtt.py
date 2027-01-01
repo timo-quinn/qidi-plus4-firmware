@@ -105,6 +105,9 @@ def test_sample_never_queries_arbitrary_fields(monkeypatch):
         assert objects["plus4_handover"] == ["instance"]
         assert "filename" not in objects["print_stats"]
         assert "temperature" in objects["extruder"]
+        assert objects["display_status"] == ["progress"]
+        assert objects["temperature_sensor chamber_guard"] == ["temperature"]
+        assert "uid" in objects["print_stats"]
         assert "configfile" not in objects
         return {"status": {}}
 
@@ -207,6 +210,7 @@ def test_authenticated_tls_broker_round_trip(broker):
         assert inbox.get(timeout=5) == ("up/test", {"server": "online"}, 0)
         topic, msg, qos = inbox.get(timeout=6)
         assert topic == "up/test" and qos == 1 and msg["event"] == "jobState"
+        assert msg["data"]["job"]["uid"] == "native"
         assert msg["data"]["workState"] == "busy" and "private" not in str(msg)
 
         def focus(action, **params):

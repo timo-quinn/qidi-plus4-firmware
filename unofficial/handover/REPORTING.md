@@ -105,9 +105,16 @@ The `up/<shard>` route carries retained presence and debounced summaries.
 The publisher waits one quiet second, then requires a QoS 1 acknowledgement
 within five seconds before remembering a summary. Failure triggers another
 attempt after five seconds within the five-minute retry window. A newer
-transition supersedes a retry. Missing local job UIDs produce an empty
-field. The `u/<userId>` route receives focused `printer_subscribe_status`
-updates. The first nonempty sample bypasses rate limiting. Later samples
+transition supersedes a retry. The job summary uses the supplied
+`print_stats.uid` when present and [the stock `native` fallback](../../docs/firmware/FIRMWARE-2.1.3-MQTT.md#where-to-fix-it)
+when absent or empty. The fallback identifies a local job and is shared
+by successive prints. It cannot correlate jobs across a cloud service.
+
+The `u/<userId>` route receives focused `printer_subscribe_status`
+updates. A client may select printing speed and extrusion factors, fan
+speeds, printer and Box temperatures and display progress. The reporter
+uses virtual SD progress when the display object is absent. Neither the
+job UID nor the display message is available through focus. The first nonempty sample bypasses rate limiting. Later samples
 send changed fields, periodic full snapshots and explicit full requests.
 
 ## Evidence and limits
@@ -124,7 +131,7 @@ presence payloads against an authorised service before deployment.
 [Session tests](../tests/test_reporting.py) use an in-memory client.
 The [print replay](rehearsal.py) samples a paused virtual SD job in packaged
 Klippy through the reporter's field selection and checks that it can
-report without a UID. [Transport tests](../tests/test_mqtt.py) use TLS,
+report a chamber reading and the local fallback without a cloud UID. [Transport tests](../tests/test_mqtt.py) use TLS,
 a disposable password file and a second client on a loopback Mosquitto
 broker. Install Mosquitto, `mosquitto_passwd`, OpenSSL and the repository
 test dependencies on Linux to run them. These checks exercise the

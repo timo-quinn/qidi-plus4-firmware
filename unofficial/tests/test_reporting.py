@@ -45,7 +45,11 @@ def test_debounce_retry_without_missing_uid_and_bound_only_summary(session):
         "version": "test",
         "ts": 1234000,
         "event": "jobState",
-        "data": {"online": True, "workState": "printing", "job": {"uid": "", "failCause": ""}},
+        "data": {
+            "online": True,
+            "workState": "printing",
+            "job": {"uid": "native", "failCause": ""},
+        },
     }
     s.poll(6.25)
     s.poll(11.24)
@@ -174,7 +178,7 @@ def test_observe_live_status_once_per_transition(session):
     assert [row[0] for row in broker.sent] == ["u/abc", "up/a1"]
     fields = broker.sent[0][1]["data"]["status"]
     assert fields == {"print_stats": {"state": "printing"}, "display_status": {"progress": 0.5}}
-    assert broker.sent[1][1]["data"]["job"]["uid"] == ""
+    assert broker.sent[1][1]["data"]["job"]["uid"] == "native"
     broker.ack = True
     state["status"]["webhooks"]["state"] = "shutdown"
     s.observe(2, state, mapping, bound=True)
@@ -209,3 +213,36 @@ def test_publish_failure_can_be_superseded_and_new_session_resends(session, monk
     s.changed(8, "jobState", "paused", uid="abc", fail_cause="blocked")
     s.poll(9)
     assert broker.sent[-1][0] == "up/b2" and broker.sent[-1][1]["event"] == "jobState"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, "native"), ("", "native"), ("batch-173", "batch-173")]
+)
+def test_job_identity_and_focused_hardware_status(session, value, expected):
+    s, broker = session
+    report = sample(100)
+    report["status"].update(
+        {
+            "plus4_handover": {"instance": "example"},
+            "webhooks": {"state": "ready"},
+            "display_status": {"progress": 0.75, "message": "private"},
+            "temperature_sensor chamber_guard": {"temperature": 38.2, "private": 23},
+            "temperature_fan adaptive_board_fan": {"temperature": 43, "target": 40, "speed": 0.4},
+            "fan": {"speed": 0.7},
+            "gcode_move": {"speed_factor": 0.8, "extrude_factor": 1.1, "position": [123]},
+        }
+    )
+    report["status"]["print_stats"]["uid"] = value
+    wanted = {
+        "display_status": {"progress": 0.75},
+        "temperature_sensor chamber_guard": {"temperature": 38.2},
+        "temperature_fan adaptive_board_fan": {"temperature": 43, "target": 40, "speed": 0.4},
+        "fan": {"speed": 0.7},
+        "gcode_move": {"speed_factor": 0.8, "extrude_factor": 1.1},
+    }
+    s.focus("focus.start", {"expireAt": 1239000, "objects": {key: [] for key in wanted}})
+    for tick in (0, 1):
+        s.observe(tick, report, {"printing": ("jobState", "busy")}, bound=True)
+    assert broker.sent[0][1]["data"]["status"] == wanted
+    assert broker.sent[1][1]["data"]["job"]["uid"] == expected
+    assert "private" not in str(broker.sent)
