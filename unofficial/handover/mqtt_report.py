@@ -136,19 +136,43 @@ def sample(work=printctl.WORK):
     return report
 
 
+def focus_request(session, frame):
+    """Recognise focus traffic before job dispatch. Never flatten an RPC."""
+    data = frame.get("data", {})
+    outer = frame.get("action")
+    inner = data.get("action") if isinstance(data, dict) else None
+    if outer not in FOCUS and inner not in FOCUS:
+        return False
+    # A stock client can put the action and timing fields alongside or
+    # inside data. Refuse conflicting envelopes instead of choosing a side.
+    if not isinstance(data, dict) or frame.keys() & data.keys() or "data" in data:
+        return True
+    params = {**frame, **data}
+    if (
+        "method" in params
+        or params.get("event", "request") != "request"
+        or ("serialNumber" in params and params["serialNumber"] != session.identity["serialNumber"])
+    ):
+        return True
+    params.pop("data", None)
+    action = params.pop("action")
+    session.focus(action, params)
+    return True
+
+
 def receive(session, topic, message, broker=None):
     """Standalone sessions accept focus only. Job admission requires the bridge."""
     if not topic or message.retain or message.topic != topic or len(message.payload) > 16384:
         return
     try:
         params = json.loads(message.payload.decode("utf8"), object_pairs_hook=unique)
-        if isinstance(params, dict):
-            action = params.get("action")
-            if action in FOCUS:
-                params.pop("action")
-                session.focus(action, params)
-            elif broker and session.up:
-                broker.handle(session, params)
+        if (
+            isinstance(params, dict)
+            and not focus_request(session, params)
+            and broker
+            and session.up
+        ):
+            broker.handle(session, params)
     except (ValueError, TypeError, RecursionError):
         return
 

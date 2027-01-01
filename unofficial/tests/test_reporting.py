@@ -334,3 +334,46 @@ def test_box_focus_never_forwards_an_unverified_client_object(session):
         token, 0, {"status": {"multi_color_controller": {"box": {"private": 1}}}, "eventtime": 4}
     )
     assert not broker.sent
+
+
+@pytest.mark.parametrize("fields", [None, [], ["state"]])
+def test_stock_focus_objects_wrapper_filters_even_all_fields(session, fields):
+    s, broker = session
+    token = s.focus(
+        "focus.start",
+        {
+            "objects": {"objects": {"print_stats": fields, "virtual_sdcard": None}},
+            "expireAt": 1239000,
+        },
+    )
+    state = sample(200)
+    state["status"]["print_stats"].update(uid="private", message="private", filament_used=28)
+    assert s.report(token, 0, state)
+    _, packet, _, _ = broker.sent.pop()
+    stats = {"state": "printing"}
+    if not fields:
+        stats["filament_used"] = 28
+    assert packet["data"]["status"] == {"print_stats": stats, "virtual_sdcard": {"progress": 0.5}}
+    assert "private" not in str(packet)
+
+
+@pytest.mark.parametrize(
+    "objects",
+    [
+        {"objects": {}},
+        {"objects": None},
+        {"objects": {"objects": {"extruder": []}}},
+        {"objects": {"print_stats": ["uid"]}},
+        {"objects": {"plus4_handover": None}},
+        {"objects": {"virtual_sdcard": ["file_path"]}},
+        {"objects": {"extruder": False}},
+        {"objects": {"extruder": []}, "print_stats": []},
+    ],
+)
+def test_invalid_stock_focus_does_not_replace_selection(session, objects):
+    s, broker = session
+    before = s.focus("focus.start", {"objects": {"extruder": ["temperature"]}, "expireAt": 1239000})
+    with pytest.raises(ValueError):
+        s.focus("focus.start", {"expireAt": 1239000, "objects": objects})
+    assert s.report(before, 0, sample(201))
+    assert broker.sent.pop()[1]["data"]["status"] == {"extruder": {"temperature": 201}}

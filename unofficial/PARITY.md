@@ -190,6 +190,11 @@ and blocked its reuse. Local printer status remained available. The
 test advanced a synthetic timer and supplied an interface fixture.
 It exercised neither the vendor cloud nor P2P.
 
+A local TLS test sent a wrapped `focus.start` request with the 2.1.3
+`objects.objects` selection. The bound user received the simulated
+`print_stats.state` without the private filename. Session tests cover
+renewal, full refresh and rejection of mixed RPC and focus messages.
+
 Touchscreen replays covered page 29 export, pages 51 and 52, a lost
 reply, a stale request, a changed panel, a missing mount, a redirected
 output directory and a write failure. A separate Python 3.7 container

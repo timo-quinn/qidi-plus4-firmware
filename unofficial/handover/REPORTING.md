@@ -64,9 +64,29 @@ python3 -m venv "$HOME/plus4-reporter"
 "$HOME/plus4-reporter/bin/python" -IB /usr/local/lib/plus4-handover/mqtt_report.py "$HOME/plus4-report.json"
 ```
 
-A focus request is a JSON object with `action` set to `focus.start`,
-`focus.renew` or `focus.full` and the corresponding fields below at
-the top level. Start requires a future `expireAt` and an `objects` map.
+A focus request uses `focus.start`, `focus.renew` or `focus.full`.
+For example, supply a future `expireAt` in epoch milliseconds and a field
+selection under `objects.objects`. Replace the example expiry before use.
+
+```json
+{
+  "event": "request",
+  "serialNumber": "example",
+  "data": {
+    "action": "focus.start",
+    "expireAt": 1893456000000,
+    "objects": {"objects": {"extruder": ["temperature"], "print_stats": null}}
+  }
+}
+```
+
+The request can also use top-level fields and the original direct
+`objects` map. Each field can appear only once across the envelope and
+`data`. If present, `serialNumber` must match the configured printer and
+`event` must be `request`. A focus message cannot include a method call.
+Both `null` and `[]` select every permitted field of one object. Private
+fields remain excluded even when all fields are selected.
+
 The client drops retained messages delivered on subscription. It samples
 roughly every half second and reopens a clean connection on transient
 transport loss with a two to sixty second backoff. Each retry reloads
@@ -353,8 +373,10 @@ The [2.1.3 routine index](../../analysis/firmware/2.1.3/mqtt-routines.csv)
 covers the MQTT dispatcher. The static export assigns the device request
 topic and shard response route in `decompiled.c` lines 69132–69201 and
 4346–4418. `coroutines.c` lines 46181–47133 show dispatch, the `ack`
-wrapper and nested request fields. Lines 48830–48960 cover renewal
-timing. The request event, timestamp checks, mandatory UID for controls,
+wrapper and nested request fields. Lines 46778–46909 handle a dictionary
+in `data` when the outer message has no method. Lines 48830–48960 cover
+renewal timing. Lines 50022–50108 make two successive `objects` lookups
+and store the second result as `focus_objects`. The request event, timestamp checks, mandatory UID for controls,
 action value and error conventions here are independent assumptions.
 [Bridge tests](../tests/test_cloud.py) use a loopback TLS broker, HTTPS
 source and a simulated printer endpoint. They check acknowledgement IDs,

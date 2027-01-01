@@ -1016,8 +1016,9 @@ def remote_start(work, lanes):
 
 def reporting_check(work, uid="native"):
     import json
+    from types import SimpleNamespace
 
-    from .mqtt_report import sample
+    from .mqtt_report import receive, sample
     from .reporting import Session
 
     sent = []
@@ -1032,15 +1033,18 @@ def reporting_check(work, uid="native"):
 
     session = Session(Broker(), serial="example", version="sim", ver="test", clock=lambda: 100)
     session.connect(shard="test", user="viewer")
-    session.focus(
-        "focus.start",
-        {
-            "expireAt": 110000,
-            "objects": {
-                "print_stats": ["state"],
-                "temperature_sensor chamber_probe": ["temperature"],
-            },
-        },
+    packet = {
+        "action": "focus.start",
+        "expireAt": 110000,
+        "objects": {"print_stats": ["state"], "temperature_sensor chamber_probe": ["temperature"]},
+    }
+    if uid != "native":
+        packet["objects"] = {"objects": packet["objects"]}
+        packet = {"event": "request", "serialNumber": "example", "data": packet}
+    receive(
+        session,
+        "d/fixture",
+        SimpleNamespace(topic="d/fixture", retain=False, payload=json.dumps(packet).encode()),
     )
     for now in (0, 1, 1.1):
         status = sample(work)

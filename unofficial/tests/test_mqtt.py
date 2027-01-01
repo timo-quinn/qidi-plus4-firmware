@@ -165,6 +165,21 @@ def test_authenticated_tls_broker_round_trip(broker):
         assert topic == "u/example" and msg["data"]["status"] == {"extruder": {"temperature": 211}}
         focus("focus.full")
         assert inbox.get(timeout=4)[1]["data"] == msg["data"]
+        frame = {
+            "event": "request",
+            "serialNumber": broker["serial"],
+            "data": {
+                "action": "focus.start",
+                "expireAt": int(time.time() * 1000) + 20000,
+                "objects": {"objects": {"print_stats": None}},
+            },
+        }
+        observer.publish("d/fixture", json.dumps(frame), qos=1).wait_for_publish(3)
+        topic, wrapped, _ = inbox.get(timeout=4)
+        assert topic == "u/example" and wrapped["data"]["status"] == {
+            "print_stats": {"state": "printing"}
+        }
+        assert "private" not in str(wrapped)
         state["plus4_handover"].update(
             slot="slot0",
             box_activity={"colour": {"automatic": True, "phase": "idle", "auto_reload": False}},
@@ -582,3 +597,77 @@ def test_mqtt_model_config_requires_private_binding_and_model_files(monkeypatch,
     server = SimpleNamespace(model_config={} if missing == "models" else {"Plus4": []})
     with pytest.raises(ValueError, match="bound device topic"):
         mqtt_bridge.Broker(server, None, False, models=True)
+
+
+@pytest.mark.parametrize("shape", ["data", "outer-action", "outer-timing", "direct"])
+def test_stock_mqtt_focus_forms_are_read_only(shape):
+    from unofficial.handover import reporting
+
+    messages = []
+    client = SimpleNamespace(
+        publish=lambda topic, payload, **kw: messages.append(json.loads(payload))
+    )
+    s = reporting.Session(client, serial="fixture", version="v1", ver="1", clock=lambda: 100)
+    s.connect(user="bound", shard="test")
+    messages.clear()
+    broker = SimpleNamespace(handle=lambda *_: pytest.fail("Unexpected RPC dispatch"))
+
+    def deliver(action, **fields):
+        frame = {"event": "request", "serialNumber": "fixture"}
+        nested = dict(fields, action=action)
+        if shape == "direct":
+            frame.update(nested)
+        else:
+            if shape == "outer-action":
+                frame["action"] = nested.pop("action")
+            if shape == "outer-timing" and "expireAt" in nested:
+                frame["expireAt"] = nested.pop("expireAt")
+            frame["data"] = nested
+        bridge.receive(
+            s,
+            "d/fixture",
+            SimpleNamespace(topic="d/fixture", retain=False, payload=json.dumps(frame).encode()),
+            broker,
+        )
+
+    deliver("focus.start", expireAt=101000, objects={"objects": {"print_stats": None}})
+    sample = {"status": {"print_stats": {"state": "standby", "uid": "private"}}, "eventtime": 70}
+    assert s.report(s.token, 1, sample)
+    deliver("focus.renew", expireAt=109000)
+    s.clock = lambda: 103
+    deliver("focus.full")
+    assert s.report(s.token, 4, sample)
+    assert [msg["data"]["status"] for msg in messages] == [
+        {"print_stats": {"state": "standby"}}
+    ] * 2
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"action": "focus.full"},
+        {"action": "printer.print.start"},
+        {"method": "printer.print.start"},
+        {"serialNumber": "wrong"},
+        {"objects": {"extruder": []}},
+        {"event": "ack"},
+        {"data": {"action": "focus.start", "method": "printer.print.start"}},
+    ],
+)
+def test_reject_ambiguous_focus_envelopes_before_rpc(extra):
+    calls = []
+    s = SimpleNamespace(
+        identity={"serialNumber": "fixture"}, focus=lambda *args: calls.append(args), up="up"
+    )
+    broker = SimpleNamespace(handle=lambda *args: calls.append(args))
+    packet = {
+        "data": {"action": "focus.start", "expireAt": 101000, "objects": {"objects": {"fan": []}}},
+        **extra,
+    }
+    bridge.receive(
+        s,
+        "d/fixture",
+        SimpleNamespace(topic="d/fixture", retain=False, payload=json.dumps(packet).encode()),
+        broker,
+    )
+    assert not calls

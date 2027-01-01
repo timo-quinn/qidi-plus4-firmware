@@ -103,8 +103,15 @@ def number(params, name, default):
 def selection(objects):
     if not isinstance(objects, dict) or not objects:
         raise ValueError("Missing focus objects")
+    # 2.1.3 reads objects twice. Older bridge profiles use the map directly.
+    if set(objects) == {"objects"}:
+        objects = objects["objects"]
+        if not isinstance(objects, dict) or not objects:
+            raise ValueError("Missing nested focus objects")
     result = {}
     for key, fields in objects.items():
+        if fields is None:
+            fields = []
         if (
             key not in PUBLIC
             or not isinstance(fields, list)
