@@ -506,9 +506,9 @@ def scan(monkeypatch):
     monkeypatch.setitem(sys.modules, "extras.plus4_job_check", job)
 
     def run(commands):
-        return colours.automatic_job(
-            commands.splitlines(True), {"T0": "slot2", "T1": "slot0"}, False, 205
-        )
+        mapping = {"T0": "slot2", "T1": "slot0"}
+        tools, _ = colours.automatic_job(commands.splitlines(True), mapping, False, 205)
+        return [mapping[t] for t in tools]
 
     return run
 
@@ -523,7 +523,7 @@ def test_automatic_scan_includes_all_required_spools(scan):
     "body",
     [
         "",
-        "T1\n",
+        "G1 E1 F90\nT1\n",
         "T0\nT2\n",
         "T0\nM600\n",
         "T0\nPRINT_START BED=50 HOTEND=205\n",
@@ -1151,18 +1151,17 @@ def test_end_unload_pins_actual_last_selection_and_utf8_byte_position(scan, end)
     body = "; café\r\nPRINT_START BED=50 HOTEND=205\r\nT0\nT1\n"
     line = end + "  ; finish\r\n"
     job = body + line + "; footer\n"
-    pin = []
-    colours.automatic_job(
-        job.splitlines(True), {"T0": "slot0", "T1": "slot2"}, False, 205, terminal=pin
+    tools, pin = colours.automatic_job(
+        job.splitlines(True), {"T0": "slot0", "T1": "slot2"}, False, 205
     )
-    assert pin == [(len(body.encode()), len((body + line).encode()), end, "T1")]
+    assert tools == ["T0", "T1"]
+    assert pin == (len(body.encode()), len((body + line).encode()), end, "T1")
     with pytest.raises(ValueError):
         colours.automatic_job(
             (body + "PRINT_END X=0\n" + line).splitlines(True),
             {"T0": "slot0", "T1": "slot2"},
             False,
             205,
-            terminal=[],
         )
 
 
@@ -1177,3 +1176,11 @@ def test_terminal_unload_only_owns_planned_inlet_release():
     with pytest.raises(ValueError), colours.expected_withdrawal(helper):
         pytest.fail("No inlet evidence")
     assert helper.runout_gcode is handler
+
+
+def test_start_on_nonzero_tool_before_motion(scan):
+    assert scan(
+        "PRINT_START BED=50 HOTEND=205\nSET_PRINT_STATS_INFO TOTAL_LAYER=3\nM83\nT1\nT0\nPRINT_END\n"
+    ) == ["slot0", "slot2"]
+    with pytest.raises(ValueError):
+        scan("PRINT_START BED=50 HOTEND=205\nG1 X50 E2 F60\nT1\nPRINT_END\n")

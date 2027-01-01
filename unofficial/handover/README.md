@@ -498,13 +498,17 @@ and purge separately. Include both in the waste and clearance assessment.
    inputs to settle for two seconds. An occupied path cannot establish
    which lane supplied it.
 2. Use `start-auto --job FILE --yes` for a reviewed job. The opening
-   `PRINT_START` hotend target must match the profile. Begin tool
-   selections with `T0`, omit manual pauses and `M600`, and follow the
-   same entry and return requirements as for supervised changes unless
-   you have configured automatic parking below.
-   The service scans the open file and checks the required lanes before
-   feeding. It advances only the mapped `T0` to the inlet, waits for
-   stable inputs and rechecks the file through native SD preflight.
+   `PRINT_START` hotend target must match the profile. Select the first
+   mapped tool before motion and omit `M600`. A nonzero initial selection
+   may follow only `PRINT_START`, layer statistics, `M73`, `G90`, `M82`
+   or `M83`. An explicit `PAUSE` still needs an operator to resume.
+   Use the same entry and return requirements as for supervised changes
+   unless you have configured automatic parking below.
+   The service scans the open file and checks all required lanes before
+   feeding. It loads the first requested tool directly, using an eligible
+   spare if needed. It waits for stable inputs and rechecks the file
+   through native SD preflight. A job using only `T1` needs no spool
+   in the `T0` lane. The commissioned mapping still begins at `T0`.
    `initial_stable` acknowledges the cold feed only. Monitor `status`
    for the rest of the job.
 3. After normal heating, the service moves to the chute, advances the
@@ -941,6 +945,8 @@ step packets for `T1` and the subsequent `T0` spare. The `change-blocked`
 case holds the inlet occupied during the same pause. Only the original
 cold feed may produce Box steps, and the heater targets must return to zero.
 
+The `start-spare` replay requests `T1` with both primary lanes empty.
+Only the assigned `T1` spare may produce forward or reverse packets.
 The `end-normal` and `end-spare` cases verify the final unload after
 a normal job and a recovered runout. They check reverse step packets,
 raw XYZ, the panel title, cleared path, disarmed guard and heater targets.

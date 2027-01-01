@@ -18,7 +18,15 @@ BOX = "/dev/serial/by-id/usb-Klipper_QIDI_BOX_V1_1.1.1_SIMULATED-if00"
 SHA = "a" * 64
 CHANGE_RUNOUT = ("change-loss", "change-blocked")
 SPARE_LOSS = ("spare-loss", "spare-bounce")
-END_UNLOAD = ("end-rebound", "end-spare", "end-blocked", "end-abort", "end-outside", "end-normal")
+END_UNLOAD = (
+    "start-spare",
+    "end-rebound",
+    "end-spare",
+    "end-blocked",
+    "end-abort",
+    "end-outside",
+    "end-normal",
+)
 AUTOMATIC = (
     *END_UNLOAD,
     "outside",
@@ -173,6 +181,8 @@ def load_config(config):
             bits = 0x31 if auto and auto.get("spares") else 0x3C
             if (Path.cwd() / "park-loss").exists():
                 bits = 0x38
+            if (Path.cwd() / "start-spare").exists():
+                bits = 0x33  # Both primary lanes absent, only T1 has a spare
             if auto and auto.get("runout"):
                 bits = 0x30 if "slot3" in devices.colours.profile["lanes"] else 0x38
             box.on_sample(epoch, bits if auto else 0x2C)
@@ -378,6 +388,7 @@ def slicer_request(work, path, body=None, *, studio=False):
 def slicer_start(work, *, studio=False):
     job = (work / "test.gcode").read_bytes()
     if studio:
+        job = job.replace(b"M600\n", b"M0\n")
         job = job.replace(
             b"HOTEND=205\n",
             b"HOTEND=205 CHAMBER=0 EXTRUDER=0\nSET_PRINT_STATS_INFO TOTAL_LAYER=1\nM83\nT0\n",
@@ -536,8 +547,13 @@ def exercise(work, process, guarded):
         assert result["heater_bed"]["target"] == result["extruder"]["target"] == 0
         change = result["plus4_handover"]["colour"]
         if guarded in END_UNLOAD:
-            if guarded in ("end-normal", "end-spare"):
-                slot = "slot2" if guarded == "end-spare" else "slot0"
+            if guarded in ("end-normal", "end-spare", "start-spare"):
+                slot = "slot0" if guarded == "end-normal" else "slot2"
+                if guarded == "start-spare":
+                    assert result["plus4_job"]["initial_tool"] == "T1"
+                    assert result["plus4_job"]["initial_slot"] == "slot2"
+                    assert change["changes"] == 0
+                    print("Verified direct T1 start on spare with T0 absent", flush=True)
                 assert change["unloaded_slot"] == slot and "end_clear" in phases, change
                 assert change["runouts_recovered"] == int(guarded == "end-spare")
                 assert change["phase"] == "ended" and not change["using_spares"]
@@ -832,6 +848,7 @@ def exercise(work, process, guarded):
                 assert panel_cycle(work, session, 53, 0)["action"] == "cancel"
                 print("Verified touchscreen cancellation with dialog", flush=True)
         elif end == "cancel":
+            assert not paused["gcode_macro M600"]["pending"]
             result = slicer_request(
                 work, "/printer/objects/query?print_stats=state&display_status=progress"
             )
@@ -965,7 +982,7 @@ def simulate(payload, work, guarded):
                     "T0": {"T1": 2},
                     "T1": {"T0": 1.25},
                 }
-            if guarded == "park-loss":
+            if guarded in ("park-loss", "start-spare"):
                 options["colours"]["automatic"]["spares"] = {"T1": "slot2"}
                 lanes["slot2"] = dict(lanes["slot0"], slot="slot2")
             if guarded in (
@@ -1016,6 +1033,10 @@ def simulate(payload, work, guarded):
                     "; café\r\nPRINT_START BED=50 HOTEND=205\r\nT0\r\nG90\r\nM83\r\n"
                     f"G1 X{x} Y20 Z1.5 E0.1 F600\r\nEND_PRINT ; test\r\n; footer\r\n"
                 ).encode()
+            )
+        if guarded == "start-spare":
+            job.write_text(
+                "PRINT_START BED=50 HOTEND=205\nSET_PRINT_STATS_INFO TOTAL_LAYER=1\nM83\nT1\nG90\nG1 X24 Y20 Z1.5 E0.1 F600\nPRINT_END\n"
             )
         if guarded == "outside":
             job.write_text(
@@ -1095,6 +1116,8 @@ def simulate(payload, work, guarded):
         expected = {("PC14", 1): 236, ("PC14", 0): 176, ("PB9", 1): 236}
         if guarded in END_UNLOAD:
             expected = {("PC14", 1): 236}
+            if guarded == "start-spare":
+                expected = {("PC12", 1): 236, ("PC12", 0): 176}
             if guarded == "end-spare":
                 expected.update({("PC12", 1): 236, ("PC12", 0): 176})
             if guarded in ("end-normal", "end-rebound"):

@@ -102,21 +102,24 @@ def convert(lines, mode):
     """Consume one complete profile. Fully materialise the result before use."""
     require(mode in ("start", "start-auto"))
     reader = Reader(lines)
-    bed, hotend, chamber = reader.take(
-        rf"PRINT_START BED=({NUMBER}) HOTEND=({NUMBER}) CHAMBER=({NUMBER}) EXTRUDER=0"
+    bed, hotend, chamber, tool = reader.take(
+        rf"PRINT_START BED=({NUMBER}) HOTEND=({NUMBER}) CHAMBER=({NUMBER}) EXTRUDER=([0-3])"
     )
     yield f"PRINT_START BED={bed} HOTEND={hotend} CHAMBER={chamber}\n"
     (layers,) = reader.take(r"SET_PRINT_STATS_INFO TOTAL_LAYER=([1-9][0-9]*)")
     yield "SET_PRINT_STATS_INFO TOTAL_LAYER=" + layers + "\n"
-    reader.expect("M83", "T0")
+    require(tool == "0" or mode == "start-auto")
+    reader.expect("M83", "T" + tool)
     yield "M83\n"
-    tool = "0"
     if mode == "start-auto":
-        yield "T0\n"
+        yield f"T{tool}\n"
     while reader.code != "DISABLE_BOX_HEATER":
         code = reader.code
         require(code)
-        if code.startswith("TOOL_CHANGE_START "):
+        if re.match(r"M0+(?![0-9])", code.upper()):
+            reader.expect("M0")
+            yield "PAUSE\n"
+        elif code.startswith("TOOL_CHANGE_START "):
             require(mode == "start-auto")
             tool = exchange(reader, tool, hotend)
             yield f"T{tool}\nM109 S{hotend}\nM83\nG92 E0\nM106 S0\nM106 P2 S0\n"

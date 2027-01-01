@@ -81,8 +81,12 @@ on every upload. Preview a plain job offline first. Use a new output path.
 python3 -m unofficial.handover.studio start-auto sliced.gcode review.gcode
 ```
 
-Use `start` for a single spool. The importer requires initial tool 0,
-relative extrusion and the complete recognised shutdown block. It
+Use `start` for a single spool with initial tool 0. In `start-auto` the
+preset can begin on any mapped tool from `T0` to `T3`. The `EXTRUDER`
+index in `PRINT_START` must match the initial tool selection. A bare
+`M0` becomes a native `PAUSE` that requires a regular resume. Timed
+variants are rejected. The importer requires relative extrusion and
+the complete recognised shutdown block. It
 preserves model commands and final clearance moves, omits vendor sensor
 overrides and vendor unload commands, and ends with `PRINT_END`. The
 commissioned controller can perform [automatic final unloading](README.md#automatic-unloading-at-print-end)

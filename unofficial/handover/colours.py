@@ -144,21 +144,24 @@ def expected_withdrawal(helper):
         helper.runout_gcode = callback
 
 
-def automatic_job(lines, mapping, chamber, hotend, *, terminal=None):
+def automatic_job(lines, mapping, chamber, hotend):
     from extras.plus4_job_check import _params, inspect_job
 
+    terminal = None
+
     def checked():
+        nonlocal terminal
         first = True
-        ended = False
         offset = 0
         tool = None
+        before_motion = True
         for line in lines:
             start = offset
             offset += len(line.encode("utf-8"))
             code = line.partition(";")[0].strip()
             if code:
                 name = code.split()[0].upper()
-                require(not ended, "Commands after print end")
+                require(terminal is None, "Commands after print end")
                 if first:
                     require(name == "PRINT_START", "Missing print start")
                     params = _params(name, code[len(name) :])
@@ -167,21 +170,32 @@ def automatic_job(lines, mapping, chamber, hotend, *, terminal=None):
                 else:
                     require(name != "PRINT_START", "Repeated print start")
                 if re.fullmatch(r"T[0-3]", name):
+                    require(
+                        tool or name == "T0" or before_motion,
+                        "Select the initial nonzero tool before motion",
+                    )
                     tool = name
+                elif tool is None and name not in (
+                    "PRINT_START",
+                    "SET_PRINT_STATS_INFO",
+                    "G90",
+                    "M82",
+                    "M83",
+                    "M73",
+                ):
+                    before_motion = False
                 if name in ("PRINT_END", "END_PRINT"):
                     require(code.upper() == name, "Unexpected print end parameters")
-                    ended = True
-                    if terminal is not None:
-                        terminal.append((start, offset, name, tool))
+                    terminal = (start, offset, name, tool)
             yield line
-        require(ended, "Missing print end")
+        require(terminal is not None, "Missing print end")
 
     report = inspect_job(checked(), mapping, chamber=chamber)
     require(
-        report["ok"] and report["initial_tool"] == "T0" and not report["m600_count"],
-        "Use mapped tools starting with T0 and no manual changes",
+        report["ok"] and report["initial_tool"] in mapping and not report["m600_count"],
+        "Select a mapped initial tool and omit manual filament changes",
     )
-    return [mapping[tool] for tool in report["tool_counts"]]
+    return list(report["tool_counts"]), terminal
 
 
 def inventory(box):
@@ -390,15 +404,12 @@ class Colours:
         self.file = self.sd.current_file
         self.original = _stamp(self.file)
         try:
-            terminal = []
-            required = automatic_job(
+            required, self.terminal = automatic_job(
                 self.job._lines(self.file, self.original[-1]),
                 self.profile["tools"],
                 self.job.chamber,
                 self.profile["hotend"],
-                terminal=terminal,
             )
-            (self.terminal,) = terminal
         finally:
             self.file.seek(0)
         data = box.get_status(self.reactor.monotonic())
@@ -409,13 +420,13 @@ class Colours:
         self.initial = inventory(data)
         mapping = self.profile["tools"].copy()
         self.required = []
-        for tool, primary in self.profile["tools"].items():
-            if primary in required:
-                mapping[tool] = route(tool, self.profile, mapping, self.initial, self.initial)
-                self.required.append(mapping[tool])
+        # Preserve first-use order even when the initial tool needs a spare.
+        for tool in required:
+            mapping[tool] = route(tool, self.profile, mapping, self.initial, self.initial)
+            self.required.append(mapping[tool])
         # Publish one mapping to the pinned guard, SD preflight and touchscreen.
         self.tools.mapping = mapping
-        self.dest = self.origin = mapping["T0"]
+        self.dest = self.origin = self.required[0]
         self.before, self.counters = data["path_changes"], list(data["lane_changes"])
         self.phase = "initial_feed"
         self.deadline = self.reactor.monotonic() + 1200

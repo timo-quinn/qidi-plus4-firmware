@@ -135,3 +135,24 @@ def test_long_cut_and_additional_flush_are_consumed():
         )
     )
     assert convert(job, "start-auto") == convert(MULTI, "start-auto")
+
+
+@pytest.mark.parametrize("tool", ["1", "2", "3"])
+def test_studio_initial_extruder_must_match_first_selection(tool):
+    job = (
+        (START + END)
+        .replace("EXTRUDER=0", "EXTRUDER=" + tool)
+        .replace("\nT0\n", "\nT" + tool + "\n")
+        .replace("T=0\nG0", "T=" + tool + "\nG0")
+    )
+    assert "\nT" + tool + "\n" in convert(job, "start-auto")
+    with pytest.raises(ValueError):
+        convert(job)
+
+
+def test_studio_pause_is_native_pause_without_filament_confirmation():
+    out = convert(START + "M0\n" + END)
+    assert "\nPAUSE\n" in out and "M600" not in out
+    for code in ("M0 S30", "M00", "M0 P1"):
+        with pytest.raises(ValueError):
+            convert(START + code + "\n" + END)
