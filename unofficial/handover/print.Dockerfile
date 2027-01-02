@@ -7,8 +7,14 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pil
+# Host bridge only. The packaged Klippy runtime has no JWT dependency.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && \
+    python3 -m venv --system-site-packages /bridge && \
+    echo 'PyJWT==2.15.1 --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193' | \
+    /bridge/bin/python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin
+ENV PATH=/bridge/bin:$PATH
 COPY --from=archive / /zip/
-COPY handover/incidents.py handover/pairing.py handover/panel_more.py handover/panel_mqtt.py ./unofficial/handover/
+COPY handover/incidents.py handover/pairing.py handover/panel_more.py handover/panel_mqtt.py handover/panel_accounts.py ./unofficial/handover/
 COPY handover/runout.py handover/station.py handover/colours.py handover/reload_store.py handover/feed.py handover/feed_rehearsal.py handover/accounts.py handover/accessories.py handover/box_environment.py handover/panel_files.py handover/panel_images.py handover/panel_wifi.py handover/provision.py handover/control.py handover/resident.py handover/candidate.py handover/printing.py handover/printctl.py handover/slicer.py handover/octoprint.py handover/box_view.py handover/job_library.py handover/cloud.py handover/updates.py handover/usb.py handover/job_history.py handover/run_log.py handover/power_loss.py handover/preferences.py handover/dashboard.py handover/peripherals.py handover/announcements.py handover/device_report.py handover/notifier.py handover/lighting.py handover/manual.py handover/print_status.py handover/bridge_rpc.py handover/camera.py handover/timelapse.py handover/reporting.py handover/mqtt_controls.py handover/mqtt_bridge.py handover/mqtt_report.py handover/studio.py handover/*.service handover/*.sh handover/rehearsal.py ./unofficial/handover/
 COPY remote_agent.py ./unofficial/
 RUN --network=none <<'SH'

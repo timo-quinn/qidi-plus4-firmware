@@ -579,6 +579,7 @@ class Server(ThreadingHTTPServer):
         panel_diagnostics=None,
         panel_network=False,
         panel_mqtt=False,
+        panel_accounts=False,
         panel_network_test=None,
         wifi=False,
         wifi_save=False,
@@ -749,6 +750,11 @@ class Server(ThreadingHTTPServer):
             if len(regions) >= 32 or any(len(name) > 24 for name in regions):
                 raise ValueError("Panel supports 32 MQTT regions of up to 24 characters")
         self.panel_mqtt = panel_mqtt
+        if panel_accounts and not (accounts and panel_network and control and library):
+            raise ValueError(
+                "--panel-accounts requires --control, --accounts, --panel-network and --library"
+            )
+        self.panel_accounts = panel_accounts
         self.model_config = dashboard.model_config(
             model_config,
             private=(
@@ -796,6 +802,7 @@ class Server(ThreadingHTTPServer):
             panel_more
             or panel_restarts
             or panel_mqtt
+            or panel_accounts
             or panel_network_test is not None
             or panel_pairing is not None
             or wifi
@@ -1038,6 +1045,9 @@ class Server(ThreadingHTTPServer):
                 pairing=self.pairing.snapshot() if self.pairing else None,
                 more=more,
                 mqtt=self.broker.panel_status() if self.panel_mqtt else None,
+                accounts=self.accounts.panel_view(Path(self.inbox.name).name)
+                if self.panel_accounts
+                else None,
                 network_test=[
                     Path(self.inbox.name).name,
                     self.network_test.interfaces,
@@ -1109,6 +1119,14 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action in ("account-create", "account-reset", "account-delete"):
+            require(self.panel_accounts and len(args) == 2 and stamp > self.panel_stamp)
+            with self.exclusive(), self.accounts.lock:
+                status = self.check_panel(panel, stamp, permission=self.panel_accounts)
+                require(status["plus4_handover"].get("panel") == "connected")
+                self.panel_stamp = stamp
+                self.accounts.panel_change(action, *args)
+            return
         if action == "panel-restart":
             require(
                 self.panel_restarts
@@ -3773,6 +3791,11 @@ def main():
     )
     parser.add_argument("--wled-ca", type=Path, help="Trusted CA for WLED")
     parser.add_argument(
+        "--panel-accounts",
+        action="store_true",
+        help="Trust the physically connected 2.1.3 panel to manage local users",
+    )
+    parser.add_argument(
         "--accounts",
         action="store_true",
         help="Enable local Moonraker accounts with control and PyJWT",
@@ -3952,6 +3975,7 @@ def serve(args, work, key, expected):
         panel_diagnostics=args.panel_diagnostics,
         panel_network=args.panel_network,
         panel_mqtt=args.panel_mqtt,
+        panel_accounts=args.panel_accounts,
         panel_network_test=args.panel_network_test,
         wifi=args.panel_wifi,
         wifi_save=args.panel_wifi_save,

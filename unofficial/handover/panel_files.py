@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from . import panel_images, panel_more, panel_mqtt, panel_wifi, printing
+    from . import panel_accounts, panel_images, panel_more, panel_mqtt, panel_wifi, printing
 else:
+    import panel_accounts
     import panel_images
     import panel_more
     import panel_mqtt
@@ -54,6 +55,7 @@ class Catalog(NamedTuple):
     mqtt: object = None
     restart_route: str = ""
     plates: object = None
+    accounts: object = None
 
     @property
     def system_route(self):
@@ -87,6 +89,7 @@ def publish(
     more=None,
     mqtt=None,
     restart_route="",
+    accounts=None,
 ):
     tool_lists = {} if job_mapping else None
 
@@ -160,6 +163,7 @@ def publish(
                 mqtt,
                 restart_route,
                 plates,
+                accounts,
             ),
         ],
         ensure_ascii=False,
@@ -260,6 +264,9 @@ def read(work, status):
             or not panel_wifi.valid(catalog.wifi)
             or type(catalog.icons) is not bool
             or not panel_more.valid(catalog.more)
+            or not panel_accounts.valid(catalog.accounts)
+            or catalog.accounts is not None
+            and not catalog.network
             or not panel_mqtt.valid(catalog.mqtt)
             or catalog.mqtt is not None
             and (not catalog.network or catalog.pairing)
@@ -374,6 +381,7 @@ class Browser:
         self.settings = BoxSettings()
         self.wifi = panel_wifi.View()
         self.mqtt = panel_mqtt.View()
+        self.accounts = panel_accounts.View()
         self.restart_pending = None
         self.icons = panel_images.Icons()
 
@@ -1074,6 +1082,7 @@ SETTINGS_PAGES = (
     107,
     *panel_wifi.PAGES,
     *panel_mqtt.PAGES,
+    *panel_accounts.PAGES,
 )
 ADJUST_PAGES = (95, 14, 15, 16, 61)
 
@@ -1101,6 +1110,20 @@ NAV_RELEASES = {
     (58, 37, 29),
     (58, 37, 32),
     (3, 1, 62),
+    (62, 1, 88),
+    (62, 20, 88),
+    (88, 6, 62),
+    (88, 8, 89),
+    (89, 15, 62),
+    (89, 12, 90),
+    *((89, key, 91) for key in range(6)),
+    *((89, key, 93) for key in range(6, 12)),
+    *((form, key, 92) for form in (90, 91) for key in (8, 9)),
+    (90, 6, 89),
+    (91, 6, 89),
+    (92, 0, 90),
+    (92, 1, 91),
+    (93, 1, 89),
     (62, 8, 22),
     (62, 20, 28),
     (62, 20, 105),
@@ -1134,7 +1157,7 @@ NAV_RELEASES = {
     (133, 2, 114),
 } | {
     (source, key, target)
-    for source in (*SETTINGS_TABS.values(), 63, 105, 106)
+    for source in (*SETTINGS_TABS.values(), 63, 88, 90, 91, 105, 106)
     for key, target in (*SETTINGS_TABS.items(), (35, 4))
     if source != target
 }
@@ -1331,6 +1354,8 @@ def settings_lines(page, browser, catalog, widget):
         yield f't6.txt="Base {printing.BASE_VERSION}"'
     elif page == 62:
         yield from network_lines(browser, catalog, widget)
+    elif page in panel_accounts.PAGES:
+        yield from browser.accounts.lines(page, catalog.accounts)
     elif page == 63:
         yield from browser.mqtt.rows(catalog.mqtt)
     elif page == 106:
@@ -1370,11 +1395,16 @@ def network_lines(browser, catalog, widget):
     ):
         browser.pair_button = (catalog.pairing[:3], selected, ip)
         yield "b20.picc=312"
-    yield f"vis b20,{int(browser.pair_button is not None)}"
+    browser.accounts.shown = catalog.accounts
+    local = bool(catalog.accounts and not catalog.pairing)
+    if local:
+        yield "b20.picc=312"
+        yield 't6.txt="Local"'
+    yield f"vis b20,{int(local or browser.pair_button is not None)}"
     linked = bool(catalog.pairing and catalog.pairing[2] == "paired")
     if linked:
         yield f't6.txt="{catalog.pairing[3][:14]}"'
-    yield f"vis t6,{int(linked)}"
+    yield f"vis t6,{int(linked or local)}"
     yield f"vis t3,{int(browser.pair_button is not None and not linked)}"
     yield from browser.mqtt.network(catalog.mqtt)
     for index, name in ((6, "wlan0"), (7, "eth0")):
@@ -1683,6 +1713,15 @@ def browse(
                 and (source != 33 or catalog.more)
                 and (source != 62 or catalog.network)
                 and (
+                    source not in panel_accounts.PAGES
+                    or (
+                        catalog.accounts
+                        and session.browser.accounts.shown
+                        and session.browser.accounts.shown["route"] == catalog.accounts["route"]
+                        and status["plus4_handover"].get("panel") == "connected"
+                    )
+                )
+                and (
                     source not in panel_mqtt.PAGES
                     or (
                         catalog.mqtt
@@ -1699,6 +1738,8 @@ def browse(
         )
         and session.browser.panel == status["plus4_panel"]["instance"]
     )
+    if source in panel_accounts.PAGES and (not settings_valid or widget == 33):
+        session.browser.accounts.clear()
     if source in (28, 105, 107) and (
         not settings_valid
         or not catalog.pairing
@@ -1720,6 +1761,16 @@ def browse(
             or (widget == 5 and catalog.more is not None)
         )
     )
+    if settings_valid and (
+        source in (88, 90, 91)
+        and (
+            widget in (0, 4) or widget == 2 and catalog.system_route or widget == 5 and catalog.more
+        )
+        or source in (88, 89, 90, 91)
+        and widget in (34, 35)
+    ):
+        session.browser.accounts.clear()
+        network_tab = True
     if source == 106 and (
         network_tab
         or not settings_valid
@@ -1877,6 +1928,17 @@ def browse(
             browser.test_id = uuid.uuid4().hex
             browser.until = time.monotonic() + 15
             message = [browser.test_id, session.stamp, browser.panel, "network-test", interface, ip]
+        elif source in panel_accounts.PAGES or (
+            source == 62
+            and catalog.accounts
+            and browser.accounts.shown == catalog.accounts
+            and (widget == 1 or widget == 20 and not catalog.pairing)
+            and status["plus4_handover"].get("panel") == "connected"
+        ):
+            route = catalog.accounts["route"]
+            page, message = browser.accounts.update(
+                source, widget, keyboard, catalog, session.stamp, browser.panel
+            )
         elif source in panel_wifi.PAGES or (
             source == 62
             and widget == 8
@@ -2148,7 +2210,7 @@ def refresh(session, port, work, stop, sample, keypad_input):
         if session.page == 28 and packet == b"\xfc" + END and not touches and not port.in_waiting:
             touches.append(bytes([9, 1]))
             break
-        if session.page == 23 and packet[:1] == b"\x70" and not touches:
+        if session.page in (23, 92) and packet[:1] == b"\x70" and not touches:
             keyboard = panel_wifi.keyboard(port, packet)
             break
         # A release can arrive on the next poll after the confirmed page change.

@@ -1498,6 +1498,11 @@ docker buildx build --platform linux/amd64 --output type=cacheonly \
   --build-arg PRINT_MODE=1 -f unofficial/handover/power.Dockerfile unofficial
 ```
 
+The first build installs a checksum-pinned PyJWT wheel for the host
+bridge's [local account replay](SLICER.md#panel-local-accounts). The
+replay runs without network access and checks login after a bridge
+restart. The ARM64 Klippy runtime remains independent of that wheel.
+
 The first test rebuilds the native helper in a scratch copy of the
 packaged Klippy tree. Real Unix socket requests and virtual SD playback
 exercise the local operator tool, a manual filament change, resume,

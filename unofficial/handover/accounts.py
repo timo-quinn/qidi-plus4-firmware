@@ -1,4 +1,4 @@
-"""Opt-in Moonraker local users. The bridge API key alone manages accounts."""
+"""Opt-in Moonraker local users. Management requires the operator key or an explicitly trusted panel."""
 
 import hashlib
 import hmac
@@ -50,6 +50,7 @@ class Accounts:
         self.library = library
         self.lock = threading.RLock()
         self.sessions = {}
+        self.revision = secrets.token_hex(16)
         self.attempts = deque()
         self.fake = secrets.token_bytes(16)
         with library.connect() as db:
@@ -129,6 +130,31 @@ class Accounts:
             self.attempts.append(now)
             raise Failure(401, "Invalid credentials")
 
+    def panel_view(self, route):
+        with self.lock:
+            rows = self.request("GET", "/access/users/list", {}, admin=True)["users"]
+            return {
+                "route": route,
+                "revision": self.revision,
+                "names": [row["username"] for row in rows],
+            }
+
+    def panel_change(self, action, revision, args):
+        # Compare and mutate under the same lock as HTTP and WebSocket edits.
+        with self.lock:
+            if not isinstance(args, dict) or self.revision != revision:
+                raise Failure(409, "Account selection changed")
+            if action == "account-create":
+                fields(args, "username", "password")
+                with self.library.connect() as db:
+                    self.create(db, args)
+            elif action == "account-reset":
+                self.request("POST", "/access/user/password_by_name", args, admin=True)
+            elif action == "account-delete":
+                self.request("DELETE", "/access/user", args, admin=True)
+            else:
+                raise Failure(400, "Invalid account operation")
+
     def request(self, method, path, args, *, admin=False, token=None):
         with self.lock:
             if method == "GET" and path == "/access/info":
@@ -182,20 +208,7 @@ class Accounts:
                         ]
                     }
                 if method == "POST" and path == "/access/user":
-                    name = self.credentials(args)
-                    if db.execute("SELECT count(*) FROM local_users").fetchone()[0] >= 32:
-                        raise Failure(409, "Account limit reached")
-                    salt = secrets.token_bytes(16)
-                    if not db.execute(
-                        "INSERT OR IGNORE INTO local_users VALUES(?,?,?,?)",
-                        (
-                            name,
-                            time.time(),
-                            salt,
-                            password_hash(args["password"], salt, setting=True),
-                        ),
-                    ).rowcount:
-                        raise Failure(409, "Account exists")
+                    name = self.create(db, args)
                 elif method == "POST" and path == "/access/user/password_by_name":
                     fields(args, "username", "new_password")
                     return self.replace(
@@ -206,11 +219,30 @@ class Accounts:
                     name = username(args)
                     if not db.execute("DELETE FROM local_users WHERE name=?", (name,)).rowcount:
                         raise Failure(404, "Unknown user")
+                    self.revision = secrets.token_hex(16)
                     self.revoke(name)
                     return {"username": name, "action": "user_deleted"}
                 else:
                     raise Failure(404, "Unknown account route")
             return self.issue(name, "user_created")
+
+    def create(self, db, args):
+        name = self.credentials(args)
+        if db.execute("SELECT count(*) FROM local_users").fetchone()[0] >= 32:
+            raise Failure(409, "Account limit reached")
+        salt = secrets.token_bytes(16)
+        if not db.execute(
+            "INSERT OR IGNORE INTO local_users VALUES(?,?,?,?)",
+            (
+                name,
+                time.time(),
+                salt,
+                password_hash(args["password"], salt, setting=True),
+            ),
+        ).rowcount:
+            raise Failure(409, "Account exists")
+        self.revision = secrets.token_hex(16)
+        return name
 
     def credentials(self, args):
         if (
@@ -228,5 +260,6 @@ class Accounts:
             (salt, password_hash(password, salt, setting=True), name),
         ).rowcount:
             raise Failure(404, "Unknown user")
+        self.revision = secrets.token_hex(16)
         self.revoke(name)
         return {"username": name, "action": action}

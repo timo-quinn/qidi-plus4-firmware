@@ -1405,10 +1405,10 @@ Enable `--accounts --control` only on a trusted loopback bridge with
 an SSH tunnel. Install `PyJWT>=2.15.1,<3` in the bridge environment
 using Python 3.10 or newer. Only enable this option if every local
 account should have **all enabled printer controls**, including
-heating, motion and remote jobs. The temporary bridge API key remains
-the sole account administrator credential. Keep it out of scripts,
-URLs and shared files. A dashboard Basic login or camera ticket cannot
-administer accounts.
+heating, motion and remote jobs. Client account administration requires
+the temporary bridge API key. Keep it out of scripts, URLs and shared
+files. The physical panel has a [separate permission](#panel-local-accounts).
+A dashboard Basic login or camera ticket cannot administer accounts.
 
 | JSON-RPC | HTTP | Required identity and fields |
 | --- | --- | --- |
@@ -1446,6 +1446,46 @@ The [account tests](../tests/test_accounts.py) use disposable identities
 and synthetic camera frames. The [stock log exporter](../../docs/firmware/FIRMWARE-2.1.3-XINDI.md)
 queries the user list. No QIDI account or cloud binding is provisioned
 by this interface.
+
+### Panel local accounts
+
+**Anyone with physical access to the display can create, reset or
+delete local users while this option is enabled.** Leave it off on a
+shared printer. Panel text travels in clear over the serial cable and
+then through the private local socket. Use disposable credentials on
+a trusted bench. Disable serial capture. The independent driver masks
+passwords in display writes, but the panel's built-in keyboard may show
+them during entry.
+
+Enable `--panel-accounts --accounts --control --panel-network` with
+`--network-interface eth0` or `--network-interface wlan0` and a persistent
+private `--library`. Follow the [local account prerequisites](#local-accounts).
+This manages the same users as the bridge API. It has no effect on
+QIDI Link registration or the host's Linux accounts.
+
+1. From idle Home, open Network. Choose **Local** or tap the Network
+   tab again, then choose the user list on page 88. With Link pairing
+   configured, the account button keeps its Link function. Use the
+   Network tab for local users.
+2. Page 89 shows six names at a time. Use the arrows for more. Check
+   the entire username before selecting a row. If the panel truncates
+   similar names, use the API instead.
+3. Add a user on page 90 or choose a row to reset its password on page
+   91. The keypad accepts up to 63 printable ASCII characters per field.
+   Passwords need at least 15 characters. Type the replacement twice
+   when resetting. Forms expire after two minutes.
+4. Use the row's delete control to open page 93. Confirm within 30
+   seconds or cancel. Resetting or deleting a user revokes their
+   existing sessions. Creating a user leaves them signed out.
+5. A concurrent change invalidates the selection. If the display shows
+   `Check users`, review the current list and verify the result before
+   retrying. The bridge never retries a lost acknowledgement.
+
+The 2.1.3 xindi export identifies the list and forms at lines
+53995–54451, click handlers at 160004–160441 and keyboard fields at
+162728–162765. The connection from page 62 to 88 is an independent
+navigation choice. Verify that the installed artwork emits these
+events before relying on the controls.
 
 ### Local dashboard
 
@@ -2518,7 +2558,8 @@ the System and Network tabs switch between pages 29 and 62.
 The 2.1.3 `go_to_network` routine at `0x6286cc` opens page 62.
 `refresh_page_network` at `0x643e94` sets the interface buttons and the
 `t7` address field. The default view hides the network name and account
-controls. Scanning and joining require [separate permission](#panel-wi-fi-setup).
+controls. [Local user administration](#panel-local-accounts) is opt-in.
+Scanning and joining require [separate permission](#panel-wi-fi-setup).
 The optional [Link pairing flow](REPORTING.md#pair-a-link-account-from-the-panel)
 requires a separate authorised signer, HTTPS service and pinned broker.
 Alternatively, [enable the MQTT switch and Server list](REPORTING.md#mqtt-regions-on-the-213-panel)

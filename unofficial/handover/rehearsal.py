@@ -1304,6 +1304,59 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "panel-accounts").exists():
+        from .slicer import Server
+
+        library = work / "library"
+        library.mkdir(mode=0o700)
+        session = accessories.panel_session()
+        assert panel_cycle(work, session, 3)["page"] == 3
+        with Server(
+            work,
+            "b" * 64,
+            port=0,
+            library=library,
+            control=True,
+            accounts=True,
+            panel_accounts=True,
+            panel_network=True,
+            network_interfaces=["eth0"],
+        ) as server:
+            server.host.system_info = lambda: {"system_info": {"network": {}}}
+            server.refresh_panel()
+
+            def press(page, widget, destination):
+                assert panel_cycle(work, session, page, widget, destination)["page"] == destination
+
+            press(3, 1, 62)
+            press(62, 20, 88)
+            press(88, 8, 89)
+            press(89, 12, 90)
+            for field, value in ((8, b"bench"), (9, b"sample bench password")):
+                press(90, field, 92)
+                report = panel_cycle(
+                    work, session, 92, destination=90, keyboard=bytes([112, 90, field]) + value
+                )
+                assert report["page"] == 90 and "sample bench password" not in str(report)
+            assert panel_cycle(work, session, 90, 7)["page"] == 90
+            wait(lambda: server.panel_response)
+            assert server.panel_response[1] == "accepted"
+            server.refresh_panel()
+            assert (
+                b't0.txt="bench"\xff\xff\xff'
+                in panel_cycle(work, session, 90, destination=89)["frames"]
+            )
+            press(89, 15, 62)
+            press(62, 33, 3)
+        with Server(work, "b" * 64, port=0, library=library, control=True, accounts=True) as server:
+            login = server.accounts.request(
+                "POST", "/access/login", {"username": "bench", "password": "sample bench password"}
+            )
+            assert server.accounts.identify(login["token"]) == "bench"
+            assert api(work, "plus4/ownership", action="inspect")["idle"]
+            print("Verified local touchscreen account after bridge restart", flush=True)
+        return
+
     panel_restarts = (work / "panel-restarts").exists()
     dashboard_restarts = (work / "dashboard-restarts").exists()
     if panel_restarts or dashboard_restarts or (work / "client-restarts").exists():
@@ -3300,6 +3353,13 @@ def exercise(work, process, guarded):
                     "parts/test.gcode", work / "test.gcode", "simulation", ({}, [(1, 1, png)])
                 )
                 browser.refresh_panel()
+                # Prime Home on the new bridge. Startup can outlast the two-second
+                # validity of the previous network fixture's last panel sample.
+                session = accessories.panel_session()
+                initial = panel_cycle(work, session, 3)
+                assert (
+                    initial["page"] == 3 and b't3.txt="home.gcode"' + END not in initial["frames"]
+                )
                 assert b't3.txt="home.gcode"' + END in panel_cycle(work, session, 3)["frames"]
                 browser.refresh_panel()
                 assert b"vis q0,1" + END in panel_cycle(work, session, 3)["frames"]
@@ -3937,7 +3997,7 @@ def simulate(payload, work, guarded):
             "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
         },
     }
-    if guarded in ("client-restarts", "panel-restarts", "dashboard-restarts"):
+    if guarded in ("client-restarts", "panel-restarts", "dashboard-restarts", "panel-accounts"):
         (work / guarded).touch()
         guarded = False
     if guarded == "dashboard-tune":
@@ -3961,6 +4021,7 @@ def simulate(payload, work, guarded):
         for name in (
             "panel-warmup",
             "panel-restarts",
+            "panel-accounts",
             "power-loss-panel",
             "power-loss-panel-path",
             "power-loss-discard",
@@ -4413,6 +4474,7 @@ if __name__ == "__main__":
         "dashboard-manual",
         "client-restarts",
         "dashboard-restarts",
+        "panel-accounts",
         "panel-restarts",
         "dashboard-level",
         "dashboard-tune",

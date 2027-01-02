@@ -24,6 +24,7 @@ RUNTIME = (
     "panel_images.py",
     "panel_more.py",
     "panel_mqtt.py",
+    "panel_accounts.py",
     "panel_wifi.py",
     "feed.py",
     "incidents.py",

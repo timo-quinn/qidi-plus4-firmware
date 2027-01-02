@@ -102,7 +102,10 @@ def replay(tmp_path, monkeypatch, request):
         return report["page"], frames
 
     wifi = getattr(request, "param", False) == "wifi"
-    if wifi:
+    accounts = getattr(request, "param", False) == "accounts"
+    if accounts:
+        (tmp_path / "library").mkdir(mode=0o700)
+    if wifi or accounts:
         monkeypatch.setattr(slicer.dashboard, "ip_snapshot", lambda: "[]")
         status["plus4_handover"]["panel"] = "connected"
     adjust = getattr(request, "param", False) == "adjust"
@@ -132,13 +135,23 @@ def replay(tmp_path, monkeypatch, request):
         panel_chime=more,
         panel_thumbnails=pictures,
         panel_file_icons=icons,
-        control=control or box or reload_control or logs or manual or adjust or wifi or restarts,
+        control=control
+        or box
+        or reload_control
+        or logs
+        or manual
+        or adjust
+        or wifi
+        or restarts
+        or accounts,
         panel_restarts=restarts,
-        library=tmp_path / "library" if restarts else None,
+        library=tmp_path / "library" if restarts or accounts else None,
+        accounts=accounts,
+        panel_accounts=accounts,
         wifi=wifi,
         wifi_forget=wifi,
-        panel_network=wifi,
-        network_interfaces=["wlan0"] if wifi else (),
+        panel_network=wifi or accounts,
+        network_interfaces=["wlan0"] if wifi or accounts else (),
         panel_adjust=adjust,
         panel_manual=manual,
         panel_diagnostics=tmp_path / "media" if logs else None,
@@ -2972,3 +2985,188 @@ def test_heated_adjust(replay, monkeypatch, case):
     [fields] = calls
     assert fields["bed_target"] == ("60" if case == "start" else "55")
     assert fields["action"] == "panel-prepare" and fields["timeout"] == 2110
+
+
+def account_keypad(tick, page, field, value):
+    assert tick(page, field, 92)[0] == 92
+    data = bytes([112, page, field]) + value.encode() + END
+    dest, frames = tick(92, data, page)
+    assert dest == page
+    if page == 91 or field == 9:
+        assert all(value.encode() not in frame for frame in frames)
+    return frames
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["accounts"], indirect=True)
+def test_panel_accounts_create_reset_revoke_and_delete(replay):
+    tick, server, _ = replay
+    name = "user_1"
+    first = "my synthetic account"
+    changed = "another synthetic account"
+    users = server.accounts
+    assert b"vis b20,1" in tick(3, 1, 62)[1]
+    assert tick(62, 20, 88)[0] == 88
+    assert b"vis b0,0" in tick(88, 8, 89)[1]
+    assert tick(89, 12, 90)[0] == 90
+    assert b'b8.txt="user_1"' in account_keypad(tick, 90, 8, name)
+    assert b"b7.picc=313" in account_keypad(tick, 90, 9, "short")
+    assert tick(90, 7)[0] == 90 and not server.panel_response
+    assert b"b7.picc=312" in account_keypad(tick, 90, 9, first)
+    assert tick(90, 7)[0] == 90
+    assert reply(server) == "accepted"
+    assert not users.sessions
+    server.refresh_panel()
+    assert first not in (server.work / "panel-library.json").read_text()
+    assert first.encode() not in users.library.path.read_bytes()
+    for source in ("moonraker", "klippy"):
+        assert first.encode() not in server.logs.read(source)
+    assert b't0.txt="user_1"' in tick(90, None, 89)[1]
+
+    def login(value):
+        return users.request("POST", "/access/login", {"username": name, "password": value})[
+            "token"
+        ]
+
+    token = login(first)
+    server.panel_response = []
+    assert tick(89, 0, 91)[0] == 91
+    account_keypad(tick, 91, 8, changed)
+    account_keypad(tick, 91, 9, first)
+    assert tick(91, 10)[0] == 91 and not server.panel_response
+    account_keypad(tick, 91, 9, changed)
+    assert tick(91, 10)[0] == 91 and reply(server) == "accepted"
+    server.refresh_panel()
+    assert tick(91, None, 89)[0] == 89
+    with pytest.raises(slicer.Failure):
+        users.identify(token)
+    with pytest.raises(slicer.Failure):
+        login(first)
+    token = login(changed)
+    server.panel_response = []
+    assert tick(89, 6, 93)[0] == 93
+    assert tick(93, 1, 89)[0] == 89 and users.identify(token) == name
+    assert tick(89, 6, 93)[0] == 93
+    assert tick(93, 0)[0] == 93 and reply(server) == "accepted"
+    server.refresh_panel()
+    assert b"vis b0,0" in tick(93, None, 89)[1]
+    with pytest.raises(slicer.Failure):
+        users.identify(token)
+    assert tick(89, 15, 62)[0] == 62
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["accounts"], indirect=True)
+@pytest.mark.parametrize(
+    "change", ["same_name", "reordered", "disconnect", "busy", "timeout", "rejected"]
+)
+def test_panel_accounts_bind_exact_page_and_revision(replay, change):
+    tick, server, status = replay
+    users = server.accounts
+
+    def add(name):
+        users.request(
+            "POST", "/access/user", {"username": name, "password": "synthetic password"}, admin=True
+        )
+
+    for index in range(7):
+        add("user" + str(index))
+    server.refresh_panel()
+    tick(3, 1, 62)
+    tick(62, 20, 88)
+    assert b't0.txt="user0"' in tick(88, 8, 89)[1]
+    assert b't0.txt="user6"' in tick(89, 17)[1]
+    assert tick(89, 6, 93)[0] == 93
+    if change == "same_name":
+        users.request("DELETE", "/access/user", {"username": "user6"}, admin=True)
+        add("user6")
+    elif change == "reordered":
+        add("first")
+        server.refresh_panel()
+        assert tick(93, 0, 89)[0] == 89
+    elif change == "disconnect":
+        status["plus4_handover"]["panel"] = "offline"
+        assert tick(93, 0, 3)[0] == 3
+    elif change == "busy":
+        status["print_stats"]["state"] = "printing"
+        assert tick(93, 0, 3)[0] == 3
+    elif change == "timeout":
+        for _ in range(29):
+            tick(93)
+        assert tick(93, 0, 89)[0] == 89
+    else:
+        server.panel_accounts = False
+    if change in ("same_name", "rejected"):
+        assert tick(93, 0)[0] == 93 and reply(server) == "declined"
+        server.refresh_panel()
+        if change == "same_name":
+            assert b't6.txt="Check users"' in tick(93, None, 88)[1]
+        else:
+            assert tick(93, None, 3)[0] == 3
+    else:
+        assert not server.panel_response
+    assert len(users.request("GET", "/access/users/list", {}, admin=True)["users"]) == (
+        8 if change == "reordered" else 7
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["accounts"], indirect=True)
+@pytest.mark.parametrize(
+    "case", ["cancel", "masked", "wrong_field", "wrong_page", "stale", "sleep", "back", "duplicate"]
+)
+def test_panel_accounts_cancel_or_reject_keyboard(replay, case):
+    tick, server, _ = replay
+    tick(3, 1, 62)
+    tick(62, 1, 88)
+    tick(88, 8, 89)
+    tick(89, 12, 90)
+    if case == "masked":
+        assert b'b8.txt=""' in account_keypad(tick, 90, 8, 'test";page 3')
+        account_keypad(tick, 90, 9, "long-secret-name")
+        assert tick(90, 7)[0] == 90
+    elif case == "duplicate":
+        account_keypad(tick, 90, 8, "test")
+        account_keypad(tick, 90, 9, "long-secret-name")
+        server.accounts.request(
+            "POST",
+            "/access/user",
+            {"username": "test", "password": "another-test-secret"},
+            admin=True,
+        )
+        server.refresh_panel()
+        assert tick(90, 7, 89)[0] == 89
+    elif case == "back":
+        account_keypad(tick, 90, 9, "long-secret-name")
+        assert tick(90, 6, 89)[0] == 89
+        assert b'b9.txt=""' in tick(89, 12, 90)[1]
+    elif case == "sleep":
+        account_keypad(tick, 90, 9, "long-secret-name")
+        assert tick(90, b"\x86" + END)[0] == 90
+        assert tick(90, b"\x87" + END, 3)[0] == 3
+    else:
+        assert tick(90, 9, 92)[0] == 92
+        if case == "cancel":
+            assert b'b9.txt=""' in tick(92, 0, 90)[1]
+        else:
+            if case == "stale":
+                server.accounts.request(
+                    "POST",
+                    "/access/user",
+                    {"username": "else", "password": "another-test-secret"},
+                    admin=True,
+                )
+                server.refresh_panel()
+            origin = 91 if case == "wrong_page" else 90
+            field = 8 if case == "wrong_field" else 9
+            result, frames = tick(92, bytes([112, origin, field]) + b"long-secret-name" + END, 89)
+            assert result == 89 and all(b"long-secret-name" not in line for line in frames)
+    assert not server.panel_response
+
+
+@pytest.mark.parametrize("missing", ["control", "panel_network", "library", "accounts"])
+def test_panel_accounts_require_explicit_options(tmp_path, missing):
+    options = {"control": True, "panel_network": True, "library": tmp_path, "accounts": True}
+    del options[missing]
+    with pytest.raises(ValueError, match="account"):
+        slicer.Server(tmp_path, "a" * 64, port=0, panel_accounts=True, **options)
