@@ -43,6 +43,73 @@ def bench(tmp_path, monkeypatch):
     )
 
 
+def link_status(monkeypatch, code=0, **changes):
+    fields = {
+        "LoadState": "masked",
+        "ActiveState": "inactive",
+        "SubState": "dead",
+        "MainPID": "0",
+        "FragmentPath": "/dev/null",
+        **changes,
+    }
+
+    def show(action, option, name):
+        assert action == "show" and option.startswith("--property=")
+        return SimpleNamespace(
+            returncode=code, stdout="".join(f"{k}={v}\n" for k, v in fields.items()).encode()
+        )
+
+    monkeypatch.setattr(ctl, "systemctl", show)
+
+
+def test_masked_link_excluded_from_transitions_and_guards(monkeypatch):
+    link_status(monkeypatch)
+    # No FragmentPath means the interlock must skip this unit.
+    assert ctl.properties(ctl.LINK) == {"ActiveState": "inactive"}
+    for unit in (
+        ctl.KLIPPER,
+        ctl.MOONRAKER,
+        ctl.SCREEN,
+        ctl.UNIT,
+        ctl.resident.UNIT,
+        ctl.resident.BOOT,
+    ):
+        with pytest.raises(ValueError):
+            ctl.properties(unit)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"code": 1},
+        {"ActiveState": "active"},
+        {"ActiveState": "failed"},
+        {"ActiveState": "deactivating"},
+        {"ActiveState": ""},
+        {"SubState": "running"},
+        {"MainPID": "21"},
+        {"MainPID": ""},
+    ],
+)
+def test_masked_link_requires_confirmed_inactivity(monkeypatch, changes):
+    link_status(monkeypatch, **changes)
+    with pytest.raises(ValueError):
+        ctl.properties(ctl.LINK)
+
+
+def test_loaded_link_remains_managed(monkeypatch):
+    link_status(
+        monkeypatch,
+        LoadState="loaded",
+        ActiveState="active",
+        SubState="running",
+        MainPID="100",
+        FragmentPath="/etc/systemd/system/" + ctl.LINK,
+    )
+    fields = ctl.properties(ctl.LINK)
+    assert fields["ActiveState"] == "active" and "FragmentPath" in fields
+
+
 def test_order_and_exact_restore(bench):
     ctl.prepare()
     assert not any(bench.units.values())

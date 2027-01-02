@@ -75,6 +75,11 @@ hlab printer firmware unofficial restore bench16 --yes
    and `makerbase-client` services, then Moonraker. Check idle again
    through the stock Klippy [API socket](https://www.klipper3d.org/API_Server.html)
    before stopping Klipper. Require all ports free.
+   If systemd reports QIDILink as masked, inactive and dead with no main
+   process, the supervisor leaves the mask in place. It skips the temporary
+   guard for that service and excludes it from the stop and restart lists,
+   including during boot recovery. A masked screen or core service still
+   blocks handover.
 3. Run packaged Klippy as `mks`. Require matching controller reports
    and an active reactor for readiness. The coordinator checks that
    the same main process owns every configured controller port before confirming

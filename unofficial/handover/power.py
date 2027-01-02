@@ -45,6 +45,15 @@ def check():
         assert call("handover-status") == state
         assert not c.snapshot()
         assert resident.record(c)["phase"] == "running"
+    # Verify the original persistent mask and the absence of a runtime guard
+    # both while the candidate owns the printer and after recovery.
+    assert (c.INSTALLED / c.LINK).is_symlink()
+    assert (c.INSTALLED / c.LINK).resolve() == Path("/dev/null")
+    assert c.systemctl("is-enabled", c.LINK).stdout.strip() == b"masked"
+    assert c.properties(c.LINK) == {"ActiveState": "inactive"}
+    assert not (c.UNITS / (c.LINK + ".d")).exists()
+    if resident.record(c):
+        assert c.LINK not in resident.record(c)["active"]
     if printing:
         # Both service state and the administrator ledger use the same
         # persistent guest disk, with separate ownership and permissions.

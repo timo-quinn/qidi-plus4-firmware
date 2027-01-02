@@ -92,6 +92,17 @@ def properties(name):
         and fields.get("LoadState") == "not-found"
     ):
         return {"ActiveState": "inactive"}
+    if (
+        result.returncode == 0
+        and name == LINK
+        and fields.get("LoadState") == "masked"
+        and fields.get("ActiveState") == "inactive"
+        and fields.get("SubState") == "dead"
+        and fields.get("MainPID") == "0"
+    ):
+        # The administrator's mask already prevents starts. Omit FragmentPath
+        # so interlock() leaves it alone and snapshot() records no restart.
+        return {"ActiveState": "inactive"}
     ensure(result.returncode == 0 and fields.get("LoadState") == "loaded", "service unavailable")
     if name in (UNIT, resident.UNIT, resident.BOOT):
         ensure(

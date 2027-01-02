@@ -16,6 +16,7 @@ RUN <<'SH'
 set -eu
 cd etc/systemd/system
 mkdir -p multi-user.target.wants
+ln -s /dev/null QIDILink-client.service
 for unit in klipper moonraker makerbase-client; do
     printf '[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' > "$unit.service"
     ln -s "../$unit.service" multi-user.target.wants/
