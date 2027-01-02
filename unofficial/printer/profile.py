@@ -252,6 +252,7 @@ def _files(
     adxl345: bool,
     beacon_axes: str | None,
     hall_raw: list[int] | None,
+    tmc2209_sense_resistor: float | None = None,
     calibration: dict | None = None,
 ) -> dict[str, bytes]:
     if stage not in ("diagnostics", "commission") or probe not in ("stock", "beacon"):
@@ -288,6 +289,7 @@ max_temp: 70""")
             chamber
             or adxl345
             or hall_raw is not None
+            or tmc2209_sense_resistor is not None
             or calibration is not None
             or any(
                 item is not None for item in (part_fan, x_offset, y_offset, z_offset, beacon_serial)
@@ -306,8 +308,19 @@ press_gcode:""")
     else:
         if part_fan not in ("stock", "pb4"):
             raise ValueError("Choose the installed part fan wiring (stock or pb4)")
+        hardware = fragment("hardware.cfg")
+        if tmc2209_sense_resistor is not None:
+            if (
+                tmc2209_sense_resistor not in (0.075, 0.110)
+                or hardware.count("sense_resistor: 0.075") != 3
+            ):
+                raise ValueError("Unsupported TMC2209 sense resistor")
+            settings["tmc2209_sense_resistor"] = tmc2209_sense_resistor
+            hardware = hardware.replace(
+                "sense_resistor: 0.075", f"sense_resistor: {tmc2209_sense_resistor:.3f}"
+            )
         sections += [
-            fragment("hardware.cfg"),
+            hardware,
             fragment(f"fan-{part_fan}.cfg"),
             probe_config(probe, beacon_serial, x_offset, y_offset, z_offset, beacon_axes),
         ]
@@ -361,6 +374,7 @@ def render(
     adxl345: bool = False,
     beacon_axes: str | None = None,
     hall_raw: list[int] | None = None,
+    tmc2209_sense_resistor: float | None = None,
     calibration: dict | None = None,
 ) -> None:
     """Create a fresh offline directory without modifying an existing profile."""
@@ -377,6 +391,7 @@ def render(
         beacon_axes=beacon_axes,
         hall_raw=hall_raw,
         calibration=calibration,
+        tmc2209_sense_resistor=tmc2209_sense_resistor,
     )
     out.mkdir(parents=True, exist_ok=False)
     for name, data in files.items():

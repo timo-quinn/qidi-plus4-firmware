@@ -16,8 +16,8 @@ from .profile import PID_KEYS, _files, render
 
 def fetch(url):
     # configfile also contains macros and other local data. Fetch only the
-    # effective raw options, never log them or store the response.
-    result = moonraker._get(url, "query?webhooks=state&configfile=config", 5)
+    # raw and resolved options, never log them or store the response.
+    result = moonraker._get(url, "query?webhooks=state&configfile=config,settings", 5)
     return result.get("status")
 
 
@@ -171,6 +171,24 @@ def capture(status, *, chamber=False, include_model=False, out: Path | None = No
         if [_number(hall, k) for k in ("cal_dia1", "cal_dia2")] != [1.5, 2.0]:
             raise ValueError("Unsupported Hall measurement points")
         settings["hall_raw"] = [_number(hall, k, int) for k in ("raw_dia1", "raw_dia2")]
+    # Stock often omits sense_resistor in printer.cfg. Moonraker reports
+    # Klipper's resolved defaults separately from the raw config.
+    effective = raw.get("settings", {})
+    resistors = set()
+    for name in ("tmc2209 stepper_z", "tmc2209 stepper_z1", "tmc2209 extruder"):
+        explicit = config.get(name, {}).get("sense_resistor")
+        resolved = effective.get(name, {}).get("sense_resistor")
+        if explicit is None and resolved is None:
+            raise ValueError("Missing TMC2209 sense resistor")
+        if explicit is not None:
+            resistors.add(_number(config[name], "sense_resistor"))
+        if resolved is not None:
+            if type(resolved) is not float:
+                raise ValueError("Invalid TMC2209 sense resistor")
+            resistors.add(resolved)
+    if len(resistors) != 1 or not resistors <= {0.075, 0.110}:
+        raise ValueError("Unsupported or inconsistent TMC2209 sense resistor")
+    settings["tmc2209_sense_resistor"] = resistors.pop()
     calibration = {}
     for name in ("extruder", "heater_bed", "heater_generic chamber"):
         if name == "heater_generic chamber" and not chamber:

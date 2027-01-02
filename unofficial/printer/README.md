@@ -83,7 +83,7 @@ values, Beacon models, meshes or machine identifiers.
 ## Capture a Beacon configuration
 
 Use [capture](capture.py) to compare an X-7 Beacon proximity configuration
-with the renderer. It reads `webhooks.state` and `configfile.config` from
+with the renderer. It reads `webhooks.state` and `configfile.config,settings` from
 a trusted Moonraker or a private JSON query response. The first example
 performs a read-only comparison. The second generates a new local profile
 for offline review. Keep both the input and output private.
@@ -103,6 +103,12 @@ plus the first shared path and encoder pins. It reports the count without
 carrying over vendor device IDs. Configure independent Boxes separately.
 Unknown wiring requires review. The comparison cannot test actual wiring,
 sensor polarity or electronics.
+
+Capture carries over the configured TMC2209 sense resistance for both Z
+drivers and the extruder. Include the resolved Moonraker settings when
+the raw file omits it. All three must agree at 0.110 or 0.075 ohm.
+Manual renders retain the X-7 template value of 0.075 ohm. Verify the
+driver configuration before motion on a different board.
 
 Capture validates any ADXL345 wiring, then omits the accelerometer and
 resonance tester. The retained toolhead requires a clock field absent from

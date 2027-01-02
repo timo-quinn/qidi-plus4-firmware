@@ -181,3 +181,21 @@ def test_optional_hardware_profiles_are_exclusive(tmp_path):
     prepare(out, devices=[device], air_test=True, environment=True)
     assert "[plus4_box_air box1]" in (out / "box.cfg").read_text()
     assert "PA3" not in (out / "box.cfg").read_text()
+
+
+def test_effective_stock_driver_settings_survive_capture(stock, tmp_path):
+    raw = stock["configfile"]
+    drivers = ("tmc2209 stepper_z", "tmc2209 stepper_z1", "tmc2209 extruder")
+    for name in drivers:
+        raw["config"][name].pop("sense_resistor")
+    raw["settings"] = {name: {"sense_resistor": 0.110} for name in drivers}
+    dest = tmp_path / "measured"
+    capture(stock, out=dest)
+    verify(dest)
+    assert (dest / "printer.cfg").read_text().count("sense_resistor: 0.110") == 3
+    raw["settings"][drivers[0]]["sense_resistor"] = 0.075
+    with pytest.raises(ValueError, match="sense resistor"):
+        capture(stock)
+    raw.pop("settings")
+    with pytest.raises(ValueError, match="sense resistor"):
+        capture(stock)
