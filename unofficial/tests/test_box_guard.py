@@ -177,6 +177,25 @@ def test_klippy_statistics_only_collects_callable_hooks(bench):
             assert isinstance(active, bool) and isinstance(message, str)
 
 
+def test_guard_needs_fresh_stable_sample_even_when_every_input_is_low(bench):
+    b = bench
+    b.box.on_stop()
+    b.box.on_ready()
+    b.wait()
+    with pytest.raises(ValueError, match="two stable seconds"):
+        b.arm()
+    b.box.on_sample(b.clock.now, 0)
+    with pytest.raises(ValueError, match="two stable seconds"):
+        b.arm()
+    b.wait()
+    b.arm()
+    assert b.state()["slot"] == "slot15" and b.state()["state"] == "armed"
+    assert b.box.get_status(b.clock.now)["motion_edges"] == 0
+    b.box.on_sample(b.clock.now, 8)
+    b.wait()
+    assert b.state()["state"] == "runout"
+
+
 def test_manual_arm_and_filtered_moonraker_status(bench):
     b = bench
     assert "plus4_box_guard" in OBJECTS

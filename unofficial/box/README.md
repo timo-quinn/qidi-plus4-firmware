@@ -36,6 +36,17 @@ printer configuration. Each `[plus4_box boxN]` expects its own
 The four lane switches on PA0, PB3, PA13 and PA7 report presence when
 low. PB1 is the shared path signal and PB0 is the motion encoder. Both
 have pull-ups. One Klipper `buttons` group polls all six pins together.
+The group must be dedicated to these inputs. At startup the host sets
+bit 7 in the controller's initial comparison value. No physical scan of
+six pins can equal it, so the first debounced scan produces a report even
+when every input is low. The pinned Klipper decoder uses the same bit to
+deliver that first callback. The Box strips the bit before interpreting
+the switches. This requires no change to the controller firmware.
+
+An online Box with no report still has unknown inputs. The guard requires
+a fresh sample, the occupied toolhead switch, two stable seconds and
+explicit confirmation of the loaded lane. No filament movement is needed.
+
 `PLUS_FOUR_BOX_STATUS BOX=box1` reports the four lanes, shared path and edge
 count. Each switch transition also increments one of the four
 `lane_changes` counters. The first sample sets the baseline. Before a

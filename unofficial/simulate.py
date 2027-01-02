@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import printer, screen
 from .__main__ import OBJECTS, check_job, summary
@@ -198,14 +199,19 @@ def check_indicator_packets(base, dictionaries, count, scenario):
     lit = set()
     for number in range(1, count + 1):
         pins = {}
+        initial = []
         data = (base / f"output-mcu_box{number}").read_bytes()
         for name, params in _box_messages(protocol, parser, data):
-            if name == "config_digital_out":
+            if name == "buttons_query":
+                initial.append(params["invert"])
+            elif name == "config_digital_out":
                 if params["value"] or params["default_value"]:
                     raise RuntimeError("Expected low Box startup and shutdown outputs")
                 pins[params["oid"]] = params["pin"]
             elif name == "queue_digital_out" and params["on_ticks"]:
                 lit.add((number, pins[params["oid"]]))
+        if initial != [0x80]:
+            raise RuntimeError(f"Unexpected Box {number} polling baseline: {initial}")
         if set(pins.values()) != {"PA1", "PA2", "PB4", "PB5", "PA14", "PA15", "PC4", "PC5"}:
             raise RuntimeError(f"Unexpected Box {number} digital outputs: {pins}")
     if lit != expected:
@@ -794,6 +800,72 @@ gcode:
     print(f"Passed {scenario} ({len(outputs)} simulated controllers)", flush=True)
 
 
+def check_box_startup(extras):
+    """Replay stable input levels through the packaged Klipper button decoder."""
+    buttons = runpy.run_path(str(extras / "buttons.py"))
+    load_box = runpy.run_path(str(extras / "plus4_box.py"))["load_config_prefix"]
+
+    def start_bank():
+        events, commands, responses, configure = {}, [], {}, []
+        mcu = SimpleNamespace(
+            register_config_callback=configure.append,
+            create_oid=lambda: 1,
+            add_config_cmd=lambda cmd, **kw: commands.append(cmd),
+            alloc_command_queue=lambda: None,
+            lookup_command=lambda *a, **kw: SimpleNamespace(send=lambda args: None),
+            get_query_slot=lambda oid: 100,
+            seconds_to_clock=lambda seconds: round(seconds * 84000000),
+            register_serial_response=lambda cb, fmt, oid: responses.update({oid: cb}),
+        )
+        pins = SimpleNamespace(
+            lookup_pin=lambda name, **kw: {
+                "chip": mcu,
+                "chip_name": "mcu_box1",
+                "pin": name.split(":")[1],
+                "pullup": int("^" in name),
+                "invert": "!" in name,
+            }
+        )
+        objects = {
+            "pins": pins,
+            "gcode": SimpleNamespace(register_mux_command=lambda *a, **kw: None),
+        }
+        reactor = SimpleNamespace(register_async_callback=lambda cb: cb(0))
+        host = SimpleNamespace(
+            lookup_object=objects.get,
+            load_object=lambda cfg, name: objects.get(name),
+            register_event_handler=events.__setitem__,
+            get_reactor=lambda: reactor,
+            config_error=ValueError,
+        )
+        cfg = SimpleNamespace(get_printer=lambda: host, get_name=lambda: "plus4_box box1")
+        objects["buttons"] = buttons["PrinterButtons"](cfg)
+        box = load_box(cfg)
+        if "klippy:mcu_identify" in events:
+            events["klippy:mcu_identify"]()
+        for build in configure:
+            build()
+        events["klippy:ready"]()
+        assert box.get_status(0)["path_occupied"] is None
+        (query,) = [cmd for cmd in commands if cmd.startswith("buttons_query ")]
+        return box, int(query.split("invert=")[1]), responses[1]
+
+    for levels in range(64):
+        box, initial, report = start_bank()
+        # A stable bank only generates a report when different from the
+        # controller's starting comparison value. Never inject a missing one.
+        if levels != initial:
+            report({"ack_count": 0, "state": bytes([levels]), "#receive_time": 1.0})
+        state = box.get_status(1)
+        assert state["present"] == [not levels & bit for bit in (1, 2, 4, 8)], (levels, state)
+        assert state["path_occupied"] == (not levels & 16)
+        assert state["lane_changes"] == [0] * 4
+        assert state["motion_edges"] == state["path_changes"] == 0
+        report({"ack_count": 1, "state": bytes([levels ^ 0x20]), "#receive_time": 2.0})
+        assert box.get_status(2)["motion_edges"] == 1
+    print("Passed all 64 Box startup levels and first encoder transitions", flush=True)
+
+
 def simulate(payload: Path) -> None:
     payload = payload.resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -805,6 +877,7 @@ def simulate(payload: Path) -> None:
             work / "klippy",
             ignore=shutil.ignore_patterns("*.so", "*.pyc", "__pycache__"),
         )
+        check_box_startup(work / "klippy/extras")
         # Check the renderer against the pinned Beacon model loader and
         # inverse polynomial, with synthetic data and no serial transport.
         beacon = work / "synthetic-beacon"
