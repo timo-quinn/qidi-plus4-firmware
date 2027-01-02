@@ -88,7 +88,7 @@ def replay(tmp_path, monkeypatch, request):
 
         port = Display(
             {
-                "reply_hex": (bytes([102, page]) + END).hex(),
+                "reply_hex": (page if isinstance(page, bytes) else bytes([102, page]) + END).hex(),
                 "events_hex": (
                     widget if isinstance(widget, bytes) else bytes([101, page, widget, 1]) + END
                 ).hex()
@@ -2223,6 +2223,155 @@ def test_print_keypad_requires_matching_navigation(tuning):
     assert not calls
 
 
+SLEEP = b"\x86" + END
+WAKE = b"\x87" + END
+
+
+@pytest.mark.parametrize("replay", ["more"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("state", ["idle", "printing", "paused", "changed", "wrong-page"])
+def test_preview_sleep_discards_start_and_follows_live_job(replay, state, monkeypatch):
+    tick, server, status = replay
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    monkeypatch.setattr(
+        accessories.panel_files, "send_box", lambda *args: pytest.fail("submitted an old gesture")
+    )
+    press = bytes([101, 5, 1, 1]) + END
+    assert tick(5, press + SLEEP)[1] == []
+    assert tick(5, press)[1] == []
+    assert tick(5)[1] == []
+    if state == "changed":
+        status["plus4_panel"]["instance"] = "d" * 32
+    if state in ("wrong-page", "changed"):
+        with pytest.raises(ValueError, match="Unconfirmed|changed"):
+            tick(4 if state == "wrong-page" else 5, WAKE, 3)
+        return
+    destination = 3
+    if state != "idle":
+        destination = 17
+        status["plus4_panel"]["job"] = 3
+        status["print_stats"].update(state=state, filename="part.gcode")
+        status["plus4_job"] = {"checked": True, "ok": True}
+        status["pause_resume"]["is_paused"] = state == "paused"
+        status["virtual_sdcard"].update(is_active=state == "printing", progress=0.1)
+        status["extruder"]["target"] = 205
+        status["heater_bed"]["target"] = 50
+    page, frames = tick(5, WAKE + press, destination)
+    assert page == destination and frames[:3] == [b"sendme", f"page {page}".encode(), b"sendme"]
+    assert tick(destination, bytes([101, 5, 1, 0]) + END)[0] == page
+    assert tick(destination)[0] == page and not server.panel_response
+
+
+@pytest.mark.parametrize("reply", [SLEEP, SLEEP + b"\x66\x05" + END, b"\x66\x05" + END + SLEEP])
+@pytest.mark.parametrize("replay", [True], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+def test_sleep_racing_preview_query_cancels_gesture(replay, reply, monkeypatch):
+    tick, _, _ = replay
+    tick(3, 35, 4)
+    tick(4, 1, 5)
+    monkeypatch.setattr(
+        accessories.panel_files, "send_box", lambda *args: pytest.fail("unexpected submission")
+    )
+    assert tick(reply, bytes([101, 5, 1, 1]) + END)[1] == [b"sendme"]
+    assert tick(5)[1] == []
+    assert tick(5, WAKE, 3)[0] == 3
+
+
+def test_sleep_during_print_refresh_does_not_pause(tuning):
+    tick, status, calls = tuning
+    assert tick(SLEEP, bytes([101, 17, 1, 1]) + END)[1] == [b"sendme"]
+    status["print_stats"]["state"] = "complete"
+    status["virtual_sdcard"]["is_active"] = False
+    status["plus4_panel"]["job"] = 0
+    assert tick(17, WAKE, 3)[0] == 3
+    assert not calls
+
+
+@pytest.mark.parametrize("replay", ["box"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+def test_box_selection_lost_on_sleep(box_requests):
+    tick, server, _, requests = box_requests
+    assert b't6.txt="Sel 2"' in tick(114, 12)[1]
+    assert tick(114, SLEEP)[1] == []
+    assert tick(114, WAKE + bytes([101, 114, 3, 1]) + END, 3)[0] == 3
+    tick(3, 34, 35)
+    tick(35, 13, 114)
+    tick(114, 3)
+    assert not requests and not server.panel_response
+
+
+@pytest.mark.parametrize("replay", ["manual", "adjust", "more"], indirect=True)
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+def test_panel_sleep_discards_fan_mesh_and_preference_edits(replay, monkeypatch):
+    tick, server, status = replay
+    controls_status(status)
+    if server.panel_manual:
+        tick(3, 34, 35)
+        tick(35, 22, 58)
+        tick(58, 9)
+        page, packet = 58, bytes([113, 35, 22, 90, 0]) + END
+    elif server.panel_adjust:
+        server.levelling_bed = 60
+        server.refresh_panel()
+        tick(3, 36, 95)
+        tick(95, 1, 14)
+        tick(14, 0, 16)
+        page, packet = 16, bytes([113, 14, 4, 55, 0]) + END
+    else:
+        tick(3, 37, 33)
+        page, packet = 33, bytes([101, 33, 7, 1]) + END
+    monkeypatch.setattr(
+        accessories.panel_files, "send_box", lambda *args: pytest.fail("submitted a stale edit")
+    )
+    assert tick(page, SLEEP)[1] == []
+    assert tick(page, packet)[1] == []
+    assert tick(page, WAKE, 3)[0] == 3
+    assert tick(3)[0] == 3
+
+
+@pytest.mark.parametrize("result", ["complete", "cancelled", "printing", "paused"])
+def test_sleep_drops_cancel_confirmation_and_follows_job(tuning, result):
+    tick, status, calls = tuning
+    tick(17, 0, 53)
+    assert tick(53, SLEEP)[1] == []
+    status["print_stats"]["state"] = result
+    status["virtual_sdcard"]["is_active"] = result == "printing"
+    status["pause_resume"]["is_paused"] = result == "paused"
+    if result in ("complete", "cancelled"):
+        status["plus4_panel"]["job"] = 0
+    target = 17 if status["plus4_panel"]["job"] else 3
+    assert tick(53, WAKE + bytes([101, 53, 0, 1]) + END, target)[0] == target
+    assert not calls
+
+
+def test_finished_job_during_print_page_sleep(tuning):
+    tick, status, calls = tuning
+    assert tick(17, SLEEP)[1] == []
+    status["print_stats"]["state"] = "complete"
+    status["virtual_sdcard"]["is_active"] = False
+    status["plus4_panel"]["job"] = 0
+    assert tick(17, WAKE, 3)[0] == 3
+    assert not calls
+
+
+def test_panel_ready_after_sleep_reenters_idle_startup(replay):
+    tick, _, _ = replay
+    tick(3, 35, 4)
+    assert tick(4, SLEEP)[1] == []
+    page, frames = tick(3, b"\x88" + END)
+    assert page == 3 and b"page 3" in frames
+    assert tick(3, 35, 4)[0] == 4
+
+
+def test_panel_wake_rejects_malformed_input(replay):
+    tick, _, _ = replay
+    tick(3, 35, 4)
+    tick(4, SLEEP)
+    with pytest.raises(ValueError, match="sleep"):
+        tick(4, WAKE + b"\x65\x04")
+
+
 def test_print_keypad_sleep_abandons_edit_until_reconfirmed(tuning):
     tick, _, calls = tuning
     assert tick(17, 3, 18)[0] == 18
@@ -2258,6 +2407,7 @@ def test_panel_adjust_is_a_separate_permission(tmp_path, replay):
         "missing",
         "replaced",
         "lost-running",
+        "sleep",
     ],
 )
 def test_panel_adjust_standalone_mesh_without_start_permission(replay, monkeypatch, change):
@@ -2328,8 +2478,12 @@ def test_panel_adjust_standalone_mesh_without_start_permission(replay, monkeypat
     assert fields["print_time"] == 17 and fields["panel"] == "c" * 32
     assert server.panel_response[0] == fields["ticket"]
     status["plus4_handover"]["panel_mesh"] = fields["ticket"]
-    if change in ("abort", "lost-running"):
+    if change in ("abort", "lost-running", "sleep"):
         status["plus4_handover"]["preparation"] = {"phase": "running", "step": "mesh"}
+        if change == "sleep":
+            assert tick(15, SLEEP)[1] == []
+            assert tick(15, WAKE + bytes([101, 15, 6, 1]) + END)[0] == 15
+            assert len(calls) == 1
         if change == "lost-running":
             server.panel_adjust = False
             server.refresh_panel()

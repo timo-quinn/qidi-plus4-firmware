@@ -340,6 +340,32 @@ Both actions require matching consecutive panel samples and an active
 print. Pauses, heater waits, Box faults, tool changes and stale requests
 prevent switching. No fan, driver or Z setting changes with this button.
 
+### Panel sleep and wake
+
+The paired 2.1.3 companion listens for the panel's sleep and wake
+notifications. The panel controls when it sleeps. Changing the stored
+`general.sleep_time` preference does not program a timer on the display.
+
+Sleep suspends panel queries and writes. A selection, unfinished edit,
+cancel confirmation or gesture received with a sleep or wake notification
+is discarded. This includes pending Box lane selections and fan slider
+edits. Sleep also requests cancellation of an open Link pairing session
+or network measurement. It leaves an existing account binding intact.
+
+On wake, wait for the refreshed page before pressing a control. The
+companion checks the panel identity and current job. A verified print
+or pause opens print status. A finished job returns to Home. An interrupted
+heater keypad can return to Controls if manual access is still available.
+An already submitted bed mesh keeps its progress screen so the operator
+can still stop that operation. Sleeping never pauses or resumes a print.
+
+A panel restart uses the existing idle-only startup checks. An unexpected
+page, an ambiguous navigation reply or malformed traffic can still stop
+the panel session. Keep independent controls available. The
+[offline replays](../tests/test_panel_files.py) exercise complete
+notifications, including a sleep signal in place of or next to the
+expected page reply. Serial timing and rendering need a physical bench.
+
 ### Retained Box fan checks
 
 **Bench use only.** The retained V1.1.1 controller can run a one-second

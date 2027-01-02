@@ -312,6 +312,7 @@ def wait(condition):
         "broker",
         "callback",
         "leave",
+        "sleep",
         "busy",
         "network-change",
         "revoked",
@@ -361,6 +362,12 @@ def test_link_panel_to_broker(bench, fault, capsys, monkeypatch):
         if fault == "leave":
             assert b"cp0.close()\xff\xff\xff" in cycle(28, 9, 62)
             wait(lambda: server.pairing.phase == "cancelled")
+        elif fault == "sleep":
+            assert not rehearsal.panel_cycle(bench.work, session, None, power="sleep")["frames"]
+            wait(lambda: server.pairing.phase == "cancelled")
+            woke = rehearsal.panel_cycle(bench.work, session, 28, None, 3, power="wake")
+            assert b"cp0.close()\xff\xff\xff" in woke["frames"]
+            assert woke["page"] == 3 and not bench.ack.is_set()
         elif fault == "busy":
             bench.status["print_stats"]["state"] = "printing"
         elif fault == "network-change":
@@ -506,7 +513,7 @@ def test_pairing_permissions_and_late_activation(bench):
             worker.join()
 
 
-@pytest.mark.parametrize("outcome", ["ok", "router", "tls", "back", "changed", "tab"])
+@pytest.mark.parametrize("outcome", ["ok", "router", "tls", "back", "changed", "tab", "sleep"])
 def test_network_diagnostics_without_account(bench, monkeypatch, outcome):
     # Use the loopback HTTPS endpoint without sending any application data.
     profile = bench.settings["device_report_profile"]
@@ -552,8 +559,12 @@ def test_network_diagnostics_without_account(bench, monkeypatch, outcome):
         try:
             assert waiting.wait(2)
             assert b"vis gm0,1\xff\xff\xff" in cycle(106)
-            if outcome in ("back", "tab"):
-                if outcome == "tab":
+            if outcome in ("back", "tab", "sleep"):
+                if outcome == "sleep":
+                    assert not rehearsal.panel_cycle(bench.work, session, None, power="sleep")[
+                        "frames"
+                    ]
+                elif outcome == "tab":
                     cycle(106, 3, 31)
                 else:
                     cycle(106, 9, 62)
@@ -564,7 +575,7 @@ def test_network_diagnostics_without_account(bench, monkeypatch, outcome):
             resume.set()
         wait(lambda: not server.network_test.worker.is_alive())
         assert seen == ["eth0"] and not bench.calls and not bench.signed
-        if outcome in ("back", "changed", "tab"):
+        if outcome in ("back", "changed", "tab", "sleep"):
             if outcome == "changed":
                 cycle(106, None, 62)
             assert server.network_test.result[2] is None

@@ -1030,6 +1030,23 @@ def stop_pairing(browser, stamp):
     return [uuid.uuid4().hex, stamp, browser.panel, "pair-stop", browser.pair_id]
 
 
+def leave_network(work, source, browser, stamp):
+    if source == 28 and browser.pair_route:
+        send_box(work, browser.pair_route, stop_pairing(browser, stamp))
+    elif source == 107 and browser.pair_route:
+        send_box(
+            work,
+            browser.pair_route,
+            [uuid.uuid4().hex, stamp, browser.panel, "pair-back", browser.pair_id],
+        )
+    elif source == 106 and browser.test_button:
+        send_box(
+            work,
+            browser.test_button[0],
+            [uuid.uuid4().hex, stamp, browser.panel, "network-back", browser.test_id],
+        )
+
+
 def pairing_page(browser, catalog, session, work, source, widget, write, confirm):
     from unofficial.screen.protocol import END
 
@@ -1512,7 +1529,7 @@ def browse(
                 )
         # The notice is informational. Leaving it must never dispatch a job action.
         if widget in (0, 1) and report["events"] == ["touch"]:
-            session.notice_release = bytes([101, source, widget, 0]) + END
+            session.deferred_release = bytes([101, source, widget, 0]) + END
         active = status["plus4_panel"]["job"] > 0 and status["print_stats"]["state"] in (
             "printing",
             "paused",
@@ -1560,10 +1577,7 @@ def browse(
         if source == 28:
             write(b"vis cp0,0" + END)
             write(b"cp0.close()" + END)
-            if session.browser.pair_route:
-                send_box(
-                    work, session.browser.pair_route, stop_pairing(session.browser, session.stamp)
-                )
+        leave_network(work, source, session.browser, session.stamp)
         settings_valid = False
     network_tab = (
         settings_valid
@@ -1582,18 +1596,7 @@ def browse(
         or status["plus4_handover"].get("panel") != "connected"
         or widget == 33
     ):
-        if session.browser.test_button:
-            send_box(
-                work,
-                session.browser.test_button[0],
-                [
-                    uuid.uuid4().hex,
-                    session.stamp,
-                    session.browser.panel,
-                    "network-back",
-                    session.browser.test_id,
-                ],
-            )
+        leave_network(work, source, session.browser, session.stamp)
         session.browser.test_id = None
         settings_valid = network_tab
     if source == 15:

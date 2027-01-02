@@ -62,6 +62,8 @@ to the [slicer bridge](SLICER.md#network-view-on-the-213-panel).
    usable address, tap the account control on page 62. The bridge requests
    a code and opens the status stream before displaying the QR on page 28.
 2. Scan only from the intended account. Back cancels the local session.
+   [Panel sleep](README.md#panel-sleep-and-wake) also requests cancellation.
+   On wake, start again from Network and use the new code.
    The code expires locally after two minutes or four seconds without a
    panel heartbeat. The bridge checks the displayed session, idle printer,
    current network and callback result before accepting credentials.

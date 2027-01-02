@@ -301,11 +301,18 @@ bench checks.
 cover page 33, shared client sound preferences, file pictures and the
 two material groups. A local subscription replay checked that the stock
 `beep_off` command and a panel press both updated `output_pin sound.value`.
-The packaged replay dismissed a PETG notice,
-interrupted an ABS notice with runout after USB removal and checked the
+The packaged replay dismissed a PETG notice and checked the
 scheduled beeper edges on completion and cancellation. It rejected
 stale, mismatched and duplicate signals. Physical sound and panel timing
 still need testing. The startup wizard and factory restore are unavailable.
+
+The [sleep and wake replay](handover/README.md#panel-sleep-and-wake)
+suspended the ABS notice, simulated runout and removed the USB source.
+The panel woke to the paused job without issuing a resume. Separate
+tests covered a completed print, stale Box selections, keypad and fan
+edits, levelling progress and a sleep notification racing a page query.
+Loopback tests cancelled a pending Link code and a network measurement.
+The display's sleep timer and physical UART timing remain unverified.
 
 The print notifier matched 216 transitions from the 2.1.3
 `job_state.py` handler with the `notifier.py` standby exclusion.

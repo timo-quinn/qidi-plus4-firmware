@@ -633,11 +633,15 @@ def load_config(config):
     return devices
 
 
-def panel_cycle(work, session, page, touch=None, destination=None, *, setting=None, keyboard=None):
+def panel_cycle(
+    work, session, page, touch=None, destination=None, *, setting=None, keyboard=None, power=None
+):
     from unofficial.screen.session import _Transcript
 
-    reply = {"reply_hex": f"66{page:02x}ffffff"}
-    if setting is not None:
+    reply = {} if page is None else {"reply_hex": f"66{page:02x}ffffff"}
+    if power:
+        reply["events_hex"] = {"sleep": "86ffffff", "wake": "87ffffff"}[power]
+    elif setting is not None:
         widget, value = setting
         reply["events_hex"] = (
             bytes([113, {16: 14, 18: 17, 36: 35, 58: 35}.get(page, page), widget])
@@ -3114,7 +3118,10 @@ def exercise(work, process, guarded):
                 wait(lambda: (work / "before-runout").exists())
                 notice = 7 if media else 6
                 assert panel_cycle(work, session, 5, None, notice)["page"] == notice
-                if not media:
+                if media:
+                    assert not panel_cycle(work, session, None, power="sleep")["frames"]
+                    assert not panel_cycle(work, session, None)["frames"]
+                else:
                     browser.panel_response = []
                     assert panel_cycle(work, session, 6, 1, 17)["page"] == 17
                     wait(lambda: browser.panel_response)
@@ -3132,8 +3139,10 @@ def exercise(work, process, guarded):
                     browser.usb.refresh()
                     assert not browser.usb.library.items(False)
                     print("Verified USB removal after staging and before refill", flush=True)
-                    assert panel_cycle(work, session, 7, None, 17)["page"] == 17
-                    print("Verified runout supersedes ABS notice after USB removal", flush=True)
+                    woke = panel_cycle(work, session, 7, None, 17, power="wake")
+                    assert woke["page"] == 17 and not woke["action"]
+                    assert status()["pause_resume"]["is_paused"]
+                    print("Verified wake on paused job after runout and USB removal", flush=True)
                 print(
                     "Verified paired preview, explicit start and transition to paused job",
                     flush=True,

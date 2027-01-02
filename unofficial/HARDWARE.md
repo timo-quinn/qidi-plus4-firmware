@@ -58,6 +58,13 @@ Exclude keyboard contents, filenames, network details and credentials.
 Use those observations to update the synthetic tests before expanding
 the list of accepted controls.
 
+For [sleep and wake](handover/README.md#panel-sleep-and-wake), pair a
+bench display with simulated printer inputs. Record the elapsed idle time
+and the order of sleep, wake, ready, page replies and finger releases.
+Check that serial writes stop while asleep. Try waking from a preview,
+the Box selection and a cancellation prompt. No start, feed or cancel
+should be sent. Simulate runout and completion while the display sleeps.
+Check that the paused job and Home appear respectively on wake.
 
 ## Evidence required to replace the simulated fixtures
 

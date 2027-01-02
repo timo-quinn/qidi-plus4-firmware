@@ -471,8 +471,12 @@ def panel_session():
     return PairedSession("2.1.3", "2.1.3", controls=True, initialize=True)
 
 
+class _PanelSleep(Exception):
+    """A complete sleep notification interrupted an ordinary page confirmation."""
+
+
 class AutomaticTitle:
-    """Replace only a confirmed print page title, preserving the pinned session checks."""
+    """Handle paired panel traffic and substitute only confirmed print page titles."""
 
     LABELS: ClassVar = {
         "priming": "Priming",
@@ -503,10 +507,12 @@ class AutomaticTitle:
         self.session, self.port = session, port
         self.label = None
         self.prefix = b""
-        # A release for a dismissed material notice can arrive after the
-        # confirmed transition to print status. Preserve every other frame.
-        release = getattr(session, "notice_release", None)
-        session.notice_release = None
+        self.query = None
+        self.source = session.page if getattr(session, "confirmed", None) else None
+        # A release for a dismissed notice or a wake gesture can arrive
+        # on the next page. Preserve every other frame.
+        release = getattr(session, "deferred_release", None)
+        session.deferred_release = None
         if release and port.in_waiting == 7:
             packet = port.read(7)
             if packet != release:
@@ -517,10 +523,68 @@ class AutomaticTitle:
         return len(self.prefix) + self.port.in_waiting
 
     def read(self, size):
-        if not self.prefix:
-            return self.port.read(size)
         head, self.prefix = self.prefix[:size], self.prefix[size:]
-        return head if len(head) == size else head + self.port.read(size - len(head))
+        packet = head if len(head) == size else head + self.port.read(size - len(head))
+        page, self.query = self.query, None
+        if page is not None and size == 5:
+            from unofficial.screen.protocol import END
+
+            sleep = b"\x86" + END
+            reply = bytes([102, page]) + END
+            if packet == sleep and not self.in_waiting:
+                raise _PanelSleep
+            if (packet == reply or packet == sleep + b"\x66") and self.in_waiting == 4:
+                extra = self.port.read(4)
+                if packet + extra in (reply + sleep, sleep + reply):
+                    raise _PanelSleep
+                self.prefix = extra + self.prefix
+        return packet
+
+    def power_events(self, suspended):
+        """Peek only at frame boundaries. Leave ordinary input for the page decoder."""
+        from unofficial.screen.protocol import END
+
+        waiting = self.port.in_waiting
+        if waiting:
+            self.prefix += self.port.read(min(96, waiting))
+        data = self.prefix
+        if data[:1] == b"\x88" and len(data) < 4:
+            self.prefix += self.port.read(4 - len(data))
+            data = self.prefix
+        if data == b"\x88" + END and not self.port.in_waiting:
+            # Leave this frame buffered for the pinned idle-only startup path.
+            return ["ready"]
+        events = []
+        release = None
+        for _ in range(8):
+            if not data:
+                break
+            code = data[0]
+            if code in (134, 135):
+                events.append("sleep" if code == 134 else "wake")
+                if len(data) < 4:
+                    data += self.port.read(4 - len(data))
+                size = 4
+            elif code == 101:
+                size = 7
+                release = data[:3] + b"\x00" + END if data[3:4] == b"\x01" else None
+            elif code == 113:
+                size = 8
+            elif code == 112 and self.session.page == 23:
+                size = data.find(END, 3, 69) + 3
+            else:
+                break
+            if size < 4 or len(data) < size or data[size - 3 : size] != END:
+                break
+            data = data[size:]
+        if not events and not suspended:
+            return []
+        if data or self.port.in_waiting:
+            raise ValueError("Invalid or mixed panel sleep traffic")
+        # A press or keypad result next to a power event never carries intent.
+        self.session.deferred_release = release
+        self.prefix = b""
+        return events
 
     def update(self, status):
         self.label = None
@@ -540,7 +604,13 @@ class AutomaticTitle:
             self.label = ("Auto " + self.LABELS[phase] + suffix).encode("ascii")
 
     def write(self, frame):
-        from unofficial.screen.protocol import END
+        from unofficial.screen.protocol import END, PAGE_QUERY
+
+        # Once navigation begins, an ambiguous reply must still fail closed.
+        if frame.startswith(b"page "):
+            self.source = None
+        if frame == PAGE_QUERY:
+            self.query, self.source = self.source, None
 
         if (
             self.label
@@ -1147,7 +1217,121 @@ def open_keypad(session, port, stop, current, report, previous, before):
             return
 
 
+def suspend(session, work, events):
+    source = session.page
+    if getattr(session, "suspended", None) is None:
+        session.suspended = session.confirmed.copy()
+        session.confirmed = session.cancel_until = session.release = None
+        session.controls_view = session.quiet_view = session.tuning_view = None
+        session.keypad = session.home = session.late_release = None
+        session.gestures = []
+        session.box = session.box_count = None
+        if source in (28, 106, 107):
+            # Cancel the outstanding request using the local bridge only.
+            stamp = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+            panel_files.leave_network(work, source, session.browser, stamp)
+        # Keep the ticket for a levelling operation already submitted. Rejoin
+        # the progress view on wake so the operator can still stop that mesh.
+        if source != 15:
+            session.browser = None
+    if events == ["ready"]:
+        session.sleeping = False
+        session.page = session.suspended = session.browser = None
+        return None
+    session.sleeping = not events or events[-1] == "sleep"
+    return {
+        "page": source,
+        "properties": 0,
+        "action": None,
+        "box": None,
+        "events": events,
+        "initialized": False,
+        "sleeping": session.sleeping,
+    }
+
+
+def power_cycle(session, display, work, stop, sample, current):
+    """Suspend the companion's extended pages and reacquire the current job on wake."""
+    from unofficial.screen import actions, bench
+    from unofficial.screen.protocol import END
+
+    suspended = getattr(session, "suspended", None) is not None
+    if not suspended and (not session.confirmed or session.page is None):
+        return None
+    events = display.power_events(suspended)
+    if not events and not suspended:
+        return None
+    report = suspend(session, work, events)
+    if not report or session.sleeping:
+        return report
+    previous, session.suspended = session.suspended, None
+    source = session.page
+    if source == 15:
+        session.confirmed = previous
+        return None
+    session.stamp, status, deadline = sample(session.stamp)
+    panel = status["plus4_panel"]
+    if not actions._paired(panel) or previous["instance"] != panel["instance"]:
+        raise ValueError("Panel changed during sleep")
+    state = status["print_stats"]["state"]
+    if panel["job"]:
+        if (
+            state not in ("printing", "paused")
+            or status["virtual_sdcard"]["is_active"] is not (state == "printing")
+            or status["pause_resume"]["is_paused"] is not (state == "paused")
+            or status.get("plus4_job", {}).get("checked") is not True
+            or status.get("plus4_job", {}).get("ok") is not True
+        ):
+            raise ValueError("Unconfirmed job on wake")
+        target = 17
+    elif (
+        state in ("standby", "complete", "cancelled")
+        and status["virtual_sdcard"]["is_active"] is False
+        and status["pause_resume"]["is_paused"] is False
+    ):
+        catalog = panel_files.read(work, status) if source == 36 else None
+        target = 35 if catalog and catalog.manual_route else 3
+    else:
+        raise ValueError("Unconfirmed idle state on wake")
+    if previous != panel:
+        session.seen.pop(17, None)
+    if source != target:
+        keypad_confirm(display, stop, current, source)
+        if source == 28:
+            for command in (b"vis cp0,0", b"cp0.close()"):
+                frame = command + END
+                if stop.is_set() or display.in_waiting or bench.monotonic() >= deadline:
+                    raise ValueError("Interrupted pairing cleanup")
+                if display.write(frame) != len(frame):
+                    raise OSError("Short pairing cleanup write")
+    page, count = bench._refresh(
+        display,
+        session.panel,
+        status,
+        deadline=deadline,
+        stop=stop,
+        seen=session.seen,
+        session=session,
+        navigate=target if source != target else None,
+    )
+    if page != target:
+        raise ValueError("Unconfirmed wake page")
+    session.confirmed = panel
+    return dict(report, page=page, properties=count)
+
+
 def cycle(session, port, work, stop):
+    confirmed = session.confirmed
+    try:
+        return _cycle(session, port, work, stop)
+    except _PanelSleep:
+        # The pinned session clears the last confirmation before querying.
+        # Keep only its identity for checking the eventual wake.
+        session.confirmed = confirmed
+        return suspend(session, work, ["sleep"])
+
+
+def _cycle(session, port, work, stop):
     from unofficial.screen import bench
     from unofficial.screen.status import OBJECTS
 
@@ -1204,6 +1388,9 @@ def cycle(session, port, work, stop):
 
     previous = getattr(session, "release", None)
     session.release = None
+    power = power_cycle(session, display, work, stop, sample, current)
+    if power:
+        return power
     before = session.stamp
     if getattr(session, "browser", None) is not None:
         report = panel_files.refresh(session, display, work, stop, sample, keypad_input)
