@@ -7,8 +7,9 @@ import uuid
 from typing import ClassVar
 
 if __package__:
-    from . import manual, panel_files, printctl
+    from . import incidents, manual, panel_files, printctl
 else:
+    import incidents
     import manual
     import panel_files
     import printctl
@@ -21,6 +22,7 @@ class Accessories:
         self.remote_job = None
         self.printer = config.get_printer()
         self.preparation = {"phase": "idle", "step": None}
+        self.preparation_fault_id = None
         self.panel_mesh = None
         self.timelapse = {"filename": None, "frame": 0}
         self.slot = config.get("slot", None)
@@ -149,9 +151,13 @@ class Accessories:
             "instance": self.instance,
             "timelapse": self.timelapse.copy(),
             "preparation": self.preparation.copy(),
+            "preparation_fault_id": self.preparation_fault_id
+            if self.preparation["phase"] == "fault"
+            else None,
             "panel_mesh": self.panel_mesh,
             "thermal_wait": self.thermal_wait,
             "feed": feed,
+            "feed_fault_id": self.loader.fault_id if feed and feed["phase"] == "fault" else None,
             "colour": colour,
             "resume": self.resume.status(eventtime) if self.resume else None,
             "quiet": self.quiet.active(eventtime) if self.quiet else None,
@@ -468,7 +474,10 @@ def panel_session():
                 events.clear()
             self.gestures = events
 
-    return PairedSession("2.1.3", "2.1.3", controls=True, initialize=True)
+    session = PairedSession("2.1.3", "2.1.3", controls=True, initialize=True)
+    session.notice = None
+    session.dismissed = {}
+    return session
 
 
 class _PanelSleep(Exception):
@@ -1112,6 +1121,8 @@ def keypad_cycle(session, port, work, stop, current, sample, dispatch):
         "events": [],
     }
     result = keypad_input(port, source, widget)
+    if source == 17:
+        session.gestures = [result] if result and result.get("kind") == "touch" else []
     if result and result["kind"] in ("sleep", "wake"):
         session.sleeping = result["kind"] == "sleep"
         result = {}
@@ -1224,6 +1235,7 @@ def suspend(session, work, events):
         session.confirmed = session.cancel_until = session.release = None
         session.controls_view = session.quiet_view = session.tuning_view = None
         session.keypad = session.home = session.late_release = None
+        session.notice = None
         session.gestures = []
         session.box = session.box_count = None
         if source in (28, 106, 107):
@@ -1250,9 +1262,40 @@ def suspend(session, work, events):
     }
 
 
+def job_page(previous, status):
+    """Reacquire only a confirmed job or idle Home after a display interruption."""
+    from unofficial.screen import actions
+
+    panel = status["plus4_panel"]
+    if (
+        not actions._paired(panel)
+        or previous["instance"] != panel["instance"]
+        or status["webhooks"]["state"] != "ready"
+    ):
+        raise ValueError("Panel or printer changed during display interruption")
+    state = status["print_stats"]["state"]
+    if panel["job"]:
+        if (
+            state not in ("printing", "paused")
+            or status["virtual_sdcard"]["is_active"] is not (state == "printing")
+            or status["pause_resume"]["is_paused"] is not (state == "paused")
+            or status.get("plus4_job", {}).get("checked") is not True
+            or status.get("plus4_job", {}).get("ok") is not True
+        ):
+            raise ValueError("Unconfirmed job on wake")
+        return 17
+    if (
+        state in ("standby", "complete", "cancelled", "error")
+        and status["virtual_sdcard"]["is_active"] is False
+        and status["pause_resume"]["is_paused"] is False
+    ):
+        return 3
+    raise ValueError("Unconfirmed idle state on wake")
+
+
 def power_cycle(session, display, work, stop, sample, current):
     """Suspend the companion's extended pages and reacquire the current job on wake."""
-    from unofficial.screen import actions, bench
+    from unofficial.screen import bench
     from unofficial.screen.protocol import END
 
     suspended = getattr(session, "suspended", None) is not None
@@ -1271,28 +1314,11 @@ def power_cycle(session, display, work, stop, sample, current):
         return None
     session.stamp, status, deadline = sample(session.stamp)
     panel = status["plus4_panel"]
-    if not actions._paired(panel) or previous["instance"] != panel["instance"]:
-        raise ValueError("Panel changed during sleep")
-    state = status["print_stats"]["state"]
-    if panel["job"]:
-        if (
-            state not in ("printing", "paused")
-            or status["virtual_sdcard"]["is_active"] is not (state == "printing")
-            or status["pause_resume"]["is_paused"] is not (state == "paused")
-            or status.get("plus4_job", {}).get("checked") is not True
-            or status.get("plus4_job", {}).get("ok") is not True
-        ):
-            raise ValueError("Unconfirmed job on wake")
-        target = 17
-    elif (
-        state in ("standby", "complete", "cancelled")
-        and status["virtual_sdcard"]["is_active"] is False
-        and status["pause_resume"]["is_paused"] is False
-    ):
-        catalog = panel_files.read(work, status) if source == 36 else None
-        target = 35 if catalog and catalog.manual_route else 3
-    else:
-        raise ValueError("Unconfirmed idle state on wake")
+    target = job_page(previous, status)
+    if target == 3 and source == 36:
+        catalog = panel_files.read(work, status)
+        if catalog and catalog.manual_route:
+            target = 35
     if previous != panel:
         session.seen.pop(17, None)
     if source != target:
@@ -1317,6 +1343,90 @@ def power_cycle(session, display, work, stop, sample, current):
     if page != target:
         raise ValueError("Unconfirmed wake page")
     session.confirmed = panel
+    return dict(report, page=page, properties=count)
+
+
+def write_notice(display, stop, current, notice):
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END
+
+    frame = f't0.txt="{notice.label}"'.encode("ascii") + END
+    if stop.is_set() or display.in_waiting or bench.monotonic() >= current["deadline"]:
+        raise ValueError("Interrupted error notice")
+    if display.write(frame) != len(frame):
+        raise OSError("Short error notice write")
+
+
+class _PrintFailed(Exception):
+    """The print ended after reading input but before dispatching a gesture."""
+
+
+def open_notice(session, display, stop, current, report):
+    status = current["status"]
+    page = 45 if status["print_stats"]["state"] in ("cancelled", "error") else 44
+    keypad_confirm(display, stop, current, page, opening=True)
+    write_notice(display, stop, current, current["notice"])
+    session.page = page
+    session.confirmed = status["plus4_panel"].copy()
+    session.home = session.controls_view = session.cancel_until = None
+    session.keypad = session.quiet_view = session.tuning_view = None
+    session.gestures = []
+    session.notice = current["notice"]
+    return dict(report, page=page, properties=1)
+
+
+def notice_cycle(session, display, stop, sample, current):
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END
+
+    page = session.page
+    press = bytes([101, page, 0, 1]) + END
+    release = bytes([101, page, 0, 0]) + END
+    events = []
+    while display.in_waiting:
+        packet = display.read(7)
+        if packet not in (press, release) or len(events) >= 2:
+            raise ValueError("Unexpected error notice gesture")
+        events.append(packet)
+    previous = session.stamp
+    session.stamp, status, deadline = sample(previous)
+    target = job_page(session.confirmed, status)
+    keypad_confirm(display, stop, current, page)
+    report = {
+        "events": ["touch"] * len(events),
+        "action": None,
+        "sleeping": False,
+        "box": None,
+        "initialized": False,
+        "page": page,
+        "properties": 1,
+    }
+    notice = current["notice"]
+    if events == [press]:
+        session.deferred_release = release
+    if target == 3 and notice:
+        if (
+            notice != session.notice
+            or events not in ([press], [press, release])
+            or not 0 < session.stamp - previous <= 2
+        ):
+            write_notice(display, stop, current, notice)
+            session.notice = notice
+            return report
+        session.dismissed[notice.kind] = notice
+    session.seen.pop(target, None)
+    page, count = bench._refresh(
+        display,
+        session.panel,
+        status,
+        deadline=deadline,
+        stop=stop,
+        seen=session.seen,
+        session=session,
+        navigate=target,
+    )
+    session.confirmed = status["plus4_panel"]
+    session.notice = None
     return dict(report, page=page, properties=count)
 
 
@@ -1362,6 +1472,10 @@ def _cycle(session, port, work, stop):
         # Omit those placeholders so the passive chamber probe is visible.
         status = {name: obj for name, obj in result["status"].items() if obj != {}}
         data.update(status.get("plus4_handover", {}))
+        faults = list(incidents.faults(data, status.get("print_stats", {})))
+        dismissed = getattr(session, "dismissed", {})
+        session.dismissed = {f.kind: f for f in faults if dismissed.get(f.kind) == f}
+        current["notice"] = next((f for f in faults if f.kind not in session.dismissed), None)
         display.update(status)
         if status.get("plus4_panel", {}).get("profile") != "2.1.3":
             raise ValueError("Missing commissioned panel endpoint")
@@ -1391,6 +1505,8 @@ def _cycle(session, port, work, stop):
     power = power_cycle(session, display, work, stop, sample, current)
     if power:
         return power
+    if getattr(session, "notice", None):
+        return notice_cycle(session, display, stop, sample, current)
     before = session.stamp
     if getattr(session, "browser", None) is not None:
         report = panel_files.refresh(session, display, work, stop, sample, keypad_input)
@@ -1412,12 +1528,67 @@ def _cycle(session, port, work, stop):
                 pass
         return report
     confirmed = session.confirmed
-    if getattr(session, "keypad", None):
-        return keypad_cycle(session, display, work, stop, current, sample, dispatch)
-    if session.page == 58:
-        report = fan_page(session, display, work, stop, current, sample)
-    else:
-        report = session.cycle(display, sample, stop=stop, dispatch=dispatch)
+    source = session.page
+
+    def print_sample(previous):
+        stamp, status, deadline = sample(previous)
+        if (
+            source in (17, 18, 53)
+            and confirmed
+            and confirmed["job"]
+            and current.get("notice")
+            and status["print_stats"]["state"] == "error"
+            and job_page(confirmed, status) == 3
+        ):
+            session.stamp = stamp
+            raise _PrintFailed
+        return stamp, status, deadline
+
+    try:
+        if getattr(session, "keypad", None):
+            return keypad_cycle(session, display, work, stop, current, print_sample, dispatch)
+        if source == 58:
+            report = fan_page(session, display, work, stop, current, sample)
+        else:
+            report = session.cycle(display, print_sample, stop=stop, dispatch=dispatch)
+    except _PrintFailed:
+        # The pinned print renderer rejects a stopped job. Confirm the old
+        # page before leaving and never pass this gesture on to the dialog.
+        keypad_confirm(display, stop, current, source)
+        if len(session.gestures) == 1:
+            gesture = session.gestures[0]
+            if (
+                gesture.get("kind") == "touch"
+                and gesture.get("type_id") == 1
+                and gesture["page"] == source
+            ):
+                from unofficial.screen.protocol import END
+
+                session.deferred_release = bytes([101, source, gesture["widget"], 0]) + END
+        report = {
+            "events": [],
+            "action": None,
+            "sleeping": False,
+            "box": None,
+            "initialized": False,
+        }
+        return open_notice(session, display, stop, current, report)
+    if source != 58:
+        if (
+            report["page"] == 3
+            and report["properties"]
+            and not report["events"]
+            and source == 3
+            and confirmed
+            and confirmed == session.confirmed
+            and 0 < session.stamp - before <= 2
+            and data.get("panel") == "connected"
+            and current.get("notice")
+            and current["status"]["print_stats"]["state"]
+            in ("standby", "cancelled", "complete", "error")
+            and job_page(confirmed, current["status"]) == 3
+        ):
+            return open_notice(session, display, stop, current, report)
         if (
             report["page"] == 35
             and report["properties"]

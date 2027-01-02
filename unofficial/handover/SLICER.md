@@ -1532,9 +1532,12 @@ its own receiver independently of the MQTT and cloud job options.
 
 ### Printer announcements
 
-The local `plus4` feed reports a stopped Box operation, loss of a configured
-Box climate sensor or heater probe, a print history storage fault or an
-interrupted last job. Inspect the machine locally.
+The local `plus4` feed reports a failed print, stopped Box operation, interrupted
+preparation, a failed panel session, loss of a configured Box climate
+sensor or heater probe, a print history storage fault or an interrupted
+last job. Box and preparation messages share the [panel's step and lane
+labels](README.md#panel-fault-messages). Inspect the machine locally.
+A display failure alone does not stop an active print.
 An interruption notice alone cannot establish that a recovery checkpoint
 exists or that continuation is possible. No job names, private service
 tickets or raw device errors are included.
@@ -1548,11 +1551,15 @@ each inactive one at connection, then sends only changes. This clears
 old notices on reconnect. Dismissing a Fluidd notice leaves the desktop
 alert active until the condition clears.
 
-The independent codes are `PLUS4-BOX`, `PLUS4-CLIMATE`, `PLUS4-STORAGE` and
-`PLUS4-INTERRUPTED`. Each message uses type and weight 1, no popup
+The independent codes are `PLUS4-BOX`, `PLUS4-CLIMATE`, `PLUS4-STORAGE`,
+`PLUS4-INTERRUPTED`, `PLUS4-PRINT`, `PLUS4-PREPARATION` and `PLUS4-PANEL`.
+If a Box or preparation fault is active it takes the place of the generic print error.
+Each message uses type and weight 1, no popup
 and a local description in `prossess_message`. These local messages
 stay off MQTT. Tests exercise the event format and state changes.
-The stock agent's full error catalogue, `GetAll` request and desktop
+The [desktop snapshot handler](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L1397-L1410)
+clears existing rows before applying a `GetAll` result. The request
+format, stock agent's full error catalogue and released desktop
 rendering remain unverified.
 
 Use the Fluidd notification bell or `GET /server/announcements/list`.

@@ -340,6 +340,33 @@ Both actions require matching consecutive panel samples and an active
 print. Pauses, heater waits, Box faults, tool changes and stale requests
 prevent switching. No fan, driver or Z setting changes with this button.
 
+### Panel fault messages
+
+On a connected 2.1.3 panel, return to Home and wait for one quiet refresh.
+If Klipper is ready and idle, the companion shows a stopped Box operation
+or interrupted preparation on page 44, or page 45 after a cancelled or
+failed print. A terminal SD error can also open page 45 directly from
+print status, the print keypad or the cancel dialog. A touch arriving
+with the error does not act on the job or acknowledge the message.
+The message identifies the step and, when known, the Box lane numbered
+1 through 4. A stopped step can also mean an operator cancelled it.
+For more detail inspect the local controller status.
+
+Press the return button to dismiss the current notice. Dismissal never
+clears the controller fault or retries a command. A new failure can
+appear even at the same step. If the cause clears, the screen returns
+to Home automatically. A new verified job takes priority. A sleeping
+panel shows an outstanding notice again after waking and refreshing
+Home. No bridge is required. [Desktop and web alerts](SLICER.md#printer-announcements)
+have separate dismissal state.
+
+The 2.1.3 xindi export uses field `t0` on pages 44 and 45 and widget 0
+for Home (`decompiled.c` lines 33890–33917 and 159131–159136).
+The independent controller handles stopping the operation. The display
+uses fixed local labels and sends no cancellation command. A Klipper
+shutdown ends the panel session and triggers the existing supervisor
+recovery path. It cannot be acknowledged on page 30.
+
 ### Panel sleep and wake
 
 The paired 2.1.3 companion listens for the panel's sleep and wake

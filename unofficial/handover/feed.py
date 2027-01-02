@@ -1,6 +1,7 @@
 """One attended, cold Box load. No insertion hook, heating, cutter or retry."""
 
 import json
+import uuid
 
 if __package__:
     from . import printing
@@ -50,6 +51,7 @@ class Loader:
         self.limits = json.loads(config.get("feed"))
         self.motor = self.printer.lookup_object("plus4_handover plus4_lane" + slot[-1])
         self.phase = "idle"
+        self.fault_id = None
         self.travel = 0
         self.reason = None
         self.cancel = False
@@ -146,6 +148,7 @@ class Loader:
         self.reason = None
         if reset:
             self.phase = "idle"
+            self.fault_id = None
             return
         self.phase = "to_path"
         try:
@@ -155,6 +158,7 @@ class Loader:
             finally:
                 self.motor.do_enable(False)
         except Exception as exc:
+            self.fault_id = uuid.uuid4().hex
             self.phase = "fault"
             self.reason = str(exc) if isinstance(exc, ValueError) else "Drive error"
             raise

@@ -6,6 +6,7 @@ import math
 import re
 import socket
 import struct
+import uuid
 from decimal import Decimal
 from pathlib import Path
 
@@ -1138,6 +1139,7 @@ class Preparation:
         except Exception:
             if operation == "LOAD" and self.printer.get_state_message()[1] == "ready":
                 device.panel_mesh = None
+                device.preparation_fault_id = uuid.uuid4().hex
                 device.preparation.update(phase="fault", step="mesh")
                 gcode.run_script_from_command("BED_MESH_CLEAR")
             raise
@@ -1340,6 +1342,7 @@ class Preparation:
                     state.update(phase="dispatching", step="start")
                     gcode.run_script_from_command("M24")
             except Exception:
+                device.preparation_fault_id = uuid.uuid4().hex
                 state["phase"] = "fault"
                 if (
                     self.selection is not None

@@ -13,9 +13,10 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 if __package__:
-    from . import run_log
+    from . import incidents, run_log
     from .job_library import Failure
 else:
+    import incidents
     import run_log
     from job_library import Failure
 
@@ -37,15 +38,27 @@ MESSAGES = {
         "Print history unavailable",
         "Check persistent storage and the print service before relying on recovery records.",
     ),
+    "preparation": (
+        "Printer preparation stopped",
+        "Check the bed, probe and printer state before retrying.",
+    ),
+    "panel": (
+        "Touchscreen disconnected",
+        "Check the printer locally. The print may still be running.",
+    ),
+    "print": (
+        "Print failed",
+        "Inspect the part and check the local Klipper log before retrying.",
+    ),
 }
 
 
 def active(status):
     service = status["plus4_handover"]
-    colour = service.get("colour") or {}
-    feed = service.get("feed") or {}
-    if colour.get("phase") == "fault" or feed.get("phase") == "fault":
-        yield "box", colour.get("fault_id")
+    for fault in incidents.faults(service, status.get("print_stats", {})):
+        yield fault.kind, fault
+    if service.get("panel") == "fault":
+        yield "panel", service.get("instance")
     environment = service.get("box_environment")
     if environment:
         sensors = environment.get("sensors", {})
@@ -69,8 +82,10 @@ def active(status):
             yield "interrupted", latest[:2]
 
 
-def entry(kind):
+def entry(kind, identity):
     title, description = MESSAGES[kind]
+    if isinstance(identity, incidents.Fault):
+        description = identity.label + ". " + description
     return {
         "entry_id": "plus4/" + secrets.token_hex(12),
         "url": "",
@@ -292,7 +307,9 @@ class Announcements:
             updated = {}
             for kind, identity in active(report["status"]):
                 old = self.current.get(kind)
-                updated[kind] = old if old and old[0] == identity else (identity, entry(kind))
+                updated[kind] = (
+                    old if old and old[0] == identity else (identity, entry(kind, identity))
+                )
             if updated == self.current:
                 return False
             self.current = updated
@@ -303,9 +320,10 @@ class Announcements:
         # Reconcile our own codes on connection, including stale errors
         # that cleared while the desktop was offline. Dismissals are local to Fluidd.
         with self.lock:
-            current = {kind: row["entry_id"] for kind, (_, row) in self.current.items()}
+            current = {kind: row for kind, (_, row) in self.current.items()}
         for kind, (title, description) in MESSAGES.items():
-            incident = current.get(kind)
+            row = current.get(kind)
+            incident = row["entry_id"] if row else None
             if kind in previous and previous[kind] == incident:
                 continue
             previous[kind] = incident
@@ -318,7 +336,7 @@ class Announcements:
                     "error_weight": 1,
                     "error_popup": False,
                     # The desktop reader uses this spelling.
-                    "prossess_message": description,
+                    "prossess_message": row["description"] if row else description,
                 },
             }
 

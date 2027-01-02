@@ -1464,6 +1464,9 @@ class Server(ThreadingHTTPServer):
                         "plus4_handover": [
                             "instance",
                             "panel",
+                            "preparation",
+                            "preparation_fault_id",
+                            "feed_fault_id",
                             "timelapse",
                             "slot",
                             "colour",

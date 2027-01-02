@@ -5764,7 +5764,15 @@ def test_studio_desktop_live_config_tracks_updates_and_reset(client):
         ws.send(json.dumps(rpc("server.connection.identify", dict(args, api_key=KEY))))
         assert "connection_id" in json.loads(ws.recv(timeout=3))["result"]
 
-        stale = {"PLUS4-INTERRUPTED", "PLUS4-BOX", "PLUS4-CLIMATE", "PLUS4-STORAGE"}
+        stale = {
+            "PLUS4-INTERRUPTED",
+            "PLUS4-BOX",
+            "PLUS4-CLIMATE",
+            "PLUS4-STORAGE",
+            "PLUS4-PANEL",
+            "PLUS4-PRINT",
+            "PLUS4-PREPARATION",
+        }
         while stale:
             initial = json.loads(ws.recv(timeout=4))
             assert initial["method"] == "notify_agent_event"
@@ -5830,6 +5838,54 @@ def test_studio_transfer_notification_on_authenticated_socket(client, failure):
             }
 
 
+def test_studio_incidents_follow_monitor_over_authenticated_socket(client):
+    import time
+
+    from websockets.sync.client import connect
+
+    _, calls, status, server = client
+    with connect(f"ws://127.0.0.1:{server.server_port}/websocket", proxy=None) as ws:
+        args = {
+            "client_name": "QIDIStudio",
+            "type": "desktop",
+            "url": "https://example.org",
+            "version": "1",
+            "api_key": KEY,
+        }
+        ws.send(json.dumps(rpc("server.connection.identify", args)))
+        assert "connection_id" in json.loads(ws.recv(timeout=4))["result"]
+
+        def wait_for(code, event):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                frame = json.loads(ws.recv(timeout=4))
+                if frame.get("method") != "notify_agent_event":
+                    continue
+                detail = frame["params"][0]["data"]
+                row = detail["results"]
+                assert "private" not in json.dumps(detail)
+                if row["error_code"] == code and detail["event"] == event:
+                    return row
+            pytest.fail("Missing desktop incident update")
+
+        wait_for("PLUS4-PREPARATION", "remove")
+        service = status["plus4_handover"]
+        service.update(
+            preparation={"phase": "fault", "step": "mesh"}, preparation_fault_id="private"
+        )
+        row = wait_for("PLUS4-PREPARATION", "update")
+        assert row["prossess_message"].startswith("Bed mesh stopped.")
+        service["preparation_fault_id"] = "private-2"
+        assert wait_for("PLUS4-PREPARATION", "update") == row
+        service["preparation"] = {"phase": "complete"}
+        wait_for("PLUS4-PREPARATION", "remove")
+        service["panel"] = "fault"
+        assert wait_for("PLUS4-PANEL", "update")["error_message"] == "Touchscreen disconnected"
+        service["panel"] = "connected"
+        wait_for("PLUS4-PANEL", "remove")
+    assert not calls
+
+
 def test_studio_incidents_reconcile_on_connect_change_and_clear(client):
     _, calls, status, server = client
 
@@ -5870,6 +5926,9 @@ def test_studio_incidents_reconcile_on_connect_change_and_clear(client):
     stream = desktop()
     assert changes(stream) == {
         "PLUS4-BOX": "update",
+        "PLUS4-PREPARATION": "remove",
+        "PLUS4-PANEL": "remove",
+        "PLUS4-PRINT": "remove",
         "PLUS4-CLIMATE": "remove",
         "PLUS4-STORAGE": "remove",
         "PLUS4-INTERRUPTED": "remove",
@@ -5910,6 +5969,41 @@ def test_studio_incidents_reconcile_on_connect_change_and_clear(client):
     health["air"] = "ok"
     assert not stream.call("server.announcements.update", {})["entries"]
     assert changes(stream) == {"PLUS4-CLIMATE": "remove"}
+    service = status["plus4_handover"]
+    service.update(
+        panel="fault",
+        preparation={"phase": "fault", "step": "mesh"},
+        preparation_fault_id="sensitive",
+        colour={
+            "phase": "fault",
+            "fault_phase": "purging",
+            "fault_slot": "slot1",
+            "fault_id": "sensitive",
+        },
+    )
+    notices = stream.call("server.announcements.update", {})["entries"]
+    assert len(notices) == 3 and "sensitive" not in str(notices)
+    assert any("Box lane 2 - Purge stopped" in row["description"] for row in notices)
+    assert any("Bed mesh stopped" in row["description"] for row in notices)
+    assert changes(stream) == {
+        "PLUS4-PANEL": "update",
+        "PLUS4-PREPARATION": "update",
+        "PLUS4-BOX": "update",
+    }
+    service.update(panel="connected", preparation={"phase": "complete"}, colour=None)
+    assert not stream.call("server.announcements.update", {})["entries"]
+    assert changes(stream) == {
+        "PLUS4-PANEL": "remove",
+        "PLUS4-PREPARATION": "remove",
+        "PLUS4-BOX": "remove",
+    }
+    status["print_stats"].update(state="error", message="sensitive", filename="tmpabcde.gcode")
+    [failure] = stream.call("server.announcements.update", {})["entries"]
+    assert failure["title"] == "Print failed" and "sensitive" not in str(failure)
+    assert changes(stream) == {"PLUS4-PRINT": "update"}
+    status["print_stats"]["state"] = "standby"
+    assert not stream.call("server.announcements.update", {})["entries"]
+    assert changes(stream) == {"PLUS4-PRINT": "remove"}
     assert not calls
 
 

@@ -26,6 +26,7 @@ RUNTIME = (
     "panel_mqtt.py",
     "panel_wifi.py",
     "feed.py",
+    "incidents.py",
     "colours.py",
     "reload_store.py",
     "runout.py",

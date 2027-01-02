@@ -1536,6 +1536,102 @@ def test_export_diagnostics_from_confirmed_settings_page(replay, tmp_path, monke
     assert data["print_state"] == "standby"
 
 
+@pytest.mark.parametrize("state,page", [("standby", 44), ("cancelled", 45)])
+def test_fault_display_tracks_current_box_failure(replay, state, page):
+    tick, server, status = replay
+    status["print_stats"].update(state=state, filename="private.gcode")
+    service = status["plus4_handover"]
+    fault = {
+        "phase": "fault",
+        "fault_id": "d" * 32,
+        "fault_phase": "purging",
+        "fault_slot": "slot2",
+        "reason": 'private"\\xFF',
+    }
+    service.update(panel="connected", colour=fault)
+    shown, frames = tick(3, None, page)
+    assert shown == page and b't0.txt="Box lane 3 - Purge stopped"' in frames
+    assert b"private" not in b"".join(frames)
+    assert tick(page)[0] == page
+    assert tick(page, bytes([101, page, 0, 0]) + END)[0] == page
+    fault.update(fault_id="e" * 32, fault_phase="cutting", fault_slot="slot0")
+    shown, frames = tick(page, 0)
+    assert shown == page and b't0.txt="Box lane 1 - Cut stopped"' in frames
+    assert tick(page, 0, 3)[0] == 3
+    assert tick(3, bytes([101, page, 0, 0]) + END)[0] == 3
+    assert tick(3)[0] == 3
+    assert fault["phase"] == "fault" and not server.panel_response
+    fault.update(fault_id="f" * 32, fault_phase='tmp"private', fault_slot="bad")
+    assert b't0.txt="Box service stopped"' in tick(3, None, page)[1]
+    service["colour"] = None
+    assert tick(page, None, 3)[0] == 3
+
+
+def test_fault_display_sleep_and_new_job(replay):
+    tick, _, status = replay
+    service = status["plus4_handover"]
+    service.update(
+        panel="connected",
+        preparation={"phase": "fault", "step": "mesh"},
+        preparation_fault_id="e" * 32,
+    )
+    assert b't0.txt="Bed mesh stopped"' in tick(3, None, 44)[1]
+    assert not tick(44, b"\x86" + END)[1]
+    assert tick(44, b"\x87" + END, 3)[0] == 3
+    assert tick(3, None, 44)[0] == 44
+    assert tick(44, 0, 3)[0] == 3
+    assert tick(3)[0] == 3
+    service["preparation_fault_id"] = "f" * 32
+    assert tick(3, None, 44)[0] == 44
+    service["preparation"] = {"phase": "started", "step": None}
+    status["plus4_panel"]["job"] = 1
+    status["print_stats"].update(state="printing", filename="job.gcode", print_duration=1)
+    status["extruder"]["target"] = 205
+    status["heater_bed"]["target"] = 55
+    status["plus4_job"] = {"checked": True, "ok": True}
+    status["virtual_sdcard"].update(is_active=True, progress=0.5)
+    assert tick(44, 0, 17)[0] == 17
+
+
+def test_fault_display_refuses_changed_panel(replay):
+    tick, _, status = replay
+    status["plus4_handover"].update(
+        panel="connected", slot="slot1", feed={"phase": "fault"}, feed_fault_id="e" * 32
+    )
+    assert b't0.txt="Box lane 2 - Feed stopped"' in tick(3, None, 44)[1]
+    status["plus4_panel"]["instance"] = "f" * 32
+    with pytest.raises(ValueError, match="changed"):
+        tick(44, 0)
+
+
+def test_fault_display_refuses_unconfirmed_destination(replay):
+    tick, _, status = replay
+    status["plus4_handover"].update(panel="connected", feed={"phase": "fault"})
+    with pytest.raises(ValueError, match="Unconfirmed"):
+        tick(3, None, 45)
+
+
+def test_fault_display_acknowledges_only_the_current_incident(replay):
+    tick, _, status = replay
+    service = status["plus4_handover"]
+    service.update(
+        panel="connected",
+        feed={"phase": "fault"},
+        feed_fault_id="e" * 32,
+        preparation={"phase": "fault", "step": "preflight"},
+        preparation_fault_id="b" * 32,
+    )
+    assert b't0.txt="Box - Feed stopped"' in tick(3, None, 44)[1]
+    assert tick(44, 0, 3)[0] == 3
+    assert b't0.txt="Job check stopped"' in tick(3, None, 44)[1]
+    assert tick(44, 0, 3)[0] == 3
+    assert tick(3)[0] == 3
+    service["feed_fault_id"] = "a" * 32
+    assert tick(3, None, 44)[0] == 44
+    assert tick(44, bytes([101, 44, 0, 1]) + END + bytes([101, 44, 0, 0]) + END, 3)[0] == 3
+    assert tick(3)[0] == 3
+
+
 def test_diagnostics_unavailable_by_default(replay):
     tick, _, _ = replay
     assert tick(3, 37)[0] == 3
@@ -2264,6 +2360,25 @@ def test_heater_keypad_needs_same_stationary_controller(replay, monkeypatch, cha
         if change in ("valid", "bed", "chamber", "replay")
         else []
     )
+
+
+@pytest.mark.parametrize("page,widget", [(17, None), (17, 1), (53, 0), (18, None), (18, 1)])
+def test_fault_display_terminal_error_consumes_old_print_gesture(tuning, page, widget):
+    tick, status, calls = tuning
+    if page != 17:
+        assert tick(17, 0 if page == 53 else 2, page)[0] == page
+    status["plus4_panel"] = dict(status["plus4_panel"], job=0)
+    status["plus4_handover"]["panel"] = "connected"
+    status["print_stats"].update(state="error", message='private " command')
+    status["virtual_sdcard"]["is_active"] = False
+    result, frames = tick(page, widget, 45)
+    assert result == 45 and b't0.txt="Print stopped - Check printer"' in frames
+    assert b"private" not in b"".join(frames)
+    if widget is not None:
+        assert tick(45, bytes([101, page, widget, 0]) + END)[0] == 45
+    assert tick(45, 0, 3)[0] == 3
+    assert tick(3)[0] == 3
+    assert status["print_stats"]["state"] == "error" and not calls
 
 
 def test_print_keypad_pause_and_confirmed_cancel(tuning):

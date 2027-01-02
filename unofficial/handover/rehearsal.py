@@ -1997,6 +1997,14 @@ def exercise(work, process, guarded):
                     raise AssertionError("Preparation continued after cancellation")
         stopped = status()
         assert stopped["plus4_handover"]["preparation"] == {"phase": "fault", "step": "mesh"}
+        if panel_adjust:
+            assert stopped["plus4_handover"]["preparation_fault_id"]
+            alert = accessories.panel_session()
+            panel_cycle(work, alert, 3)
+            shown = panel_cycle(work, alert, 3, None, 44)
+            assert b't0.txt="Bed mesh stopped"\xff\xff\xff' in shown["frames"], shown
+            assert panel_cycle(work, alert, 44, 0, 3)["page"] == 3
+            print("Verified interrupted mesh notice on the paired panel", flush=True)
         assert stopped["bed_mesh"]["mesh_matrix"] == [[]]
         wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
         assert stopped["virtual_sdcard"]["file_path"] is None
@@ -2007,6 +2015,7 @@ def exercise(work, process, guarded):
         else:
             assert printctl.operate(work, "prepare")["phase"] == "complete"
         prepared = status()
+        assert prepared["plus4_handover"]["preparation_fault_id"] is None
         assert prepared["z_tilt"]["applied"] and prepared["toolhead"]["homed_axes"] == "xyz"
         assert len(prepared["bed_mesh"]["probed_matrix"]) == 9
         assert len(prepared["bed_mesh"]["mesh_matrix"]) == 25
@@ -2282,6 +2291,21 @@ def exercise(work, process, guarded):
                             colour["fault_phase"] == "box_insert"
                             and "travel limit" in colour["reason"]
                         ), colour
+                        alert = accessories.panel_session()
+                        panel_cycle(work, alert, 3)
+                        shown = panel_cycle(work, alert, 3, None, 44)
+                        assert (
+                            b't0.txt="Box lane 2 - Insertion stopped"\xff\xff\xff'
+                            in shown["frames"]
+                        ), shown
+                        assert panel_cycle(work, alert, 44, 0, 3)["page"] == 3
+                        assert (
+                            status()["plus4_handover"]["colour"]["fault_id"] == colour["fault_id"]
+                        )
+                        print(
+                            "Verified idle insertion fault notice without clearing latch",
+                            flush=True,
+                        )
                     else:
                         assert (
                             colour["phase"] == "idle"
@@ -2830,6 +2854,15 @@ def exercise(work, process, guarded):
             assert change["phase"] == "fault" and change["changes"] == 0 and change["fault_id"]
             assert change["fault_phase"] == ("purging" if guarded == "no-grip" else "printing")
             wait(lambda: api(work, "plus4/ownership", action="inspect")["idle"])
+            alert = accessories.panel_session()
+            panel_cycle(work, alert, 3)
+            shown = panel_cycle(work, alert, 3, None, 45)
+            expected = b"Purge stopped" if guarded == "no-grip" else b"Print stopped"
+            assert any(expected in frame for frame in shown["frames"]), shown
+            assert panel_cycle(work, alert, 45, 0, 3)["page"] == 3
+            assert panel_cycle(work, alert, 3)["page"] == 3
+            assert status()["plus4_handover"]["colour"]["fault_id"] == change["fault_id"]
+            print("Verified cancelled print fault notice before cold recovery", flush=True)
             try:
                 printctl.operate(work, "reset-colour")
             except RuntimeError as exc:
@@ -3235,6 +3268,25 @@ def exercise(work, process, guarded):
                 assert state["heater_bed"]["target"] == state["extruder"]["target"] == 0
                 assert not (work / "unexpected-hotend").exists()
                 assert api(work, "info")["state"] == "ready"
+                if (work / "panel-warmup").exists():
+                    print(
+                        "Verified panel interruption outcome",
+                        state["print_stats"]["state"],
+                        flush=True,
+                    )
+                    if state["print_stats"]["state"] == "error":
+                        notice = panel_cycle(work, session, 53, None, 45)
+                        assert (
+                            b't0.txt="Print stopped - Check printer"\xff\xff\xff'
+                            in notice["frames"]
+                        ), notice
+                        assert panel_cycle(work, session, 45, 0, 3)["page"] == 3
+                        assert status()["print_stats"]["state"] == "error"
+                        print(
+                            "Verified terminal error notice after heater interruption", flush=True
+                        )
+                    else:
+                        assert panel_cycle(work, session, 53, None, 3)["page"] == 3
                 print("Verified dashboard interruption before hotend heating", flush=True)
                 return
         elif (work / "remote").exists():

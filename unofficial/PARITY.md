@@ -262,6 +262,18 @@ listed a simulated Box fault. **Clear all** sent
 Separate session tests cover interrupted prints, history storage faults,
 reminders and replacement incidents.
 
+[Panel fault messages](handover/README.md#panel-fault-messages) cover
+idle preparation and Box failures on page 44 and cancelled jobs on
+page 45. Synthetic terminal SD errors on print status, the keypad and
+the cancel dialog discard the previous gesture and its delayed release.
+File-output scenarios check a stuck spool, an interrupted mesh,
+lost filament and a stalled purge. Returning Home leaves the Box fault
+latched. An authenticated loopback WebSocket identifying as QIDIStudio
+received a mesh failure, a second failure at the same step, a panel
+disconnect and both clear events from the regular status monitor.
+Client replays also cover matching step and lane labels. The display artwork, error screen
+during controller shutdown and vendor error catalogue remain unverified.
+
 A loopback HTTPS receiver checked the six device report fields. With
 a live local TLS Mosquitto session, a verified HTTP error containing
 integer code `40004` stopped broker access, retained the private profile
