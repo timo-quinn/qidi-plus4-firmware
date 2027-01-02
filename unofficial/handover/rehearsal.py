@@ -1305,7 +1305,8 @@ def exercise(work, process, guarded):
         "sealed": False,
     }
     panel_restarts = (work / "panel-restarts").exists()
-    if panel_restarts or (work / "client-restarts").exists():
+    dashboard_restarts = (work / "dashboard-restarts").exists()
+    if panel_restarts or dashboard_restarts or (work / "client-restarts").exists():
         import http.client
 
         from .slicer import Server, wait_restart
@@ -1313,6 +1314,16 @@ def exercise(work, process, guarded):
         library = work / "library"
         library.mkdir(mode=0o700)
         expected = None
+        ui = None
+        if dashboard_restarts:
+            import zipfile
+
+            from .bridge_rpc import Session
+
+            ui = work / "dashboard.zip"
+            with zipfile.ZipFile(ui, "w") as archive:
+                archive.writestr("index.html", "offline")
+                archive.writestr("config.json", "{}")
         endpoints = ["printer/restart", "printer/firmware_restart", None]
         if not panel_restarts:
             endpoints.insert(0, "server/restart")
@@ -1323,7 +1334,9 @@ def exercise(work, process, guarded):
                 control=True,
                 port=0,
                 library=library,
-                client_restarts=not panel_restarts,
+                client_restarts=not (panel_restarts or dashboard_restarts),
+                dashboard_restarts=dashboard_restarts,
+                dashboard_zip=ui,
                 panel_restarts=panel_restarts,
                 expected_instance=expected,
             ) as server:
@@ -1355,6 +1368,15 @@ def exercise(work, process, guarded):
                         wait(lambda: server.panel_response)
                         assert server.panel_response[1] == "accepted", server.panel_response
                         assert server.restarting[2] == endpoint.split("/")[1]
+                    elif dashboard_restarts:
+                        session = Session(server, live=True, dashboard_login=True)
+                        if endpoint == "printer/restart":
+                            result = session.call(
+                                "machine.services.restart", {"service": "klipper"}
+                            )
+                        else:
+                            result = session.call(endpoint.replace("/", "."), {})
+                        assert result == "ok"
                     else:
                         conn.request(
                             "POST",
@@ -3915,7 +3937,7 @@ def simulate(payload, work, guarded):
             "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
         },
     }
-    if guarded in ("client-restarts", "panel-restarts"):
+    if guarded in ("client-restarts", "panel-restarts", "dashboard-restarts"):
         (work / guarded).touch()
         guarded = False
     if guarded == "dashboard-tune":
@@ -4390,6 +4412,7 @@ if __name__ == "__main__":
         "dashboard-cancel",
         "dashboard-manual",
         "client-restarts",
+        "dashboard-restarts",
         "panel-restarts",
         "dashboard-level",
         "dashboard-tune",

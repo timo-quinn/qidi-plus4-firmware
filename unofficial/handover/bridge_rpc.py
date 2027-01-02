@@ -81,6 +81,7 @@ MQTT_CONTROL = {
     "server.mqtt.server_change",
 }
 RESTARTS = {"printer.restart", "printer.firmware_restart", "server.restart"}
+RESTART_PATHS = {"/" + name.replace(".", "/") for name in RESTARTS}
 UPDATES = {
     "machine.update." + action
     for action in ("full", "moonraker", "klipper", "system", "client", "recover")
@@ -410,9 +411,12 @@ def script_name(payload):
 
 
 class Session:
-    def __init__(self, server, *, live=False, authorized=True, admin=False, token=None):
+    def __init__(
+        self, server, *, live=False, authorized=True, admin=False, token=None, dashboard_login=False
+    ):
         self.server = server
         self.admin = admin
+        self.dashboard_login = live and authorized and dashboard_login
         self.token = token
         self.live = live
         self.authorized = authorized
@@ -660,6 +664,7 @@ class Session:
                     self.picker.pending = None
         if (
             method in MAINTENANCE
+            or (self.dashboard_login and method == "machine.system_info")
             or (self.picker and method in ("printer.objects.list", "printer.gcode.script"))
             or method.startswith(("machine.usb.", "access."))
             or (self.live and method == "server.extensions.request")
@@ -830,7 +835,7 @@ class Session:
         return None
 
 
-def websocket(handler, authorized, *, admin=False, token=None):
+def websocket(handler, authorized, *, admin=False, token=None, dashboard_login=False):
     """Upgrade a loopback connection. Websockets is optional for HTTP hosts."""
     import select
     from concurrent.futures import ThreadPoolExecutor
@@ -893,7 +898,14 @@ def websocket(handler, authorized, *, admin=False, token=None):
             return
 
         upgraded = True
-        client = Session(server, live=True, authorized=authorized, admin=admin, token=token)
+        client = Session(
+            server,
+            live=True,
+            authorized=authorized,
+            admin=admin,
+            token=token,
+            dashboard_login=dashboard_login,
+        )
         server.events.connect(client)
         deadline = time.monotonic() + 10
         refresh = time.monotonic() + 0.5

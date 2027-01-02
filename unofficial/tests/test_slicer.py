@@ -2585,6 +2585,120 @@ def test_optional_dashboard_auth_origin_and_assets(client, tmp_path):
             thread.join()
 
 
+@pytest.mark.parametrize("missing", ["dashboard_zip", "control", "library"])
+def test_dashboard_restarts_require_local_dashboard_and_library(client, tmp_path, missing):
+    options = {"control": True, "dashboard_zip": tmp_path / "ui.zip", "library": tmp_path / "jobs"}
+    del options[missing]
+    with pytest.raises(ValueError, match="Dashboard restarts"):
+        slicer.Server(tmp_path, KEY, port=0, dashboard_restarts=True, **options)
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "reason"),
+    [
+        ("machine.services.restart", {"service": "klipper"}, "restart"),
+        ("server.restart", {}, None),
+        ("printer.restart", {}, "restart"),
+        ("printer.firmware_restart", {}, "firmware_restart"),
+    ],
+)
+@pytest.mark.skipif(os.name != "posix", reason="Owner-only persistent library")
+def test_dashboard_restarts_live_permissions(client, tmp_path, monkeypatch, method, params, reason):
+    from websockets.sync.client import connect
+
+    _, calls, state, _ = client
+    source = tmp_path / "ui.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("index.html", b"dashboard")
+        archive.writestr("config.json", b"{}")
+    root = tmp_path / "jobs"
+    root.mkdir(mode=0o700)
+    original = printctl.request
+    idle = False
+
+    def endpoint(work, name, **args):
+        if name == "plus4/ownership":
+            return {"idle": idle, "sealed": False, "profile": "0" * 64}
+        if name == "plus4/restart":
+            calls.append(args["reason"])
+            return {"accepted": args["reason"]}
+        return original(work, name, **args)
+
+    monkeypatch.setattr(printctl, "request", endpoint)
+    with slicer.Server(
+        tmp_path,
+        KEY,
+        port=0,
+        control=True,
+        library=root,
+        dashboard_zip=source,
+        dashboard_restarts=True,
+        host_power=True,
+        user_services=["webcam"],
+    ) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        address = f"127.0.0.1:{server.server_port}"
+        auth = "Basic " + base64.b64encode(("plus4:" + server.dashboard.password).encode()).decode()
+        try:
+            # Even a self-identified QIDI session cannot grant itself a restart.
+            with pytest.raises(slicer.Failure) as error:
+                fluidd_session(server).call(method, params)
+            assert error.value.status == 403
+            with connect(
+                "ws://" + address + "/websocket",
+                origin="http://" + address,
+                additional_headers={"Authorization": auth},
+                proxy=None,
+                open_timeout=3,
+                close_timeout=2,
+            ) as ws:
+
+                def call(action, args=None):
+                    ws.send(json.dumps(rpc(action, args)))
+                    return json.loads(ws.recv(timeout=3))
+
+                # No live user units are accessed in this test.
+                monkeypatch.setattr(
+                    slicer, "systemctl", lambda *a: "ActiveState=active\nSubState=running"
+                )
+                server.dashboard_restarts = False
+                server.client_restarts = True
+                assert call(method, params)["error"]["code"] == 403
+                assert call("machine.system_info")["result"]["system_info"][
+                    "available_services"
+                ] == ["webcam"]
+                server.client_restarts = False
+                server.dashboard_restarts = True
+                info = call("machine.system_info")["result"]["system_info"]
+                assert set(info["available_services"]) == {"klipper", "moonraker", "webcam"}
+                assert info["service_state"]["klipper"] == {
+                    "active_state": "active",
+                    "sub_state": "running",
+                }
+                for blocked, payload in (
+                    ("machine.services.restart", {"service": "webcam"}),
+                    ("machine.services.stop", {"service": "klipper"}),
+                    ("machine.services.start", {"service": "moonraker"}),
+                    ("machine.shutdown", {}),
+                    ("machine.reboot", {}),
+                    ("machine.update.full", {}),
+                ):
+                    assert call(blocked, payload)["error"]["code"] == 403
+                assert call(method, params)["error"]["code"] == 409
+                state["print_stats"].update(state="standby", filename="")
+                assert call(method, params)["error"]["code"] == 409
+                idle = True
+                assert not calls
+                assert call(method, params)["result"] == "ok"
+                assert server.restarting == ("session", "0" * 64, reason)
+                assert calls == ([reason] if reason else [])
+                assert call(method, params)["error"]["code"] == 409
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def test_fluidd_receives_a_second_tick_to_flush_an_isolated_change(client, monkeypatch):
     _, _, state, server = client
     stream = slicer.bridge_rpc.Session(server, live=True)

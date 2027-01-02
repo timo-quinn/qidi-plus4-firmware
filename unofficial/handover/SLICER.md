@@ -1249,8 +1249,9 @@ disabled. Only the existing panel resources supply these images.
 
 ### Service and host maintenance
 
-These operations require `--control`, the bridge API key and the
-individual options below. They start disabled. Keep the key private.
+The API operations below require `--control`, the bridge API key and
+the individual options shown. They start disabled. Keep the key private.
+[Dashboard restarts](#restart-from-fluidd) have a separate permission.
 The bridge checks for a cold, idle printer with no active remote
 transfer. The [native checks](printing.py) include actual heater
 readings, targets, motion, SD selection and pause state. A printer
@@ -1482,6 +1483,28 @@ Add `--control` only for an attended, commissioned bench.
   to 1,000 recent bridge entries in memory, with live responses via
   `notify_gcode_response`. The console cannot run arbitrary scripts.
 
+### Restart from Fluidd
+
+On an attended bench, add `--dashboard-restarts` to `--dashboard`,
+`--control` and a persistent `--library`. Only use a trusted dashboard.
+Any script in that build with the temporary dashboard login can request
+a restart. The stock client asks for confirmation. There is no additional
+confirmation at the bridge.
+
+Open the top-right menu and expand **Services**. Restart **klipper**
+to reload Klippy or **moonraker** to reopen the bridge. These entries
+represent the running processes. They do not control systemd units.
+The stock client also shows a Klipper Stop button. The bridge refuses
+that action. To reconnect after a restart, read the new temporary
+password file and sign in again.
+
+This option permits the three [restart operations](#service-and-host-maintenance)
+over the dashboard's authenticated same-origin WebSocket, including
+`printer.firmware_restart` for a controller restart. All three require a
+cold idle service. Host power, updates and auxiliary services retain
+their separate API key requirements. A client name, one-use ticket or
+named account alone has no dashboard restart permission.
+
 ### Live endstops
 
 On **Tune → Endstops**, use the refresh button for a new sample. The
@@ -1552,8 +1575,9 @@ with **Upload & Print**, displayed progress and sent pause, resume,
 cancel, both interrupts, clear file and confirmed emergency stop to a
 synthetic printer. The **Re-Print** tab displayed the cancelled job and
 started a fresh copy. The packaged Klippy replay below the HTTP layer
-uses file output and no physical heat. Restart and configuration editing
-remain unavailable.
+uses file output and no physical heat. With the separate restart
+permission, the stock Services menu sent both restart requests to a
+simulated bridge. Configuration editing remains unavailable.
 
 ### System log downloads
 
@@ -2820,8 +2844,8 @@ For a saved local plate or mapped job the bridge adds a label such as
 WebSocket history. The original path stays in metadata and in the
 library. Selecting this row looks up that run again and starts the
 original revision with its recorded plate and lane numbers. Check that
-the correct spools are still installed. The record identifies lanes,
-not the physical spools. A renamed or replaced file, missing run or
+the correct spools are still installed. A different spool can occupy
+the same recorded lane. A renamed or replaced file, missing run or
 incompatible lane assignment prevents the reprint. Open Jobs for a new
 selection instead.
 

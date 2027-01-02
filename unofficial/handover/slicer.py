@@ -603,6 +603,7 @@ class Server(ThreadingHTTPServer):
         agent_requests=(),
         accounts=False,
         client_restarts=False,
+        dashboard_restarts=False,
         panel_restarts=False,
         host_power=False,
         user_services=(),
@@ -631,6 +632,11 @@ class Server(ThreadingHTTPServer):
         self.agent_requests = set()
         if (client_restarts or panel_restarts) and not (control and library):
             raise ValueError("Client and panel restarts require control and a persistent library")
+        if dashboard_restarts and not (control and library and dashboard_zip):
+            raise ValueError(
+                "Dashboard restarts require a dashboard, control and a persistent library"
+            )
+        self.dashboard_restarts = dashboard_restarts
         self.client_restarts = client_restarts
         self.panel_restarts = panel_restarts
         if (user_services or host_power) and not control:
@@ -2151,10 +2157,17 @@ class Server(ThreadingHTTPServer):
             "klippy_state": state,
         }
 
-    def service_info(self):
+    def service_info(self, dashboard=False):
         report = self.host.system_info()
         info = report["system_info"]
-        info["available_services"] = sorted(self.user_services)
+        # These are aliases for the supervised Klippy and this bridge.
+        # There is no systemd start or stop permission for either alias.
+        services = self.user_services.copy()
+        if self.dashboard_restarts and dashboard:
+            for name in ("klipper", "moonraker"):
+                services.add(name)
+                info["service_state"][name] = {"active_state": "active", "sub_state": "running"}
+        info["available_services"] = sorted(services)
         for service in self.user_services:
             try:
                 output = systemctl(
@@ -2267,7 +2280,21 @@ class Server(ThreadingHTTPServer):
         timer.start()
 
     def maintenance(self, path, params, caller):
-        if not (self.control and caller and caller.admin):
+        # Normalize the two built-in service aliases before checking access.
+        # Never pass a core restart through to systemctl.
+        if path == "/machine/services/restart" and params in (
+            {"service": "klipper"},
+            {"service": "moonraker"},
+        ):
+            path = "/printer/restart" if params["service"] == "klipper" else "/server/restart"
+            params = {}
+        dashboard_restart = (
+            self.dashboard_restarts
+            and caller
+            and caller.dashboard_login
+            and path in bridge_rpc.RESTART_PATHS
+        )
+        if not (self.control and caller and (caller.admin or dashboard_restart)):
             raise Failure(403, "Operator API key required")
         service = None
         update = path.startswith("/machine/update/")
@@ -2279,15 +2306,13 @@ class Server(ThreadingHTTPServer):
         elif path.startswith("/machine/services/"):
             require(set(params) == {"service"} and isinstance(params["service"], str))
             service = params["service"]
-            if path.endswith("/restart") and service in ("klipper", "moonraker"):
-                path = "/printer/restart" if service == "klipper" else "/server/restart"
-                service = None
-            elif service not in self.user_services:
+            if service not in self.user_services:
                 raise Failure(403, "Service unavailable")
         else:
             require(not params)
         power = path in ("/machine/reboot", "/machine/shutdown")
-        if not update and not service and not (self.host_power if power else self.client_restarts):
+        enabled = self.host_power if power else self.client_restarts or dashboard_restart
+        if not update and not service and not enabled:
             raise Failure(403, "Maintenance operation disabled")
         with self.exclusive():
             report, info = self.maintenance_state()
@@ -2531,7 +2556,7 @@ class Server(ThreadingHTTPServer):
         if method == "GET":
             if path == "/machine/system_info":
                 require(not params)
-                return self.service_info()
+                return self.service_info(caller and caller.dashboard_login)
             if path == "/machine/proc_stats":
                 require(not params)
                 return self.host.stats(self.events.count())
@@ -3343,7 +3368,9 @@ class Handler(BaseHTTPRequestHandler):
             raise Failure(403, "Unsupported transport")
         self.checking_headers = False
         if upgrade:
-            return bridge_rpc.websocket(self, authorized, admin=admin, token=token)
+            return bridge_rpc.websocket(
+                self, authorized, admin=admin, token=token, dashboard_login=bool(login)
+            )
         if server.dashboard and self.command == "GET":
             asset = "index.html" if path == "/" else path[1:]
             if asset in server.dashboard.assets and "Service-Worker" not in self.headers:
@@ -3723,6 +3750,11 @@ def main():
         help="Allow the connected 2.1.3 panel to request cold idle Klippy and controller restarts",
     )
     parser.add_argument(
+        "--dashboard-restarts",
+        action="store_true",
+        help="Allow the local dashboard login to request cold idle bridge, Klippy and controller restarts",
+    )
+    parser.add_argument(
         "--client-restarts",
         action="store_true",
         help="Allow API-key clients to restart this bridge and cold idle Klippy",
@@ -3896,6 +3928,7 @@ def serve(args, work, key, expected):
         work,
         key,
         client_restarts=args.client_restarts,
+        dashboard_restarts=args.dashboard_restarts,
         panel_restarts=args.panel_restarts,
         user_services=args.user_service,
         update_state=args.update_state,
