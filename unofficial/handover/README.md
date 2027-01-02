@@ -349,6 +349,10 @@ reply requires another tap. No edge-less tap authorizes a printer command.
 When the Files page sends six row notifications on
 entry, the host verifies each changed row property by reading it back.
 A partial sequence or a different property value interrupts the session.
+After confirming Files and rendering the list, the host sends `tsw 255,1`
+once per entry to enable touch on that page. This also applies to an empty
+library and to the return from a preview. Optional thumbnails can arrive
+later. Ordinary refreshes do not repeat the command.
 
 The [paired controls](../screen/README.md#paired-controls-on-213) include
 pause and a separate cancellation dialog. Initialization requires a panel

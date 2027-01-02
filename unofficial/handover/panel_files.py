@@ -1732,7 +1732,10 @@ def browse(
                 destination = 5
         write(f"page {destination}".encode("ascii") + END)
 
+    files_entered = False
+
     def confirm(page, *, entering=False):
+        nonlocal files_entered
         # A GLOBAL resource emits a notification for each of the six
         # rows on entry. Require all six and a fresh matching page report.
         entering_files = page == 4 and entering
@@ -1767,6 +1770,7 @@ def browse(
                 reply = reply[24:]
         if reply != bytes([102, page]) + END:
             raise ValueError("Unconfirmed library page")
+        files_entered = entering_files
 
     def render_lines(page, lines):
         count = 0
@@ -2360,6 +2364,11 @@ def browse(
             count += browser.transfer.send(emit)
             report["picture_pending"] = bool(browser.transfer.image)
         session.page = page
+    if page == 4 and files_entered:
+        # GLOBAL disables touch on Doc entry. A completed list needs the
+        # same unlock even when there are no jobs or previews to transfer.
+        write(b"tsw 255,1" + END)
+        count += 1
     session.confirmed = status["plus4_panel"]
     report.update(page=page, properties=count)
     return report

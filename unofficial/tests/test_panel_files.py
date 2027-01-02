@@ -86,7 +86,9 @@ def replay(tmp_path, monkeypatch, request):
                     return len(frame)
                 frames.append(frame[:-3])
                 assert frame.endswith(END)
-                if getattr(request, "param", None) in ("rows", "short-rows", "bad-row"):
+                if frame[:-3] == b"tsw 255,1":
+                    assert getattr(request, "param", None) not in ("short-rows", "bad-row")
+                if getattr(request, "param", None) in ("rows", "empty", "short-rows", "bad-row"):
                     body = frame[:-3]
                     if body == b"page 4":
                         count = 5 if request.param == "short-rows" else 6
@@ -203,8 +205,9 @@ def replay(tmp_path, monkeypatch, request):
     ) as server:
         job = tmp_path / "fixture"
         job.write_bytes(b"M0\n")
-        for label in ['jobs/a"bad.gcode'] + [f"sample{i}.gcode" for i in range(7)]:
-            server.library.publish(label, job, "native/start/" + "0" * 64, ({}, []))
+        if getattr(request, "param", None) != "empty":
+            for label in ['jobs/a"bad.gcode'] + [f"sample{i}.gcode" for i in range(7)]:
+                server.library.publish(label, job, "native/start/" + "0" * 64, ({}, []))
         server.refresh_panel()
         assert tick(3)[0] == 3
         yield tick, server, status
@@ -367,6 +370,20 @@ def test_files_row_notifications_require_readback(replay, request):
     assert not server.panel_response
 
 
+@pytest.mark.parametrize("replay", ["empty", "rows"], indirect=True)
+def test_doc_enables_touch_after_confirmed_render_even_without_previews(replay):
+    tick, server, _ = replay
+    for _ in range(2):
+        page, frames = tick(3, bytes.fromhex("650323ffffff"), 4)
+        assert page == 4
+        assert frames.count(b"tsw 255,1") == 1
+        assert frames.index(b"get b5.picc2") < frames.index(b"tsw 255,1")
+        assert b"tsw 255,1" not in tick(4)[1]
+        page, frames = tick(4, bytes.fromhex("650421ffffff"), 3)
+        assert page == 3 and b"tsw 255,1" not in frames
+    assert not server.panel_response
+
+
 def test_short_files_and_home_navigation(replay):
     tick, server, _ = replay
     assert tick(3, bytes.fromhex("650323ffffff"), 4)[0] == 4
@@ -468,7 +485,8 @@ def test_files_page_browse_and_no_print(replay):
         page == 5 and b't1.txt="jobs/a_bad.gcode"' in preview and b't2.txt="Read only"' in preview
     )
     assert tick(5, 1)[0] == 5
-    assert tick(5, 0, 4)[0] == 4
+    page, frames = tick(5, 0, 4)
+    assert page == 4 and frames.count(b"tsw 255,1") == 1
     assert b't0.txt="jobs"' in tick(4, 8)[1]
     assert tick(4, 33, 3)[0] == 3
 
