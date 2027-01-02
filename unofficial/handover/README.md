@@ -100,7 +100,10 @@ is down. The recovery hook has a 165-second budget within the systemd
 stop timeout. Within that budget the supervisor allows up to 120 seconds
 for stock Klipper to reset the controllers and reconnect. It still requires
 a cold idle printer, exclusive controller ownership and the original service
-set before promotion. If the host cannot prove recovery, stop testing and use
+set before promotion. Print recovery also allows up to 120 seconds for
+the direct Klippy check before starting clients. Both waits share the
+165-second hard limit. A controller latched in shutdown still requires
+inspection and manual recovery. If the host cannot prove recovery, stop testing and use
 local recovery. Runtime records and guards disappear on reboot.
 A `stock` result verifies host services and controller ownership at the
 time of the check. Confirm the screen, Box and printer separately.

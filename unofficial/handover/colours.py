@@ -781,7 +781,7 @@ class Colours:
             )
             self.at(self.path.points["entry"])
             self.native_start(gcmd)
-            self.started = self.guard.stats.print_start_time
+            self.started = self.guard.print_stats.print_start_time
             self.phase = "priming"
             self.deadline = self.reactor.monotonic() + 240
             self.stroke("purge")
@@ -831,7 +831,7 @@ class Colours:
             and self.sd.file_position == position
             and self.sd.next_file_position == after
             and self.started is not None
-            and self.started == g.stats.print_start_time
+            and self.started == g.print_stats.print_start_time
             and g._mode(now) == "printing"
             and not self.tools.pending
             and self.tools.m600.get_status(now)["pending"] is False
@@ -1123,7 +1123,7 @@ class Colours:
                 and "transit" in self.automatic
                 and self.transit.tool == self.tools.pending != tool
                 and self.transit.mapping == self.tools.mapping
-                and self.transit.job == g.stats.print_start_time
+                and self.transit.job == g.print_stats.print_start_time
                 and self.transit.epoch is g.epoch,
                 "Unrelated tool pause during runout",
             )
@@ -1182,7 +1182,7 @@ class Colours:
     def begin(self):
         self.origin = self.tools.source_slot
         self.position = self.sd.file_position
-        self.pause = self.guard.stats.last_pause_time
+        self.pause = self.guard.print_stats.last_pause_time
         box = self.lookup(BOX).get_status(self.reactor.monotonic())
         require(
             self.guard.slot == self.origin
@@ -1258,10 +1258,10 @@ class Colours:
                 and not self.sd.is_active()
                 and self.sd.file_position == self.position
                 and stamp == self.job.stamp
-                and self.tools.job == self.guard.stats.print_start_time
+                and self.tools.job == self.guard.print_stats.print_start_time
                 and self.tools.job is not None
                 and self.pause is not None
-                and self.pause == self.guard.stats.last_pause_time
+                and self.pause == self.guard.print_stats.last_pause_time
                 and self.guard.pause.is_paused is True
                 and self.guard.pause.pause_command_sent is True
                 and self.guard.pause.sd_paused is True

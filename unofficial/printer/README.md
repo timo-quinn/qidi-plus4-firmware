@@ -104,6 +104,11 @@ carrying over vendor device IDs. Configure independent Boxes separately.
 Unknown wiring requires review. The comparison cannot test actual wiring,
 sensor polarity or electronics.
 
+Capture validates any ADXL345 wiring, then omits the accelerometer and
+resonance tester. The retained toolhead requires a clock field absent from
+the pinned host's query. Saved input shaping still applies. Use manual
+rendering with `--adxl345` only on a compatible controller.
+
 The output includes the Beacon device and offsets, heater gains, supported
 axis shaping and Hall calibration when present. The profile retains the
 independent limits and omits stock macros, mesh, service configuration and

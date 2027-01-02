@@ -537,7 +537,7 @@ def recover(token):
         if name == MOONRAKER and "profile" in ledger:
             # Before releasing the stock interfaces, verify safety independently
             # via the restarted stock Klippy, even if the candidate died.
-            until = time.monotonic() + 45
+            until = time.monotonic() + 120
             while True:
                 try:
                     check_ports(box, True)

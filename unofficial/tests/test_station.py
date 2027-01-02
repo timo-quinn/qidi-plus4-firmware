@@ -38,7 +38,7 @@ def change(monkeypatch):
         last=10,
         epoch=object(),
         stable_since=4,
-        stats=status(state="standby"),
+        print_stats=status(state="standby"),
         pause=SimpleNamespace(is_paused=False, pause_command_sent=False),
         _observe=lambda *args, **kw: ({}, [], [0], []),
     )

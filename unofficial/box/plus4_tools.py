@@ -130,7 +130,7 @@ class SupervisedTools:
             self.pending
             or self.m600.get_status(now).get("pending") is not False
             or g.sd.is_cmd_from_sd() is not True
-            or g.stats.print_start_time is None
+            or g.print_stats.print_start_time is None
             or g._mode(now) != "printing"
         ):
             raise gcmd.error("Tool selection requires an active, unpaused virtual SD job")
@@ -143,7 +143,7 @@ class SupervisedTools:
         # lane is empty. Re-arming still requires the replacement to be present.
         origin = int(g.slot[4:]) // 4
         self.source_slot, self.source_changes = g.slot, g.token[1][origin]
-        self.pending, self.job = tool, g.stats.print_start_time
+        self.pending, self.job = tool, g.print_stats.print_start_time
         self.gcode.run_script_from_command("M600")
         if (
             self.m600.get_status(now).get("pending") is not True
@@ -155,7 +155,7 @@ class SupervisedTools:
 
     def _pause_mode(self, now):
         if (
-            self.guard.stats.print_start_time == self.job
+            self.guard.print_stats.print_start_time == self.job
             and self.m600.get_status(now).get("pending") is True
         ):
             return self.guard._mode(now)
@@ -201,12 +201,14 @@ class SupervisedTools:
         # print_stats from paused to printing. A pending pause is never enough.
         resumed = (
             self.checked is g.epoch
-            and self.job == g.stats.print_start_time
+            and self.job == g.print_stats.print_start_time
             and g.slot == self.mapping[self.pending]
             and g.sd.is_active() is True
             and g.pause.sd_paused is False
         )
-        ended = g.stats.print_start_time is None and g.stats.get_status(now).get("state") in (
+        ended = g.print_stats.print_start_time is None and g.print_stats.get_status(now).get(
+            "state"
+        ) in (
             "cancelled",
             "complete",
             "standby",

@@ -81,7 +81,7 @@ class PauseRoute:
         self.change = change
         self.tool = tool
         self.plan = plan
-        self.job = change.guard.stats.print_start_time
+        self.job = change.guard.print_stats.print_start_time
         self.epoch = change.guard.epoch
         self.state = None
         self.rerouted = False
@@ -95,13 +95,13 @@ class PauseRoute:
         if self.state is None:
             self.state = copy.deepcopy(self.saved())
             self.position = c.sd.file_position
-            self.pause = g.stats.last_pause_time
+            self.pause = g.print_stats.last_pause_time
             self.start_position = tuple(c.tool.get_position())
         self.verify_pause()
         require(
             self.position == c.sd.file_position
             and self.pause is not None
-            and self.pause == g.stats.last_pause_time
+            and self.pause == g.print_stats.last_pause_time
             and self.start_position == tuple(c.tool.get_position())
             and self.state["last_position"] == list(c.lookup("gcode_move").last_position),
             "SD pause moved while settling",
@@ -113,7 +113,7 @@ class PauseRoute:
         require(
             g.epoch is self.epoch
             and not g.reason
-            and g.stats.print_start_time == self.job
+            and g.print_stats.print_start_time == self.job
             and self.job is not None
             and c.tools.pending == self.tool
             and c.tools.job == self.job
@@ -220,7 +220,7 @@ class Recovery(PauseRoute):
             and g.reason == "changed"
             and g.lost_slot == self.source
             and self.job is not None
-            and g.stats.print_start_time == self.job
+            and g.print_stats.print_start_time == self.job
             and not g.motion.invalid
             and not g.motion.stalled,
             "Runout pause identity changed",

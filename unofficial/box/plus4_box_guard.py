@@ -40,7 +40,7 @@ class BoxGuard:
     def connect(self):
         # All sections have loaded, irrespective of the order of includes.
         lookup = self.printer.lookup_object
-        self.stats = lookup("print_stats")
+        self.print_stats = lookup("print_stats")
         self.pause = lookup("pause_resume")
         self.sd = lookup("virtual_sdcard")
         self.switch = lookup("filament_switch_sensor filament")
@@ -75,12 +75,12 @@ class BoxGuard:
         self._clear()
 
     def _mode(self, now):
-        job = self.stats.get_status(now).get("state")
+        job = self.print_stats.get_status(now).get("state")
         paused = self.pause.get_status(now).get("is_paused")
         active = self.sd.is_active()
         sent = self.pause.pause_command_sent
         if active is True and paused is False and sent is False and not self.sd.must_pause_work:
-            started = self.stats.print_start_time is not None
+            started = self.print_stats.print_start_time is not None
             if job == "printing" and started:
                 return "printing"
             # do_resume() registers the worker before seek() and note_start().
@@ -181,7 +181,7 @@ class BoxGuard:
             elif self.motion:
                 worker = self.sd.work_timer if mode == "printing" else None
                 fault = self.motion.check(
-                    now, self._edges(self.slot, sample), worker, self.stats.print_start_time
+                    now, self._edges(self.slot, sample), worker, self.print_stats.print_start_time
                 )
         if self.slot and fault:
             self.reason = fault
@@ -192,7 +192,11 @@ class BoxGuard:
             self.lost_slot = self.slot
             self.slot = self.token = None
             if mode in ("starting", "resuming", "printing") and self.sd.work_timer is not None:
-                self.deferred_pause = self.epoch, self.sd.work_timer, self.stats.print_start_time
+                self.deferred_pause = (
+                    self.epoch,
+                    self.sd.work_timer,
+                    self.print_stats.print_start_time,
+                )
         if self.motion and self.motion.stalled:
             self.motion.observe_pause(
                 self._edges(self.lost_slot, sample) if mode == "paused" and sample else None
@@ -203,7 +207,7 @@ class BoxGuard:
             epoch, worker, job = self.deferred_pause
             # A first start acquires its timestamp only after seek succeeds.
             # A resume must retain the original job's timestamp throughout.
-            current = self.stats.print_start_time
+            current = self.print_stats.print_start_time
             if (
                 epoch is not self.epoch
                 or worker is not self.sd.work_timer
@@ -233,7 +237,7 @@ class BoxGuard:
                 epoch is not self.epoch
                 or worker is not self.sd.work_timer
                 or self.printer.is_shutdown()
-                or self.stats.print_start_time != job
+                or self.print_stats.print_start_time != job
                 or self.pause_requested
                 or self._mode(self.reactor.monotonic()) != "printing"
             ):

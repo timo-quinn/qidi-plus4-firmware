@@ -208,6 +208,9 @@ def capture(status, *, chamber=False, include_model=False, out: Path | None = No
     files = _files(**settings)
     _wiring(config, files["printer.cfg"])
     boxes = _boxes(config)
+    # Validate the wiring above, but omit the stock clocked ADXL345 protocol.
+    # Saved input shaping remains usable without the live accelerometer.
+    settings["adxl345"] = False
     if out is not None:
         render(out, **settings)
     return {

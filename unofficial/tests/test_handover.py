@@ -662,6 +662,25 @@ def test_disabled_boot_recovery_blocks_promotion(disk, monkeypatch):
         r.prerequisites(ctl, disk.data["active"])
 
 
+def test_print_recovery_waits_for_direct_klippy_before_clients(disk, bench, monkeypatch):
+    r = disk.api
+    r.write(ctl, dict(disk.data, profile=DIGEST), "running")
+    for name in bench.units:
+        bench.units[name] = False
+    now = [0]
+    monkeypatch.setattr(ctl.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ctl.time, "sleep", lambda duration: now.__setitem__(0, now[0] + duration))
+
+    def connecting(box):
+        assert bench.events == [("start", ctl.KLIPPER)]
+        if now[0] < 71:
+            raise ValueError("still restarting")
+
+    monkeypatch.setattr(ctl, "last_idle", connecting)
+    assert r.dispatch(ctl, "restore", "") == "stock"
+    assert now[0] == 71 and bench.units == bench.original
+
+
 def test_interrupted_print_recovers_only_after_independent_check(disk, bench, monkeypatch):
     r = disk.api
     data = dict(disk.data, profile=DIGEST)
@@ -673,7 +692,7 @@ def test_interrupted_print_recovers_only_after_independent_check(disk, bench, mo
         raise ValueError("hot")
 
     with monkeypatch.context() as m:
-        times = iter([0, 0, 46])
+        times = iter([0, 0, 120])
         m.setattr(ctl.time, "monotonic", lambda: next(times))
         m.setattr(ctl, "last_idle", not_safe)
         with pytest.raises(ValueError, match="hot"):

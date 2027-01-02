@@ -168,6 +168,15 @@ def bench(request):
     )
 
 
+def test_klippy_statistics_only_collects_callable_hooks(bench):
+    # Live Klippy gathers these after connect. File-output tests skip the timer.
+    for obj in (bench.guard, *bench.boxes):
+        hook = getattr(obj, "stats", None)
+        if hook is not None:
+            active, message = hook(bench.clock.now)
+            assert isinstance(active, bool) and isinstance(message, str)
+
+
 def test_manual_arm_and_filtered_moonraker_status(bench):
     b = bench
     assert "plus4_box_guard" in OBJECTS

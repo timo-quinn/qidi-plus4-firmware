@@ -138,7 +138,7 @@ class Station:
             and not c.sd.is_active()
             and not guard.pause.is_paused
             and not guard.pause.pause_command_sent
-            and guard.stats.get_status(now)["state"] in ("standby", "cancelled", "complete")
+            and guard.print_stats.get_status(now)["state"] in ("standby", "cancelled", "complete")
             and not c.tools.pending
             and c.tools.mapping == self.mapping
             and c.tools.m600.get_status(now)["pending"] is False
@@ -533,7 +533,7 @@ class Insertion:
             and c.printer.get_state_message()[1] == "ready"
             and not c.guard.pause.is_paused
             and not c.guard.pause.pause_command_sent
-            and c.guard.stats.get_status(now)["state"] in ("standby", "complete", "cancelled")
+            and c.guard.print_stats.get_status(now)["state"] in ("standby", "complete", "cancelled")
             and c.sd.current_file is None
             and not c.sd.is_active()
             and not c.tools.pending

@@ -89,6 +89,8 @@ def test_private_beacon_profile_is_reproducible_and_opt_in(stock, tmp_path, monk
     verify(out)
     cfg = (out / "printer.cfg").read_text()
     assert cfg.count("[beacon model default]") == 1 and "pid_kd: 0.0" in cfg
+    assert "[adxl345]" not in cfg and "[resonance_tester]" not in cfg
+    assert json.loads(public)["adxl345"] is False
     assert "secret" not in cfg and "shaper_freq_x: 45.2" in cfg and "raw_dia2: 3000" in cfg
     prepare(tmp_path / "ops", commission_from=out, operations=True, panel_controls=True)
     data = json.loads((out / "profile.json").read_bytes())["settings"]

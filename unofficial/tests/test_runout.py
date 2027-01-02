@@ -148,7 +148,7 @@ def active():
         epoch=c.active_epoch,
         reason="changed",
         lost_slot="slot0",
-        stats=SimpleNamespace(print_start_time=11, last_pause_time=17),
+        print_stats=SimpleNamespace(print_start_time=11, last_pause_time=17),
         motion=SimpleNamespace(stalled=False, invalid=False),
         pause_requested=True,
         pause=SimpleNamespace(is_paused=True),
@@ -239,9 +239,9 @@ def test_waiting_recovery_rejects_changes(active, field):
     assert not c.recovery.ready(20)
     c.guard.last = 21
     if field == "job":
-        c.guard.stats.print_start_time = 12
+        c.guard.print_stats.print_start_time = 12
     elif field == "pause":
-        c.guard.stats.last_pause_time = 18
+        c.guard.print_stats.last_pause_time = 18
     elif field == "file":
         c.sd.file_position += 1
     elif field == "state":
@@ -315,9 +315,9 @@ def test_automatic_parking_requires_an_unchanged_tool_pause(changing, field):
     c = changing
     assert not c.transit.ready(20)
     if field == "job":
-        c.guard.stats.print_start_time = 12
+        c.guard.print_stats.print_start_time = 12
     elif field == "pause":
-        c.guard.stats.last_pause_time = 18
+        c.guard.print_stats.last_pause_time = 18
     elif field == "sd":
         c.sd.file_position += 1
     elif field == "state":
@@ -805,7 +805,7 @@ def test_combined_recovery_only_during_original_settling_pause(change_loss, fiel
     elif field == "coordinates":
         c.tool.get_position = lambda: [*ENTRY, 1]
     elif field == "pause_time":
-        c.guard.stats.last_pause_time += 1
+        c.guard.print_stats.last_pause_time += 1
     with pytest.raises(ValueError):
         c.detect_runout(20)
     assert c.recovery is None and c.tools.pending == "T1"
@@ -1045,7 +1045,7 @@ def test_final_unload_rechecks_live_selection_across_sd_yield(finishing, fault):
         if fault == "worker":
             c.sd.work_timer = object()
         elif fault == "job":
-            c.guard.stats.print_start_time += 1
+            c.guard.print_stats.print_start_time += 1
         elif fault == "next":
             c.sd.next_file_position += 1
         elif fault == "guard":
