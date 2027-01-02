@@ -103,6 +103,7 @@ def test_no_stock_inputs():
             assert path.parent == fw.ROOT / "handover"
             assert path.name in {
                 "premount.sh",
+                "root-uuid.sh",
                 "initramfs-hook.sh",
                 "plus4-resident.service",
                 "plus4-handover.service",

@@ -55,4 +55,5 @@
 !unofficial/handover/studio.py
 !unofficial/handover/resident.py
 !unofficial/handover/premount.sh
+!unofficial/handover/root-uuid.sh
 !unofficial/handover/initramfs-hook.sh

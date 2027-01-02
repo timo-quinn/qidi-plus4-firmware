@@ -97,7 +97,10 @@ A failed command leaves the result uncertain. Inspect `handover-status`
 and `journalctl -u plus4-handover.service`. Keep the runtime record and
 guards intact. `restore` can retry incomplete recovery even if Moonraker
 is down. The recovery hook has a 165-second budget within the systemd
-stop timeout. If the host cannot prove recovery, stop testing and use
+stop timeout. Within that budget the supervisor allows up to 120 seconds
+for stock Klipper to reset the controllers and reconnect. It still requires
+a cold idle printer, exclusive controller ownership and the original service
+set before promotion. If the host cannot prove recovery, stop testing and use
 local recovery. Runtime records and guards disappear on reboot.
 A `stock` result verifies host services and controller ownership at the
 time of the check. Confirm the screen, Box and printer separately.
@@ -133,12 +136,14 @@ unsupported.
   With `--power-loss` it also holds a private copy of the active
   SD job and its latest eligible [checkpoint](#interrupted-external-spool-jobs).
   Keep the root recovery directory and the commission read-only to this user.
-- A reviewed initramfs-tools image needs `initramfs-hook.sh` as an
-  executable build hook and `premount.sh` as an executable
-  `scripts/local-premount` script, for example under the names
-  `hooks/plus4-tools` and `scripts/local-premount/plus4-proof` in
-  `/etc/initramfs-tools/`. Keep scripts root-owned. The environment must
-  expose the unmounted block device as `ROOT`, preserve `/run` across
+- A reviewed initramfs-tools image needs `initramfs-hook.sh` as an executable
+  build hook at `hooks/plus4-tools` and two scripts in
+  `scripts/local-premount/` under `/etc/initramfs-tools/`. Install
+  `premount.sh` as `plus4-proof` and `root-uuid.sh` as `plus4-root-uuid`.
+  Keep all three root-owned and executable. On Armbian a UUID may still
+  be unresolved here. The second script uses initramfs-tools to wait for
+  udev and resolve the UUID for the same check, leaving the mount target
+  unchanged. The image must preserve `/run` across
   root switch and run the check **before** filesystem repair, journal
   replay or mount. Only an explicit --prepare-boot regenerates the current initramfs.
   Verify the boot path on a spare host before enabling promotion.

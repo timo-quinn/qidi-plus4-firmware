@@ -472,14 +472,20 @@ def prepare(unit=UNIT):
 
 
 def restored(box):
-    for _ in range(15):
+    # Stock Klippy may reset the MCUs for its own configuration, then
+    # reconnect through a systemd restart before Moonraker is ready.
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
         try:
             if health() == box:
                 check_ports(box, True)
-                return
+                if time.monotonic() < deadline:
+                    return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             pass
-        time.sleep(1)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(1, remaining))
     raise ValueError("stock health unconfirmed")
 
 

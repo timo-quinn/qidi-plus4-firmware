@@ -37,7 +37,9 @@ hlab printer firmware unofficial install "$PRINTER" --bundle "$ZIP" --sha256 "$S
 ```
 
 Omit --prepare-boot to leave the current boot image alone. The hooks are
-installed either way. The flag runs update-initramfs for the running kernel.
+installed either way. For root=UUID= boots the second local-premount
+script needs wait_for_udev and resolve_device in /scripts/functions.
+An unresolved root leaves promotion blocked. The flag runs update-initramfs for the running kernel.
 Only the stock-first recovery unit is enabled. The installer never reboots.
 Verify the boot image and perform a controlled clean reboot before activation.
 The coordinator requires fresh pre-mount evidence for this boot and device.

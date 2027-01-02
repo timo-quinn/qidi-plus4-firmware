@@ -110,6 +110,34 @@ def test_loaded_link_remains_managed(monkeypatch):
     assert fields["ActiveState"] == "active" and "FragmentPath" in fields
 
 
+@pytest.mark.parametrize("ready_at", [0, 71, 119, 120, None])
+def test_stock_restart_deadline(monkeypatch, ready_at):
+    now = [0]
+    checked = []
+
+    def health():
+        if ready_at is None or now[0] < ready_at:
+            raise ValueError("stock still reconnecting")
+        return "box"
+
+    monkeypatch.setattr(
+        ctl,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay)
+        ),
+    )
+    monkeypatch.setattr(ctl, "health", health)
+    monkeypatch.setattr(ctl, "check_ports", lambda *args: checked.append(args))
+    if ready_at is None or ready_at >= 120:
+        with pytest.raises(ValueError, match="stock health unconfirmed"):
+            ctl.restored("box")
+        assert now[0] == 120 and not checked
+    else:
+        ctl.restored("box")
+        assert now[0] == ready_at and checked == [("box", True)]
+
+
 def test_order_and_exact_restore(bench):
     ctl.prepare()
     assert not any(bench.units.values())

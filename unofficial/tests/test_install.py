@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,3 +151,49 @@ def test_permanent_requires_complete_qualification(monkeypatch, tmp_path, fail):
         resident.dispatch(c, "permanent", sha)
     order = ["verify", "proof", "trial", "restore", "promotion"]
     assert calls == (order[: order.index(fail) + 1] if fail else order)
+
+
+def test_boot_adapter_installed_and_protected(host):
+    args, _ = host
+    install.deploy(*args)
+    adapter = install.INIT / "scripts/local-premount/plus4-root-uuid"
+    assert adapter.read_bytes() == Path(install.__file__).with_name("root-uuid.sh").read_bytes()
+    assert stat.S_IMODE(adapter.stat().st_mode) == 0o755
+    adapter.write_bytes(b"custom")
+    with pytest.raises(ValueError, match="conflicting"):
+        install.deploy(*args)
+    assert adapter.read_bytes() == b"custom"
+
+
+def test_uuid_adapter_only_retries_proof_for_resolved_block_device(tmp_path):
+    script = Path(install.__file__).with_name("root-uuid.sh").read_text()
+    script = (
+        script.replace("/run/plus4-premount", "./witness")
+        .replace("/scripts/functions", "./functions")
+        .replace("/scripts/local-premount/plus4-proof", "./proof")
+        .replace("[ -b ", "[ -f ")
+    )
+    (tmp_path / "functions").write_text(
+        'wait_for_udev() { test "$1" = 10; }\nresolve_device() { test "$1" = UUID=found || return 1; echo ./device; }\n'
+    )
+    proof = tmp_path / "proof"
+    proof.write_text('#!/bin/sh\necho "$ROOT"\n')
+    proof.chmod(0o755)
+
+    def run(root, *args):
+        return subprocess.check_output(
+            ["/bin/sh", "-s", "--", *args],
+            input=script,
+            text=True,
+            cwd=tmp_path,
+            env={"ROOT": root},
+        )
+
+    assert run("UUID=found", "prereqs") == "plus4-proof\n"
+    assert run("UUID=found") == ""
+    (tmp_path / "device").touch()
+    assert run("/dev/root") == run("UUID=missing") == ""
+    assert run("UUID=found") == "./device\n"
+    assert not (tmp_path / "witness").exists()
+    (tmp_path / "witness").touch()
+    assert run("UUID=found") == ""

@@ -65,6 +65,7 @@ RUNTIME = (
     "notifier.py",
     "studio.py",
     "premount.sh",
+    "root-uuid.sh",
     "initramfs-hook.sh",
     "plus4-handover.service",
     "plus4-boot.service",
@@ -202,6 +203,7 @@ def deploy(c, archive, sha, profile, digest, prepare_boot):
         files = [(c.INSTALLED / name, name, 0o644) for name in units] + [
             (INIT / "hooks/plus4-tools", "initramfs-hook.sh", 0o755),
             (INIT / "scripts/local-premount/plus4-proof", "premount.sh", 0o755),
+            (INIT / "scripts/local-premount/plus4-root-uuid", "root-uuid.sh", 0o755),
         ]
         missing = [
             (path, name, mode)
