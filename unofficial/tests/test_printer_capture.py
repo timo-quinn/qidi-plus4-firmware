@@ -66,6 +66,7 @@ def stock(tmp_path):
 
 
 def test_private_beacon_profile_is_reproducible_and_opt_in(stock, tmp_path, monkeypatch, capsys):
+    stock["configfile"]["config"]["output_pin caselight"]["value"] = "1"
     raw = tmp_path / "query.json"
     raw.write_text(json.dumps({"result": {"status": stock}}))
     out = tmp_path / "captured"
@@ -89,6 +90,7 @@ def test_private_beacon_profile_is_reproducible_and_opt_in(stock, tmp_path, monk
     verify(out)
     cfg = (out / "printer.cfg").read_text()
     assert cfg.count("[beacon model default]") == 1 and "pid_kd: 0.0" in cfg
+    assert "[output_pin caselight]\npin: U_1:PC7\npwm: false\nshutdown_value: 1\nvalue: 1" in cfg
     assert "[adxl345]" not in cfg and "[resonance_tester]" not in cfg
     assert json.loads(public)["adxl345"] is False
     assert "secret" not in cfg and "shaper_freq_x: 45.2" in cfg and "raw_dia2: 3000" in cfg

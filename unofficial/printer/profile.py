@@ -252,12 +252,13 @@ def _files(
     adxl345: bool,
     beacon_axes: str | None,
     hall_raw: list[int] | None,
+    caselight_on: bool = False,
     tmc2209_sense_resistor: float | None = None,
     calibration: dict | None = None,
 ) -> dict[str, bytes]:
     if stage not in ("diagnostics", "commission") or probe not in ("stock", "beacon"):
         raise ValueError("Unknown stage or probe")
-    if type(chamber) is not bool or type(adxl345) is not bool:
+    if type(chamber) is not bool or type(adxl345) is not bool or type(caselight_on) is not bool:
         raise ValueError("Hardware options must be booleans")
     if probe == "stock" and beacon_serial is not None:
         raise ValueError("A stock probe does not use a Beacon device")
@@ -289,6 +290,7 @@ max_temp: 70""")
             chamber
             or adxl345
             or hall_raw is not None
+            or caselight_on
             or tmc2209_sense_resistor is not None
             or calibration is not None
             or any(
@@ -309,6 +311,12 @@ press_gcode:""")
         if part_fan not in ("stock", "pb4"):
             raise ValueError("Choose the installed part fan wiring (stock or pb4)")
         hardware = fragment("hardware.cfg")
+        if caselight_on:
+            settings["caselight_on"] = True
+            marker = "[output_pin caselight]\npin: U_1:PC7\npwm: false\nshutdown_value: 1\nvalue: "
+            if hardware.count(marker + "0") != 1:
+                raise ValueError("Unexpected case light configuration")
+            hardware = hardware.replace(marker + "0", marker + "1")
         if tmc2209_sense_resistor is not None:
             if (
                 tmc2209_sense_resistor not in (0.075, 0.110)
@@ -374,6 +382,7 @@ def render(
     adxl345: bool = False,
     beacon_axes: str | None = None,
     hall_raw: list[int] | None = None,
+    caselight_on: bool = False,
     tmc2209_sense_resistor: float | None = None,
     calibration: dict | None = None,
 ) -> None:
@@ -392,6 +401,7 @@ def render(
         hall_raw=hall_raw,
         calibration=calibration,
         tmc2209_sense_resistor=tmc2209_sense_resistor,
+        caselight_on=caselight_on,
     )
     out.mkdir(parents=True, exist_ok=False)
     for name, data in files.items():

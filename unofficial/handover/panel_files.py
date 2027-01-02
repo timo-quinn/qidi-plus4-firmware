@@ -1707,8 +1707,12 @@ def browse(
     from unofficial.screen import actions, bench
     from unofficial.screen.protocol import END, PAGE_QUERY
 
-    def write(frame):
-        if port.in_waiting or stop.is_set() or bench.monotonic() >= deadline:
+    def write(frame, *, entering_files=False):
+        if (
+            (port.in_waiting and not entering_files)
+            or stop.is_set()
+            or bench.monotonic() >= deadline
+        ):
             raise ValueError("Interrupted library refresh")
         if port.write(frame) != len(frame):
             raise OSError("Short library refresh")
@@ -1728,10 +1732,53 @@ def browse(
                 destination = 5
         write(f"page {destination}".encode("ascii") + END)
 
-    def confirm(page):
-        write(PAGE_QUERY)
-        if port.read(5) != bytes([102, page]) + END:
+    def confirm(page, *, entering=False):
+        # A GLOBAL resource emits a notification for each of the six
+        # rows on entry. Require all six and a fresh matching page report.
+        entering_files = page == 4 and entering
+        write(PAGE_QUERY, entering_files=entering_files)
+        reply = port.read(5)
+        if entering_files:
+            session.browser.row_replies = False
+            session.browser.rendered_rows = {}
+            if reply.startswith(b"\x06" + END):
+                reply += port.read(24)
+                if reply[:24] != (b"\x06" + END) * 6:
+                    raise ValueError("Unexpected file row notifications")
+                session.browser.row_replies = True
+                reply = reply[24:]
+        if reply != bytes([102, page]) + END:
             raise ValueError("Unconfirmed library page")
+
+    def render_lines(page, lines):
+        count = 0
+        for line in lines:
+            frame = line.encode("ascii")
+            if (
+                page == 4
+                and getattr(session.browser, "row_replies", False)
+                and re.fullmatch(rb"(?:t[0-5]\.txt|b[0-5]\.picc2?)=.*", frame)
+            ):
+                name, value = frame.split(b"=", 1)
+                if session.browser.rendered_rows.get(name) == value:
+                    continue
+                write(frame + END)
+                if port.read(4) != b"\x06" + END:
+                    raise ValueError("Unexpected file row response")
+                # A notification is not proof that a property was applied.
+                write(b"get " + name + END)
+                expected = (
+                    b"\x70" + value[1:-1]
+                    if name.endswith(b".txt")
+                    else b"\x71" + int(value).to_bytes(4, "little")
+                ) + END
+                if port.read(len(expected)) != expected:
+                    raise ValueError("File row readback mismatch")
+                session.browser.rendered_rows[name] = value
+            else:
+                write(frame + END)
+            count += 1
+        return count
 
     if session.browser.advisory:
         source = session.page
@@ -1741,7 +1788,7 @@ def browse(
         source = materials_page if opening else session.page
     else:
         source = 121 if session.browser.mapping else 5 if session.browser.selection else 4
-    confirm(source)
+    confirm(source, entering=opening)
     widget = report.get("widget")
     if source in (6, 7):
         browser = session.browser
@@ -1946,12 +1993,10 @@ def browse(
         session.browser = Browser()
         page = 4
         write(b"page 4" + END)
-        confirm(page)
+        confirm(page, entering=True)
         lines = session.browser.render(catalog, None)
-        for line in lines:
-            write(line.encode("ascii") + END)
+        count = render_lines(page, lines)
         session.page = page
-        count = len(lines)
     elif adjusting:
         browser = session.browser
         page, message, abort = adjust(
@@ -2263,10 +2308,8 @@ def browse(
         page = 121 if browser.mapping else 5 if browser.selection else 4
         if source != page:
             write(f"page {page}".encode("ascii") + END)
-            confirm(page)
-        for line in lines:
-            write(line.encode("ascii") + END)
-        count = len(lines)
+            confirm(page, entering=True)
+        count = render_lines(page, lines)
         if page == 4 and catalog.icons:
 
             def interrupted():
@@ -2314,6 +2357,14 @@ def refresh(session, port, work, stop, sample, keypad_input):
         if len(touches) >= 2:
             raise ValueError("Ambiguous file selection")
         packet = port.read(7)
+        if (
+            session.page == 4
+            and packet == bytes([101, 4, 33]) + END
+            and not touches
+            and not port.in_waiting
+        ):
+            touches.append(bytes([33, 1]))
+            break
         if session.page == 28 and packet == b"\xfc" + END and not touches and not port.in_waiting:
             touches.append(bytes([9, 1]))
             break

@@ -104,7 +104,8 @@ carrying over vendor device IDs. Configure independent Boxes separately.
 Unknown wiring requires review. The comparison cannot test actual wiring,
 sensor polarity or electronics.
 
-Capture carries over the configured TMC2209 sense resistance for both Z
+Capture retains the binary case light startup value on the checked PC7 pin.
+It also carries over the configured TMC2209 sense resistance for both Z
 drivers and the extruder. Include the resolved Moonraker settings when
 the raw file omits it. All three must agree at 0.110 or 0.075 ohm.
 Manual renders retain the X-7 template value of 0.075 ohm. Verify the

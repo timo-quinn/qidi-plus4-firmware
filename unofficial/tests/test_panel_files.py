@@ -76,6 +76,8 @@ def replay(tmp_path, monkeypatch, request):
         clock[0] += 1
         frames = []
 
+        fields = {}
+
         class Display(_Transcript):
             def write(self, frame):
                 if frame.startswith(b"\x3a\xa1\xbb\x44"):
@@ -84,6 +86,32 @@ def replay(tmp_path, monkeypatch, request):
                     return len(frame)
                 frames.append(frame[:-3])
                 assert frame.endswith(END)
+                if getattr(request, "param", None) in ("rows", "short-rows", "bad-row"):
+                    body = frame[:-3]
+                    if body == b"page 4":
+                        count = 5 if request.param == "short-rows" else 6
+                        self.reply = (b"\x06" + END) * count + self.reply
+                    if body.startswith(b"get "):
+                        self.pending = fields[body[4:]] + END
+                        if request.param == "bad-row":
+                            self.pending = b"\x06" + END
+                        return len(frame)
+                    if (
+                        b"=" in body
+                        and body[:1] in (b"b", b"t")
+                        and body[1:2] in b"012345"
+                        and body[2:3] == b"."
+                        and page in (3, 4)
+                        and b"page 4" in frames
+                    ):
+                        key, value = body.split(b"=", 1)
+                        fields[key] = (
+                            b"\x70" + value[1:-1]
+                            if key.endswith(b".txt")
+                            else b"\x71" + int(value).to_bytes(4, "little")
+                        )
+                        self.pending = b"\x06" + END
+                        return len(frame)
                 return super().write(frame)
 
         port = Display(
@@ -322,6 +350,35 @@ def test_panel_job_mapping_material_review(replay, monkeypatch, tmp_path, case):
     else:
         assert b't22.txt="?"' in frames and b"tsw b1,0" in frames
     assert tick(121, 1, 4)[0] == 4 and not server.panel_response
+
+
+@pytest.mark.parametrize("replay", ["rows", "short-rows", "bad-row"], indirect=True)
+def test_files_row_notifications_require_readback(replay, request):
+    tick, server, _ = replay
+    event = bytes.fromhex("650323ffffff")
+    if request.node.callspec.params["replay"] != "rows":
+        with pytest.raises(ValueError, match="row"):
+            tick(3, event, 4)
+    else:
+        page, frames = tick(3, event, 4)
+        assert page == 4 and b"get t0.txt" in frames and b"get b5.picc2" in frames
+        assert b"get t0.txt" not in tick(4)[1]
+        assert tick(4, bytes.fromhex("650421ffffff"), 3)[0] == 3
+    assert not server.panel_response
+
+
+def test_short_files_and_home_navigation(replay):
+    tick, server, _ = replay
+    assert tick(3, bytes.fromhex("650323ffffff"), 4)[0] == 4
+    assert tick(4, bytes.fromhex("650421ffffff"), 3)[0] == 3
+    assert not server.panel_response
+
+
+@pytest.mark.parametrize("widget", [0, 2, 4, 34, 36])
+def test_short_home_commands_are_not_presses(replay, widget):
+    tick, _, _ = replay
+    with pytest.raises(ValueError):
+        tick(3, bytes([101, 3, widget]) + END)
 
 
 def test_files_page_browse_and_no_print(replay):

@@ -189,6 +189,12 @@ def capture(status, *, chamber=False, include_model=False, out: Path | None = No
     if len(resistors) != 1 or not resistors <= {0.075, 0.110}:
         raise ValueError("Unsupported or inconsistent TMC2209 sense resistor")
     settings["tmc2209_sense_resistor"] = resistors.pop()
+    light = config.get("output_pin caselight", {})
+    if "value" in light:
+        value = _number(light, "value")
+        if value not in (0, 1):
+            raise ValueError("Expected binary case light")
+        settings["caselight_on"] = bool(value)
     calibration = {}
     for name in ("extruder", "heater_bed", "heater_generic chamber"):
         if name == "heater_generic chamber" and not chamber:

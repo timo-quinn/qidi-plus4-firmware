@@ -337,6 +337,12 @@ features. Older profiles keep their original behaviour.
   continue. Keep independent controls available. A busy UART prevents
   a stock display restart until the conflict is resolved and recovery retried.
 
+Some GLOBAL 2.1.3 panels omit the touch edge for Home to Files and
+Files to Home. Only those two exact navigation packets are accepted
+without an edge. When the Files page sends six row notifications on
+entry, the host verifies each changed row property by reading it back.
+A partial sequence or a different property value interrupts the session.
+
 The [paired controls](../screen/README.md#paired-controls-on-213) include
 pause and a separate cancellation dialog. Initialization requires a panel
 ready event while idle. The base controls cannot confirm a loaded spool,

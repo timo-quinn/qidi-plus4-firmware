@@ -424,6 +424,14 @@ def panel_session():
                 prefix = port.read(1)
                 if prefix == bytes([0x65]):
                     prefix += port.read(6)
+                    # Some GLOBAL panels omit the edge on navigation.
+                    # Only this exact Home -> Files frame is unambiguous.
+                    if (
+                        self.page == 3
+                        and prefix == bytes([101, 3, 35]) + END
+                        and not port.in_waiting
+                    ):
+                        prefix = prefix[:3] + b"\x01" + END
                     if prefix == release and not port.in_waiting:
                         prefix = b""
                     if (
