@@ -603,6 +603,12 @@ def test_panel_thread_exclusive_serial_and_disconnect(monkeypatch, gate):
         assert receive(PAGE_QUERY) == PAGE_QUERY
         os.write(master, b"\x66\x03" + END)
         assert b"n0.val=22" + END in receive(b"n2.val=24" + END)
+        # GLOBAL can omit the edge. A short motor-off frame must never
+        # dispatch a command or permanently disconnect the display.
+        os.write(master, b"\x65\x03\x02" + END)
+        assert receive(PAGE_QUERY) == PAGE_QUERY
+        os.write(master, b"\x66\x03" + END)
+        assert b"n0.val=22" + END in receive(b"n2.val=24" + END)
         assert receive(PAGE_QUERY) == PAGE_QUERY
         assert device.state == "connected"
         # Invalid page must close the link, never replay the event.

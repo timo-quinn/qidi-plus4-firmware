@@ -337,9 +337,16 @@ features. Older profiles keep their original behaviour.
   continue. Keep independent controls available. A busy UART prevents
   a stock display restart until the conflict is resolved and recovery retried.
 
-Some GLOBAL 2.1.3 panels omit the touch edge for Home to Files and
-Files to Home. Only those two exact navigation packets are accepted
-without an edge. When the Files page sends six row notifications on
+Some GLOBAL 2.1.3 panels omit the touch edge. The paired worker accepts
+a single such tap for Home to Files or Control and their returns to Home.
+On Files, two through eight identical short Home taps in one poll count
+as a single return to Home. Other short bursts, mixed taps and short
+file selections are discarded. The Home button can also leave Files after
+a slow row refresh or alongside an exact Files page reply. The host still
+checks the panel and job identity, the current page and the destination.
+A short touch racing a matching Home or Control page
+reply requires another tap. No edge-less tap authorizes a printer command.
+When the Files page sends six row notifications on
 entry, the host verifies each changed row property by reading it back.
 A partial sequence or a different property value interrupts the session.
 

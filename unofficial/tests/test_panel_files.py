@@ -72,8 +72,8 @@ def replay(tmp_path, monkeypatch, request):
     )
     session = accessories.panel_session()
 
-    def tick(page, widget=None, nav=None, *, action=None):
-        clock[0] += 1
+    def tick(page, widget=None, nav=None, *, action=None, elapsed=1):
+        clock[0] += elapsed
         frames = []
 
         fields = {}
@@ -374,11 +374,82 @@ def test_short_files_and_home_navigation(replay):
     assert not server.panel_response
 
 
-@pytest.mark.parametrize("widget", [0, 2, 4, 34, 36])
+@pytest.mark.parametrize("replay", ["rows"], indirect=True)
+@pytest.mark.parametrize("count", [2, 3, 8])
+def test_global_doc_repeated_home_is_one_navigation(replay, count):
+    tick, server, _ = replay
+    doc = bytes.fromhex("650323ffffff")
+    home = bytes.fromhex("650421ffffff")
+    assert tick(3, doc, 4)[0] == 4
+    assert tick(4, doc + home)[0] == 4
+    assert tick(4, bytes.fromhex("650400ffffff") * count)[0] == 4
+    page, frames = tick(4, home * count, 3)
+    assert page == 3 and frames.count(b"page 3") == 1
+    assert not server.panel_response
+
+
+@pytest.mark.parametrize("reply", ["650421ffffff6604ffffff", "6604ffffff650421ffffff"])
+def test_global_home_during_doc_page_query(replay, reply):
+    tick, server, _ = replay
+    assert tick(3, 35, 4)[0] == 4
+    assert tick(bytes.fromhex(reply), nav=3)[0] == 3
+    assert not server.panel_response
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "650421ffffff6603ffffff",  # different page
+        "6604ffffff650400ffffff",  # row tap
+        "6604ffffff650421ffff",  # incomplete
+        "6604ffffff650421ffffff650400ffffff",  # competing action
+    ],
+)
+def test_doc_query_accepts_only_home_and_matching_page(replay, reply):
+    tick, server, _ = replay
+    assert tick(3, 35, 4)[0] == 4
+    with pytest.raises(ValueError, match="Unconfirmed library page"):
+        tick(bytes.fromhex(reply), nav=3)
+    assert not server.panel_response
+
+
+def test_slow_doc_refresh_only_permits_home_with_same_panel(replay):
+    tick, server, status = replay
+    home = bytes.fromhex("650421ffffff")
+    assert tick(3, 35, 4)[0] == 4
+    assert tick(4, 1, elapsed=2.1)[0] == 4
+    status["plus4_panel"] = dict(status["plus4_panel"], instance="d" * 32)
+    assert tick(4, home, elapsed=2.1)[0] == 4
+    assert tick(4, home, 3, elapsed=2.1)[0] == 3
+    assert not server.panel_response
+
+
+def test_global_control_round_trip_and_repeated_doc(replay):
+    tick, server, status = replay
+    controls_status(status)
+    doc = bytes.fromhex("650323ffffff")
+    assert tick(3, doc * 2)[0] == 3
+    assert tick(3, bytes.fromhex("650322ffffff"), 35)[0] == 35
+    assert tick(35, bytes.fromhex("652321ffffff"), 3)[0] == 3
+    assert tick(3, doc, 4)[0] == 4
+    assert tick(4, doc)[0] == 4
+    assert tick(4, bytes.fromhex("650421ffffff"), 3)[0] == 3
+    assert not server.panel_response
+
+
+@pytest.mark.parametrize("reply", ["650322ffffff6603ffffff", "6603ffffff650322ffffff"])
+def test_global_touch_during_home_query_requires_a_new_gesture(replay, reply):
+    tick, _, _ = replay
+    assert tick(bytes.fromhex(reply))[0] is None
+    assert tick(3)[0] == 3
+    assert tick(3, 35, 4)[0] == 4
+
+
+@pytest.mark.parametrize("widget", [0, 2, 4, 36])
 def test_short_home_commands_are_not_presses(replay, widget):
     tick, _, _ = replay
-    with pytest.raises(ValueError):
-        tick(3, bytes([101, 3, widget]) + END)
+    assert tick(3, bytes([101, 3, widget]) + END)[0] == 3
+    assert tick(3, 35, 4)[0] == 4
 
 
 def test_files_page_browse_and_no_print(replay):

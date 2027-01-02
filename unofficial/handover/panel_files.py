@@ -1738,6 +1738,24 @@ def browse(
         entering_files = page == 4 and entering
         write(PAGE_QUERY, entering_files=entering_files)
         reply = port.read(5)
+        # Home can arrive just before or after the Files page response.
+        # Require both complete frames and no competing input. Never infer
+        # a file selection or carry a tap across a page or job change.
+        if (
+            page == 4
+            and not entering
+            and not report["events"]
+            and session.confirmed
+            and session.confirmed == status.get("plus4_panel")
+        ):
+            home = bytes([101, 4, 33]) + END
+            files = bytes([102, 4]) + END
+            if reply == home[:5] or (reply == files and port.in_waiting):
+                pair = reply + port.read(6)
+                if pair not in (home + files, files + home) or port.in_waiting:
+                    raise ValueError("Unconfirmed library page")
+                reply = files
+                report.update(widget=33, events=["touch"])
         if entering_files:
             session.browser.row_replies = False
             session.browser.rendered_rows = {}
@@ -2357,14 +2375,6 @@ def refresh(session, port, work, stop, sample, keypad_input):
         if len(touches) >= 2:
             raise ValueError("Ambiguous file selection")
         packet = port.read(7)
-        if (
-            session.page == 4
-            and packet == bytes([101, 4, 33]) + END
-            and not touches
-            and not port.in_waiting
-        ):
-            touches.append(bytes([33, 1]))
-            break
         if session.page == 28 and packet == b"\xfc" + END and not touches and not port.in_waiting:
             touches.append(bytes([9, 1]))
             break
@@ -2424,7 +2434,12 @@ def refresh(session, port, work, stop, sample, keypad_input):
         and touches[0][1] == 1
         and (len(touches) == 1 or touches[1] == bytes([touches[0][0], 0]))
         and session.confirmed == status.get("plus4_panel")
-        and 0 < session.stamp - previous <= 2
+        # The first GLOBAL row readbacks can delay the next sample. Home
+        # only leaves Files and still requires a fresh page confirmation.
+        and (
+            0 < session.stamp - previous <= 2
+            or (session.page == 4 and touches == [bytes([33, 1])] and session.confirmed)
+        )
     ):
         report["widget"] = touches[0][0]
     elif session.page in (114, 121) and (

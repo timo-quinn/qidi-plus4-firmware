@@ -414,24 +414,42 @@ def panel_session():
 
     class PairedSession(_Session):
         def _events(self, port, events, prefix=b""):
+            from unofficial.screen.protocol import END
+
+            # A short touch may win the race with sendme. Consume only the
+            # exact remaining terminator and matching page report. The
+            # interrupted poll carries no intent or fresh confirmation.
+            if (
+                self.page in (3, 35)
+                and len(prefix) == 5
+                and prefix[:2] == bytes([101, self.page])
+                and prefix[3:] == END[:2]
+            ):
+                if port.read(6) != b"\xff" + bytes([102, self.page]) + END or port.in_waiting:
+                    raise ValueError("Unconfirmed interrupted page")
+                events.clear()
+                self.gestures = []
+                return
             # The pinned session lacks some Controls buttons. Pass all
             # other complete or partial events back to its normal decoder.
             release = getattr(self, "late_release", None)
             self.late_release = None
             if (self.page in (3, 35) or release) and not prefix and port.in_waiting:
-                from unofficial.screen.protocol import END
-
                 prefix = port.read(1)
                 if prefix == bytes([0x65]):
                     prefix += port.read(6)
-                    # Some GLOBAL panels omit the edge on navigation.
-                    # Only this exact Home -> Files frame is unambiguous.
+                    # A touch arriving *after* the page reply interrupts
+                    # the property writes. Never reuse that poll's gestures.
                     if (
-                        self.page == 3
-                        and prefix == bytes([101, 3, 35]) + END
+                        self.page in (3, 35)
+                        and len(prefix) == 6
+                        and prefix[1] == self.page
+                        and prefix[3:] == END
                         and not port.in_waiting
                     ):
-                        prefix = prefix[:3] + b"\x01" + END
+                        events.clear()
+                        self.gestures = []
+                        return
                     if prefix == release and not port.in_waiting:
                         prefix = b""
                     if (
@@ -573,6 +591,31 @@ class AutomaticTitle:
         if waiting:
             self.prefix += self.port.read(min(96, waiting))
         data = self.prefix
+        # GLOBAL omits the press/release byte. Accept a single navigation
+        # gesture on its confirmed source page. Only repeated Files -> Home
+        # is idempotent here. Mixed or stale taps never carry intent.
+        if not suspended and self.source in (3, 4, 35) and data[:1] == b"\x65":
+            if len(data) < 6:
+                self.prefix += self.port.read(6 - len(data))
+                data = self.prefix
+            if (
+                6 <= len(data) <= 48
+                and len(data) % 6 == 0
+                and not self.port.in_waiting
+                and all(
+                    data[i] == 101 and data[i + 3 : i + 6] == END for i in range(0, len(data), 6)
+                )
+            ):
+                self.prefix = b""
+                if self.source == 4 and data == (bytes([101, 4, 33]) + END) * (len(data) // 6):
+                    data = data[:6]
+                if (
+                    len(data) == 6
+                    and data[1] == self.source
+                    and (self.source, data[2]) in ((3, 34), (3, 35), (35, 33), (4, 33))
+                ):
+                    self.prefix = data[:3] + b"\x01" + END
+                return []
         if data[:1] == b"\x88" and len(data) < 4:
             self.prefix += self.port.read(4 - len(data))
             data = self.prefix
