@@ -241,6 +241,31 @@ def test_calibration_cli_reads_only_unambiguous_json(tmp_path, monkeypatch):
     assert "[heater_bed]\ncontrol: pid" in (out / "printer.cfg").read_text()
 
 
+@pytest.mark.parametrize("axis,reduced", [("y", "0.856"), ("x", "0.642")])
+def test_beacon_sensorless_homing_hooks(tmp_path, axis, reduced):
+    cfg = config(tmp_path / "homing", **BEACON)
+    env = jinja2.Environment("{%", "%}", "{", "}", undefined=jinja2.StrictUndefined)
+    printer = {"configfile": {"settings": cfg}}
+
+    def commands(stage):
+        template = env.from_string(cfg["beacon"][f"home_gcode_{stage}_{axis}"])
+        return template.render(printer=printer).strip().splitlines()
+
+    set_current = f"SET_TMC_CURRENT STEPPER=stepper_{axis} CURRENT="
+    assert commands("pre") == [set_current + reduced, "G4 P2000"]
+    assert commands("post") == [
+        "SAVE_GCODE_STATE NAME=plus4_backoff",
+        "G90",
+        f"G1 {axis.upper()}20 F3000",
+        "M400",
+        set_current + "1.07",
+        "RESTORE_GCODE_STATE NAME=plus4_backoff MOVE=0",
+    ]
+    cfg[f"tmc2240 stepper_{axis}"]["run_current"] = "1.0"
+    assert commands("pre")[0] == set_current + ("0.8" if axis == "y" else "0.6")
+    assert commands("post")[-2] == set_current + "1.0"
+
+
 def test_beacon_accelerometer_and_homing_model_gate(tmp_path):
     cfg = config(tmp_path / "rev-h", **BEACON, beacon_axes="-y,x,z")
     assert cfg["beacon"]["accel_axes_map"] == "-y,x,z"

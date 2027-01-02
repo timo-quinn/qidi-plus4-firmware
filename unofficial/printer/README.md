@@ -185,6 +185,12 @@ screens out malformed fits but cannot verify probe performance.
 Beacon takes the physical bed center for proximity homing and applies its
 own XY offsets. Stock `safe_z_home` takes an already offset nozzle position.
 Beacon homes Y before X and checks for a loaded model before probing Z.
+The X-7 Beacon profile reduces Y to 80% and X to 60% of each configured
+run current for sensorless homing. Each requested axis settles for two
+seconds, homes, then moves to its absolute 20 mm coordinate at 50 mm/s.
+After the move completes the hook restores the configured current and
+the caller's positioning mode and feed rate. After interrupted homing,
+check driver currents and axis state before further movement.
 The pre-Z check runs **after** the initial hop and any requested XY homing.
 It cannot prevent that motion. Clearance around the chute, StallGuard tuning
 and move-away behavior still require separate checks on each machine. This

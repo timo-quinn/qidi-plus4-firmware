@@ -849,13 +849,57 @@ class Settings:
 model=BeaconModel.load("default",Settings(),None)
 for z in (0.3,2.,4.9):
     assert abs(model.freq_to_dist_raw(model.dist_to_freq_raw(z))-z)<1e-7
+
+# Exercise the bundled G28 dispatcher and Klipper templates with stationary
+# synthetic hardware. Record the scripts and axis requests in issue order.
+from types import SimpleNamespace
+from extras.beacon import BeaconHomingHelper
+from extras.gcode_macro import PrinterGCodeMacro
+from gcode import GCodeCommand
+trace = []
+commands = {"G28": lambda cmd: trace.append("HOME " + next(iter(cmd.get_command_parameters())))}
+def register(name, handler):
+    if handler is None:
+        return commands.pop(name)
+    commands[name] = handler
+def command(name, line, params):
+    return GCodeCommand(gcode, name, line, params, False)
+gcode = SimpleNamespace(register_command=register, create_gcode_command=command,
+    respond_info=print, respond_raw=print,
+    run_script_from_command=lambda text: trace.extend(text.strip().splitlines()))
+tool = SimpleNamespace(get_position=lambda: [20,20,5,0],
+    get_kinematics=lambda: SimpleNamespace(get_status=lambda t: {"homed_axes":"xyz"}),
+    manual_move=lambda pos,speed: trace.append(pos))
+objects = {"gcode":gcode, "toolhead":tool, "homing":None}
+printer = SimpleNamespace(load_object=lambda cfg,name: objects[name], lookup_object=objects.get)
+section = config["beacon"]
+cfg = SimpleNamespace(get_name=lambda:"beacon", get_printer=lambda:printer,
+    has_section=config.has_section, get=section.get, getboolean=section.getboolean,
+    getfloat=lambda key,default,**kw: section.getfloat(key,default),
+    getchoice=lambda key,choices,default: choices[section.get(key,default)])
+macro = objects["gcode_macro"] = PrinterGCodeMacro(cfg)
+macro.create_template_context = lambda: {"printer":{"configfile":{"settings":config},
+    "beacon":{"model":"default"}}}
+sensor = SimpleNamespace(printer=printer, gcode=gcode, reactor=SimpleNamespace(monotonic=lambda:1),
+    x_offset=section.getfloat("x_offset"), y_offset=section.getfloat("y_offset"))
+BeaconHomingHelper(sensor, cfg, [float(v) for v in section["home_xy_position"].split(",")])
+def expected(axis, current):
+    setting = f"SET_TMC_CURRENT STEPPER=stepper_{axis.lower()} CURRENT="
+    return [setting+current, "G4 P2000", "HOME "+axis, "SAVE_GCODE_STATE NAME=plus4_backoff",
+            "G90", f"G1 {axis}20 F3000", "M400", setting+"1.07",
+            "RESTORE_GCODE_STATE NAME=plus4_backoff MOVE=0"]
+y, x, z = expected("Y","0.856"), expected("X","0.642"), [[142.5,162.5],"HOME Z"]
+for axes, wanted in [("",y+x+z), ("Y",y), ("X",x), ("Z",z), ("XY",y+x)]:
+    trace.clear()
+    commands["G28"](command("G28","G28 "+axes,dict.fromkeys(axes,"0")))
+    assert trace == wanted, trace
 """,
             ],
             cwd=work / "klippy",
             check=True,
             timeout=30,
         )
-        print("Passed Beacon model loading and distance round trip", flush=True)
+        print("Passed Beacon model loading, distance round trip and G28 hook order", flush=True)
         shutil.copyfile(
             Path(__file__).with_name("sim_snapshot.py"), work / "klippy/extras/plus4_snapshot.py"
         )

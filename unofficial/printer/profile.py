@@ -127,6 +127,22 @@ def _apply_calibration(text: str, calibration: dict, beacon_serial=None) -> str:
     return text
 
 
+def _sensorless_hooks(axis: str, fraction: float) -> str:
+    # Beacon owns G28 and calls these only for the requested axes. Use
+    # the commissioned current, not the driver's rounded live readback.
+    current = f"printer.configfile.settings['tmc2240 stepper_{axis}'].run_current|float"
+    return f"""home_gcode_pre_{axis}:
+    SET_TMC_CURRENT STEPPER=stepper_{axis} CURRENT={{({current} * {fraction})|round(5)}}
+    G4 P2000
+home_gcode_post_{axis}:
+    SAVE_GCODE_STATE NAME=plus4_backoff
+    G90
+    G1 {axis.upper()}20 F3000
+    M400
+    SET_TMC_CURRENT STEPPER=stepper_{axis} CURRENT={{{current}}}
+    RESTORE_GCODE_STATE NAME=plus4_backoff MOVE=0"""
+
+
 def probe_config(
     probe: str,
     beacon_serial: str | None,
@@ -192,6 +208,8 @@ home_y_before_x: true
 home_method: proximity
 home_method_when_homed: proximity
 home_autocalibrate: never
+{_sensorless_hooks("y", 0.8)}
+{_sensorless_hooks("x", 0.6)}
 home_gcode_pre_z:
     {{% if not printer.beacon.model %}}
         {{ action_raise_error("Calibrate the Beacon model before Z homing") }}
