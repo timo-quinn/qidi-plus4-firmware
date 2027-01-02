@@ -641,6 +641,49 @@ def test_library_rejects_failed_replacement(client):
     assert request(target, upload(path=".thumbs"))[0] == 400
 
 
+def test_plate_queue_order_reset_and_dispatch(client):
+    request, calls, state, server = client
+    path = "/server/job_queue/"
+    archive, second, _ = multi_archive()
+    name = "many.3mf"
+    assert request("/server/files/upload", upload(archive, name, plateindex=10))[0] == 201
+    assert request(path + "job", {"filenames": name})[0] == 200
+    params = {"filenames": [name, name], "plateindex": ["1", 2]}
+    result = request("/server/jsonrpc", rpc("server.job_queue.post_job", params))[1]["result"]
+    items = result["queued_jobs"]
+    assert [j["plateindex"] for j in items] == ["10", "1", "2"]
+    for invalid in ([2, 3], [2], [True, 2], ["02", 1], None, [2.0, 1]):
+        assert request(path + "job", dict(params, reset=True, plateindex=invalid))[0] in (400, 409)
+    assert request(path + "job", {"filenames": name, "plateindex": 3})[0] == 409
+    assert request(path + "jump", {"job_id": items[2]["job_id"]})[0] == 200
+    state["print_stats"]["state"] = "standby"
+    assert request(path + "start", {})[0] == 200
+    assert calls == [("start", second)]
+    assert [j["plateindex"] for j in server.queue.status()["queued_jobs"]] == ["10", "1"]
+    assert server.history.selection("tmp0.gcode")["plateindex"] == "2"
+
+
+def test_plate_queue_upgrade_retains_uncertain_claim(tmp_path):
+    from unofficial.handover.job_library import Failure, Library, Queue
+
+    library = Library(tmp_path)
+    path = tmp_path / "fixture"
+    path.write_bytes(JOB)
+    library.publish("job.gcode", path, "test", ({}, []))
+    with library.connect() as db:
+        db.execute("DROP TABLE queue")
+        db.execute(
+            "CREATE TABLE queue(ticket TEXT PRIMARY KEY, job TEXT REFERENCES jobs(id), position INTEGER, added REAL, claimed INTEGER DEFAULT 0)"
+        )
+        db.execute("INSERT INTO queue SELECT 'old', id, 1, 0, 1 FROM jobs")
+    for _ in range(2):
+        queue = Queue(Library(tmp_path))
+        [item] = queue.status()["queued_jobs"]
+        assert item["start_uncertain"] and "plateindex" not in item
+        with pytest.raises(Failure):
+            queue.check_claims()
+
+
 def test_explicit_queue_is_ordered_and_locks_revisions(client):
     request, calls, state, _ = client
     path = "/server/job_queue/"
@@ -708,7 +751,7 @@ def test_uncertain_claim_survives_restart(client, tmp_path):
         body = upload()
         server.store(io.BytesIO(body), len(body), "sample")
         server.queue.enqueue(["Cube 1.gcode"] * 2, False)
-        ticket, _, _ = server.queue.next_job()
+        ticket, _, _, _ = server.queue.next_job()
         with pytest.raises(OSError), server.queue.dispatch(ticket):
             raise OSError("lost connection")
     with slicer.Server(tmp_path, "0" * 64, port=0, library=root, control=True) as server:
@@ -3118,6 +3161,21 @@ def test_octoprint_job_and_status(client, state, label):
     assert job["state"] == label == request("/api/printer")[1]["state"]["text"]
     assert job["progress"]["completion"] == (35 if state in ("printing", "paused") else None)
     assert "/private" not in json.dumps(job)
+
+
+def test_octoprint_panel_plate_selection(client):
+    request, calls, _, _ = client
+    archive, second, _ = multi_archive()
+    code, result = request("/api/files/local", upload(archive, "pair.3mf", plateindex=10))
+    assert code == 201
+    url = result["files"]["local"]["refs"]["resource"]
+    select = {"command": "select", "plateindex": 2}
+    assert request(url, select)[0] == 200 and not calls
+    for printing in (False, True):
+        assert request(url, dict(select, print=printing, plateindex=3))[0] == 409
+        assert request(url, dict(select, print=printing, plateindex=True))[0] == 400
+    assert request(url, dict(select, print=True))[0] == 200
+    assert calls == [("start", second)]
 
 
 def test_octoprint_upload_select_and_controls(client):

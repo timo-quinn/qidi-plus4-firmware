@@ -53,6 +53,7 @@ class Catalog(NamedTuple):
     more: object = None
     mqtt: object = None
     restart_route: str = ""
+    plates: object = None
 
     @property
     def system_route(self):
@@ -89,36 +90,45 @@ def publish(
 ):
     tool_lists = {} if job_mapping else None
 
-    def describe(revision, details):
-        fields = json.loads(details)
+    plates = {}
+    jobs = {}
+
+    def describe(key, fields):
         if job_mapping and fields.get("box_tools"):
-            tool_lists[revision] = [
+            tool_lists[key] = [
                 fields["box_tools"],
                 fields.get("filament_type", ""),
                 fields.get("filament_colour", ""),
             ]
-        return [revision, fields.get("estimated_time")]
+        return fields.get("estimated_time")
+
+    def collect(db):
+        db.execute("BEGIN")
+        others = {}
+        for revision, index, details in db.execute("SELECT job,plate,details FROM plates"):
+            others.setdefault(revision, {})[index] = describe(
+                panel_images.plate_key(revision, index), json.loads(details)
+            )
+        for name, revision, details in db.execute("SELECT name,id,details FROM jobs ORDER BY name"):
+            fields = json.loads(details)
+            if revision in others:
+                index = fields["plateindex"]
+                estimates = others[revision]
+                seconds = estimates[index] = describe(
+                    panel_images.plate_key(revision, index), fields
+                )
+                plates[revision] = dict(sorted(estimates.items(), key=lambda item: int(item[0])))
+            else:
+                seconds = describe(revision, fields)
+            jobs[name] = [revision, seconds]
 
     with library.connect() as db:
-        db.execute("BEGIN")
-        jobs = {
-            name: describe(revision, details)
-            for name, revision, details in db.execute(
-                "SELECT name,id,details FROM jobs ORDER BY name"
-            )
-        }
+        collect(db)
         folders = [name for (name,) in db.execute("SELECT name FROM folders ORDER BY name")]
     online = media.online if media else None
     if online:
         with media.library.connect() as db:
-            jobs.update(
-                {
-                    name: describe(revision, details)
-                    for name, revision, details in db.execute(
-                        "SELECT name,id,details FROM jobs ORDER BY name"
-                    )
-                }
-            )
+            collect(db)
     data = json.dumps(
         [
             instance,
@@ -149,6 +159,7 @@ def publish(
                 more,
                 mqtt,
                 restart_route,
+                plates,
             ),
         ],
         ensure_ascii=False,
@@ -160,6 +171,40 @@ def publish(
         path.write_bytes(data)
         path.chmod(0o600)
         path.replace(work / CATALOG)
+
+
+def valid_estimate(seconds):
+    return seconds is None or type(seconds) is int and 0 < seconds < 100000000
+
+
+def valid_keys(catalog):
+    keys = {row[0] for row in catalog.jobs.values()}
+    if catalog.plates is not None:
+        if not isinstance(catalog.plates, dict):
+            return False
+        for revision, estimates in catalog.plates.items():
+            if (
+                revision not in keys
+                or not isinstance(estimates, dict)
+                or not 2 <= len(estimates) <= 36
+            ):
+                return False
+            previous = 0
+            keys.remove(revision)
+            for index, seconds in estimates.items():
+                if (
+                    not re.fullmatch("[1-9][0-9]{0,3}", index)
+                    or int(index) <= previous
+                    or not valid_estimate(seconds)
+                ):
+                    return False
+                previous = int(index)
+                keys.add(panel_images.plate_key(revision, index))
+    return (
+        catalog.tool_lists is None
+        or isinstance(catalog.tool_lists, dict)
+        and catalog.tool_lists.keys() <= keys
+    )
 
 
 def read(work, status):
@@ -196,7 +241,7 @@ def read(work, status):
                 isinstance(value, list)
                 and len(value) == 2
                 and re.fullmatch("[a-f0-9]{32}", value[0])
-                and (value[1] is None or type(value[1]) is int and 0 < value[1] < 100000000)
+                and valid_estimate(value[1])
                 for value in jobs.values()
             )
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.route)
@@ -255,20 +300,19 @@ def read(work, status):
                     "cancelled",
                 )
             )
+            or not valid_keys(catalog)
             or catalog.tool_lists is not None
             and (
-                not isinstance(catalog.tool_lists, dict)
-                or not catalog.route
+                not catalog.route
                 or not all(
-                    re.fullmatch("[a-f0-9]{32}", revision)
-                    and isinstance(entry, list)
+                    isinstance(entry, list)
                     and len(entry) == 3
                     and isinstance(entry[0], list)
                     and 1 <= len(entry[0]) <= 16
                     and all(type(i) is int and 0 <= i <= 15 for i in entry[0])
                     and entry[0] == sorted(set(entry[0]))
                     and all(isinstance(s, str) and len(s) <= 256 for s in entry[1:])
-                    for revision, entry in catalog.tool_lists.items()
+                    for entry in catalog.tool_lists.values()
                 )
             )
             or (catalog.icons and not catalog.pictures)
@@ -307,6 +351,7 @@ class Browser:
         self.index = 0
         self.rows = None
         self.selection = None
+        self.archive = None
         self.mapping = None
         self.request = None
         self.pair_route = None
@@ -349,8 +394,11 @@ class Browser:
 
     def available(self, catalog):
         name, revision = self.selection
+        identity, index = panel_images.split_key(revision)
+        indices = (catalog.plates or {}).get(identity, {})
         return (
-            catalog.jobs.get(name, [None])[0] == revision
+            catalog.jobs.get(name, [None])[0] == identity
+            and (index in indices if index else not indices)
             and self.route == catalog.route
             and self.pictures == catalog.pictures
             and self.levelling is catalog.levelling
@@ -359,8 +407,9 @@ class Browser:
         )
 
     def preview(self, catalog, preparation=None):
-        name, _ = self.selection
-        seconds = catalog.jobs[name][1]
+        name, key = self.selection
+        revision, index = panel_images.split_key(key)
+        seconds = catalog.plates[revision][index] if index else catalog.jobs[name][1]
         estimate = f"{seconds // 3600}h{seconds // 60 % 60}m" if seconds else ""
         if self.request and catalog.response[:1] == [self.request] and len(catalog.response) == 2:
             # Never render arbitrary data from a response as a serial command.
@@ -389,7 +438,7 @@ class Browser:
             note = "Reselect"
         elif not note and self.level:
             note = "Level"
-        timing = " / ".join(v for v in (estimate, note) if v) or "-"
+        timing = " / ".join(v for v in (f"P{index}" if index else "", estimate, note) if v) or "-"
         self.display_recording = catalog.recording
         normal, pressed = (25, 22) if catalog.recording else (24, 23)
         return [
@@ -436,8 +485,29 @@ class Browser:
         except OSError:
             pass  # Never retry a print request, even on a lost reply.
 
+    def open_job(self, catalog, name, revision):
+        if revision in (catalog.plates or {}):
+            self.archive = (name, revision, self.index)
+            self.index = 0
+        else:
+            self.select(catalog, name, revision)
+
     def entries(self, catalog):
         jobs, folders = catalog.jobs, catalog.folders
+        if self.archive:
+            name, revision, parent = self.archive
+            if (
+                jobs.get(name, [None])[0] == revision
+                and revision in (catalog.plates or {})
+                and (not self.root or catalog.usb)
+            ):
+                return [
+                    (f"Plate {index}", panel_images.plate_key(revision, index))
+                    for index in catalog.plates[revision]
+                ]
+            self.archive = None
+            self.index = parent
+            self.rows = None
         dirs = set()
         files = []
         for name in [*jobs, *folders]:
@@ -461,9 +531,13 @@ class Browser:
             rows = self.entries(catalog)
         if widget is not None and rows == self.rows:
             if widget in (6, 7):
+                self.archive = None
                 self.root = "USB/" if widget == 7 else ""
                 self.folder = self.root
                 self.index = 0
+            elif widget == 8 and self.archive:
+                self.index = self.archive[2]
+                self.archive = None
             elif widget == 8 and self.folder != self.root:
                 self.folder = self.folder[:-1].rpartition("/")[0]
                 if self.folder:
@@ -474,14 +548,21 @@ class Browser:
             elif 0 <= widget < 6 and self.index * 6 + widget < len(rows):
                 name, revision = rows[self.index * 6 + widget]
                 if revision:
-                    self.select(catalog, self.folder + name, revision)
-                    return self.preview(catalog)
+                    self.open_job(
+                        catalog, self.archive[0] if self.archive else self.folder + name, revision
+                    )
+                    if self.selection:
+                        return self.preview(catalog)
                 else:
                     self.folder += name + "/"
                     self.index = 0
         self.rows = self.entries(catalog)
         self.index = max(0, min(self.index, (len(self.rows) - 1) // 6))
-        path = "NO USB" if self.root and not catalog.usb else "/" + label(self.folder)
+        path = (
+            "NO USB"
+            if self.root and not catalog.usb
+            else "/" + label(self.archive[0] if self.archive else self.folder)
+        )
         lines = ["vis q1,0", f't6.txt="{path}"']
         normal, pressed = (18, 17) if self.root else (15, 16)
         for tab in (6, 7):
@@ -500,7 +581,7 @@ class Browser:
                 (f't{row}.txt="{label(name)}"', f"b{row}.picc={normal}", f"b{row}.picc2={pressed}")
             )
         for button, enabled in (
-            (8, self.folder != self.root),
+            (8, self.archive or self.folder != self.root),
             (9, self.index > 0),
             (10, (self.index + 1) * 6 < len(self.rows)),
         ):
@@ -1526,8 +1607,9 @@ def browse(
             session.browser.panel = status["plus4_panel"]["instance"]
         destination = settings_page or (materials_page if box_page else 4)
         if home_selection:
-            session.browser.select(catalog, *home_selection)
-            destination = 5
+            session.browser.open_job(catalog, *home_selection)
+            if session.browser.selection:
+                destination = 5
         write(f"page {destination}".encode("ascii") + END)
 
     def confirm(page):

@@ -119,7 +119,7 @@ def private_json(path):
         return json.loads(source.read(32769), object_pairs_hook=unique)
 
 
-def sample(work=printctl.WORK, *, studio_box_status=False):
+def sample(work=printctl.WORK, *, studio_box_status=False, local_plate=None):
     fields = {
         name: list(keys)
         for name, keys in reporting.PUBLIC.items()
@@ -133,22 +133,35 @@ def sample(work=printctl.WORK, *, studio_box_status=False):
     # The job route uses the supplied ID, never the local filename. Keep
     # this identifier out of the user-selectable focus fields.
     fields["print_stats"].append("uid")
-    # Plate numbers come from the matching bridge transfer, never a filename.
+    # Use the SD name only as a private lookup key in the integrated bridge.
+    if local_plate is not None:
+        fields["print_stats"].append("filename")
     fields["print_stats"].remove("plateindex")
     del fields["fan_generic cooling_fan"]
     fields["plus4_handover"] = ["instance", "job_uid", "slot", "box_activity"]
     report = printctl.request(work, "objects/query", objects=fields, timeout=3)
-    status = report["status"]
+    status = report["status"].copy()
     if "fan" in status:
         status["fan_generic cooling_fan"] = status["fan"]
     uid = status.get("plus4_handover", {}).get("job_uid")
     if "print_stats" in status:
         stats = status["print_stats"].copy()
         stats.pop("plateindex", None)
+        source = stats.pop("filename", None)
+        if (
+            local_plate is not None
+            and isinstance(source, str)
+            and source
+            and uid in (None, "native")
+            and stats.get("state") in ("printing", "paused")
+        ):
+            plate = local_plate(source)
+            if isinstance(plate, str) and re.fullmatch("[1-9][0-9]{0,3}", plate):
+                stats["plateindex"] = plate
         if uid:
             stats["uid"] = uid
         status["print_stats"] = stats
-    return report
+    return dict(report, status=status)
 
 
 def focus_request(session, frame):

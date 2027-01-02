@@ -47,7 +47,7 @@ These responses use top-level fields without a JSON-RPC `result` wrapper.
 | `GET /api/settings`, `GET /api/printerprofiles` | Camera availability and the current Plus4 heater profile. No UFP plugin is advertised. |
 | `GET /api/printer`, `GET /api/job` | State flags, bed and nozzle readings, and available progress for an active job. The bridge omits private filenames and paths. |
 | `POST /api/files/local` | The same multipart upload and preflight as `/server/files/upload`, with optional `select=true` or `false`. Only `print=true` requests an immediate start. |
-| `POST /api/files/moonraker/gcodes/{path}` | Send `{"command":"select","print":true}` to start that saved job. Without `print` the bridge checks that the file exists. Optional `uid` must be `native` and `need_extract` must be a JSON boolean. |
+| `POST /api/files/moonraker/gcodes/{path}` | Send `{"command":"select","print":true}` to start that saved job. Add `plateindex` for a saved plate. Without `print` the bridge checks the selection without starting or changing the default. Optional `uid` must be `native` and `need_extract` must be a JSON boolean. |
 | `POST /api/printer/command` | Submit one script in `commands`, for example `{"commands":["PAUSE"]}`. The existing G-code allowlist and manual control settings apply. |
 
 Uploads, selections and commands require `--control`. Uploads return HTTP
@@ -172,8 +172,11 @@ selected bytes and the current print profile before dispatch. An unavailable
 index fails without falling back. Copies and moves retain all prepared
 plates. Replacing or deleting a file retires all its plates together.
 
-The file listing size, touchscreen browser, queue, OctoPrint selection
-and requests without an index use the default plate. USB imports use
+For [touchscreen selection](#browse-on-the-213-panel), open the file
+and choose a numbered plate. The [attended queue](#queue-prepared-jobs)
+and [OctoPrint-compatible selection](#octoprint-compatibility) accept
+`plateindex` as an independent extension. The file listing size and
+requests without an index use the default plate. USB imports use
 plate 1 by default. The remote HTTPS service prepares just the requested
 plate without adding it to the library. Earlier libraries retain their
 original selection. Re-upload the archive to index other plates or to
@@ -2092,11 +2095,23 @@ or return to the local root or the main page. Folder names precede
 filenames. Rows clear when a list shrinks. The browser replaces characters
 outside a small ASCII set and limits labels to 40 characters. Similar
 names can look alike. A changed list must be displayed again before a
-row press is accepted. Select a file to open page 5. It displays the
-logical path and, for recognised slicer comments, the estimated print time.
-Back returns to the listing. The recording indicator follows the bridge's
-recorder. Use the USB tab for [mounted jobs](#mounted-usb-jobs) and Local
-to return. Add [image previews](#panel-thumbnails) to see the selected model.
+row press is accepted.
+
+When a local or USB file contains several [prepared plates](#saved-3mf-plates),
+selecting the file opens a numbered list on page 4. This independent
+browser uses the existing six rows and arrows. Plate numbers follow the
+archive and may have gaps. Parent returns to the file list. Select a
+plate to open page 5. A file with only one prepared plate opens directly.
+
+Page 5 shows the logical path and, for recognised slicer comments, the
+estimated print time. For a multi-plate file, check the plate number
+(e.g. `P12`) beside the time before continuing. Back returns to the same
+list page. The preview, Box assignments and levelling start all follow
+the chosen plate. A changed upload requires a new selection.
+
+The recording indicator follows the bridge's recorder. Use the USB tab
+for [mounted jobs](#mounted-usb-jobs) and Local to return. Add
+[image previews](#panel-thumbnails) to see the selected model.
 
 For an attended, commissioned printer only, `--control --panel-start`
 enables the Print button and includes `--panel-files`. Using `--control`
@@ -2303,13 +2318,16 @@ files and current image decoders.
 On idle Home, the companion shows the first top-level local job in name
 order, skipping folders and mounted media. It updates the case light
 button from the confirmed output. Tap a fully displayed picture to open
-that upload's preview. A file replacement invalidates the shortcut. The
+that upload's preview or plate list. Home shows the default plate.
+A file replacement invalidates the shortcut. The
 normal print button, permission checks and selection timeout still apply.
 The 2.1.3 `refresh_page_main` routine sets the light on `b0`, the file
 name on `t3` and the artwork on `cp0` with `q0`. The Home click handler
 checks the first file on button 3.
 
-After a confirmed selection, the panel requests the upload revision.
+After a confirmed selection, the panel requests the upload revision
+and, for a numbered row, the plate index. A missing plate image stays
+blank even when the default plate has artwork. Icons use the same check.
 The bridge prefers a 272 by 272 preview and otherwise tries the largest
 available images first. It scales the picture to fit a black square,
 encodes it as RGB565 ColPic 3 and atomically replaces one temporary
@@ -2730,6 +2748,21 @@ slicer or restarting the bridge never releases the next job.
 | `DELETE /server/job_queue/job?job_ids=ID,ID` | Remove selected entries. Use `?all=true` to clear the queue. |
 | `POST /server/job_queue/start` | Check the first file and request a start through the commissioned controls. An accepted request removes one entry. |
 | `POST /server/job_queue/pause` | Keep the queue paused between starts. Use print controls to pause or cancel an active job. |
+
+For two plates from the same file, send this JSON to
+`POST /server/job_queue/job` or as parameters to `server.job_queue.post_job`.
+
+```json
+{"filenames":["pair.3mf","pair.3mf"],"plateindex":[2,1]}
+```
+
+An array needs one index per name. A single number or decimal string
+applies to every name. Omit the field to use each upload's default.
+An unavailable plate rejects the entire batch, including a requested
+reset. New tickets with a known plate report its `plateindex` as a string
+in status and queue notifications. With a persistent library the choice
+survives restarts. Existing tickets retain their original default and
+any unresolved start claims.
 
 Queue entries pin a specific upload. Remove all queued copies before
 replacing or deleting it. Run one bridge per library. If a start might

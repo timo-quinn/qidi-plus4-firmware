@@ -842,6 +842,141 @@ def test_usb_tabs_preview_start_and_removal(replay, tmp_path, monkeypatch):
     assert b't0.txt="jobs"' in tick(4, 6)[1]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Linux USB cache and panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+@pytest.mark.parametrize("remove", [False, True])
+def test_panel_plate_usb_start_and_removal(replay, tmp_path, monkeypatch, remove):
+    import zipfile
+
+    from unofficial.handover import usb
+
+    tick, server, _ = replay
+    folder = tmp_path / "mounted"
+    folder.mkdir()
+    data = b";TIME:180\nPRINT_START\nPRINT_END\n"
+    with zipfile.ZipFile(folder / "pair.3mf", "w") as archive:
+        archive.writestr("Metadata/plate_1.gcode", b"PRINT_START\nPRINT_END\n")
+        archive.writestr("Metadata/plate_5.gcode", data)
+    server.usb = usb.Media(folder, server)
+    server.usb.refresh()
+    server.refresh_panel()
+    started = []
+
+    def operate(work, action, source, *, staged):
+        staged("sd.gcode")
+        started.append(source.read_bytes())
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    tick(3, 35, 4)
+    tick(4, 7)
+    assert b't1.txt="Plate 5"' in tick(4, 0)[1]
+    assert b't2.txt="P5 / 0h3m"' in tick(4, 1, 5)[1]
+    if remove:
+        folder.rename(tmp_path / "detached")
+    tick(5, 1)
+    if remove:
+        assert reply(server) == "declined" and not started
+    else:
+        assert reply(server) == "accepted" and started == [data]
+
+
+@pytest.mark.parametrize("replay", ["icons"], indirect=True)
+def test_panel_plate_icons_use_secondary_preview(replay):
+    import io
+
+    image = pytest.importorskip("PIL.Image")
+    tick, server, _ = replay
+    output = io.BytesIO()
+    image.new("RGB", (64, 64), (255, 0, 0)).save(output, "PNG")
+    path = server.work / "fixture"
+    server.library.publish(
+        "pair.3mf",
+        path,
+        "test",
+        ({"plateindex": "1"}, []),
+        [(path, ({"plateindex": "2"}, [(64, 64, output.getvalue())]))],
+    )
+    server.refresh_panel()
+    tick(3, 35, 4)
+    tick(4, 1)
+    server.refresh_panel()
+    assert not any(f.startswith(b"twfile") for f in tick(4)[1])
+    server.refresh_panel()
+    assert any(f.startswith(b'twfile "ram/file1.jpg",') for f in tick(4)[1])
+
+
+def panel_plates(server, images=()):
+    other = server.work / "alternate"
+    other.write_bytes(b"G90\n")
+    server.library.publish(
+        "pair.3mf",
+        server.work / "fixture",
+        "native/start/" + "0" * 64,
+        ({"plateindex": "10", "estimated_time": 3600}, list(images)),
+        [
+            (other, ({"plateindex": str(i), "estimated_time": i * 60}, []))
+            for i in (1, 2, 3, 4, 5, 6, 7)
+        ],
+    )
+    server.refresh_panel()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", [True], indirect=True)
+def test_panel_plate_selection_and_replacement(replay, monkeypatch):
+    tick, server, _ = replay
+    started = []
+
+    def operate(work, action, source, *, staged):
+        staged("tmpsd.gcode")
+        started.append(source.read_bytes())
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    panel_plates(server)
+    assert b't1.txt="pair.3mf"' in tick(3, 35, 4)[1]
+    assert b't1.txt="Plate 2"' in tick(4, 1)[1]
+    assert b't1.txt="Plate 10"' in tick(4, 10)[1]
+    assert b't2.txt="P10 / 1h0m"' in tick(4, 1, 5)[1]
+    assert b't0.txt="Plate 7"' in tick(5, 0, 4)[1]
+    assert b't1.txt="pair.3mf"' in tick(4, 8)[1]
+    tick(4, 1)
+    panel_plates(server)
+    assert b't1.txt="pair.3mf"' in tick(4, 1)[1]
+    tick(4, 1)
+    assert b't2.txt="P2 / 0h2m"' in tick(4, 1, 5)[1]
+    panel_plates(server)
+    assert tick(5, 1, 4)[0] == 4 and not started
+    tick(4, 1)
+    tick(4, 1, 5)
+    assert b't2.txt="P2 / 0h2m / Requested"' in tick(5, 1)[1]
+    assert reply(server) == "accepted" and started == [b"G90\n"]
+    assert server.history.selection("tmpsd.gcode")["plateindex"] == "2"
+
+
+@pytest.mark.parametrize("replay", ["pictures"], indirect=True)
+def test_panel_plate_home_and_missing_artwork(replay):
+    import io
+
+    image = pytest.importorskip("PIL.Image")
+    tick, server, _ = replay
+    output = io.BytesIO()
+    image.new("RGB", (64, 64), (255, 0, 0)).save(output, "PNG")
+    panel_plates(server, [(64, 64, output.getvalue())])
+    tick(3)
+    server.refresh_panel()
+    assert b"vis cp0,1" in tick(3)[1]
+    assert b't1.txt="Plate 2"' in tick(3, 3, 4)[1]
+    tick(4, 10)
+    tick(4, 1, 5)
+    server.refresh_panel()
+    assert b"vis cp0,1" in tick(5)[1]
+    tick(5, 0, 4)
+    tick(4, 0, 5)
+    assert b"vis cp0,1" not in tick(5)[1]
+    server.refresh_panel()
+    assert b"vis cp0,1" not in tick(5)[1]
+
+
 def publish_red(server, name="sample0.gcode"):
     import io
 

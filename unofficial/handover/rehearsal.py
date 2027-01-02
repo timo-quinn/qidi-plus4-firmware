@@ -953,9 +953,22 @@ def slicer_start(work, *, studio=False, octo=False, pair=False):
         assert not slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
         [entry] = slicer_request(work, "/api/qidiclient/files/list", studio=True)["result"]
         assert [p["plate_index"] for p in entry["plates"]] == ["1", "2"]
-        options = {"filename": "pair.3mf", "plateindex": "2", "need_extract": True}
-        assert slicer_request(work, "/printer/print/start", options, studio=True)["result"] == "ok"
-        print("Verified separate saved Studio plate start after bridge restart", flush=True)
+        if (work / "queue-plates").exists():
+            queue = "/server/job_queue/"
+            params = {"filenames": ["pair.3mf"], "plateindex": 2}
+            [ticket] = slicer_request(work, queue + "job", params, studio=True)["result"][
+                "queued_jobs"
+            ]
+            assert ticket["plateindex"] == "2"
+            started = slicer_request(work, queue + "start", b"", studio=True)["result"]
+            assert started == {"queue_state": "paused", "queued_jobs": []}
+            print("Verified queued Studio plate start after bridge restart", flush=True)
+        else:
+            options = {"filename": "pair.3mf", "plateindex": "2", "need_extract": True}
+            assert (
+                slicer_request(work, "/printer/print/start", options, studio=True)["result"] == "ok"
+            )
+            print("Verified separate saved Studio plate start after bridge restart", flush=True)
     elif pair:
         assert slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
     elif studio:
@@ -1915,12 +1928,26 @@ def exercise(work, process, guarded):
                 )
                 == "ok"
             )
-        bridge.prepare_upload(bridge.library, "Level.gcode", source)
+        plates = (work / "panel-plates").exists()
+        if plates:
+            import zipfile
+
+            with tempfile.TemporaryDirectory(dir=work) as tmp:
+                path = Path(tmp) / "Level.3mf"
+                with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.write(work / "test.gcode", "Metadata/plate_1.gcode")
+                    archive.write(source, "Metadata/plate_12.gcode")
+                bridge.prepare_upload(bridge.library, path.name, path)
+        else:
+            bridge.prepare_upload(bridge.library, "Level.gcode", source)
         bridge.refresh_panel()
         session = accessories.panel_session()
         assert panel_cycle(work, session, 3)["page"] == 3
         assert panel_cycle(work, session, 3, 35, 4)["page"] == 4
-        assert panel_cycle(work, session, 4, 0, 5)["page"] == 5
+        if plates:
+            listing = panel_cycle(work, session, 4, 0)
+            assert b't1.txt="Plate 12"\xff\xff\xff' in listing["frames"]
+        assert panel_cycle(work, session, 4, 1 if plates else 0, 5)["page"] == 5
         on = panel_cycle(work, session, 5, 2)
         assert b"b2.picc=25\xff\xff\xff" in on["frames"]
         assert status()["virtual_sdcard"]["file_path"] is None
@@ -1949,7 +1976,8 @@ def exercise(work, process, guarded):
             assert bridge.panel_response[1:] == ["preparing"], bridge.panel_response
             bridge.refresh_panel()
             progress = panel_cycle(work, session, 5)
-            assert b't2.txt="Probing"\xff\xff\xff' in progress["frames"], progress
+            label = b"P12 / Probing" if plates else b"Probing"
+            assert b't2.txt="' + label + b'"\xff\xff\xff' in progress["frames"], progress
             assert not api(work, "plus4/ownership", action="seal")["sealed"]
             assert bridge.invoke("POST", "/printer/print/cancel", {}) == "ok"
             (work / "release-probe").touch()
@@ -3685,6 +3713,12 @@ MATERIAL_CASES = {
 
 
 def simulate(payload, work, guarded):
+    if guarded == "queue-plates":
+        (work / guarded).touch()
+        guarded = "studio-plates"
+    if guarded == "panel-plates":
+        (work / guarded).touch()
+        guarded = "panel-level-auto"
     if guarded == "studio-plates":
         (work / guarded).touch()
         guarded = "studio-auto"
@@ -4231,6 +4265,8 @@ if __name__ == "__main__":
         *AUTOMATIC,
         *MATERIAL_CASES,
         "studio-plates",
+        "queue-plates",
+        "panel-plates",
         *STATION_CASES,
         "reload-off",
         "colour",

@@ -188,8 +188,21 @@ class Broker:
             rpc = {"jsonrpc": "2.0", "method": "notify_agent_event", "params": [detail]}
             session.publish(session.user, session.envelope("notify_from_printer", rpc))
 
+    def local_plate(self, source):
+        # A missing remote UID must never turn a cloud job into a local one.
+        try:
+            selected = self.server.history.selection(source)
+        except (sqlite3.Error, ValueError):
+            return None
+        if selected and "uid" not in selected:
+            return selected.get("plateindex", "1")
+
     def sample(self):
-        sample = mqtt_report.sample(self.server.work, studio_box_status=self.studio_box_status)
+        sample = mqtt_report.sample(
+            self.server.work,
+            studio_box_status=self.studio_box_status,
+            local_plate=self.local_plate if getattr(self.server, "history", None) else None,
+        )
         status = sample["status"]
         service = status["plus4_handover"]
         if service["instance"] != self.server.instance:

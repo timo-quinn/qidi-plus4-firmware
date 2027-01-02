@@ -182,20 +182,19 @@ def control(server, path, params):
         server.invoke("POST", "/printer/gcode/script", {"script": commands[0]})
     else:
         require(
-            set(params) <= {"command", "print", "uid", "need_extract"}
+            set(params) <= {"command", "print", "uid", "need_extract", "plateindex"}
             and params.get("command") == "select"
             and params.get("uid", "native") == "native"
             and type(params.get("print", False)) is bool
             and type(params.get("need_extract", True)) is bool
         )
         name = relative(unquote(path[len(RESOURCE) :], errors="strict"))
+        selection = {"filename": name}
+        if "plateindex" in params:
+            selection["plateindex"] = params["plateindex"]
         if params.get("print"):
-            server.invoke(
-                "POST",
-                "/printer/print/start",
-                {"filename": name, "need_extract": params.get("need_extract", True)},
-            )
+            selection["need_extract"] = params.get("need_extract", True)
+            server.invoke("POST", "/printer/print/start", selection)
         else:
-            server.snapshot()
-            server.item(name)
+            server.invoke("GET", "/server/files/metadata", selection)
     return {}

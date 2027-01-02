@@ -532,12 +532,17 @@ as `output_pin caselight.value`. Only the current and total layer counts
 are public within `print_stats.info`.
 
 The bridge can include [the plate number](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L938-L945)
-as a string in `print_stats.plateindex`. It requires a printing or paused
-remote job whose active Klippy UID matches the bridge's started transfer.
-The field is omitted for local jobs, missing transfers and the standalone
-reporter. A TLS query test checks this after reconnecting to a paused
-job. The field checks use the public device view source. The desktop
-application's WebSocket handshake remains unverified.
+as a string in `print_stats.plateindex` during printing and pauses.
+For a [local plate](SLICER.md#saved-3mf-plates), the integrated bridge
+uses the SD filename to find the staged record for this Klippy instance.
+It removes that filename before reporting. Plain G-code reports `"1"`.
+A remote job needs an active Klippy UID matching a started transfer.
+A remote history record cannot substitute for that match. Unknown jobs
+and the standalone reporter omit the field.
+
+Query tests used a local TLS broker with a paused local job and a
+reconnected remote job. The field checks use the public device view
+source. The desktop application's WebSocket handshake remains unverified.
 
 The `print_stats_manager` selection exposes `main_status` and the [macro step counter](SLICER.md#live-print-phases)
 `current_step`. Free-form macro

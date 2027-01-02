@@ -987,6 +987,47 @@ def test_broker_rejects_invalid_selection_before_sampling(object_channel, object
     assert not session.subscriptions and not calls
 
 
+@pytest.mark.parametrize(
+    "case", ["printing", "paused", "complete", "unmatched", "remote", "invalid", "foreign"]
+)
+def test_studio_local_plate_uses_private_sd_selection(monkeypatch, case):
+    from unofficial.handover import mqtt_bridge, reporting
+
+    monkeypatch.setattr(bridge, "read", lambda _: profile())
+    state = case if case in ("printing", "paused", "complete") else "printing"
+    service = {"instance": "fixture", "job_uid": "other" if case == "foreign" else None}
+    data = {
+        "plus4_handover": service,
+        "print_stats": {"state": state, "filename": "private.gcode", "plateindex": "wrong"},
+    }
+
+    def request(work, method, *, objects, timeout):
+        assert "filename" in objects["print_stats"] and "plateindex" not in objects["print_stats"]
+        return {"eventtime": 1, "status": data}
+
+    monkeypatch.setattr(bridge.printctl, "request", request)
+
+    def selection(source):
+        assert source == "private.gcode" and case not in ("complete", "foreign")
+        if case == "unmatched":
+            return {}
+        if case == "remote":
+            return {"uid": "remote-1", "plateindex": "2"}
+        return {"filename": "private.3mf", "plateindex": "001" if case == "invalid" else "12"}
+
+    server = SimpleNamespace(
+        work=None, instance="fixture", cloud=None, history=SimpleNamespace(selection=selection)
+    )
+    sample = mqtt_bridge.Broker(server, None, False).sample()
+    assert "private" not in str(sample)
+    session = reporting.Session(None, serial="test", version="1", ver="1")
+    public = session.snapshot(sample, reporting.selection({"print_stats": None}))
+    expected = {"state": state}
+    if case in ("printing", "paused"):
+        expected["plateindex"] = "12"
+    assert public == {"print_stats": expected}
+
+
 def test_no_queries_without_bound_device(monkeypatch):
     from unofficial.handover import mqtt_bridge
 

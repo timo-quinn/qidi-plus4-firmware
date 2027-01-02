@@ -489,6 +489,15 @@ def test_tls_mqtt_to_https_and_matching_ack(tmp_path, source, bench, loopback_br
                 assert request("printer.objects.subscribe", {"objects": {}}, 15)["result"] == {
                     "status": "ok"
                 }
+                server.history.stage(
+                    "private.gcode",
+                    {"filename": "private.3mf", "uuid": "1" * 32, "plateindex": "12"},
+                )
+                bench.state["print_stats"].update(state="paused", filename="private.gcode")
+                assert request("printer.objects.query", selected, 18)["result"]["status"] == {
+                    "print_stats": {"state": "paused", "plateindex": "12"}
+                }
+                bench.state["print_stats"].update(state="standby", filename="")
                 assert request("printer.print.start", {"filename": "local.gcode"}, 2)["error"]
                 assert not source.requests
                 job = params(source.origin)
@@ -983,7 +992,10 @@ def test_bound_status_report_isolated_failure_and_revocation(
     monkeypatch.setattr(
         mqtt_report,
         "sample",
-        lambda work, *, studio_box_status: {"eventtime": time.monotonic(), "status": bench.state},
+        lambda work, *, studio_box_status, local_plate: {
+            "eventtime": time.monotonic(),
+            "status": bench.state,
+        },
     )
     with bench.server(
         source.origin, source.ca, mqtt_profile=path, mqtt_jobs=True, device_report_profile=config

@@ -223,9 +223,19 @@ geometry, changed from T0 to T1, unloaded and parked. Each simulated
 lane emitted 236 forward and 176 reverse steps. Loopback tests also
 covered USB copies, folder-specific previews, JPEG-to-PNG conversion,
 revision replacement and refusal of a damaged secondary plate on start,
-rescan and export. The touchscreen browser and queue still use the
-default plate. Released desktop clients and physical transport remain
-unverified.
+rescan and export.
+
+The [attended queue](handover/SLICER.md#queue-prepared-jobs) replay
+started plate 2 after a bridge restart and verified the same tool changes
+and simulated step counts. A [panel replay](handover/SLICER.md#browse-on-the-213-panel)
+selected plate 12, cancelled levelling during probing, then exercised
+Box material suggestions, manual lane assignments and a fresh levelling
+start with reversed tool numbering. Separate tests covered plate-specific
+icons, stale selections, USB removal and the OctoPrint-compatible select
+request. A loopback MQTT query returned the paused local plate number
+without the job filename. Plate selection on the panel, queue and
+OctoPrint routes is an independent extension. Released clients, physical
+rendering and filament transport remain unverified.
 
 The offline timelapse test rendered five synthetic JPEGs into H.264,
 then rendered them again with a three-frame hold and 90-degree rotation.

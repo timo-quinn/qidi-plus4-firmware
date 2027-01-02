@@ -2,6 +2,7 @@
 
 import base64
 import io
+import json
 import re
 import struct
 import tempfile
@@ -123,6 +124,18 @@ def read(path, limit):
         return data if len(data) <= limit else b""
 
 
+def plate_key(revision, index):
+    # The prefix prevents a delayed default image from matching a plate (or vice versa).
+    return f"p{int(index):04d}:{revision}"
+
+
+def split_key(key):
+    match = re.fullmatch(r"(?:p([0-9]{4}):)?([a-f0-9]{32})", key)
+    if not match or match[1] == "0000":
+        raise ValueError("Invalid panel job key")
+    return match[2], str(int(match[1])) if match[1] else None
+
+
 class Publisher:
     """Keep one temporary response per artwork size, keyed by upload revision."""
 
@@ -143,8 +156,12 @@ class Publisher:
             self.publish(library, media, "icon")
 
     def publish(self, library, media, kind):
-        request = read(self.folder / (kind + ".request"), 32)
-        if request == self.last.get(kind) or not re.fullmatch(b"[a-f0-9]{32}", request):
+        request = read(self.folder / (kind + ".request"), 38)
+        if request == self.last.get(kind) or not request:
+            return
+        try:
+            revision, plate = split_key(request.decode("ascii"))
+        except ValueError:
             return
         picture = b""
         for source in (library, media.library if media and media.online else None):
@@ -152,10 +169,17 @@ class Publisher:
                 continue
             side = ICON if kind == "icon" else SIDE
             with source.connect() as db:
+                db.execute("BEGIN")
+                row = db.execute("SELECT details FROM jobs WHERE id=?", (revision,)).fetchone()
+                if not row:
+                    continue
+                extra = (
+                    "" if plate is None or plate == json.loads(row[0]).get("plateindex") else plate
+                )
                 rows = db.execute(
-                    "SELECT image FROM previews WHERE job=? AND length(image)<=? "
+                    "SELECT image FROM all_previews WHERE job=? AND plate=? AND length(image)<=? "
                     "ORDER BY (width=? AND height=?) DESC,width*height DESC LIMIT 4",
-                    (request.decode("ascii"), 384 * 1024, side, side),
+                    (revision, extra, 384 * 1024, side, side),
                 ).fetchall()
             for (image,) in rows:
                 picture = convert(image, icon=kind == "icon")
@@ -234,12 +258,12 @@ class Transfer:
             return 0
         if self.image is None:
             try:
-                data = read(self.folder / "preview.colpic", 32 + MAX_IMAGE)
+                data = read(self.folder / "preview.colpic", len(self.key) + MAX_IMAGE)
             except OSError:
                 return 0
             if not data.startswith(self.key):
                 return 0
-            image = data[32:]
+            image = data[len(self.key) :]
             if image and not valid(image):
                 return 0
             self.image = image
@@ -356,10 +380,10 @@ class Icons:
         count = 0
         if self.pending and quiet and not interrupted():
             row, revision = self.pending[0]
-            result = read(folder / "icon.jpg", 32 + BLOCK)
-            if result.startswith(revision) and result[32:]:
+            result = read(folder / "icon.jpg", len(revision) + BLOCK)
+            if result.startswith(revision) and result[len(revision) :]:
                 try:
-                    if not upload(port, row, result[32:], interrupted):
+                    if not upload(port, row, result[len(revision) :], interrupted):
                         return 0
                 except InvalidIcon:
                     pass

@@ -458,6 +458,10 @@ class Library:
                     SELECT job, '' AS plate, path, width, height, image FROM previews
                     UNION ALL SELECT job, plate, path, width, height, image FROM plate_previews;
             """)
+            # Preserve existing tickets, including any uncertain dispatch claims.
+            db.execute("BEGIN IMMEDIATE")
+            if "plate" not in {row[1] for row in db.execute("PRAGMA table_info(queue)")}:
+                db.execute("ALTER TABLE queue ADD COLUMN plate TEXT")
 
     @contextlib.contextmanager
     def connect(self):
@@ -1130,8 +1134,8 @@ class Queue:
         now = time.time()
         jobs = []
         with self.library.connect() as db:
-            for ticket, name, added, claimed in db.execute(
-                "SELECT ticket,name,added,claimed FROM queue JOIN jobs ON job=id ORDER BY position"
+            for ticket, name, added, claimed, plate in db.execute(
+                "SELECT ticket,name,added,claimed,plate FROM queue JOIN jobs ON job=id ORDER BY position"
             ):
                 item = {
                     "filename": name,
@@ -1139,12 +1143,18 @@ class Queue:
                     "time_added": added,
                     "time_in_queue": max(0, now - added),
                 }
+                if plate is not None:
+                    item["plateindex"] = plate
                 if claimed and ticket != self.starting:
                     item["start_uncertain"] = True
                 jobs.append(item)
         return {"queued_jobs": jobs, "queue_state": "starting" if self.starting else "paused"}
 
-    def enqueue(self, names, reset):
+    def enqueue(self, names, reset, plates=None):
+        if plates is None:
+            plates = [None] * len(names)
+        if len(plates) != len(names):
+            raise Failure(400, "Expected one plate per job")
         with self.library.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if reset:
@@ -1154,13 +1164,17 @@ class Queue:
             ).fetchone()
             if count + len(names) > 256:
                 raise Failure(409, "Queue full")
-            for offset, name in enumerate(names, 1):
-                row = db.execute("SELECT id FROM jobs WHERE name=?", (name,)).fetchone()
-                if not row:
-                    raise Failure(404, "Unknown upload")
+            for offset, (name, plate) in enumerate(zip(names, plates), 1):
+                metadata = self.library._metadata(db, name, False, plate)
                 db.execute(
-                    "INSERT INTO queue (ticket,job,position,added) VALUES (?,?,?,?)",
-                    (uuid.uuid4().hex.upper(), row[0], last + offset, time.time()),
+                    "INSERT INTO queue (ticket,job,position,added,plate) VALUES (?,?,?,?,?)",
+                    (
+                        uuid.uuid4().hex.upper(),
+                        metadata["uuid"],
+                        last + offset,
+                        time.time(),
+                        metadata.get("plateindex", plate),
+                    ),
                 )
 
     def remove(self, tickets):
@@ -1188,7 +1202,7 @@ class Queue:
     def next_job(self):
         with self.library.connect() as db:
             row = db.execute(
-                "SELECT ticket,name,job FROM queue JOIN jobs ON job=id ORDER BY position LIMIT 1"
+                "SELECT ticket,name,job,plate FROM queue JOIN jobs ON job=id ORDER BY position LIMIT 1"
             ).fetchone()
             if not row:
                 raise Failure(409, "Empty queue")

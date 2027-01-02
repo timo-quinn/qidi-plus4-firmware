@@ -1355,11 +1355,11 @@ class Server(ThreadingHTTPServer):
                 self.panel_response = [request, "accepted"]
                 return
             require(isinstance(message, list) and len(message) == 7)
-            request, stamp, panel, name, revision, action, enabled = message
+            request, stamp, panel, name, key, action, enabled = message
+            revision, plate = panel_images.split_key(key)
             require(
                 all(
-                    isinstance(v, str) and re.fullmatch("[0-9a-f]{32}", v)
-                    for v in (request, panel, revision)
+                    isinstance(v, str) and re.fullmatch("[0-9a-f]{32}", v) for v in (request, panel)
                 )
                 and type(stamp) in (int, float)
                 and stamp > self.panel_stamp
@@ -1375,12 +1375,21 @@ class Server(ThreadingHTTPServer):
                 mapped = isinstance(enabled, dict)
                 current = self.check_panel(panel, stamp, mapping=mapped)
                 self.panel_stamp = stamp
+                library = self.source(name)
+                metadata = library.metadata(name, plate=plate)
+                require(metadata["uuid"] == revision)
+                if plate is not None:
+                    require(metadata.get("plateindex") == plate)
+                elif name.lower().endswith(".3mf"):
+                    # Old or truncated selections cannot implicitly pick a multi-plate default.
+                    with library.connect() as db:
+                        require(
+                            not db.execute(
+                                "SELECT 1 FROM plates WHERE job=?", (revision,)
+                            ).fetchone()
+                        )
                 if action == "record":
-                    require(
-                        self.recorder
-                        and type(enabled) is bool
-                        and self.source(name).metadata(name)["uuid"] == revision
-                    )
+                    require(self.recorder and type(enabled) is bool)
                     with self.recorder.lock:
                         require(self.recorder.settings["enabled"] is enabled)
                         self.recorder.configure({"enabled": not enabled})
@@ -1390,10 +1399,7 @@ class Server(ThreadingHTTPServer):
                     if mapped:
                         require(self.job_mapping and set(enabled) == {"consumable", "evidence"})
                         assignment = Assignment(current["plus4_handover"], enabled["consumable"])
-                        require(
-                            sorted(assignment.tools)
-                            == self.source(name).metadata(name).get("box_tools")
-                        )
+                        require(sorted(assignment.tools) == metadata.get("box_tools"))
                     else:
                         require(enabled is None or type(enabled) is bool)
                         require(not self.job_mapping or self.mode() != "start-auto")
@@ -1412,6 +1418,7 @@ class Server(ThreadingHTTPServer):
                     self.start(
                         name,
                         revision,
+                        plate=plate,
                         before_dispatch=checked,
                         panel_request=(request, panel) if self.more else None,
                         assignment=assignment,
@@ -1853,7 +1860,9 @@ class Server(ThreadingHTTPServer):
     def queue_request(self, action, params):
         with self.exclusive():
             if action == "job":
-                require("filenames" in params and params.keys() <= {"filenames", "reset"})
+                require(
+                    "filenames" in params and params.keys() <= {"filenames", "reset", "plateindex"}
+                )
                 names = params["filenames"]
                 if isinstance(names, str):
                     names = names.split(",")
@@ -1864,7 +1873,20 @@ class Server(ThreadingHTTPServer):
                 )
                 reset = params.get("reset", False)
                 require(type(reset) is bool or reset in ("true", "false"))
-                self.queue.enqueue(names, reset in (True, "true"))
+                plates = [None] * len(names)
+                if "plateindex" in params:
+                    indices = params["plateindex"]
+                    if not isinstance(indices, list):
+                        indices = [indices] * len(names)
+                    require(
+                        len(indices) == len(names)
+                        and all(
+                            type(p) in (str, int) and re.fullmatch(r"[1-9][0-9]{0,3}", str(p))
+                            for p in indices
+                        )
+                    )
+                    plates = [str(p) for p in indices]
+                self.queue.enqueue(names, reset in (True, "true"), plates)
             elif action == "jump":
                 require(set(params) == {"job_id"} and isinstance(params["job_id"], str))
                 self.queue.jump(params["job_id"])
@@ -1873,8 +1895,8 @@ class Server(ThreadingHTTPServer):
                 state = self.snapshot()["status"]
                 if state["print_stats"]["state"] not in ("standby", "complete", "cancelled"):
                     raise Failure(409, "Printer is busy")
-                ticket, name, identity = self.queue.next_job()
-                self.start(name, identity, ticket)
+                ticket, name, identity, plate = self.queue.next_job()
+                self.start(name, identity, ticket, plate=plate)
             elif action == "pause":
                 require(not params)  # Paused between jobs by design.
             else:
