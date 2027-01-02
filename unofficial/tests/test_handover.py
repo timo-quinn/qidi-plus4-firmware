@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from unofficial.handover import control as ctl
+from unofficial.tests.test_remote import snapshot as stock_snapshot
 
 DIGEST = "a" * 64
 TOKEN = "b" * 32
@@ -13,6 +14,7 @@ TOKEN = "b" * 32
 
 @pytest.fixture
 def bench(tmp_path, monkeypatch):
+    real_health = ctl.health
     monkeypatch.setattr(ctl, "STATE", tmp_path)
     monkeypatch.setenv("INVOCATION_ID", TOKEN)
     units = {name: True for name in ctl.STOCK}
@@ -39,7 +41,12 @@ def bench(tmp_path, monkeypatch):
     monkeypatch.setattr(ctl, "interlock", lambda *args: None)
     ctl.save("request", {"sha256": DIGEST})
     return SimpleNamespace(
-        units=units, events=events, original=original, change=change, home=tmp_path
+        units=units,
+        events=events,
+        original=original,
+        change=change,
+        home=tmp_path,
+        real_health=real_health,
     )
 
 
@@ -484,6 +491,115 @@ def disk(bench, monkeypatch):
         "unit": r.UNIT,
     }
     return SimpleNamespace(api=r, data=data, path=folder / r.RECORD)
+
+
+@pytest.fixture
+def startup(bench, disk, monkeypatch):
+    """Run the coordinator against a stock API that goes busy just after ready."""
+    r = disk.api
+    clock = SimpleNamespace(
+        now=0, restoring=False, starts=[], busy_from=72, busy_until=96, fault=None
+    )
+    services = {unit: {"ActiveState": "inactive"} for unit in (ctl.UNIT, r.UNIT)}
+
+    def query(port, names):
+        status = stock_snapshot()
+        for heater in status["heaters"]["available_heaters"]:
+            status[heater]["temperature"] = 25
+        if clock.restoring:
+            if clock.now < 71:
+                raise ConnectionRefusedError
+            if clock.busy_from <= clock.now < clock.busy_until:
+                status["idle_timeout"]["state"] = "Printing"
+                if clock.fault:
+                    name, field, value = clock.fault
+                    status[name][field] = value
+        return status
+
+    def systemctl(action, unit, **kwargs):
+        if action == "start":
+            clock.starts.append(unit)
+            services[unit] = {
+                "ActiveState": "activating",
+                "SubState": "running",
+                "InvocationID": TOKEN,
+                "MainPID": "42",
+            }
+            ctl.prepare(unit)
+            if unit == r.UNIT:
+                r.confirm(ctl)
+            services[unit]["ActiveState"] = "active"
+        else:
+            assert (action, unit) == ("stop", ctl.UNIT)
+            clock.restoring = True
+            ctl.recover(TOKEN)
+            services[unit]["ActiveState"] = "inactive"
+            clock.now += 1  # elapsed before systemctl returns to the SSH command
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setenv("SERVICE_RESULT", "success")
+    monkeypatch.setattr(
+        ctl,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.now,
+            sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+        ),
+    )
+    monkeypatch.setattr(ctl, "health", bench.real_health)
+    monkeypatch.setattr(ctl.agent, "query", query)
+    monkeypatch.setattr(ctl, "systemctl", systemctl)
+    monkeypatch.setattr(ctl, "properties", lambda unit: services[unit].copy())
+    monkeypatch.setattr(r, "prerequisites", lambda *a: None)
+    monkeypatch.setattr(ctl.printing, "check_manifest", lambda *a: True)
+    monkeypatch.setattr(ctl.printing, "query", lambda *a: None)
+    return clock
+
+
+@pytest.mark.parametrize(("profile", "expected"), [("", "resident"), (DIGEST, "print-service")])
+def test_permanent_waits_out_stock_startup(startup, profile, expected):
+    r = ctl.resident
+    assert r.dispatch(ctl, "permanent", DIGEST, profile) == expected
+    assert startup.starts == [ctl.UNIT, r.UNIT]
+    assert r.record(ctl)["phase"] == "running"
+    assert startup.now >= startup.busy_until + 6
+
+
+def test_restore_restarts_idle_count_after_late_activity(startup, bench):
+    startup.busy_from = 77
+    assert ctl.operate("handover", DIGEST) == "diagnostics"
+    assert ctl.operate("restore", "") == "stock"
+    assert startup.now >= startup.busy_until + 6
+    assert bench.units == bench.original
+    assert ctl.read("restored")["sha256"] == DIGEST
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        ("print_stats", "state", "printing"),
+        ("virtual_sdcard", "is_active", True),
+        ("pause_resume", "is_paused", True),
+        ("heater_bed", "target", 60),
+        ("extruder", "temperature", 70),
+    ],
+)
+def test_permanent_never_waits_through_a_job_or_heat(startup, bench, fault):
+    startup.fault = fault
+    with pytest.raises(ValueError):
+        ctl.resident.dispatch(ctl, "permanent", DIGEST, DIGEST)
+    assert startup.now < startup.busy_until
+    assert startup.starts == [ctl.UNIT] and bench.units == bench.original
+    assert not (bench.home / "restored").exists()
+
+
+def test_permanent_times_out_without_replaying_trial(startup, bench):
+    startup.busy_until = 1000
+    with pytest.raises(ValueError, match="did not settle"):
+        ctl.resident.dispatch(ctl, "permanent", DIGEST, DIGEST)
+    assert startup.now == 72 + 60
+    assert startup.starts == [ctl.UNIT] and bench.units == bench.original
+    assert not (bench.home / "restored").exists()
 
 
 @pytest.mark.parametrize(

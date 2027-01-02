@@ -108,6 +108,18 @@ local recovery. Runtime records and guards disappear on reboot.
 A `stock` result verifies host services and controller ownership at the
 time of the check. Confirm the screen, Box and printer separately.
 
+After a live `restore`, including the one inside `permanent`, the coordinator
+keeps the control lock while it checks the restarted services. This step
+has its own 60-second window outside the recovery hook. Stock Klipper can
+report `idle_timeout=Printing` shortly after its first ready response.
+Only a ready printer in standby with no active SD job or pause, cold
+heaters and zero targets qualifies for another poll. The coordinator
+checks service membership and port ownership on each pass. Transient
+activity resets the count. Three consecutive full idle checks spaced
+three seconds apart are required before returning to the caller.
+Failed final checks discard the timed trial's promotion proof without
+repeating the handover. An ordinary status query never waits for startup.
+
 ## Persistent diagnostic activation
 
 Persistent mode keeps the same diagnostic configuration, private input,

@@ -228,16 +228,7 @@ def validate_uarts(status):
         and status.get("idle_timeout", {}).get("state") in ("Idle", "Ready"),
         "Printer must be ready and idle",
     )
-    heaters = status.get("heaters", {}).get("available_heaters")
-    ensure(
-        isinstance(heaters, list)
-        and 3 <= len(heaters) <= 32
-        and {"extruder", "heater_bed", "heater_generic chamber"} <= set(heaters),
-        "Missing heater inventory",
-    )
-    for name in heaters:
-        target = status.get(name, {}).get("target")
-        ensure(type(target) in (int, float) and target == 0, "Every heater target must be zero")
+    check_heaters(status)
     raw = status.get("configfile", {}).get("settings", {})
     settings = {k.lower(): v for k, v in raw.items()}
     ensure(
@@ -262,15 +253,32 @@ def validate_uarts(status):
         )
 
 
+def check_heaters(status):
+    heaters = status.get("heaters", {}).get("available_heaters")
+    ensure(
+        isinstance(heaters, list)
+        and 3 <= len(heaters) <= 32
+        and {"extruder", "heater_bed", "heater_generic chamber"} <= set(heaters),
+        "Missing heater inventory",
+    )
+    for name in heaters:
+        target = status.get(name, {}).get("target")
+        ensure(type(target) in (int, float) and target == 0, "Every heater target must be zero")
+
+
+def check_temperatures(status):
+    for name in status["heaters"]["available_heaters"]:
+        temp = status[name].get("temperature")
+        ensure(type(temp) in (float, int) and 0 < temp < 45, "missing or elevated temperature")
+
+
 def cool(status):
     direct = uart_only()
     if direct:
         validate_uarts(status)
     else:
         agent.validate(status)
-    for name in status["heaters"]["available_heaters"]:
-        temp = status[name].get("temperature")
-        ensure(type(temp) in (float, int) and 0 < temp < 45, "missing or elevated temperature")
+    check_temperatures(status)
     if direct:
         return "none"
     settings = {k.lower(): v for k, v in status["configfile"]["settings"].items()}
@@ -290,10 +298,25 @@ def objects(heaters):
     ]
 
 
+class StockBusy(ValueError):
+    """Stock reports activity with cold heaters and no print or pause."""
+
+
 def health():
     heaters = agent.query(SOCKET_PORT, ["heaters"])["heaters"]["available_heaters"]
     ensure(isinstance(heaters, list) and 3 <= len(heaters) <= 32, "invalid heater list")
-    return cool(agent.query(SOCKET_PORT, [*objects(heaters), "configfile=settings"]))
+    status = agent.query(SOCKET_PORT, [*objects(heaters), "configfile=settings"])
+    if (
+        status.get("idle_timeout", {}).get("state") == "Printing"
+        and status.get("webhooks", {}).get("state") == "ready"
+        and status.get("print_stats", {}).get("state") == "standby"
+        and status.get("virtual_sdcard", {}).get("is_active") is False
+        and status.get("pause_resume", {}).get("is_paused") is False
+    ):
+        check_heaters(status)
+        check_temperatures(status)
+        raise StockBusy("Printer must be ready and idle")
+    return cool(status)
 
 
 def last_idle(box):
@@ -593,6 +616,28 @@ def session_state(unit=UNIT):
     return "stock"
 
 
+def settle_stock(ledger):
+    # ExecStopPost can see Ready before stock startup G-code runs. Observe
+    # the restarted clients under control.lock, outside the recovery alarm.
+    deadline = time.monotonic() + 60
+    consecutive = 0
+    while time.monotonic() < deadline:
+        ensure(snapshot() == ledger["active"], "stock services changed after recovery")
+        try:
+            ensure(health() == ledger["box"], "Box changed after recovery")
+        except StockBusy:
+            consecutive = 0
+        else:
+            consecutive += 1
+        check_ports(ledger["box"], True)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            if consecutive == 3:
+                return
+            time.sleep(min(3 if consecutive else 1, remaining))
+    raise ValueError("stock did not settle after recovery")
+
+
 def operate(action, sha, unit=UNIT, request=None):
     if action == "handover":
         ensure(session_state(unit) == "stock", "handover already active or recovery outstanding")
@@ -635,15 +680,25 @@ def operate(action, sha, unit=UNIT, request=None):
             service["ActiveState"] in ("active", "inactive", "failed"),
             "wait for service transition",
         )
+        ledger = read("ledger") if (STATE / "ledger").exists() else None
         if service["ActiveState"] == "active":
-            ensure(service["InvocationID"] == read("ledger")["token"], "foreign invocation")
+            ensure(ledger and service["InvocationID"] == ledger["token"], "foreign invocation")
             systemctl("stop", unit, timeout=190)
-        elif (STATE / "ledger").exists():
+        elif ledger is not None:
             ensure(
                 properties(unit)["ActiveState"] in ("inactive", "failed"), "candidate still active"
             )
-            recover_with_deadline(read("ledger")["token"])
-        ensure(session_state(unit) == "stock", "stock recovery unconfirmed")
+            recover_with_deadline(ledger["token"])
+        try:
+            if ledger is not None:
+                ensure(not (STATE / "ledger").exists(), "stock recovery unconfirmed")
+                settle_stock(ledger)
+            ensure(session_state(unit) == "stock", "stock recovery unconfirmed")
+        except Exception:
+            # Never promote a timed trial whose final stock checks failed.
+            if ledger is not None and unit == UNIT and (STATE / "restored").exists():
+                (STATE / "restored").unlink()
+            raise
         return "stock"
     ensure(action == "handover-status", "unknown operation")
     return session_state(unit)

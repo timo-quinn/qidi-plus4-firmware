@@ -62,6 +62,14 @@ lost connection inspect handover-status and the system journal before retrying.
 Use restore when idle to revoke ownership and verify stock recovery.
 The file-only rollback command applies only to the separate staging trial.
 
+During `permanent`, stock Klipper can briefly report activity after its
+first ready response. The installed coordinator waits up to 60 seconds
+after recovery for three consecutive cold, idle checks three seconds apart.
+Leave the printer idle during this step. The same command then promotes
+the verified release. A job, pause, heater activity or failed final check
+blocks promotion. Inspect `handover-status` and the journal before starting
+a fresh trial. This behavior requires the updated firmware ZIP on the host.
+
 ## Commissioned printing
 
 Before the first install, generate a private commission.json with the matching
