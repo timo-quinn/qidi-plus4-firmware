@@ -461,7 +461,10 @@ def test_mqtt_job_admission_is_opt_in_fresh_and_targeted(monkeypatch, condition)
     if condition == "closing":
         closing.set()
     server = SimpleNamespace(
-        cloud=True, control=True, closing=closing, invoke=lambda *args: calls.append(args) or "ok"
+        cloud=True,
+        control=True,
+        closing=closing,
+        invoke=lambda *args, job_broker: calls.append((args, job_broker)) or "ok",
     )
     controller = mqtt_bridge.Broker(server, None, condition != "off")
     controller.online = condition != "offline"
@@ -502,6 +505,7 @@ def test_mqtt_job_admission_is_opt_in_fresh_and_targeted(monkeypatch, condition)
     )
     if condition == "valid":
         assert len(calls) == len(sent) == 1
+        assert calls[0][1] is controller
         assert sent[0][1]["event"] == "ack" and sent[0][1]["action"] == "printer.print.start"
         assert "private" not in str(sent)
     else:

@@ -725,16 +725,11 @@ class Server(ThreadingHTTPServer):
             and device_report_profile
             and control
             and not (
-                mqtt_control
-                or mqtt_jobs
-                or mqtt_materials
-                or mqtt_models
-                or mqtt_queries
-                or mqtt_agent_events
+                mqtt_control or mqtt_materials or mqtt_models or mqtt_queries or mqtt_agent_events
             )
         ):
             raise ValueError(
-                "Panel pairing requires panel network, control, device reporting and a read-only broker"
+                "Panel pairing requires panel network, control, device reporting and a dedicated broker"
             )
         if panel_network_test and not (panel_network and control):
             raise ValueError("--panel-network-test requires --panel-network and --control")
@@ -928,6 +923,7 @@ class Server(ThreadingHTTPServer):
                 if recording
                 else None
             )
+            self.reconnect_job = reconnect_job
             self.cloud = cloud.Jobs(self, job_origin, job_ca) if job_origin is not None else None
             if self.cloud:
                 self.resources.callback(self.cloud.close)
@@ -947,7 +943,9 @@ class Server(ThreadingHTTPServer):
                     from .pairing import Controller
                 else:
                     from pairing import Controller
-                self.pairing = Controller(self, panel_pairing, device_report_profile, mqtt_profile)
+                self.pairing = Controller(
+                    self, panel_pairing, device_report_profile, mqtt_profile, jobs=mqtt_jobs
+                )
                 self.resources.callback(self.pairing.close)
             elif mqtt_profile:
                 if __package__:
@@ -987,7 +985,7 @@ class Server(ThreadingHTTPServer):
             self.history.observe(initial, force=True)
             self.logs = dashboard.ServiceLogs()
             self.logs.observe(self, initial["status"])
-            if reconnect_job:
+            if reconnect_job and not (panel_pairing and mqtt_jobs and not self.broker):
                 self.cloud.reconnect(initial["status"])
             if self.panel_socket:
                 channel = self.resources.enter_context(
@@ -2352,7 +2350,7 @@ class Server(ThreadingHTTPServer):
             self.request_restart(reason, info["profile"], report["eventtime"])
             return "ok"
 
-    def invoke(self, method, path, params, *, studio=False, caller=None):
+    def invoke(self, method, path, params, *, studio=False, caller=None, job_broker=None):
         """Shared allowlist for authenticated HTTP and JSON-RPC requests."""
         received = time.monotonic()
         if method == "GET" and path == "/machine/update/status":
@@ -2967,7 +2965,7 @@ class Server(ThreadingHTTPServer):
                 return caller.picker.start(params)
             if self.cloud and params.get("fileurl"):
                 with self.exclusive():
-                    self.cloud.submit(report, params, received)
+                    self.cloud.submit(report, params, received, job_broker)
                 return "ok"
             # Accept the stock handler's default options for a local job.
             # Job extraction happens once, before publication to the library.
@@ -3744,7 +3742,7 @@ def main():
     parser.add_argument(
         "--panel-pairing",
         type=Path,
-        help="Provision a new read-only MQTT profile from Network on the 2.1.3 panel",
+        help="Provision a new MQTT profile (read-only by default) from Network on the 2.1.3 panel",
     )
     parser.add_argument(
         "--update-state",

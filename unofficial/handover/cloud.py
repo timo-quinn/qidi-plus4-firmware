@@ -130,15 +130,15 @@ class Jobs:
         self.current = {}
         self.preview = None
         self.binding = None
+        self.job_broker = None
         self.pending = False
         self.stopped = -1
         self.cancelled = threading.Event()
         with server.library.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS cloud_requests (uid TEXT PRIMARY KEY)")
 
-    def reconnect(self, status):
-        """Called once, under the library lease, before starting any workers."""
-        broker = self.server.broker
+    def configure_link(self, broker, *, paired=False):
+        """Bind future starts to this service before accepting broker requests."""
         identity = [self.base.geturl(), self.server.studio_profile]
         contexts = [self.tls]
         if broker and broker.jobs:
@@ -158,19 +158,28 @@ class Jobs:
                 )
             )
             contexts.append(ssl.create_default_context(cafile=profile.get("ca")))
+        if paired:
+            identity.append("panel-paired")
         digest = hashlib.sha256(json.dumps(identity).encode())
         for context in contexts:
             digest.update(b"trust")
             for cert in sorted(context.get_ca_certs(binary_form=True)):
                 digest.update(hashlib.sha256(cert).digest())
-        self.binding = digest.hexdigest()
-        stats = status["print_stats"]
-        uid = status["plus4_handover"].get("job_uid")
+        binding = digest.hexdigest()
         with self.server.library.connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS cloud_link (
                 singleton INTEGER PRIMARY KEY, binding TEXT NOT NULL, uid TEXT NOT NULL,
                 revision TEXT NOT NULL, stamp INTEGER NOT NULL
             )""")
+        self.binding = binding
+
+    def reconnect(self, status):
+        """Restore only at startup, never at the end of a new enrolment."""
+        broker = self.server.broker
+        self.configure_link(broker, paired=bool(self.server.pairing and self.server.pairing.jobs))
+        stats = status["print_stats"]
+        uid = status["plus4_handover"].get("job_uid")
+        with self.server.library.connect() as db:
             if (
                 status["webhooks"]["state"] != "ready"
                 or stats["state"] not in ("paused", "printing")
@@ -191,6 +200,7 @@ class Jobs:
         metadata = json.loads(row[0])
         if metadata.get("uid") != uid:
             return
+        self.job_broker = broker if broker and broker.jobs else None
         self.job = {
             "uid": uid,
             "filename": metadata["filename"],
@@ -211,6 +221,10 @@ class Jobs:
         with self.lock:
             return self.current.copy()
 
+    def owns(self, broker, uid):
+        with self.lock:
+            return self.job_broker is broker and self.job.get("uid") == uid
+
     def publish(self, state, progress, *, revision=None, **fields):
         record = dict(
             self.job,
@@ -219,7 +233,9 @@ class Jobs:
             timestamp=int(time.time()),
             **fields,
         )
-        if self.binding and revision:
+        # A paired account never inherits control over a client-submitted job.
+        paired = self.server.pairing and self.server.pairing.jobs
+        if self.binding and revision and (not paired or self.job_broker):
             try:
                 with self.server.library.connect() as db:
                     db.execute(
@@ -243,7 +259,7 @@ class Jobs:
     def busy(self):
         return self.worker is not None and self.worker.is_alive()
 
-    def submit(self, report, params, received):
+    def submit(self, report, params, received, job_broker=None):
         # Called under the server's file/queue lock.
         if self.busy() or self.server.closing.is_set():
             raise Failure(409, "Remote request in progress")
@@ -270,6 +286,9 @@ class Jobs:
                 raise Failure(409, "Start interrupted")
             # Change ownership together with pending, before notifying clients.
             # The last published status may still describe the previous job.
+            if job_broker:
+                job_broker.check_job_access()
+            self.job_broker = job_broker
             self.job = job
             self.preview = None
             self.cancelled.clear()
@@ -308,6 +327,7 @@ class Jobs:
     def check(self):
         if (
             self.cancelled.is_set()
+            or (self.job_broker and self.job_broker.stopping())
             or self.server.closing.is_set()
             or time.monotonic() >= self.deadline
         ):
@@ -397,6 +417,8 @@ class Jobs:
                     remote.update(sample=latest["eventtime"], print_time=self.initial[3])
                     with self.lock:
                         self.check()
+                        if self.job_broker:
+                            self.job_broker.check_job_access()
                         if preview:
                             self.preview = (metadata["uuid"], preview)
                         self.pending = False

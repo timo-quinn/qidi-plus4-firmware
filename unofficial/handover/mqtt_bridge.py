@@ -50,6 +50,7 @@ class Broker:
         control=False,
         panel=False,
         regions=None,
+        pairing=None,
         publish=(),
         subscribe=(),
     ):
@@ -90,6 +91,7 @@ class Broker:
         self.queries = queries
         self.models = models
         self.jobs = jobs
+        self.pairing = pairing
         if materials and not (
             server.control and self.profile.get("focus_topic") and server.box_view.presets
         ):
@@ -464,6 +466,16 @@ class Broker:
             "warnings": [],
         }
 
+    def check_job_access(self):
+        if self.stopping():
+            raise Failure(403, "Broker stopped")
+        if self.pairing:
+            try:
+                self.pairing.check_jobs(self.profile)
+                self.check_binding(self.region)
+            except (ValueError, OSError, RecursionError) as exc:
+                raise Failure(403, "Job binding unavailable") from exc
+
     def control(self, action, args, identity):
         uid = args.get("uid")
         if (
@@ -471,6 +483,7 @@ class Broker:
             or not isinstance(uid, str)
             or uid == "native"
             or uid != self.server.cloud.status().get("uid")
+            or (self.pairing and not self.server.cloud.owns(self, uid))
         ):
             raise Failure(409, "Different remote job")
         with self.server.library.connect() as db:
@@ -481,9 +494,11 @@ class Broker:
                 "INSERT OR IGNORE INTO cloud_controls VALUES(?,?)", (uid, json.dumps(identity))
             ).rowcount:
                 raise Failure(409, "Duplicate request")
+        self.check_job_access()
         if action == "cancel" and self.server.cloud.cancel(uid):
             return "ok"
         sample = self.sample()
+        self.check_job_access()
         printctl.request(
             self.server.work,
             "plus4/remote_control",
@@ -502,14 +517,17 @@ class Broker:
             return self.server.model_config
         if not self.jobs:
             raise Failure(-32601, "Unsupported broker operation")
+        self.check_job_access()
         if method in ("printer.print.pause", "printer.print.resume", "printer.print.cancel"):
             return self.control(method.rsplit(".", 1)[1], args, identity)
         if method == "printer.print.start":
             if not args.get("fileurl"):
                 raise Failure(400, "Expected remote job")
-            return self.server.invoke("POST", "/printer/print/start", args)
+            return self.server.invoke("POST", "/printer/print/start", args, job_broker=self)
         if method == "server.cloud.job" and not args:
             info = self.server.cloud.status()
+            if self.pairing and not self.server.cloud.owns(self, info.get("uid")):
+                return {}
             return {k: v for k, v in info.items() if k != "filename"}
         if method == "server.mqtt.mqtt_status" and not args:
             return {"mqtt_status": "online"}

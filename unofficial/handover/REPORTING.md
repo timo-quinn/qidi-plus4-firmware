@@ -73,8 +73,9 @@ to the [slicer bridge](SLICER.md#network-view-on-the-213-panel).
    also displays the first 14 characters of this label. The bridge
    creates the private MQTT file without replacing any existing file,
    starts read-only reporting and reuses that file on restart. The bearer
-   token is never saved. Job commands, broker controls, extra queries,
-   model and material sharing and agent forwarding are disabled in this mode.
+   token is never saved. [Paired job requests](#paired-job-requests)
+   require separate permission. Broker controls, extra queries, model and
+   material sharing and agent forwarding stay disabled in this mode.
 4. To stop reporting locally, open the account, tap logout and confirm
    on page 107 within 15 seconds. Cancel keeps the session. Confirmation
    stops reporting and saves a [binding-loss marker](#binding-loss).
@@ -84,6 +85,46 @@ to the [slicer bridge](SLICER.md#network-view-on-the-213-panel).
    button stays hidden. The credentials remain on disk. Revoke them and
    remove the device separately at the provider. Use a fresh profile path
    for an authorised new binding.
+
+### Paired job requests
+
+Use this only for an attended bench test. **Any publisher with access
+to the assigned device topic can request heat and motion.** The account
+check below restricts which binding can enable jobs. It cannot authenticate
+the publisher of each individual message. Enforce the
+[broker permissions and job limits](#broker-job-requests) before pairing.
+
+1. In the private pairing file set `job_user` alongside `signer` and
+   `broker` to the exact authorised service `userId`, for example
+   `"job_user": "bench-operator"`. Use 1–128 ASCII letters, digits,
+   underscores or hyphens. Inside `broker` set the assigned `focus_topic`,
+   for example `"focus_topic": "d/bench-device"`. A different user ID
+   stops enrolment before the callback. The nickname is for display only.
+2. Add the following options to the pairing command above. Use a dedicated
+   [HTTPS job source](SLICER.md#remote-start) and private library.
+
+   ```sh
+   --library "$HOME/plus4-jobs" --job-origin https://jobs.example --mqtt-jobs
+   ```
+
+3. Pair as usual. The bridge accepts job requests once it has saved and
+   checked the binding and subscribed to the broker. On restart the saved
+   user and all fixed broker settings must still match the pairing file.
+   The service supplies the MQTT credentials. Keep the private files
+   unchanged while running. To use an existing binding its profile must
+   already include the assigned device topic.
+4. Use the [job methods](#broker-job-requests) and check the status after
+   admission. Paired commands can control only jobs submitted through this
+   broker. Direct client starts remain under local control. To recover
+   control of an active job after a bridge restart, include `--reconnect-job`
+   from the original launch. A new QR enrolment never adopts an active job.
+
+Logout or loss of binding stops new broker commands. A pending download
+fails at its next check, including a final check while staging the SD file.
+After that point a print may already be starting. Logout does **not** cancel
+a dispatched print. Verify the printer and use local controls if needed.
+An interrupted request still consumes its job ID. Resolve the cause and
+check the printer before submitting a new ID.
 
 ### Signing and service contract
 

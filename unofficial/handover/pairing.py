@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import stat
 import struct
 import subprocess
@@ -132,11 +133,28 @@ def publish(path, profile):
         device_report.sync_parent(path)
 
 
+def settings_for(config, jobs):
+    settings = mqtt_report.private_json(config)
+    check(
+        isinstance(settings, dict)
+        and set(settings) in ({"signer", "broker"}, {"signer", "broker", "job_user"})
+    )
+    if "job_user" in settings:
+        user = settings["job_user"]
+        check(isinstance(user, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", user))
+    if jobs:
+        check(
+            "job_user" in settings
+            and isinstance(settings["broker"], dict)
+            and settings["broker"].get("focus_topic")
+        )
+    return settings
+
+
 class Client(device_report.Settings):
-    def __init__(self, config, report, output):
+    def __init__(self, settings, report, output):
         super().__init__(report)
-        settings = mqtt_report.private_json(config)
-        check(isinstance(settings, dict) and set(settings) == {"signer", "broker"})
+        self.job_user = settings.get("job_user")
         self.output = Path(output)
         check(self.output.is_absolute() and not os.path.lexists(self.output))
         private_directory(self.output.parent)
@@ -221,6 +239,7 @@ class Client(device_report.Settings):
         check(isinstance(token, str) and re.fullmatch(r"[!-~]{1,8192}", token))
         identity = user.get("userId")
         check(isinstance(identity, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", identity))
+        check(self.job_user is None or identity == self.job_user)
         mac, ip = network
         payload = {
             "serialNumber": self.serial,
@@ -265,7 +284,12 @@ class Client(device_report.Settings):
 class Controller:
     """Only the private panel socket may open or extend a QR session."""
 
-    def __init__(self, server, config, report, output):
+    def __init__(self, server, config, report, output, *, jobs=False):
+        self.jobs = jobs
+        self.config = config
+        self.policy = settings_for(config, jobs) if jobs else None
+        if jobs:
+            check(server.cloud is not None)
         self.server = server
         self.output = Path(output)
         self.client = None
@@ -292,18 +316,34 @@ class Controller:
             import qrcode
 
             check(callable(qrcode.QRCode) and hasattr(mqtt, "CallbackAPIVersion"))
-            self.client = Client(config, report, output)
+            self.client = Client(self.policy or settings_for(config, False), report, output)
+
+    def check_jobs(self, profile):
+        # Pin the assigned device route and account across activation and restart.
+        # The service supplies credentials and the optional display alias only.
+        check(
+            self.jobs and not self.stop.is_set() and settings_for(self.config, True) == self.policy
+        )
+        dynamic = {"bound", "user", "username", "password", "panel_alias"}
+        check(
+            profile["user"] == self.policy["job_user"]
+            and {k: v for k, v in profile.items() if k not in dynamic} == self.policy["broker"]
+        )
 
     def bound(self, profile):
         if __package__:
             from .mqtt_bridge import Broker
         else:
             from mqtt_bridge import Broker
-        broker = Broker(self.server, self.output, False)
+        if self.jobs:
+            self.check_jobs(profile)
+        broker = Broker(self.server, self.output, self.jobs, pairing=self)
         check(profile == broker.profile and profile["bound"] and profile["user"])
         reporter = device_report.Reporter(self.report, broker, self.output)
         if self.client:
             check(reporter.base == self.client.base and reporter.region == self.client.region)
+            if self.jobs and self.server.reconnect_job:
+                self.server.cloud.configure_link(broker, paired=True)
         self.server.reporter = reporter
         self.server.broker = broker
         self.alias = profile.get("panel_alias", "Linked")
@@ -461,6 +501,7 @@ class Controller:
             OSError,
             http.client.HTTPException,
             subprocess.SubprocessError,
+            sqlite3.Error,
         ):
             pass  # Never publish exceptions containing service bodies or credentials.
         finally:
@@ -493,6 +534,8 @@ class Controller:
                 profile = self.client.profile(identity, document(payload))
                 with self.lock:
                     check(self.current())
+                    if self.jobs:
+                        self.check_jobs(profile)
                     publish(self.client.output, profile)
                     self.bound(profile)
                 return

@@ -2,6 +2,7 @@
 
 import io
 import json
+import queue
 import secrets
 import shutil
 import socket
@@ -16,7 +17,10 @@ from unittest.mock import patch
 import pytest
 
 from unofficial.handover import accessories, mqtt_report, pairing, printctl, rehearsal, slicer
+from unofficial.tests import test_cloud
 from unofficial.tests.test_panel_thumbnails import unpack
+
+job_source = test_cloud.source
 
 
 def test_event_boundaries_and_limits():
@@ -256,6 +260,8 @@ def bench(tmp_path, loopback_broker, monkeypatch):
         }
 
         def read(work, method, **kw):
+            if method == "plus4/ownership":
+                return {"profile": "c" * 64, "idle": True, "sealed": False}
             assert method == "objects/query"
             return {"status": state.status, "eventtime": time.monotonic()}
 
@@ -458,6 +464,177 @@ def test_link_panel_to_broker(bench, fault, capsys, monkeypatch):
         assert len(bench.calls) == 3
     output = str(capsys.readouterr())
     assert bench.token not in output and bench.code not in output
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "wrong-user", "logout", "binding-loss", "changed-pin", "local"]
+)
+def test_paired_jobs(bench, job_source, monkeypatch, fault):
+    import paho.mqtt.client as mqtt
+
+    source = job_source
+    setup = bench.settings["panel_pairing"]
+    config = json.loads(setup.read_text())
+    config["job_user"] = "other" if fault == "wrong-user" else "viewer"
+    config["broker"]["focus_topic"] = "d/test"
+    setup.write_text(json.dumps(config))
+    library = bench.work / "library"
+    library.mkdir(mode=0o700)
+    bench.settings.update(
+        mqtt_jobs=True,
+        reconnect_job=True,
+        job_origin=source.origin,
+        job_ca=source.ca,
+        library=library,
+    )
+    if not fault:
+        for invalid in ({"job_user": ""}, {"job_user": None}, {"broker": {}}):
+            setup.write_text(json.dumps(dict(config, **invalid)))
+            with pytest.raises(ValueError):
+                slicer.Server(bench.work, "b" * 64, **bench.settings)
+        setup.write_text(json.dumps(config))
+    bench.status["toolhead"] = {"print_time": 1.2, "homed_axes": "xyz", "position": [10, 10, 1, 0]}
+    bench.status["plus4_handover"]["lanes"] = []
+    bench.status["print_stats"]["filename"] = ""
+    bench.status["virtual_sdcard"]["file_path"] = None
+    started = []
+
+    def operate(work, action, path, *, staged, remote):
+        if fault == "changed-pin":
+            setup.write_text(json.dumps(dict(config, job_user="other")))
+        staged("test.gcode")
+        started.append(remote["uid"])
+
+    monkeypatch.setattr(printctl, "operate", operate)
+    with slicer.Server(bench.work, "b" * 64, **bench.settings) as server:
+        session = accessories.panel_session()
+
+        def cycle(page, widget=None, target=None):
+            server.refresh_panel()
+            rehearsal.panel_cycle(bench.work, session, page, widget, target)
+
+        cycle(3)
+        cycle(3, 1, 62)
+        cycle(62, 20, 28)
+        wait(lambda: server.pairing.phase == "scan")
+        for _ in range(12):
+            cycle(28)
+            if server.pairing.visible:
+                break
+        wait(lambda: server.pairing.visible)
+        bench.grant.set()
+        if fault == "wrong-user":
+            wait(lambda: server.pairing.phase == "failed")
+            assert not bench.mqtt.exists() and not bench.ack.is_set()
+            assert pairing.CALLBACK not in bench.calls
+            return
+        wait(lambda: server.pairing.phase == "paired")
+        cycle(28, None, 105)
+        broker = server.broker
+        assert broker.jobs and broker.profile["user"] == "viewer"
+        if fault == "local":
+            server.invoke("POST", test_cloud.START, test_cloud.params(source.origin))
+            assert test_cloud.finish(server)["jobState"] == "started"
+            assert broker.dispatch("server.cloud.job", {}, 1) == {}
+            with pytest.raises(pairing.Failure):
+                broker.dispatch("printer.print.pause", {"uid": "job-71"}, 2)
+            with server.library.connect() as db:
+                assert not db.execute("SELECT 1 FROM cloud_link").fetchall()
+            return
+        observer = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="app")
+        observer.tls_set(ca_certs=broker.profile["ca"])
+        observer.username_pw_set("fixture", "disposable")
+        inbox = queue.Queue()
+        ready = threading.Event()
+        observer.on_connect = lambda c, *args: c.subscribe("up/test", qos=1)
+        observer.on_subscribe = lambda *args: ready.set()
+        observer.on_message = lambda c, u, m: inbox.put(json.loads(m.payload))
+        observer.connect("127.0.0.1", broker.profile["port"])
+        observer.loop_start()
+        worker = threading.Thread(target=server.serve_forever, args=(0.02,))
+        worker.start()
+        try:
+            assert ready.wait(4)
+            wait(lambda: broker.online)
+            if fault:
+                source.release.clear()
+            frame = {
+                "serialNumber": "bench",
+                "ts": int(time.time() * 1000),
+                "event": "request",
+                "data": {
+                    "id": 31,
+                    "method": "printer.print.start",
+                    "params": test_cloud.params(source.origin),
+                },
+            }
+            observer.publish("d/test", json.dumps(frame), qos=1).wait_for_publish(3)
+            assert source.opened.wait(5)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                reply = inbox.get(timeout=5)
+                if reply.get("event") == "ack":
+                    assert reply["data"] == {"jsonrpc": "2.0", "id": 31, "result": "ok"}
+                    break
+            else:
+                pytest.fail("Missing job acknowledgement")
+            if fault == "logout":
+                cycle(105, 8, 107)
+                cycle(107, 0, 105)
+                wait(lambda: server.pairing.phase == "revoked")
+            elif fault == "binding-loss":
+                server.reporter.schedule.last -= 3601
+                monkeypatch.setattr(server.reporter, "post", lambda payload: True)
+                server.reporter.tick(server.pairing.stop)
+            source.release.set()
+            assert test_cloud.finish(server)["jobState"] == ("failed" if fault else "started")
+            assert started == ([] if fault else ["job-71"])
+            if fault:
+                assert mqtt_report.revocation(bench.mqtt).exists() == (fault != "changed-pin")
+                with pytest.raises(pairing.Failure):
+                    broker.dispatch(
+                        "printer.print.start", test_cloud.params(source.origin, uid="next"), 32
+                    )
+        finally:
+            source.release.set()
+            observer.disconnect()
+            observer.loop_stop()
+            server.shutdown()
+            worker.join()
+    if fault == "changed-pin":
+        with pytest.raises(ValueError):
+            slicer.Server(bench.work, "b" * 64, **bench.settings)
+        return
+    if not fault:
+        bench.status["plus4_handover"]["job_uid"] = "job-71"
+        bench.status["print_stats"].update(
+            state="paused",
+            filename="test.gcode",
+            total_duration=60,
+            print_duration=57,
+            filament_used=33,
+        )
+    with slicer.Server(bench.work, "b" * 64, **bench.settings) as reopened:
+        if fault:
+            assert reopened.broker is None
+        else:
+            assert reopened.broker.jobs
+            assert reopened.broker.dispatch("server.cloud.job", {}, 32)["uid"] == "job-71"
+            setup.write_text(json.dumps(dict(config, job_user="other")))
+            with pytest.raises(pairing.Failure):
+                reopened.broker.dispatch("printer.print.resume", {"uid": "job-71"}, 33)
+            setup.write_text(json.dumps(config))
+    if not fault:
+        original = json.loads(bench.mqtt.read_text())
+        for change in (
+            {"user": "other"},
+            {"focus_topic": "d/changed"},
+            {"serial": "other"},
+            {"port": 1},
+        ):
+            bench.mqtt.write_text(json.dumps(dict(original, **change)))
+            with pytest.raises(ValueError):
+                slicer.Server(bench.work, "b" * 64, **bench.settings)
 
 
 def test_pairing_permissions_and_late_activation(bench):
