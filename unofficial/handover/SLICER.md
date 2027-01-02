@@ -25,10 +25,10 @@ device web views, cloud connections and real printing remain unverified.
 | `GET /server/files/metadata?filename=part.gcode`, `GET /server/files/thumbnails?filename=part.gcode` | Stored job properties, recognised slicer comments and embedded PNG and JPEG previews. |
 | `POST /server/files/zip` | [Collect saved files](#export-a-collection) in a temporary archive. Also available as `server.files.zip`. |
 | `POST /server/files/metascan` | Rebuild [metadata for a saved job](#rescan-saved-jobs) using `filename` in control mode. Also available as `server.files.metascan`. |
-| `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview, optionally with a numeric `date` query. For 3MF entries this returns only the selected plate's G-code. |
+| `GET /server/files/gcodes/{path}` | Download the prepared G-code or a preview, optionally with a numeric `date` query. Add `plateindex` for a specific prepared 3MF plate. |
 | `DELETE /server/files/delete_batch_file` | Send `path` as one `gcodes/` path or a JSON array of up to 256 distinct job paths. Also available as `server.files.delete_batch_file`. |
 | `DELETE /server/files/gcodes/{path}` | Remove a saved job and its previews in control mode. A running job has its own copy. |
-| `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. An explicit `plateindex` must match the stored selection. |
+| `POST /printer/print/start` | Supply `filename` as a query or JSON field. Starts a previously uploaded job using the current profile. Use `plateindex` to select a [saved plate](#saved-3mf-plates). |
 | `POST /printer/multi_color_controller/set_filament_info` | Assign a [display label](#import-and-label-a-spool) using a local preset. Requires control mode. |
 | `POST /printer/multi_color_controller/flow_stop` | Request interruption of an active Box feed or colour operation. No parameters. |
 | `POST /printer/print/pause`, `resume`, `cancel` | The corresponding local controls. The script equivalents are `PAUSE`, `RESUME` and `CANCEL_PRINT`. Manual change confirmation stays local. |
@@ -121,11 +121,10 @@ order. A later local start without the field also uses the original order.
 
 The bridge recognises [the local start parameters and flow stop route](../../docs/firmware/FIRMWARE-2.1.1.md#cloud-print-requests)
 retained in 2.1.3. A local start accepts the defaults `uid=native` and
-`fileurl=` and a boolean `need_extract`. Uploads already contain a single
-prepared plate. Either extraction setting uses that same copy. Omit
-`plateindex` to print the stored selection. If supplied, the one-based
-index must match. Plain G-code uses index 1. Older 3MF entries without
-a recorded selection need a fresh upload to verify an explicit index.
+`fileurl=` and a boolean `need_extract`. Both extraction settings
+use the printable bytes prepared at upload. A local `plateindex`
+selects one stored plate and does not change the default. Plain G-code
+uses index 1.
 Remote URLs and cloud identifiers require the separate [remote start](#remote-start) configuration below.
 For automatic Box jobs, see [per-job assignments](#per-job-box-assignments).
 
@@ -136,6 +135,49 @@ response acknowledges the request. Check the actual stop, print status and
 heater targets before further action. The controller can latch a fault and
 cancel the job. An idle Box or ordinary printing returns a conflict. Use
 print cancellation for an ordinary job. Fault clearance stays local.
+
+### Saved 3MF plates
+
+Upload one `.3mf` or `.gcode.3mf` with the desired default `plateindex`
+(1 if omitted). A local upload or USB import prepares each distinct
+`Metadata/plate_N.gcode` under the same commissioned profile. Only
+positive decimal indices of up to four digits without leading zeros
+qualify. This implementation limits an archive to 36 matching plates
+and 256 MiB of G-code in aggregate, both before and after conversion.
+Duplicate indices, a missing default or a failed archive read prevent
+replacement of the saved revision. Additional plates that fail Studio
+translation or lack a single complete print lifecycle are omitted.
+Check the [client list](#qidi-client-library-and-materials) for the
+actual indices. The original project and unsliced models are discarded.
+
+To inspect and then print a second prepared plate in attended control mode,
+use the following requests with the same authentication as other library
+operations. Verify the material, lane mapping and clearances for that plate
+before starting. A list entry does not certify printability.
+
+```http
+GET /server/files/metadata?filename=pair.3mf&plateindex=2
+GET /server/files/thumbnails?filename=pair.3mf&plateindex=2
+GET /server/files/gcodes/pair.3mf?plateindex=2
+POST /printer/print/start
+Content-Type: application/json
+
+{"filename":"pair.3mf","plateindex":"2","need_extract":true}
+```
+
+Metadata, thumbnails and print start also accept the index over JSON-RPC.
+Each plate has its own byte digest, size, estimates, object flags and
+previews. All share the file revision. Starts check that revision, the
+selected bytes and the current print profile before dispatch. An unavailable
+index fails without falling back. Copies and moves retain all prepared
+plates. Replacing or deleting a file retires all its plates together.
+
+The file listing size, touchscreen browser, queue, OctoPrint selection
+and requests without an index use the default plate. USB imports use
+plate 1 by default. The remote HTTPS service prepares just the requested
+plate without adding it to the library. Earlier libraries retain their
+original selection. Re-upload the archive to index other plates or to
+use explicit selection on an entry with no recorded index.
 
 ### Export a collection
 
@@ -155,9 +197,11 @@ views currently listed by the bridge. The stock 2.1.3 file manager
 includes only direct files when given a directory. List subdirectories
 separately. Repeated items appear once. Use an array for names containing
 commas. The host checks the digest of each saved printable file. An
-imported `.3mf` contributes its selected G-code with `.gcode` appended
-to its name. Neither the original project, USB media, prior archives
-nor private host files are available through this route.
+imported `.3mf` contributes its default G-code with `.gcode` appended
+to its name. Each additional plate adds a file ending in
+`.plate_N.gcode`. A name collision or damaged plate rejects the whole
+export. The original project, USB media, prior archives and private
+host files are unavailable through this route.
 
 The default destination is `config/collection-YYYYMMDD-HHMMSS.zip`.
 For a custom name start with an ASCII letter or digit and use only
@@ -186,8 +230,9 @@ queue tickets and G-code intact. A failed integrity check or a replaced
 revision leaves the current metadata alone. The bridge needs space for a
 temporary print copy and denies changes to mounted USB jobs.
 
-Only the selected G-code survives 3MF import. Rescanning preserves saved
-plate selection, object flags and archive artwork. Studio translation
+A 3MF rescan checks every prepared plate before committing any changes.
+It preserves the default selection, object flags and archive artwork
+and returns the default plate's metadata. Studio translation
 can remove source comments. The bridge retains stored fields and
 previews that cannot be regenerated from the translated commands.
 Upload the original again to recover missing source-only information.
@@ -599,15 +644,17 @@ Authenticated clients can request the following PNGs.
 | --- | --- |
 | `/server/files/.temp/plate_2.png` | Plate 2 of a printing or paused 3MF job. Substitute the selected plate number. |
 | `/server/files/.temp/plate_.png` | The printing or paused plain G-code job. |
-| `/server/files/gcodes/.thumbs/part.gcode/plate_2.png` | Plate 2 of the saved file `part.gcode.3mf`. The [library view](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L2232-L2244) drops the folder and final `.3mf`. For `part.gcode` use `part.gcode/plate_1.png` under the same prefix. |
+| `/server/files/gcodes/.thumbs/part.gcode/plate_2.png` | Plate 2 of the saved file `part.gcode.3mf`. The [library view](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L2232-L2244) strips the final `.3mf`. For `part.gcode` use `part.gcode/plate_1.png` under the same prefix. |
+| `/server/files/gcodes/.thumbs/folder/part.gcode/plate_2.png` | The [Studio path parser](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L2007-L2016) keeps the folder after `/gcodes/`. A basename alone must match a unique file for this plate. |
 
-These paths return the first indexed PNG. They never extract a new
-archive member or convert a JPEG. Missing or ambiguous matches return
-404, including two folders with the same name and plate, or a replaced
-upload whose original preview is gone. The standard thumbnail API still
-provides the full paths for individual images. A remote start retains
-one PNG in memory for the selected revision until the next accepted
-remote request or bridge shutdown. It adds no job to the local library.
+These paths return the first indexed PNG for the requested plate. When
+only JPEG artwork exists and Pillow is installed, the bridge decodes
+the first indexed JPEG on request and returns a PNG at the same
+dimensions. The standard thumbnail API still serves the original bytes.
+Unavailable or ambiguous matches return 404, including a replaced upload
+whose original preview is gone. A remote start retains one preview in
+memory for the selected revision until the next accepted remote request
+or bridge shutdown. It adds no job to the local library.
 
 ### Model configuration
 
@@ -643,12 +690,16 @@ running the stock agent.
 
 | Path | Result |
 | --- | --- |
-| `/api/qidiclient/files/list` | Prepared files under `/gcodes`, including indexed USB jobs, stored plate index, estimates, material comments and thumbnail dimensions and byte counts |
+| `/api/qidiclient/files/list` | Prepared files under `/gcodes`, including indexed USB jobs, plate indices, estimates, material comments and thumbnail dimensions and byte counts |
 | `/api/qidiclient/files/stats` | File and plate counts, counts by extension, total estimated seconds and whole grams |
 | `/api/qidiclient/config/offical_filament_list` | Material, temperature, colour and vendor tables keyed by numeric ID, when configured |
 
-The list counts only the selected plate of each uploaded archive.
-`print_objects` reports the plate's `identify_id`, `name` and `skipped`
+The [Studio reader](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/slic3r/GUI/QDSDeviceManager.cpp#L2204-L2231)
+receives one file with a string `plate_count` and a numerically ordered
+`plates` array. Time and weight estimates are summed across the prepared
+plates of each file. The file-level thumbnails and `print_objects` refer
+to the default plate. Use a [plate-specific query](#saved-3mf-plates)
+for the others. `print_objects` reports the plate's `identify_id`, `name` and `skipped`
 values from `Metadata/slice_info.config`. The importer follows the
 [QIDIStudio exporter](https://github.com/QIDITECH/QIDIStudio/blob/75478ed9937960818a81debeffef76e30096a7db/src/libslic3r/Format/qds_3mf.cpp#L9132-L9308)
 and the 2.1.3 `xindi` file listing (lines 133733–133820). It accepts
@@ -2564,8 +2615,8 @@ installers, follow symbolic links, traverse other filesystems or modify
 the source. The configured path is trusted even when media changes.
 Do not enable this on an unattended or publicly accessible USB port.
 
-The scanner reads regular, single-link `.gcode` files and the first
-plate of `.3mf` files. The bridge's native or Studio setting applies.
+The scanner reads regular, single-link `.gcode` files and the
+[prepared plates](#saved-3mf-plates) of `.3mf` files. The bridge's native or Studio setting applies.
 It skips hidden entries and limits a scan to 4,096 entries, 256 jobs
 and 16 path components including `USB`. The temporary cache holds up
 to 512 MiB of prepared jobs. Allow additional runtime space for SQLite,
@@ -2649,7 +2700,7 @@ The bridge selects `start`, `start-colour` or `start-auto` from the
 commissioned service. Normal uploads must already use the independent
 job lifecycle. For `.3mf` and `.gcode.3mf` only the exact
 `Metadata/plate_N.gcode` member supplies print commands. Local imports
-can also retain the selected plate's preview as described above. Plate numbering begins at 1
+retain each prepared plate's preview when available. Numbering begins at 1
 and defaults to 1. Duplicate or missing selections fail. Archive paths
 never become host paths. A multipart name never goes into a command.
 

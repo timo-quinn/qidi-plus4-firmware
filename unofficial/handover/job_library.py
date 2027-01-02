@@ -194,6 +194,38 @@ def preview_size(data):
     return None
 
 
+def studio_png(data):
+    """Studio requests PNG even when the slicer only supplied a JPEG."""
+    if data.startswith(b"\x89PNG"):
+        return data
+    try:
+        from PIL import Image
+    except ImportError:
+        raise Failure(404, "JPEG conversion unavailable") from None
+    size = preview_size(data)
+    if not size:
+        raise Failure(404, "Invalid plate preview")
+    try:
+        with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
+            if image.size != size or getattr(image, "is_animated", False):
+                raise Failure(404, "Invalid plate dimensions")
+            with image.convert("RGB") as rgb:
+                rgb.info.clear()
+                output = io.BytesIO()
+                rgb.save(output, format="PNG")
+                return output.getvalue()
+    except (
+        Image.DecompressionBombError,
+        OSError,
+        ValueError,
+        SyntaxError,
+        OverflowError,
+        struct.error,
+        IndexError,
+    ):
+        raise Failure(404, "Invalid plate preview") from None
+
+
 def inspect_job(path):
     """Read bounded slicer comments before translation strips them."""
     with path.open("rb") as stream:
@@ -245,7 +277,7 @@ def inspect_job(path):
         if field:
             details[key] = float(field[1])
     # Index bounded images without decoding pixels or trusting embedded names.
-    # Only the optional panel renderer decodes an image on selection.
+    # Renderers decode pixels only when an image is requested.
     encoded = None
     for line in io.BytesIO(data):
         if len(images) >= 4:
@@ -281,10 +313,7 @@ def inspect_job(path):
     return details, images
 
 
-def client_file(metadata):
-    """Expose the prepared plate only, using the virtual library root."""
-    name = metadata["filename"]
-    seconds = metadata.get("estimated_time", 0)
+def display_time(seconds):
     hours, rest = divmod(seconds, 3600)
     minutes = rest // 60
     duration = " ".join(
@@ -292,12 +321,17 @@ def client_file(metadata):
     )
     if not duration and seconds:
         duration = f"{seconds}s"
+    return duration
+
+
+def client_plate(metadata):
+    seconds = metadata.get("estimated_time", 0)
     grams = metadata.get("filament_weight_total")
     weight = "" if grams is None else f"{int(grams)}g"
-    plate = {
+    return {
         "plate_index": metadata.get("plateindex", "1"),
         "filament_weight": weight,
-        "print_time": duration.replace(" ", ""),
+        "print_time": display_time(seconds).replace(" ", ""),
         "print_time_seconds": seconds,
         "used_extruders": metadata.get("used_extruders", ""),
         "filament_colour": metadata.get("filament_colour", ""),
@@ -305,14 +339,28 @@ def client_file(metadata):
         "bed_type": metadata.get("curr_bed_type", ""),
         "nozzle_diameter": str(metadata.get("nozzle_diameter", "")),
     }
+
+
+def totals(plates):
+    seconds = sum(p.get("estimated_time", 0) for p in plates)
+    weights = [
+        Decimal(str(p["filament_weight_total"])) for p in plates if "filament_weight_total" in p
+    ]
+    return seconds, int(sum(weights)) if weights else None
+
+
+def client_file(metadata, others=()):
+    name = metadata["filename"]
+    plates = sorted([metadata, *others], key=lambda p: int(p.get("plateindex", "1")))
+    seconds, grams = totals(plates)
     return {
         "filepath": "/gcodes/" + name,
         "filename": name.rsplit("/", 1)[-1],
         "extension": Path(name).suffix,
-        "plate_count": "1",
-        "show_filament_weight": weight,
-        "show_print_time": duration,
-        "plates": [plate],
+        "plate_count": str(len(plates)),
+        "show_filament_weight": "" if grams is None else f"{grams}g",
+        "show_print_time": display_time(seconds),
+        "plates": [client_plate(p) for p in plates],
         "thumbnails": [
             {"width": image["width"], "height": image["height"], "data_size": image["size"]}
             for image in metadata["thumbnails"]
@@ -390,6 +438,25 @@ class Library:
                     job TEXT REFERENCES jobs(id) ON DELETE CASCADE,
                     position INTEGER, data BLOB NOT NULL, PRIMARY KEY(job, position)
                 );
+                CREATE TABLE IF NOT EXISTS plates (
+                    job TEXT REFERENCES jobs(id) ON DELETE CASCADE,
+                    plate TEXT NOT NULL, size INTEGER NOT NULL, digest BLOB NOT NULL,
+                    details TEXT NOT NULL, PRIMARY KEY(job, plate)
+                );
+                CREATE TABLE IF NOT EXISTS plate_chunks (
+                    job TEXT, plate TEXT, position INTEGER, data BLOB NOT NULL,
+                    PRIMARY KEY(job, plate, position),
+                    FOREIGN KEY(job, plate) REFERENCES plates(job, plate) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS plate_previews (
+                    job TEXT, plate TEXT, path TEXT PRIMARY KEY,
+                    width INTEGER, height INTEGER, image BLOB NOT NULL,
+                    FOREIGN KEY(job, plate) REFERENCES plates(job, plate) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS by_plate ON plate_previews(job, plate);
+                CREATE VIEW IF NOT EXISTS all_previews AS
+                    SELECT job, '' AS plate, path, width, height, image FROM previews
+                    UNION ALL SELECT job, plate, path, width, height, image FROM plate_previews;
             """)
 
     @contextlib.contextmanager
@@ -421,49 +488,70 @@ class Library:
         # Read names, metadata and preview sizes in one transaction per library.
         files = []
         counts = {}
-        seconds = grams = 0
+        seconds = grams = plate_count = 0
         for library in (self, usb):
             if library is None:
                 continue
             with library.connect() as db:
                 db.execute("BEGIN")
-                for name, raw in db.execute("SELECT name,details FROM jobs ORDER BY name"):
+                for name, raw, identity in db.execute(
+                    "SELECT name,details,id FROM jobs ORDER BY name"
+                ):
+                    others = [
+                        json.loads(row[0])
+                        for row in db.execute("SELECT details FROM plates WHERE job=?", (identity,))
+                    ]
                     if not stats:
-                        files.append(client_file(library._metadata(db, name, False)))
+                        files.append(client_file(library._metadata(db, name, False), others))
                         continue
-                    details = json.loads(raw)
+                    elapsed, weight = totals([json.loads(raw), *others])
                     extension = Path(name).suffix
                     counts[extension] = counts.get(extension, 0) + 1
-                    seconds += details.get("estimated_time", 0)
-                    grams += int(details.get("filament_weight_total", 0))
+                    seconds += elapsed
+                    grams += weight or 0
+                    plate_count += 1 + len(others)
         if not stats:
             return files
         return {
             "root_path": "/gcodes",
             "total_files": sum(counts.values()),
-            "total_plates": sum(counts.values()),
+            "total_plates": plate_count,
             "total_print_time_seconds": seconds,
             "total_filament_weight_grams": grams,
             "file_types": counts,
         }
 
-    def metadata(self, name, *, thumbnails=False):
+    def metadata(self, name, *, thumbnails=False, plate=None):
         with self.connect() as db:
             db.execute("BEGIN")
-            return self._metadata(db, name, thumbnails)
+            return self._metadata(db, name, thumbnails, plate)
 
     @staticmethod
-    def _metadata(db, name, thumbnails):
+    def _metadata(db, name, thumbnails, plate=None):
         row = db.execute(
             "SELECT id,size,modified,details FROM jobs WHERE name=?", (name,)
         ).fetchone()
         if not row:
             raise Failure(404, "Unknown upload")
         identity, size, modified, details = row
+        details = json.loads(details)
+        extra = ""
+        if plate is not None and plate != details.get(
+            "plateindex", None if name.lower().endswith(".3mf") else "1"
+        ):
+            row = db.execute(
+                "SELECT size,details FROM plates WHERE job=? AND plate=?", (identity, plate)
+            ).fetchone()
+            if not row:
+                raise Failure(409, "Requested plate unavailable")
+            extra = plate
+            size, details = row[0], json.loads(row[1])
+            if details.get("plateindex") != plate:
+                raise Failure(409, "Inconsistent plate metadata")
         images = []
         for path, w, h, n in db.execute(
-            "SELECT path,width,height,length(image) FROM previews WHERE job=? ORDER BY path",
-            (identity,),
+            "SELECT path,width,height,length(image) FROM all_previews WHERE job=? AND plate=? ORDER BY path",
+            (identity, extra),
         ):
             img = {"width": w, "height": h, "size": n}
             if thumbnails:
@@ -474,7 +562,7 @@ class Library:
         if thumbnails:
             return images
         return dict(
-            json.loads(details),
+            details,
             filename=name,
             uuid=identity,
             size=size,
@@ -484,43 +572,63 @@ class Library:
         )
 
     def plate_revisions(self, stem, plate):
-        # Studio omits the folder and only strips the trailing .3mf suffix.
+        # Studio preserves folders after /gcodes/ and strips the trailing .3mf.
+        # Also serve basename-only aliases when the match is unambiguous.
         with self.connect() as db:
             for name, revision, details in db.execute("SELECT name,id,details FROM jobs"):
-                label = name.rsplit("/", 1)[-1]
+                label = name if "/" in stem else name.rsplit("/", 1)[-1]
                 if label.lower().endswith(".3mf"):
                     label = label[:-4]
-                if label == stem and json.loads(details).get("plateindex", "1") == plate:
+                if label == stem and (
+                    json.loads(details).get("plateindex", "1") == plate
+                    or db.execute(
+                        "SELECT 1 FROM plates WHERE job=? AND plate=?", (revision, plate)
+                    ).fetchone()
+                ):
                     yield revision
 
-    def plate_png(self, revision):
+    def plate_png(self, revision, plate=None):
         with self.connect() as db:
+            db.execute("BEGIN")
+            job = db.execute("SELECT details FROM jobs WHERE id=?", (revision,)).fetchone()
+            if not job:
+                raise Failure(404, "No matching revision")
+            extra = (
+                "" if plate is None or json.loads(job[0]).get("plateindex", "1") == plate else plate
+            )
             row = db.execute(
-                """SELECT image FROM previews WHERE job=? AND path LIKE '%.png'
-                   ORDER BY path LIMIT 1""",
-                (revision,),
+                """SELECT image FROM all_previews WHERE job=? AND plate=?
+                   ORDER BY (path LIKE '%.png') DESC, path LIMIT 1""",
+                (revision, extra),
             ).fetchone()
             if not row:
-                raise Failure(404, "No PNG for this upload revision")
-            return row[0]
+                raise Failure(404, "No preview for this upload revision")
+        return studio_png(row[0])
 
     def preview(self, name):
         with self.connect() as db:
-            row = db.execute("SELECT image FROM previews WHERE path=?", (name,)).fetchone()
+            row = db.execute("SELECT image FROM all_previews WHERE path=?", (name,)).fetchone()
             if not row:
                 raise Failure(404, "Unknown preview")
             return row[0]
 
     @staticmethod
-    def _save_previews(db, name, identity, images):
+    def _save_previews(db, name, identity, images, plate=""):
         folder, slash, _ = name.rpartition("/")
         for i, (width, height, image) in enumerate(images):
             extension = "jpg" if image.startswith(b"\xff\xd8") else "png"
-            label = f"{folder}{slash}.thumbs/{identity}-{i}.{extension}"
-            db.execute(
-                "INSERT INTO previews VALUES (?,?,?,?,?)",
-                (identity, label, width, height, image),
-            )
+            suffix = f"-p{plate}" if plate else ""
+            label = f"{folder}{slash}.thumbs/{identity}{suffix}-{i}.{extension}"
+            if plate:
+                db.execute(
+                    "INSERT INTO plate_previews VALUES (?,?,?,?,?,?)",
+                    (identity, plate, label, width, height, image),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO previews VALUES (?,?,?,?,?)",
+                    (identity, label, width, height, image),
+                )
 
     def collection(self, items, views, stored, target):
         """Package logical library names only. No supplied name is opened as a path."""
@@ -531,6 +639,11 @@ class Library:
                 for name, identity, size in db.execute("SELECT name,id,size FROM jobs")
             }
             folders = self._folders(db, jobs)
+            other = {}
+            for job, plate, size in db.execute(
+                "SELECT job,plate,size FROM plates ORDER BY job, CAST(plate AS INTEGER)"
+            ):
+                other.setdefault(job, []).append((plate, size))
         selected = {}
         for item in items:
             if not isinstance(item, str):
@@ -559,7 +672,15 @@ class Library:
                 raise Failure(400, "Expected gcodes or config")
         if not selected:
             raise Failure(400, "Expected at least one saved file")
-        sizes = [len(v) if isinstance(v, bytes) else v[1] for v in selected.values()]
+        entries = []
+        for label, entry in selected.items():
+            if isinstance(entry, bytes):
+                entries.append((label, None, entry, len(entry)))
+            else:
+                revision, size = entry
+                entries.append((label, None, revision, size))
+                entries.extend((label, index, revision, n) for index, n in other.get(revision, ()))
+        sizes = [item[3] for item in entries]
         total = sum(sizes)
         if (
             total > MAX_JOB
@@ -569,9 +690,10 @@ class Library:
         compression = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
         seen = set()
         with zipfile.ZipFile(target, "w", compression=compression) as archive:
-            for label, entry in selected.items():
-                # A stored 3MF is the printable plate only.
-                member = label + ".gcode" if label.lower().endswith(".3mf") else label
+            for label, index, entry, _ in entries:
+                member = label
+                if label.lower().endswith(".3mf"):
+                    member += f".plate_{index}.gcode" if index else ".gcode"
                 parts = member.split("/")[1:]
                 validate_parts(parts)
                 if (
@@ -583,55 +705,83 @@ class Library:
                 if isinstance(entry, bytes):
                     archive.writestr(member, entry)
                 else:
-                    revision, _ = entry
-                    with self.select(label[7:], None, revision) as source:
+                    with self.select(label[7:], None, entry, plate=index) as source:
                         archive.write(source, member)
 
     def rescan(self, name):
-        """Rebuild metadata from the same verified bytes used by the print queue."""
+        """Verify all plates before committing a new set of metadata."""
         with self.connect() as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT id,mode,details FROM jobs WHERE name=?", (name,)).fetchone()
-        if not row:
-            raise Failure(404, "Unknown upload")
-        revision, mode, raw = row
-        with self.select(name, mode, revision) as path:
-            details, images = inspect_job(path)
-            if "/start-auto/" in mode:
-                details["box_tools"] = Assignment.file_tools(path)
-        # Translation strips source comments. Plate selection, object flags and
-        # archive artwork are also unavailable in the stored G-code stream.
+            if not row:
+                raise Failure(404, "Unknown upload")
+            revision, mode, raw = row
+            records = [
+                ("", raw),
+                *db.execute("SELECT plate,details FROM plates WHERE job=?", (revision,)),
+            ]
         translated = mode.startswith("studio/")
-        plate = name.lower().endswith(".3mf")
-        original = json.loads(raw)
-        if translated:
-            details = {**original, **details}
-        elif plate:
-            for key in ("plateindex", "print_objects"):
-                if key in original:
-                    details[key] = original[key]
+        archive = name.lower().endswith(".3mf")
+        results = []
+        for plate, raw in records:
+            with self.select(name, mode, revision, plate=plate or None) as path:
+                details, images = inspect_job(path)
+                if "/start-auto/" in mode:
+                    details["box_tools"] = Assignment.file_tools(path)
+            # Neither archive flags nor stripped comments survive translation.
+            original = json.loads(raw)
+            if translated:
+                details = {**original, **details}
+            elif archive:
+                for key in ("plateindex", "print_objects"):
+                    if key in original:
+                        details[key] = original[key]
+            results.append((plate, json.dumps(details), images))
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            updated = db.execute(
-                "UPDATE jobs SET details=? WHERE name=? AND id=?",
-                (json.dumps(details), name, revision),
-            )
-            if updated.rowcount != 1:
-                raise Failure(409, "Upload changed during metadata scan")
-            if translated or plate:
-                saved = db.execute(
-                    "SELECT width,height,image FROM previews WHERE job=? ORDER BY path", (revision,)
-                ).fetchall()
-                images = (saved + [img for img in images if img not in saved])[:4]
-            db.execute("DELETE FROM previews WHERE job=?", (revision,))
-            self._save_previews(db, name, revision, images)
+            for plate, fields, images in results:
+                if plate:
+                    updated = db.execute(
+                        "UPDATE plates SET details=? WHERE job=? AND plate=?",
+                        (fields, revision, plate),
+                    )
+                else:
+                    updated = db.execute(
+                        "UPDATE jobs SET details=? WHERE name=? AND id=?", (fields, name, revision)
+                    )
+                if updated.rowcount != 1:
+                    raise Failure(409, "Upload changed during metadata scan")
+                if translated or archive:
+                    saved = db.execute(
+                        "SELECT width,height,image FROM all_previews WHERE job=? AND plate=? ORDER BY path",
+                        (revision, plate),
+                    ).fetchall()
+                    images = (saved + [img for img in images if img not in saved])[:4]
+                if plate:
+                    db.execute(
+                        "DELETE FROM plate_previews WHERE job=? AND plate=?", (revision, plate)
+                    )
+                else:
+                    db.execute("DELETE FROM previews WHERE job=?", (revision,))
+                self._save_previews(db, name, revision, images, plate)
             return self._metadata(db, name, False)
 
-    def publish(self, name, path, mode, metadata):
-        details, images = metadata
+    def stored_size(self):
+        with self.connect() as db:
+            return db.execute(
+                "SELECT COALESCE(SUM(size),0) FROM (SELECT size FROM jobs UNION ALL SELECT size FROM plates)"
+            ).fetchone()[0]
+
+    def publish(self, name, path, mode, metadata, others=()):
+        details, _ = metadata
         info = path.stat()
+        total = info.st_size + sum(p.stat().st_size for p, _ in others)
+        images = sum(
+            len(img) for _, rows in [metadata, *(m for _, m in others)] for _, _, img in rows
+        )
         if (
-            not 0 < info.st_size <= MAX_JOB
-            or shutil.disk_usage(self.root).free < info.st_size + RESERVE
+            not 0 < info.st_size <= total <= MAX_JOB
+            or shutil.disk_usage(self.root).free < total + images + RESERVE
         ):
             raise Failure(507, "Insufficient library storage")
         with self.connect() as db:
@@ -651,39 +801,81 @@ class Library:
                 "INSERT INTO jobs VALUES (?,?,?,?,?,?,?)",
                 (name, identity, mode, info.st_mtime, info.st_size, b"", json.dumps(details)),
             )
-            self._save_previews(db, name, identity, images)
-            digest = hashlib.sha256()
-            with path.open("rb") as source:
-                for index, data in enumerate(iter(lambda: source.read(256 * 1024), b"")):
-                    digest.update(data)
-                    db.execute("INSERT INTO chunks VALUES (?,?,?)", (identity, index, data))
-            db.execute("UPDATE jobs SET digest=? WHERE id=?", (digest.digest(), identity))
+            self._save_previews(db, name, identity, metadata[1])
+            self._write_chunks(db, identity, path)
+            for source, (fields, pictures) in others:
+                plate = fields["plateindex"]
+                if plate == details["plateindex"] or not re.fullmatch("[1-9][0-9]{0,3}", plate):
+                    raise Failure(400, "Invalid alternate plate")
+                db.execute(
+                    "INSERT INTO plates VALUES (?,?,?,?,?)",
+                    (identity, plate, source.stat().st_size, b"", json.dumps(fields)),
+                )
+                self._save_previews(db, name, identity, pictures, plate)
+                self._write_chunks(db, identity, source, plate)
             return name in names, identity
 
+    @staticmethod
+    def _write_chunks(db, identity, path, plate=None):
+        digest = hashlib.sha256()
+        key = (identity, plate) if plate else (identity,)
+        insert = (
+            "INSERT INTO plate_chunks VALUES (?,?,?,?)"
+            if plate
+            else "INSERT INTO chunks VALUES (?,?,?)"
+        )
+        with path.open("rb") as source:
+            for index, data in enumerate(iter(lambda: source.read(256 * 1024), b"")):
+                digest.update(data)
+                db.execute(insert, (*key, index, data))
+        update = (
+            "UPDATE plates SET digest=? WHERE job=? AND plate=?"
+            if plate
+            else "UPDATE jobs SET digest=? WHERE id=?"
+        )
+        db.execute(update, (digest.digest(), *key))
+
     @contextlib.contextmanager
-    def select(self, name, mode, expected=None):
+    def select(self, name, mode, expected=None, *, plate=None):
         # Use a read transaction so a replacement cannot mix two revisions.
         with tempfile.TemporaryDirectory(dir=self.runtime) as tmp:
             path = Path(tmp) / "selected.gcode"
             with self.connect() as db:
                 db.execute("BEGIN")
                 row = db.execute(
-                    "SELECT id,mode,size,digest FROM jobs WHERE name=?", (name,)
+                    "SELECT id,mode,size,digest,details FROM jobs WHERE name=?", (name,)
                 ).fetchone()
                 if row is None:
                     raise Failure(404, "Unknown upload")
-                identity, saved_mode, size, checksum = row
+                identity, saved_mode, size, checksum, raw = row
                 if (expected is not None and identity != expected) or (
                     mode is not None and saved_mode != mode
                 ):
                     raise Failure(409, "Upload or print mode changed")
+                key = (identity,)
+                query = "SELECT data FROM chunks WHERE job=? ORDER BY position"
+                if (
+                    plate is not None
+                    and json.loads(raw).get(
+                        "plateindex", None if name.lower().endswith(".3mf") else "1"
+                    )
+                    != plate
+                ):
+                    key = (identity, plate)
+                    row = db.execute(
+                        "SELECT size,digest FROM plates WHERE job=? AND plate=?", key
+                    ).fetchone()
+                    if not row:
+                        raise Failure(409, "Requested plate unavailable")
+                    size, checksum = row
+                    query = (
+                        "SELECT data FROM plate_chunks WHERE job=? AND plate=? ORDER BY position"
+                    )
                 if not 0 < size <= MAX_JOB or shutil.disk_usage(self.runtime).free < size + RESERVE:
                     raise Failure(507, "Insufficient runtime storage")
                 digest = hashlib.sha256()
                 with path.open("xb") as target:
-                    for (chunk,) in db.execute(
-                        "SELECT data FROM chunks WHERE job=? ORDER BY position", (identity,)
-                    ):
+                    for (chunk,) in db.execute(query, key):
                         if target.tell() + len(chunk) > size:
                             raise Failure(409, "Corrupt upload")
                         digest.update(chunk)
@@ -808,6 +1000,11 @@ class Library:
                 if len(jobs) + len(selected) > 256 or count + len(explicit) > 256:
                     raise Failure(507, "Inbox full")
                 needed = sum(jobs[f]["size"] + 2 * 1024**2 for f in selected)
+                for f in selected:
+                    needed += db.execute(
+                        "SELECT COALESCE(SUM(plates.size + 2097152),0) FROM plates JOIN jobs ON jobs.id=plates.job WHERE jobs.name=?",
+                        (f,),
+                    ).fetchone()[0]
                 if shutil.disk_usage(self.root).free < RESERVE + needed:
                     raise Failure(507, "Insufficient library storage")
             for name in explicit:
@@ -845,7 +1042,25 @@ class Library:
             db.execute(
                 "INSERT INTO chunks SELECT ?,position,data FROM chunks WHERE job=?", (new, old)
             )
+            db.execute(
+                "INSERT INTO plates SELECT ?,plate,size,digest,details FROM plates WHERE job=?",
+                (new, old),
+            )
+            db.execute(
+                "INSERT INTO plate_chunks SELECT ?,plate,position,data FROM plate_chunks WHERE job=?",
+                (new, old),
+            )
         folder, slash, _ = dest.rpartition("/")
+        for (path,) in db.execute("SELECT path FROM plate_previews WHERE job=?", (old,)).fetchall():
+            suffix = path.rsplit("/", 1)[-1][len(old) :]
+            target = f"{folder}{slash}.thumbs/{new}{suffix}"
+            if move:
+                db.execute("UPDATE plate_previews SET path=? WHERE path=?", (target, path))
+            else:
+                db.execute(
+                    "INSERT INTO plate_previews SELECT ?,plate,?,width,height,image FROM plate_previews WHERE path=?",
+                    (new, target, path),
+                )
         previews = db.execute(
             "SELECT path FROM previews WHERE job=? ORDER BY path", (old,)
         ).fetchall()

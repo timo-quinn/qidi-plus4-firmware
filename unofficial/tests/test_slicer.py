@@ -278,6 +278,159 @@ def test_job_mapping_refuses_ambiguous_or_incomplete_assignments(client, monkeyp
     assert not calls
 
 
+def multi_archive():
+    stream = io.BytesIO()
+    second = b";TIME:121\n; total filament weight [g] = 2.5\n" + JOB.replace(b"M83", b"G90")
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("Metadata/plate_10.gcode", JOB)
+        archive.writestr("Metadata/plate_2.gcode", second)
+        archive.writestr("Metadata/plate_2.png", png)
+        archive.writestr("Metadata/plate_1.gcode", JOB)
+        archive.writestr(
+            "Metadata/slice_info.config",
+            '<config><plate><metadata key="index" value="2"/><object identify_id="2" name="Part" skipped="false"/></plate></config>',
+        )
+    return stream.getvalue(), second, png
+
+
+def test_multi_plate_library_selection_and_artwork(client):
+    request, calls, status, server = client
+    archive, second, png = multi_archive()
+    name = "many.gcode.3mf"
+    assert request("/server/files/upload", upload(archive, name, plateindex=10))[0] == 201
+    [item] = request("/api/qidiclient/files/list")[1]["result"]
+    assert item["plate_count"] == "3"
+    assert [p["plate_index"] for p in item["plates"]] == ["1", "2", "10"]
+    assert item["show_print_time"] == "2m" and item["show_filament_weight"] == "2g"
+    assert not item["print_objects"]
+    params = {"filename": name, "plateindex": 2}
+    assert request("/server/files/gcodes/.thumbs/many.gcode/plate_2.png") == (200, png)
+    meta = request("/server/jsonrpc", rpc("server.files.metadata", params))[1]["result"]
+    assert meta["print_objects"][0]["name"] == "Part" and meta["size"] == len(second)
+    assert meta["plateindex"] == "2" and meta["uuid"] == server.library.metadata(name)["uuid"]
+    assert request("/server/files/gcodes/" + meta["thumbnails"][0]["relative_path"]) == (200, png)
+    assert request("/server/files/gcodes/" + name) == (200, JOB)
+    assert request("/server/jsonrpc", rpc("printer.print.start", params))[1]["result"] == "ok"
+    assert calls == [("start", second)]
+    status["print_stats"].update(filename="tmp0.gcode", state="paused")
+    assert request("/server/files/.temp/plate_2.png") == (200, png)
+    assert request("/server/files/.temp/plate_10.png")[0] == 404
+    assert server.history.selection("tmp0.gcode")["plateindex"] == "2"
+    assert request("/printer/print/start", {"filename": name})[0] == 200
+    assert calls[-1] == ("start", JOB)
+    assert request("/server/files/upload", upload(archive, name, plateindex=1))[0] == 201
+    assert request("/server/files/.temp/plate_2.png")[0] == 404
+    assert request("/server/files/gcodes/" + meta["thumbnails"][0]["relative_path"])[0] == 404
+
+
+def test_multi_plate_transfer_and_integrity(client):
+    request, calls, status, server = client
+    archive, second, png = multi_archive()
+    assert request("/server/files/upload", upload(archive, "a.3mf"))[0] == 201
+    for verb, src, dst in (("copy", "a", "b"), ("move", "b", "c")):
+        assert (
+            request(
+                "/server/files/" + verb,
+                {"source": "gcodes/" + src + ".3mf", "dest": "gcodes/" + dst + ".3mf"},
+            )[0]
+            == 200
+        )
+        assert request("/server/files/gcodes/.thumbs/" + dst + "/plate_2.png") == (200, png)
+    assert request("/server/files/gcodes/a.3mf", method="DELETE")[0] == 200
+    assert request("/server/files/metascan", {"filename": "c.3mf"})[0] == 200
+    params = {"filename": "c.3mf", "plateindex": "2"}
+    assert request("/server/files/gcodes/c.3mf?plateindex=2") == (200, second)
+    assert request("/server/files/gcodes/c.3mf?plateindex=3")[0] == 409
+    assert (
+        request("/server/files/zip", {"items": ["gcodes/c.3mf"], "dest": "config/plates.zip"})[0]
+        == 200
+    )
+    with zipfile.ZipFile(io.BytesIO(request("/server/files/config/plates.zip")[1])) as saved:
+        assert saved.read("gcodes/c.3mf.gcode") == JOB
+        assert saved.read("gcodes/c.3mf.plate_2.gcode") == second
+        assert saved.read("gcodes/c.3mf.plate_10.gcode") == JOB
+    status["profile"] = "b" * 64
+    assert request("/printer/print/start", params)[0] == 409 and not calls
+    del status["profile"]
+    assert request("/printer/print/start", params)[0] == 200 and calls == [("start", second)]
+    with server.library.connect() as db:
+        db.execute("UPDATE plate_chunks SET data=? WHERE plate='2'", (b"x" * len(second),))
+    assert request("/printer/print/start", params)[0] == 409 and len(calls) == 1
+    assert request("/server/files/metascan", {"filename": "c.3mf"})[0] == 409
+    assert (
+        request("/server/files/zip", {"items": ["gcodes/c.3mf"], "dest": "config/bad.zip"})[0]
+        == 409
+    )
+    assert request("/server/files/gcodes/c.3mf", method="DELETE")[0] == 200
+    assert request("/server/files/gcodes/.thumbs/c/plate_2.png")[0] == 404
+    with server.library.connect() as db:
+        assert not db.execute("SELECT 1 FROM plate_chunks").fetchone()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux media monitor")
+def test_multi_plate_usb_copy(client, tmp_path):
+    from unofficial.handover import usb
+
+    request, calls, _, server = client
+    archive, second, png = multi_archive()
+    root = tmp_path / "media"
+    root.mkdir()
+    path = root / "sample.3mf"
+    path.write_bytes(archive)
+    server.usb = usb.Media(root, server)
+    server.usb.refresh()
+    params = {"filename": "USB/sample.3mf", "plateindex": 2}
+    assert request("/printer/print/start", params)[0] == 200
+    server.usb.copy(params["filename"], "saved.3mf")
+    path.unlink()
+    assert request("/printer/print/start", params)[0] == 409
+    server.usb.refresh()
+    assert request("/printer/print/start", dict(params, filename="saved.3mf"))[0] == 200
+    assert request("/server/files/gcodes/.thumbs/saved/plate_2.png") == (200, png)
+    assert calls == [("start", second)] * 2
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "limit", "aggregate", "cache", "profile"])
+def test_multi_plate_publication_is_atomic(client, monkeypatch, tmp_path, problem):
+    request, calls, _, server = client
+    archive, _, _ = multi_archive()
+    assert request("/server/files/upload", upload(archive, "job.3mf"))[0] == 201
+    original = server.library.metadata("job.3mf")["uuid"]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in range(1, 38 if problem == "limit" else 3):
+            z.writestr(f"Metadata/plate_{n}.gcode", JOB + b";" + b"x" * 1000 + b"\n")
+        if problem == "duplicate":
+            with pytest.warns(UserWarning):
+                z.writestr("Metadata/plate_2.gcode", JOB)
+    if problem == "aggregate":
+        monkeypatch.setattr(slicer, "MAX_JOB", 1500)
+    if problem == "profile":
+        modes = iter(["before", "after"])
+        monkeypatch.setattr(server, "profile", lambda mode: next(modes))
+    if problem == "cache":
+        if os.name != "posix":
+            pytest.skip("USB media monitor")
+        from unofficial.handover import usb
+
+        root = tmp_path / "mount"
+        root.mkdir()
+        (root / "job.3mf").write_bytes(buf.getvalue())
+        server.usb = usb.Media(root, server)
+        monkeypatch.setattr(usb, "MAX_CACHE", 1500)
+        server.usb.refresh()
+        assert not server.usb.versions and server.usb.library.stored_size() == 0
+    else:
+        assert request("/server/files/upload", upload(buf.getvalue(), "job.3mf", print="true"))[
+            0
+        ] in (400, 409)
+    assert server.library.metadata("job.3mf")["uuid"] == original and not calls
+    assert server.library.metadata("job.3mf", plate="2")["estimated_time"] == 121
+
+
 def test_select_plate_and_automatic_profile(client):
     request, calls, status, _ = client
     status["plus4_handover"]["colour"] = {"automatic": True}
@@ -2676,14 +2829,15 @@ def test_qidiclient_library_across_plates_and_deletion(client):
             }
         ],
     }
-    assert plate["plates"][0]["plate_index"] == "2"
-    assert plate["plates"][0]["filament_weight"] == ""
+    assert plate["plates"][0] == plain["plates"][0]
+    assert plate["plates"][1]["plate_index"] == "2"
+    assert plate["plates"][1]["filament_weight"] == ""
     assert query("stats") == {
         "root_path": "/gcodes",
         "total_files": 2,
-        "total_plates": 2,
-        "total_print_time_seconds": 3865,
-        "total_filament_weight_grams": 14,
+        "total_plates": 3,
+        "total_print_time_seconds": 7718,
+        "total_filament_weight_grams": 28,
         "file_types": {".gcode": 1, ".3mf": 1},
     }
     assert request("/server/files/gcodes/test.gcode.3mf", method="DELETE")[0] == 200
@@ -2859,6 +3013,11 @@ def test_jpeg_preview_survives_copy_with_correct_extension(client, kind):
     [item] = request("/server/files/thumbnails?filename=copy.gcode")[1]["result"]
     assert item["thumbnail_path"].endswith(".jpg")
     assert request("/server/files/gcodes/" + item["thumbnail_path"]) == (200, jpg)
+    code, data = request("/server/files/gcodes/.thumbs/copy.gcode/plate_1.png")
+    assert code == 200
+    with image.open(io.BytesIO(data)) as decoded:
+        assert decoded.format == "PNG" and decoded.size == (48, 24)
+        assert decoded.getpixel((0, 0))[1] > 120
     from unofficial.handover import panel_images
 
     assert panel_images.convert(jpg)
@@ -3813,6 +3972,11 @@ def test_studio_plain_preview_and_ambiguous_basenames(client):
     assert request("/server/files/.temp/plate_1.png")[0] == 404
     assert request("/server/files/upload", upload(job, "sample.gcode", path="bar"))[0] == 201
     assert request(library)[0] == 404
+    for folder in ("foo", "bar"):
+        scoped = library.replace(".thumbs/", ".thumbs/" + folder + "/")
+        assert request(scoped) == (200, base64.b64decode(png))
+        assert request(scoped.replace(folder + "/", "missing/"))[0] == 404
+        assert request(scoped.replace(folder + "/", "../"))[0] in (400, 404)
     assert request(active)[0] == 200
     stats.update(state="standby")
     assert request(active)[0] == 404

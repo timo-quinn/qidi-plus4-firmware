@@ -455,12 +455,7 @@ class Media:
                     self.volume.verify(source.fileno())
                 if source.read(1) or self.file_key(os.fstat(source.fileno())) != expected:
                     raise ValueError("Media changed during import")
-            details = None
-            if name.lower().endswith(".3mf"):
-                plate = path.with_name("plate.gcode")
-                details = self.server.extract_plate(path, "1", plate, details=True)
-                path = plate
-            return self.server.prepare_upload(self.library, name, path, details=details)[1]
+            return self.server.prepare_upload(self.library, name, path)[1]
 
     def refresh(self, stop=None):
         with self.lock:
@@ -503,7 +498,7 @@ class Media:
                 return
             if name in self.versions:
                 continue
-            if sum(item["size"] for item in self.library.items(False).values()) >= MAX_CACHE:
+            if self.library.stored_size() >= MAX_CACHE:
                 self.skipped += 1
                 continue
             try:
@@ -546,14 +541,30 @@ class Media:
             if not row:
                 raise Failure(404, "Unknown USB job")
             revision, mode, details = row
-            images = list(
-                db.execute(
-                    "SELECT width,height,image FROM previews WHERE job=? ORDER BY path", (revision,)
+            rows = [
+                ("", details),
+                *db.execute("SELECT plate,details FROM plates WHERE job=?", (revision,)),
+            ]
+            records = []
+            for plate, raw in rows:
+                images = list(
+                    db.execute(
+                        "SELECT width,height,image FROM all_previews WHERE job=? AND plate=? ORDER BY path",
+                        (revision, plate),
+                    )
                 )
-            )
+                records.append((plate, json.loads(raw), images))
         self.verify(name, revision)
-        with self.library.select(name, mode, revision) as path:
-            target.publish(dest, path, mode, (json.loads(details), images))
+        with contextlib.ExitStack() as stack:
+            prepared = []
+            for plate, fields, images in records:
+                path = stack.enter_context(
+                    self.library.select(name, mode, revision, plate=plate or None)
+                )
+                prepared.append((path, (fields, images)))
+            self.verify(name, revision)
+            primary, metadata = prepared[0]
+            target.publish(dest, primary, mode, metadata, prepared[1:])
         return {"action": "create_file", "item": dict(self.server.item(dest), root="gcodes")}
 
     def request(self, method, path, params):

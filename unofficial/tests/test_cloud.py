@@ -299,7 +299,8 @@ def test_remote_job_mapping_binds_lanes_before_download(source, bench, changed):
             assert bench.called[0][:2] == ("start-auto", JOB.replace(b"M83", b"T1\nT0"))
 
 
-def test_rpc_plate_and_consumables(source, bench):
+@pytest.mark.parametrize("jpeg", [False, True])
+def test_rpc_plate_and_consumables(source, bench, jpeg):
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     )
@@ -307,7 +308,13 @@ def test_rpc_plate_and_consumables(source, bench):
     with zipfile.ZipFile(archive, "w") as z:
         z.writestr("Metadata/plate_1.gcode", b"wrong")
         z.writestr("Metadata/plate_2.gcode", JOB)
-        z.writestr("Metadata/plate_2.png", png)
+        if jpeg:
+            image = pytest.importorskip("PIL.Image")
+            cover = io.BytesIO()
+            image.new("RGB", (33, 17), "red").save(cover, "JPEG")
+            z.writestr("Metadata/plate_2.jpg", cover.getvalue())
+        else:
+            z.writestr("Metadata/plate_2.png", png)
     source.body = archive.getvalue()
     bench.state["plus4_handover"].update(slot="slot1", lanes=[1, 0], colour={"automatic": True})
     with bench.server(source.origin, source.ca) as server:
@@ -331,7 +338,11 @@ def test_rpc_plate_and_consumables(source, bench):
         bench.state["print_stats"].update(filename="tmp123.gcode", state="printing")
         query = session.call("printer.objects.query", {"objects": {"print_stats": ["plateindex"]}})
         assert query["status"]["print_stats"] == {"plateindex": "2"}
-        assert server.active_plate("2") == png
+        if jpeg:
+            with image.open(io.BytesIO(server.active_plate("2"))) as rendered:
+                assert rendered.format == "PNG" and rendered.size == (33, 17)
+        else:
+            assert server.active_plate("2") == png
         with pytest.raises(Failure):
             server.active_plate("1")
         assert not server.library.items(False)

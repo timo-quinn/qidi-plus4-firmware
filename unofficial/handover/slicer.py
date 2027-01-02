@@ -111,7 +111,7 @@ ACTIONS = {"PAUSE": "pause", "RESUME": "resume", "CANCEL_PRINT": "cancel"}
 FILES = "/server/files/gcodes/"
 CONFIG_FILES = "/server/files/config/"
 ACTIVE_PLATE = re.compile(r"/server/files/\.temp/plate_([1-9][0-9]{0,3}|)\.png")
-LIBRARY_PLATE = re.compile(r"\.thumbs/([^/]+)/plate_([1-9][0-9]{0,3})\.png")
+LIBRARY_PLATE = re.compile(r"\.thumbs/(.+)/plate_([1-9][0-9]{0,3})\.png")
 BATCH_DELETE = "/server/files/delete_batch_file"
 MEDIA = ("/server/files/timelapse/", "/server/files/timelapse_frames/")
 LAPSE = "/machine/timelapse/"
@@ -316,23 +316,26 @@ def plate_preview(archive, plate):
     return None
 
 
+def extract_gcode(archive, entry, out):
+    require(
+        0 < entry.file_size <= MAX_JOB
+        and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+        and not entry.flag_bits & 1
+    )
+    if shutil.disk_usage(out.parent).free < entry.file_size + RESERVE:
+        raise Failure(507, "Insufficient runtime storage")
+    with archive.open(entry) as src, out.open("xb") as dst:
+        shutil.copyfileobj(src, dst, CHUNK)
+        require(dst.tell() == entry.file_size)
+
+
 def select_plate(source, plate, out, *, details=False):
     require(re.fullmatch(r"[1-9][0-9]{0,3}", plate))
     expected = "Metadata/plate_" + plate + ".gcode"
     with zipfile.ZipFile(source) as archive:
         entries = [item for item in archive.infolist() if item.filename == expected]
         require(len(entries) == 1)
-        entry = entries[0]
-        require(
-            0 < entry.file_size <= MAX_JOB
-            and entry.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-            and not entry.flag_bits & 1
-        )
-        if shutil.disk_usage(out.parent).free < entry.file_size + RESERVE:
-            raise Failure(507, "Insufficient runtime storage")
-        with archive.open(entry) as src, out.open("xb") as dst:
-            shutil.copyfileobj(src, dst, CHUNK)
-            require(dst.tell() == entry.file_size)
+        extract_gcode(archive, entries[0], out)
         if details:
             return plate_preview(archive, plate), plate_objects(archive, plate)
 
@@ -352,27 +355,13 @@ def receive(stream, size, boundary, directory, *, local=False):
             parts = (folder.split("/") if folder else []) + [name]
             validate_parts(parts)
             f.close()
-            details = None
-            if name.lower().endswith(".3mf"):
-                selected = path.with_suffix(".gcode")
-                try:
-                    details = select_plate(
-                        path, info.get("plateindex", "1"), selected, details=True
-                    )
-                except Exception:
-                    if selected.exists():
-                        selected.unlink()
-                    raise
-                path.unlink()
-                path = selected
-            else:
+            if not name.lower().endswith(".3mf"):
                 require(name.lower().endswith(".gcode") and "plateindex" not in info)
             return (
                 "/".join(parts),
                 path,
                 info.get("print") == "true",
                 info.get("plateindex", "1"),
-                details,
             )
         except Exception:
             f.close()
@@ -1826,11 +1815,7 @@ class Server(ThreadingHTTPServer):
         self.history.observe(self.snapshot(history=True), force=True)
         mode = self.mode()
         library = self.source(name)
-        metadata = library.metadata(name)
-        if plate is not None:
-            stored = metadata.get("plateindex") if name.lower().endswith(".3mf") else "1"
-            if stored != plate:
-                raise Failure(409, "Upload the selected plate before starting")
+        metadata = library.metadata(name, plate=plate)
         if self.usb and library is self.usb.library:
             self.usb.verify(name, metadata["uuid"])
         if expected is not None and expected != metadata["uuid"]:
@@ -1850,7 +1835,7 @@ class Server(ThreadingHTTPServer):
                 self.more.stage(*panel_request, source, metadata)
 
         profile = self.profile(mode)
-        with library.select(name, profile, metadata["uuid"]) as path:
+        with library.select(name, profile, metadata["uuid"], plate=plate) as path:
             if assignment:
                 require(self.job_mapping and mode == "start-auto")
                 assignment.verify(self.snapshot()["status"]["plus4_handover"])
@@ -1956,7 +1941,7 @@ class Server(ThreadingHTTPServer):
             if not self.cloud:
                 raise Failure(404, "Remote preview unavailable")
             return self.cloud.plate_png(selected["uuid"])
-        return self.source(selected["filename"]).plate_png(selected["uuid"])
+        return self.source(selected["filename"]).plate_png(selected["uuid"], plate or "1")
 
     def library_plate(self, stem, plate):
         with self.exclusive():
@@ -1971,7 +1956,7 @@ class Server(ThreadingHTTPServer):
             if len(matches) != 1:
                 raise Failure(404, "No unique plate preview")
             library, revision = matches[0]
-            return library.plate_png(revision)
+            return library.plate_png(revision, plate)
 
     def writable(self, name):
         if self.usb and usb.reserved(name):
@@ -1998,37 +1983,66 @@ class Server(ThreadingHTTPServer):
             path = assignment.translate(path, metadata[0])
         return path, metadata
 
-    def prepare_upload(self, library, name, path, plate="1", details=None):
-        mode = self.mode()
+    def prepare_plate(self, path, mode, archive=None, plate=None):
         path, metadata = self.prepare_file(path, mode)
         if self.job_mapping and mode == "start-auto":
             metadata[0]["box_tools"] = Assignment.file_tools(path)
-        if name.lower().endswith(".3mf"):
+        if archive is not None:
             metadata[0]["plateindex"] = plate
-            preview, objects = details or (None, [])
+            preview, objects = plate_preview(archive, plate), plate_objects(archive, plate)
             if objects:
                 metadata[0]["print_objects"] = objects
             if preview and preview not in metadata[1]:
                 metadata[1].insert(0, preview)
                 del metadata[1][4:]
+        return path, metadata
+
+    def prepare_upload(self, library, name, path, plate="1"):
+        mode = self.mode()
+        profile = self.profile(mode)
+        prepared = []
+        if name.lower().endswith(".3mf"):
+            with zipfile.ZipFile(path) as archive:
+                entries = {}
+                for entry in archive.infolist():
+                    match = re.fullmatch(r"Metadata/plate_([1-9][0-9]{0,3})\.gcode", entry.filename)
+                    if match:
+                        require(match[1] not in entries and len(entries) < 36)
+                        entries[match[1]] = entry
+                require(plate in entries and sum(e.file_size for e in entries.values()) <= MAX_JOB)
+                for index in [plate, *(p for p in entries if p != plate)]:
+                    source = path.parent / f"plate_{index}.gcode"
+                    extract_gcode(archive, entries[index], source)
+                    try:
+                        result = self.prepare_plate(source, mode, archive, index)
+                        if index != plate:
+                            # Omit siblings with an incomplete or repeated print lifecycle.
+                            with result[0].open("rb") as stream:
+                                for _ in printctl.job_lines(stream, result[0].stat().st_size):
+                                    pass
+                    except ValueError:
+                        if index == plate:
+                            raise
+                        continue
+                    prepared.append(result)
+        else:
+            prepared.append(self.prepare_plate(path, mode))
         if (
             self.usb
             and library is self.usb.library
-            and (
-                sum(item["size"] for item in library.items(False).values()) + path.stat().st_size
-                > usb.MAX_CACHE
-            )
+            and (library.stored_size() + sum(p.stat().st_size for p, _ in prepared) > usb.MAX_CACHE)
         ):
             raise Failure(507, "Media cache full")
-        return library.publish(name, path, self.profile(mode), metadata)
+        if mode != self.mode() or profile != self.profile(mode):
+            raise Failure(409, "Print profile changed during preparation")
+        primary, metadata = prepared[0]
+        return library.publish(name, primary, profile, metadata, prepared[1:])
 
     def store(self, stream, length, boundary, *, local=False):
         with self.exclusive(), tempfile.TemporaryDirectory(dir=self.inbox.name) as tmp:
-            name, path, start, plate, details = receive(
-                stream, length, boundary, Path(tmp), local=local
-            )
+            name, path, start, plate = receive(stream, length, boundary, Path(tmp), local=local)
             self.writable(name)
-            old, identity = self.prepare_upload(self.library, name, path, plate, details)
+            old, identity = self.prepare_upload(self.library, name, path, plate)
             path.unlink()
             change = {
                 "item": dict(self.item(name), root="gcodes"),
@@ -2634,9 +2648,22 @@ class Server(ThreadingHTTPServer):
                     return self.history.totals()
                 return self.history.jobs(params, single=path.endswith("/job"))
             if path in ("/server/files/metadata", "/server/files/thumbnails"):
-                require(set(params) == {"filename"})
+                index = params.get("plateindex")
+                require(
+                    "filename" in params
+                    and set(params) <= {"filename", "plateindex"}
+                    and (
+                        "plateindex" not in params
+                        or (
+                            type(index) in (str, int)
+                            and re.fullmatch("[1-9][0-9]{0,3}", str(index))
+                        )
+                    )
+                )
                 return self.source(params["filename"]).metadata(
-                    params["filename"], thumbnails=path.endswith("/thumbnails")
+                    params["filename"],
+                    thumbnails=path.endswith("/thumbnails"),
+                    plate=str(index) if index is not None else None,
                 )
             if path == QUEUE + "status":
                 require(not params)
@@ -3107,7 +3134,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def download(self, name, *, active=None):
+    def download(self, name, *, active=None, plate=None):
         library = self.server.source(name)
         with contextlib.ExitStack() as stack:
             if active is not None or ".thumbs" in name.split("/"):
@@ -3124,7 +3151,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Bound runtime staging to one file. Cancellation uses a
                 # separate command path and never waits for a download.
                 stack.enter_context(self.server.exclusive())
-                path = stack.enter_context(library.select(name, None))
+                path = stack.enter_context(library.select(name, None, plate=plate))
                 source = stack.enter_context(path.open("rb"))
                 mime, size = "application/octet-stream", path.stat().st_size
             self.send_response(200)
@@ -3305,9 +3332,20 @@ class Handler(BaseHTTPRequestHandler):
             if path in octoprint.PROBES:
                 return 200, octoprint.probe(server, path, params, VERSION)
             if path.startswith(FILES):
-                require(not params)
+                name = unquote(path[len(FILES) :], errors="strict")
+                plate = params.pop("plateindex", None)
+                require(
+                    not params
+                    and (
+                        plate is None
+                        or (
+                            ".thumbs" not in name.split("/")
+                            and re.fullmatch("[1-9][0-9]{0,3}", plate)
+                        )
+                    )
+                )
                 server.snapshot()
-                return self.download(unquote(path[len(FILES) :], errors="strict"))
+                return self.download(name, plate=plate)
         lengths = self.headers.get_all("Content-Length", [])
         require(len(lengths) <= 1)
         length = int(lengths[0]) if lengths else 0

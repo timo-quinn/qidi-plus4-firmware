@@ -933,7 +933,30 @@ def slicer_start(work, *, studio=False, octo=False, pair=False):
         + job
         + b"\r\n--example--\r\n"
     )
-    if pair:
+    if (work / "studio-plates").exists():
+        import io
+        import zipfile
+
+        plates = io.BytesIO()
+        with zipfile.ZipFile(plates, "w", zipfile.ZIP_DEFLATED) as archive:
+            # Selecting the default would fail the independent position check.
+            archive.writestr(
+                "Metadata/plate_1.gcode",
+                job.replace(b"SIMULATE_CHECK X=20", b"SIMULATE_CHECK X=19"),
+            )
+            archive.writestr("Metadata/plate_2.gcode", job)
+        body = (
+            b'--example\r\nContent-Disposition: form-data; name="file"; filename="pair.3mf"\r\n\r\n'
+            + plates.getvalue()
+            + b"\r\n--example--\r\n"
+        )
+        assert not slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
+        [entry] = slicer_request(work, "/api/qidiclient/files/list", studio=True)["result"]
+        assert [p["plate_index"] for p in entry["plates"]] == ["1", "2"]
+        options = {"filename": "pair.3mf", "plateindex": "2", "need_extract": True}
+        assert slicer_request(work, "/printer/print/start", options, studio=True)["result"] == "ok"
+        print("Verified separate saved Studio plate start after bridge restart", flush=True)
+    elif pair:
         assert slicer_request(work, "/server/files/upload", body, studio=True)["print_started"]
     elif studio:
         body = body.replace(b"\r\ntrue\r\n", b"\r\nfalse\r\n")
@@ -3662,6 +3685,9 @@ MATERIAL_CASES = {
 
 
 def simulate(payload, work, guarded):
+    if guarded == "studio-plates":
+        (work / guarded).touch()
+        guarded = "studio-auto"
     if guarded in STATION_CASES:
         (work / "standalone").write_text(guarded)
         if guarded == "standalone-blocked":
@@ -4204,6 +4230,7 @@ if __name__ == "__main__":
     for guarded in (
         *AUTOMATIC,
         *MATERIAL_CASES,
+        "studio-plates",
         *STATION_CASES,
         "reload-off",
         "colour",

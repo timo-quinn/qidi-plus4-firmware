@@ -107,6 +107,32 @@ def request(work, method, *, timeout=120, **params):
         return reply["result"]
 
 
+def job_lines(src, size):
+    """Require a single complete print lifecycle."""
+    first = last = None
+    total = 0
+    while True:
+        line = src.readline(65537)
+        if not line:
+            break
+        if len(line) > 65536 or not line.endswith(b"\n") or total + len(line) > size:
+            raise ValueError("Expected complete, bounded G-code lines")
+        command = line.decode("utf-8").split(";", 1)[0].strip().upper()
+        if command:
+            if first is None:
+                first = command.split()[0]
+            elif command.split()[0] == "PRINT_START" or last in (
+                "PRINT_END",
+                "END_PRINT",
+            ):
+                raise ValueError("Expected a single print lifecycle")
+            last = command
+        total += len(line)
+        yield line
+    if first != "PRINT_START" or last not in ("PRINT_END", "END_PRINT"):
+        raise ValueError("Require PRINT_START first and PRINT_END or END_PRINT last")
+
+
 def stage(work, source):
     """Freeze a new selection. The packaged plus4_job runs full SD preflight."""
     directory = work / "printer_data/gcodes"
@@ -123,30 +149,8 @@ def stage(work, source):
         with tempfile.NamedTemporaryFile(dir=directory, suffix=".gcode", delete=False) as out:
             path = Path(out.name)
             try:
-                first = last = None
-                while True:
-                    line = src.readline(65537)
-                    if not line:
-                        break
-                    if (
-                        len(line) > 65536
-                        or not line.endswith(b"\n")
-                        or out.tell() + len(line) > info.st_size
-                    ):
-                        raise ValueError("Expected complete, bounded G-code lines")
-                    command = line.decode("utf-8").split(";", 1)[0].strip().upper()
-                    if command:
-                        if first is None:
-                            first = command.split()[0]
-                        elif command.split()[0] == "PRINT_START" or last in (
-                            "PRINT_END",
-                            "END_PRINT",
-                        ):
-                            raise ValueError("Expected a single print lifecycle")
-                        last = command
+                for line in job_lines(src, info.st_size):
                     out.write(line)
-                if first != "PRINT_START" or last not in ("PRINT_END", "END_PRINT"):
-                    raise ValueError("Require PRINT_START first and PRINT_END or END_PRINT last")
                 after = os.fstat(src.fileno())
                 if out.tell() != info.st_size or (info.st_mtime_ns, info.st_ctime_ns) != (
                     after.st_mtime_ns,

@@ -20,10 +20,26 @@ from urllib.parse import urlsplit
 
 if __package__:
     from . import printctl
-    from .job_library import MAX_JOB, RESERVE, Assignment, Failure, consumables, validate_parts
+    from .job_library import (
+        MAX_JOB,
+        RESERVE,
+        Assignment,
+        Failure,
+        consumables,
+        studio_png,
+        validate_parts,
+    )
 else:
     import printctl
-    from job_library import MAX_JOB, RESERVE, Assignment, Failure, consumables, validate_parts
+    from job_library import (
+        MAX_JOB,
+        RESERVE,
+        Assignment,
+        Failure,
+        consumables,
+        studio_png,
+        validate_parts,
+    )
 
 
 def origin(value):
@@ -186,9 +202,10 @@ class Jobs:
 
     def plate_png(self, revision):
         with self.lock:
-            if self.preview and self.preview[0] == revision:
-                return self.preview[1]
-        raise Failure(404, "No matching remote preview")
+            if not self.preview or self.preview[0] != revision:
+                raise Failure(404, "No matching remote preview")
+            data = self.preview[1]
+        return studio_png(data)
 
     def status(self):
         with self.lock:
@@ -350,7 +367,10 @@ class Jobs:
                 path, (metadata, images) = server.prepare_file(path, self.mode, self.assignment)
                 if cover:
                     images.insert(0, cover)
-                png = next((data for _, _, data in images if data.startswith(b"\x89PNG")), None)
+                preview = next(
+                    (data for _, _, data in images if data.startswith(b"\x89PNG")),
+                    images[0][2] if images else None,
+                )
                 metadata.update(
                     filename=self.job["filename"],
                     uuid=uuid.uuid4().hex,
@@ -377,8 +397,8 @@ class Jobs:
                     remote.update(sample=latest["eventtime"], print_time=self.initial[3])
                     with self.lock:
                         self.check()
-                        if png:
-                            self.preview = (metadata["uuid"], png)
+                        if preview:
+                            self.preview = (metadata["uuid"], preview)
                         self.pending = False
 
                 self.check()
