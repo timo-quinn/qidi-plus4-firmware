@@ -52,6 +52,11 @@ class Catalog(NamedTuple):
     network_test: object = None
     more: object = None
     mqtt: object = None
+    restart_route: str = ""
+
+    @property
+    def system_route(self):
+        return self.diagnostics_route or self.restart_route
 
 
 def publish(
@@ -80,6 +85,7 @@ def publish(
     network_test=None,
     more=None,
     mqtt=None,
+    restart_route="",
 ):
     tool_lists = {} if job_mapping else None
 
@@ -142,6 +148,7 @@ def publish(
                 network_test,
                 more,
                 mqtt,
+                restart_route,
             ),
         ],
         ensure_ascii=False,
@@ -197,6 +204,9 @@ def read(work, status):
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.box_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.reload_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.diagnostics_route)
+            or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.restart_route)
+            or catalog.restart_route
+            and catalog.restart_route != catalog.system_route
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.manual_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.adjust_route)
             or not re.fullmatch(r"(?:tmp[a-z0-9_]{8})?", catalog.wifi_route)
@@ -319,6 +329,7 @@ class Browser:
         self.settings = BoxSettings()
         self.wifi = panel_wifi.View()
         self.mqtt = panel_mqtt.View()
+        self.restart_pending = None
         self.icons = panel_images.Icons()
 
     def select(self, catalog, name, revision):
@@ -1225,7 +1236,14 @@ def latency_lines(browser, catalog):
 
 
 def settings_lines(page, browser, catalog, widget):
-    if page == 32:
+    if page == 29:
+        yield f"vis b6,{int(bool(catalog.diagnostics_route and not browser.restart_pending))}"
+        restarts = bool(
+            catalog.restart_route and not browser.request and not browser.restart_pending
+        )
+        for button in (7, 8):
+            yield f"vis b{button},{int(restarts)}"
+    elif page == 32:
         # The base package and the paired HMI have different version numbers.
         yield "vis b6,0"
         yield "vis b7,0"
@@ -1504,7 +1522,7 @@ def browse(
         session.home = None
         session.browser = Browser()
         if settings_page:
-            session.browser.route = catalog.adjust_route if adjusting else catalog.diagnostics_route
+            session.browser.route = catalog.adjust_route if adjusting else catalog.system_route
             session.browser.panel = status["plus4_panel"]["instance"]
         destination = settings_page or (materials_page if box_page else 4)
         if home_selection:
@@ -1578,8 +1596,8 @@ def browse(
             (catalog.adjust_route and catalog.adjust_route == session.browser.route)
             if adjusting
             else (
-                (catalog.diagnostics_route or catalog.network or catalog.more)
-                and catalog.diagnostics_route == session.browser.route
+                (catalog.system_route or catalog.network or catalog.more)
+                and catalog.system_route == session.browser.route
                 and (source != 33 or catalog.more)
                 and (source != 62 or catalog.network)
                 and (
@@ -1616,7 +1634,7 @@ def browse(
         and source in (105, 106)
         and (
             widget in (0, 3, 4, 34, 35)
-            or (widget == 2 and bool(catalog.diagnostics_route))
+            or (widget == 2 and bool(catalog.system_route))
             or (widget == 5 and catalog.more is not None)
         )
     )
@@ -1639,7 +1657,11 @@ def browse(
     tab = settings_valid and (
         network_tab
         or (adjusting and source not in (15, 16))
-        or (source in (*SETTINGS_TABS.values(), 63) and not session.browser.request)
+        or (
+            source in (*SETTINGS_TABS.values(), 63)
+            and not session.browser.request
+            and not session.browser.restart_pending
+        )
     )
     controls = tab and widget == 34
     if (
@@ -1791,7 +1813,7 @@ def browse(
         elif tab and widget in SETTINGS_TABS:
             target = SETTINGS_TABS[widget]
             if (
-                (target != 29 or catalog.diagnostics_route)
+                (target != 29 or catalog.system_route)
                 and (target != 62 or catalog.network)
                 and (target != 33 or catalog.more)
             ):
@@ -1828,12 +1850,37 @@ def browse(
                     catalog.more,
                 ]
         elif source == 29:
-            if browser.request:
+            if browser.restart_pending:
+                if (
+                    catalog.response == [browser.restart_pending, "declined"]
+                    or session.stamp >= browser.until
+                ):
+                    browser.restart_pending = None
+            elif browser.request:
                 if catalog.response[:1] == [browser.request]:
                     page = 51 if catalog.response[1:] == ["accepted"] else 52
                 elif session.stamp >= browser.until:
                     page = 52
-            elif report.get("widget") == 6 and status["plus4_handover"].get("panel") == "connected":
+            elif (
+                widget in (7, 8)
+                and catalog.restart_route
+                and status["plus4_handover"].get("panel") == "connected"
+            ):
+                browser.restart_pending = uuid.uuid4().hex
+                browser.until = session.stamp + 10
+                route = catalog.restart_route
+                message = [
+                    browser.restart_pending,
+                    session.stamp,
+                    browser.panel,
+                    "panel-restart",
+                    "restart" if widget == 7 else "firmware_restart",
+                ]
+            elif (
+                catalog.diagnostics_route
+                and widget == 6
+                and status["plus4_handover"].get("panel") == "connected"
+            ):
                 browser.request = uuid.uuid4().hex
                 browser.until = session.stamp + 10
                 send_box(

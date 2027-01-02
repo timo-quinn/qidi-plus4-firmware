@@ -1468,7 +1468,7 @@ def _cycle(session, port, work, stop):
                 and (not box or panel_files.material_page(current["status"]))
                 and (not network or catalog.network)
                 and (not adjust or catalog.adjust_route)
-                and (not settings or catalog.diagnostics_route or catalog.network or catalog.more)
+                and (not settings or catalog.system_route or catalog.network or catalog.more)
             ):
                 page = None
                 if adjust:
@@ -1476,7 +1476,7 @@ def _cycle(session, port, work, stop):
                 elif network:
                     page = 62
                 elif settings:
-                    page = 29 if catalog.diagnostics_route else 33 if catalog.more else 32
+                    page = 29 if catalog.system_route else 33 if catalog.more else 32
                 session.controls_view = None
                 return panel_files.browse(
                     session,

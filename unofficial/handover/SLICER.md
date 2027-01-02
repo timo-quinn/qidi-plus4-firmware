@@ -2306,12 +2306,12 @@ verify the physical display's response framing or RAM capacity.
 
 ### Settings tabs on the 2.1.3 panel
 
-Enable USB diagnostics, More or the network view to open Settings from
-idle Home. The first enabled option in that order determines whether
-System, More or the version display opens first. From these tabs you
-can return Home, open Controls or browse Files. Only an enabled feature
+Enable USB diagnostics or [panel restarts](#restarts-from-the-213-panel)
+to open Settings on System from idle Home. Otherwise Settings opens on
+More if enabled, or on the version display if only Network is enabled.
+From these tabs you can return Home, open Controls or browse Files. Only an enabled feature
 opens its corresponding Network or System tab. Wait for an outstanding
-export to finish before changing tabs.
+export or restart request to finish before changing tabs.
 
 The Update tab shows the independent base package version. It does
 not report a companion revision, identify the installed panel resource
@@ -2386,7 +2386,7 @@ The panel uses the bridge host's addresses, so run it on the printer.
 From idle Home, tap the network icon. Page 62 shows the first selected
 non-link-local IPv4 address for Wi-Fi or Ethernet. `NULL` means there is
 no usable address for the selected interface. Buttons 6 and 7 change
-the view only. Home returns to page 3. With diagnostic export enabled,
+the view only. Home returns to page 3. With diagnostic export or panel restarts enabled,
 the System and Network tabs switch between pages 29 and 62.
 
 The 2.1.3 `go_to_network` routine at `0x6286cc` opens page 62.
@@ -2485,6 +2485,35 @@ the [supplicant tests](../tests/test_panel_wifi.py) use local datagrams.
 Physical keyboard framing, radio association, DHCP and reboot persistence
 still need bench verification.
 
+### Restarts from the 2.1.3 panel
+
+To allow anyone at the connected panel to request a restart, add
+`--control --library /private/jobs --panel-restarts` to the bridge
+on a commissioned printer. Use a persistent private library.
+API callers need their own [client restart permission](#service-and-host-maintenance).
+The panel option grants no host power, software update or USB access.
+
+From idle Home, open Settings → System. Press once. Widget 7 requests
+a Klipper restart. Widget 8 requests a firmware restart, which runs the
+Klipper controller restart sequence without installing firmware. The
+2.1.3 xindi export maps these buttons in `decompiled.c` lines 158246–158307
+and sends the corresponding commands in lines 42069–42118.
+
+Both operations require a ready, cold, idle printer with no selected file.
+The bridge checks ownership. Under the command lock, Klipper checks the
+original touch time, panel and service identities, job state, motion,
+heater readings and Box activity again. A pending request hides the
+buttons. If the bridge declines or the acknowledgement times out,
+the buttons can reappear. Check actual printer state before trying again.
+There is no automatic retry. The error and shutdown screen (30) remains
+unsupported.
+
+After acceptance the bridge waits for a new instance with the expected
+predecessor, profile and restart reason. Reconnect clients after the
+bridge reopens. The packaged `panel-restarts` scenario checks both
+operations with simulated controllers and a replayed display. Test actual
+controller reset, screen reconnection and supervision on a dedicated bench.
+
 ### USB diagnostics from the 2.1.3 panel
 
 To enable export, add `--control --panel-diagnostics /media/PLUS4`
@@ -2507,7 +2536,8 @@ aggregate job outcomes, storage, Box, recording and MQTT status, local
 notice titles and any enabled network counters. Review reports before
 sharing them. The export excludes filenames, raw logs, account data,
 network addresses and credentials. It performs no external network test.
-The stock reset and restart buttons on that page remain inactive. This export does not require `--panel-start` or `--manual`.
+Export alone leaves both restart buttons disabled. This export does not
+require `--panel-start` or `--manual`.
 
 The 2.1.3 `xindi` click handler dispatches widget 6 on pages 29 and 30
 to `print_log` and widget 0 on pages 51 and 52 to Home.

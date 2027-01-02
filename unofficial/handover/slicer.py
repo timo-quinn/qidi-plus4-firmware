@@ -614,6 +614,7 @@ class Server(ThreadingHTTPServer):
         agent_requests=(),
         accounts=False,
         client_restarts=False,
+        panel_restarts=False,
         host_power=False,
         user_services=(),
         update_state=None,
@@ -639,9 +640,10 @@ class Server(ThreadingHTTPServer):
         if manual_controls and not control:
             raise ValueError("Manual gestures require control mode")
         self.agent_requests = set()
-        if client_restarts and not (control and library):
-            raise ValueError("Client restarts require control and a persistent library")
+        if (client_restarts or panel_restarts) and not (control and library):
+            raise ValueError("Client and panel restarts require control and a persistent library")
         self.client_restarts = client_restarts
+        self.panel_restarts = panel_restarts
         if (user_services or host_power) and not control:
             raise ValueError("Host controls require control mode")
         self.user_services = set(user_services)
@@ -797,6 +799,7 @@ class Server(ThreadingHTTPServer):
         self.wifi = panel_wifi.Controller(work, wifi_save, forget=wifi_forget) if wifi else None
         self.panel_socket = (
             panel_more
+            or panel_restarts
             or panel_mqtt
             or panel_network_test is not None
             or panel_pairing is not None
@@ -1033,6 +1036,7 @@ class Server(ThreadingHTTPServer):
                 box_route=Path(self.inbox.name).name if self.panel_box_service else "",
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
+                restart_route=Path(self.inbox.name).name if self.panel_restarts else "",
                 network=addresses,
                 icons=bool(self.pictures and self.pictures.icons),
                 job_mapping=self.job_mapping and self.panel_start,
@@ -1110,6 +1114,20 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action == "panel-restart":
+            require(
+                self.panel_restarts
+                and len(args) == 1
+                and args[0] in ("restart", "firmware_restart")
+                and stamp > self.panel_stamp
+            )
+            with self.exclusive():
+                _report, info = self.maintenance_state()
+                status = self.check_panel(panel, stamp, permission=self.panel_restarts)
+                require(status["plus4_handover"].get("panel") == "connected")
+                self.panel_stamp = stamp
+                self.request_restart(args[0], info["profile"], stamp, panel=panel)
+            return
         if action in ("mqtt-connect", "mqtt-disconnect", "mqtt-region"):
             require(self.panel_mqtt and len(args) == 2 and stamp > self.panel_stamp)
             status = self.check_panel(panel, stamp, permission=True)
@@ -2178,6 +2196,37 @@ class Server(ThreadingHTTPServer):
             raise Failure(503, "Unknown host power state. Check supervisor locally") from None
         return "ok"
 
+    def maintenance_state(self):
+        if self.restarting or self.power_pending or self.closing.is_set():
+            raise Failure(409, "Restart already requested")
+        report = self.snapshot()
+        if report["status"]["print_stats"]["state"] not in ("standby", "complete", "cancelled"):
+            raise Failure(409, "Print job active")
+        info = printctl.request(self.work, "plus4/ownership", action="inspect", timeout=3)
+        if info.get("idle") is not True or info.get("sealed") is not False:
+            raise Failure(409, "Expected a cold idle print service")
+        return report, info
+
+    def request_restart(self, reason, profile, stamp, *, panel=None):
+        if reason:
+            result = printctl.request(
+                self.work,
+                "plus4/panel_restart" if panel else "plus4/restart",
+                instance=self.instance,
+                reason=reason,
+                sample=stamp,
+                profile=profile,
+                timeout=5,
+                **({"panel": panel} if panel else {}),
+            )
+            if result != {"accepted": reason}:
+                raise Failure(503, "Verify printer state before retrying")
+        self.restarting = (self.instance, profile, reason)
+        # Allow the caller time to receive acceptance before reopening the bridge.
+        timer = threading.Timer(0.5, self.shutdown)
+        timer.daemon = True
+        timer.start()
+
     def maintenance(self, path, params, caller):
         if not (self.control and caller and caller.admin):
             raise Failure(403, "Operator API key required")
@@ -2202,14 +2251,7 @@ class Server(ThreadingHTTPServer):
         if not update and not service and not (self.host_power if power else self.client_restarts):
             raise Failure(403, "Maintenance operation disabled")
         with self.exclusive():
-            if self.restarting or self.power_pending or self.closing.is_set():
-                raise Failure(409, "Restart already requested")
-            report = self.snapshot()
-            if report["status"]["print_stats"]["state"] not in ("standby", "complete", "cancelled"):
-                raise Failure(409, "Print job active")
-            info = printctl.request(self.work, "plus4/ownership", action="inspect", timeout=3)
-            if info.get("idle") is not True or info.get("sealed") is not False:
-                raise Failure(409, "Expected a cold idle print service")
+            report, info = self.maintenance_state()
             if update:
                 return self.updates.apply(
                     path.rsplit("/", 1)[1],
@@ -2224,25 +2266,8 @@ class Server(ThreadingHTTPServer):
                 return "ok"
             if power:
                 return self.power_request(path, info["profile"], report["eventtime"])
-            reason = None
-            if path != "/server/restart":
-                reason = path.rsplit("/", 1)[1]
-                result = printctl.request(
-                    self.work,
-                    "plus4/restart",
-                    instance=self.instance,
-                    reason=reason,
-                    sample=report["eventtime"],
-                    profile=info["profile"],
-                    timeout=5,
-                )
-                if result != {"accepted": reason}:
-                    raise Failure(503, "Verify printer state before retrying")
-            self.restarting = (self.instance, info["profile"], reason)
-            # Give the HTTP or WebSocket caller time to receive acceptance.
-            timer = threading.Timer(0.5, self.shutdown)
-            timer.daemon = True
-            timer.start()
+            reason = None if path == "/server/restart" else path.rsplit("/", 1)[1]
+            self.request_restart(reason, info["profile"], report["eventtime"])
             return "ok"
 
     def invoke(self, method, path, params, *, studio=False, caller=None):
@@ -3596,6 +3621,11 @@ def main():
         help="Allow API-key clients to power off or reboot a cold idle host",
     )
     parser.add_argument(
+        "--panel-restarts",
+        action="store_true",
+        help="Allow the connected 2.1.3 panel to request cold idle Klippy and controller restarts",
+    )
+    parser.add_argument(
         "--client-restarts",
         action="store_true",
         help="Allow API-key clients to restart this bridge and cold idle Klippy",
@@ -3769,6 +3799,7 @@ def serve(args, work, key, expected):
         work,
         key,
         client_restarts=args.client_restarts,
+        panel_restarts=args.panel_restarts,
         user_services=args.user_service,
         update_state=args.update_state,
         host_power=args.host_power,

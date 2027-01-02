@@ -1704,7 +1704,7 @@ def register(printer, profile):
             }
         )
 
-    def restart(req, *, power=False):
+    def restart(req, *, power=False, from_panel=False):
         # Re-enter Klippy's own main loop. Exiting the service would invoke
         # the resident supervisor's rollback path.
         nonlocal sealed, power_ticket
@@ -1716,6 +1716,15 @@ def register(printer, profile):
             colour = getattr(device, "colours", None)
             loader = getattr(device, "loader", None)
             reason = "hold" if power else req.get_str("reason")
+            if from_panel:
+                now = printer.get_reactor().monotonic()
+                if (
+                    device.panel != "2.1.3"
+                    or device.state != "connected"
+                    or printer.lookup_object("plus4_panel").get_status(now)
+                    != {"profile": "2.1.3", "instance": req.get_str("panel"), "job": 0}
+                ):
+                    raise req.error("Restart panel changed")
             if (
                 (not power and reason not in ("restart", "firmware_restart"))
                 or req.get_str("instance") != device.instance
@@ -1903,6 +1912,9 @@ def register(printer, profile):
     printer.lookup_object("gcode").register_command("TIMELAPSE_TAKE_FRAME", frame)
     printer.lookup_object("webhooks").register_endpoint("plus4/ownership", ownership)
     printer.lookup_object("webhooks").register_endpoint("plus4/restart", restart)
+    printer.lookup_object("webhooks").register_endpoint(
+        "plus4/panel_restart", lambda req: restart(req, from_panel=True)
+    )
     printer.lookup_object("webhooks").register_endpoint(
         "plus4/hold_power", lambda req: restart(req, power=True)
     )

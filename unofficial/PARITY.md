@@ -35,7 +35,7 @@ or establish that the stock configuration enables every listed module.
 | [Announcement feeds](handover/SLICER.md#printer-announcements) | Add, remove and refresh HTTPS subscriptions, recover the cache and retain local incidents independently. |
 | [Local accounts](handover/SLICER.md#local-accounts) | Create, list, identify, reset, change passwords and delete accounts. Exercise login, refresh, logout and revocation over HTTP, WebSockets and the camera stream. |
 | [Optional power and WLED controls](handover/SLICER.md#case-light-and-wled) | Case-light output through a Klipper device and WLED status and commands through a loopback HTTPS fixture. |
-| [Service and host maintenance](handover/SLICER.md#service-and-host-maintenance) | Packaged bridge, Klippy and firmware restarts, service and host power requests with simulated system commands, supervisor lock transfer and refusal cases. |
+| [Service and host maintenance](handover/SLICER.md#service-and-host-maintenance) | Packaged bridge, Klippy and firmware restarts, service and host power requests with simulated system commands, supervisor lock transfer and refusal cases. [System page 29](handover/SLICER.md#restarts-from-the-213-panel) requested both cold restarts in packaged Klippy with synthetic controllers. Error-page recovery and physical controller reconnection remain unverified. |
 | [Local update manager](handover/SLICER.md#local-update-manager) | Status, component and full updates and recovery against an installer fixture. Version mismatches and unconfigured installer units fail. |
 
 The inventory covers method names referenced by one client. It excludes

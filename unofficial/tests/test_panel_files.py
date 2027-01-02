@@ -108,6 +108,10 @@ def replay(tmp_path, monkeypatch, request):
     adjust = getattr(request, "param", False) == "adjust"
     manual = getattr(request, "param", False) == "manual"
     logs = getattr(request, "param", False) == "logs"
+    restarts = getattr(request, "param", False) == "restarts"
+    if restarts:
+        (tmp_path / "library").mkdir(mode=0o700)
+        status["plus4_handover"]["panel"] = "connected"
     level = getattr(request, "param", False) == "level"
     more = getattr(request, "param", None) == "more"
     if more:
@@ -128,7 +132,9 @@ def replay(tmp_path, monkeypatch, request):
         panel_chime=more,
         panel_thumbnails=pictures,
         panel_file_icons=icons,
-        control=control or box or reload_control or logs or manual or adjust or wifi,
+        control=control or box or reload_control or logs or manual or adjust or wifi or restarts,
+        panel_restarts=restarts,
+        library=tmp_path / "library" if restarts else None,
         wifi=wifi,
         wifi_forget=wifi,
         panel_network=wifi,
@@ -1533,6 +1539,64 @@ def test_export_diagnostics_from_confirmed_settings_page(replay, tmp_path, monke
 def test_diagnostics_unavailable_by_default(replay):
     tick, _, _ = replay
     assert tick(3, 37)[0] == 3
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["restarts"], indirect=True)
+@pytest.mark.parametrize("widget,reason", [(7, "restart"), (8, "firmware_restart")])
+@pytest.mark.parametrize("case", ["ok", "warm", "stale", "changed", "sealed"])
+def test_panel_restart_is_local_and_cold(replay, monkeypatch, widget, reason, case):
+    tick, server, status = replay
+    calls = []
+    original = printctl.request
+
+    def check(work, method, **options):
+        if method == "plus4/ownership":
+            if case == "changed":
+                status["plus4_panel"]["instance"] = "d" * 32
+            return {"idle": case != "warm", "sealed": case == "sealed", "profile": "0" * 64}
+        if method == "plus4/panel_restart":
+            calls.append(options)
+            return {"accepted": options["reason"]}
+        return original(work, method, **options)
+
+    monkeypatch.setattr(printctl, "request", check)
+    monkeypatch.setattr(server, "shutdown", lambda: None)
+    page, frames = tick(3, 37, 29)
+    assert page == 29 and b"vis b6,0" in frames and b"vis b7,1" in frames and b"vis b8,1" in frames
+    assert tick(29, 6)[0] == 29 and not server.panel_response
+    assert not server.client_restarts
+    with pytest.raises(slicer.Failure):
+        server.invoke("POST", "/printer/restart", {}, caller=SimpleNamespace(admin=True))
+    if case == "stale":
+        server.panel_stamp = 999
+    assert tick(29, widget)[0] == 29
+    assert reply(server) == ("accepted" if case == "ok" else "declined")
+    if case == "ok":
+        assert calls == [
+            {
+                "instance": "a" * 32,
+                "profile": "0" * 64,
+                "panel": "c" * 32,
+                "reason": reason,
+                "sample": 14,
+                "timeout": 5,
+            }
+        ]
+        assert server.restarting == ("a" * 32, "0" * 64, reason)
+        assert tick(29, widget)[0] == 29
+        assert len(calls) == 1
+    else:
+        assert not calls and not server.restarting
+        if case != "changed":
+            server.refresh_panel()
+            assert tick(29)[0] == 29
+
+
+def test_panel_restart_requires_explicit_control_and_library(tmp_path):
+    for opts in ({"control": True}, {"library": tmp_path}):
+        with pytest.raises(ValueError, match="restart"):
+            slicer.Server(tmp_path, "a" * 64, port=0, panel_restarts=True, **opts)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux media and panel socket")

@@ -1163,7 +1163,8 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
-    if (work / "client-restarts").exists():
+    panel_restarts = (work / "panel-restarts").exists()
+    if panel_restarts or (work / "client-restarts").exists():
         import http.client
 
         from .slicer import Server, wait_restart
@@ -1171,33 +1172,58 @@ def exercise(work, process, guarded):
         library = work / "library"
         library.mkdir(mode=0o700)
         expected = None
-        for endpoint in ("server/restart", "printer/restart", "printer/firmware_restart", None):
+        endpoints = ["printer/restart", "printer/firmware_restart", None]
+        if not panel_restarts:
+            endpoints.insert(0, "server/restart")
+        for endpoint in endpoints:
             with Server(
                 work,
                 "e" * 64,
                 control=True,
                 port=0,
                 library=library,
-                client_restarts=True,
+                client_restarts=not panel_restarts,
+                panel_restarts=panel_restarts,
                 expected_instance=expected,
             ) as server:
                 if not endpoint:
                     assert server.snapshot()["status"]["webhooks"]["state"] == "ready"
-                    print("Verified cold bridge, Klippy and firmware restart sequence", flush=True)
+                    if panel_restarts:
+                        session = accessories.panel_session()
+                        assert panel_cycle(work, session, 3)["page"] == 3
+                        print(
+                            "Verified panel Klippy and firmware restarts and return Home",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            "Verified cold bridge, Klippy and firmware restart sequence", flush=True
+                        )
                     return
                 thread = threading.Thread(target=server.serve_forever, args=(0.02,))
                 thread.start()
                 conn = http.client.HTTPConnection(*server.server_address, timeout=10)
                 try:
-                    conn.request(
-                        "POST",
-                        "/" + endpoint,
-                        b"{}",
-                        {"X-Api-Key": "e" * 64, "Content-Type": "application/json"},
-                    )
-                    response = conn.getresponse()
-                    body = response.read()
-                    assert response.status == 200, (endpoint, body)
+                    if panel_restarts:
+                        session = accessories.panel_session()
+                        server.refresh_panel()
+                        assert panel_cycle(work, session, 3)["page"] == 3
+                        assert panel_cycle(work, session, 3, 37, 29)["page"] == 29
+                        button = 7 if endpoint == "printer/restart" else 8
+                        assert panel_cycle(work, session, 29, button)["page"] == 29
+                        wait(lambda: server.panel_response)
+                        assert server.panel_response[1] == "accepted", server.panel_response
+                        assert server.restarting[2] == endpoint.split("/")[1]
+                    else:
+                        conn.request(
+                            "POST",
+                            "/" + endpoint,
+                            b"{}",
+                            {"X-Api-Key": "e" * 64, "Content-Type": "application/json"},
+                        )
+                        response = conn.getresponse()
+                        body = response.read()
+                        assert response.status == 200, (endpoint, body)
                     thread.join(3)
                     assert not thread.is_alive()
                 finally:
@@ -3587,7 +3613,7 @@ def simulate(payload, work, guarded):
             "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
         },
     }
-    if guarded == "client-restarts":
+    if guarded in ("client-restarts", "panel-restarts"):
         (work / guarded).touch()
         guarded = False
     if guarded == "dashboard-tune":
@@ -3610,6 +3636,7 @@ def simulate(payload, work, guarded):
         (work / name).exists()
         for name in (
             "panel-warmup",
+            "panel-restarts",
             "panel-level",
             "panel-resume",
             "dashboard-tune",
@@ -4053,6 +4080,7 @@ if __name__ == "__main__":
         "dashboard-cancel",
         "dashboard-manual",
         "client-restarts",
+        "panel-restarts",
         "dashboard-level",
         "dashboard-tune",
         "panel-warmup",
