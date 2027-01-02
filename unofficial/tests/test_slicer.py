@@ -766,6 +766,140 @@ def test_uncertain_claim_survives_restart(client, tmp_path):
         assert calls == [("start", JOB)]
 
 
+def fluidd_session(server, name="QIDI Tech"):
+    stream = slicer.bridge_rpc.Session(server, live=True)
+    stream.call(
+        "server.connection.identify",
+        {"client_name": name, "type": "web", "version": "1.30.4", "url": "https://example.invalid"},
+    )
+    return stream
+
+
+def finish_history(status, number=0, state="complete"):
+    status["print_stats"].update(
+        filename=f"tmp{number}.gcode",
+        state=state,
+        total_duration=10,
+        print_duration=5,
+        filament_used=2,
+    )
+
+
+def test_fluidd_plate_reprint_history_and_events(client):
+    request, calls, status, server = client
+    archive, second, png = multi_archive()
+    assert (
+        request("/server/files/upload", upload(archive, "pair.3mf", path="parts", plateindex=10))[0]
+        == 201
+    )
+    name = "parts/pair.3mf"
+    fluidd = fluidd_session(server)
+    other = fluidd_session(server, "Other")
+    for stream in (fluidd, other):
+        server.events.connect(stream)
+    assert request("/printer/print/start", {"filename": name, "plateindex": 2})[0] == 200
+    finish_history(status, state="printing")
+    [first] = fluidd.call("server.history.list", {})["jobs"]
+    label = first["filename"]
+    assert label.startswith(name + " [Plate 2, ") and first["metadata"]["filename"] == name
+    assert request(
+        "/server/files/gcodes/parts/" + first["metadata"]["thumbnails"][0]["relative_path"]
+    ) == (200, png)
+    finish_history(status, state="cancelled")
+    done = fluidd.call("server.history.get_job", {"uid": first["job_id"]})["job"]
+    assert done["filename"] == label and done["status"] == "cancelled"
+    for stream, expected in ((fluidd, label), (other, name)):
+        events = [
+            e["params"][0]
+            for e in stream.notifications()
+            if e["method"] == "notify_history_changed"
+        ]
+        assert [e["action"] for e in events] == ["added", "finished"]
+        assert all(e["job"]["filename"] == expected for e in events)
+    assert request("/server/history/list")[1]["result"]["jobs"][0]["filename"] == name
+    assert other.call("server.history.list", {})["jobs"][0]["filename"] == name
+    assert fluidd.call("printer.print.start", {"filename": label}) == "ok"
+    assert calls == [("start", second)] * 2
+    assert fluidd.call("printer.print.start", {"filename": name}) == "ok"
+    assert calls[-1] == ("start", JOB)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "replace",
+        "rename",
+        "delete",
+        "correct",
+        "tamper",
+        "override",
+        "busy",
+        "readonly",
+        "mapping_off",
+        "lane_missing",
+        "corrupt",
+    ],
+)
+def test_fluidd_plate_reprint_refuses_stale_selection(client, change):
+    request, calls, status, server = client
+    status["plus4_handover"].update(lanes=[0, 1], colour={"automatic": True})
+    server.job_mapping = True
+    stream = io.BytesIO()
+    data = JOB.replace(b"M83", b"T1\nT0")
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("Metadata/plate_1.gcode", JOB)
+        archive.writestr("Metadata/plate_2.gcode", data)
+    body = upload(stream.getvalue(), "pair.3mf")
+    assert request("/server/files/upload", body)[0] == 201
+    assert (
+        request(
+            "/printer/print/start", {"filename": "pair.3mf", "plateindex": 2, "consumable": [1, 0]}
+        )[0]
+        == 200
+    )
+    finish_history(status)
+    fluidd = fluidd_session(server)
+    [row] = fluidd.call("server.history.list", {})["jobs"]
+    label = row["filename"]
+    assert "Plate 2" in label and "T0=1B" in label
+    assert fluidd.call("printer.print.start", {"filename": label}) == "ok"
+    assert calls == [("start-auto", data.replace(b"T1\nT0", b"T0\nT1"))] * 2
+    args = {"filename": label}
+    if change == "replace":
+        assert request("/server/files/upload", body)[0] == 201
+    elif change == "rename":
+        assert (
+            request(
+                "/server/files/move", {"source": "gcodes/pair.3mf", "dest": "gcodes/other.3mf"}
+            )[0]
+            == 200
+        )
+    elif change == "delete":
+        assert request("/server/history/job?uid=" + row["job_id"], method="DELETE")[0] == 200
+    elif change == "correct":
+        server.history.update(
+            {"job_id": row["job_id"], "update_fields": "filename", "update_value": "other.gcode"}
+        )
+    elif change == "tamper":
+        args["filename"] = label.replace("Plate 2", "Plate 1")
+    elif change == "override":
+        args["plateindex"] = 1
+    elif change == "busy":
+        status["print_stats"]["state"] = "paused"
+    elif change == "readonly":
+        server.control = False
+    elif change == "mapping_off":
+        server.job_mapping = False
+    elif change == "lane_missing":
+        status["plus4_handover"]["lanes"] = [0, 2]
+    else:
+        with server.library.connect() as db:
+            db.execute("UPDATE plate_chunks SET data=?", (b"M0\n",))
+    with pytest.raises(slicer.Failure):
+        fluidd.call("printer.print.start", args)
+    assert len(calls) == 2
+
+
 def test_history_tracks_real_print_state_and_upload_revision(client):
     request, calls, status, server = client
     base = "/server/history/"
@@ -3284,6 +3418,195 @@ def material_client(client, tmp_path):
     )
     status["plus4_handover"].update(slot="slot1", preparation={"phase": "idle"})
     return client
+
+
+@pytest.fixture
+def fluidd_box(material_client, tmp_path):
+    request, _, state, server = material_client
+    source = tmp_path / "client.cfg"
+    source.write_text(
+        CATALOG.replace("0 = Example", "1 = Example")
+        .replace("2 = #112233", "2 = #112233\n3 = #ABCDEF")
+        .replace(
+            "[fila2]",
+            """[fila3]
+filament = Matte PLA
+type = PLA
+min_temp = 185
+max_temp = 230
+box_min_temp = 0
+box_max_temp = 0
+
+[fila2]""",
+        )
+    )
+    server.catalog = server.box_view.catalog = slicer.dashboard.Catalog(source)
+    server.job_mapping = True
+    state["plus4_handover"].update(
+        lanes=[1, 2],
+        colour={"automatic": True},
+        reader_labels={
+            "1": {"counter": 1, "material": 2, "color": 2},
+            "2": {"counter": 3, "material": 2, "color": 3},
+        },
+    )
+    state["plus4_box box1"]["path_changes"] = 0
+    job = (
+        b"; filament_type = PLA;PLA\n; filament_colour = #ABCDEF;#112233\n; used_extruders = 9\n"
+        + JOB.replace(b"M83", b"T1\nT0")
+    )
+    assert request("/server/files/upload", upload(job, "colour.gcode", path="parts"))[0] == 201
+    client = fluidd_session(server)
+    [file] = client.call(
+        "server.files.get_directory", {"root": "gcodes", "path": "gcodes/parts", "extended": True}
+    )["files"]
+    assert file["used_extruders"] == [0, 1] and file["preset_colours"] == ["#ABCDEF", "#112233"]
+    assert server.library.metadata("parts/colour.gcode")["used_extruders"] == "9"
+    assert "save_variables" in client.call("printer.objects.list", {})["objects"]
+    status = client.call(
+        "printer.objects.subscribe",
+        {"objects": {"save_variables": ["variables"], "box_stepper slot1": None}},
+    )["status"]
+    public = status["save_variables"]["variables"]
+    assert public["box_count"] == public["enable_box"] == 1
+    assert public["filament_slot1"] == 2 and public["color_slot2"] == 3
+    assert status["box_stepper slot1"] == {"runout_button": 0}
+    return client, job
+
+
+FLUIDD_PICK = (
+    "SAVE_VARIABLE VARIABLE=value_t0 VALUE=\"'slot2'\"\n"
+    "SAVE_VARIABLE VARIABLE=value_t1 VALUE=\"'slot1'\""
+)
+
+
+def test_fluidd_slot_picker_only_for_identified_stock_dashboard(fluidd_box, material_client):
+    stream, _ = fluidd_box
+    _, calls, _, server = material_client
+    name = {"filename": "parts/colour.gcode"}
+    other = fluidd_session(server, "Fluidd")
+    assert "save_variables" not in other.call("printer.objects.list", {})["objects"]
+    assert other.call("server.files.metadata", name)["used_extruders"] == "9"
+    assert stream.call("server.files.metadata", name)["used_extruders"] == [0, 1]
+    with pytest.raises(slicer.Failure):
+        other.call("printer.gcode.script", {"script": FLUIDD_PICK})
+    assert not calls
+
+
+def test_fluidd_slot_picker_rechecks_before_dispatch(fluidd_box, material_client, monkeypatch):
+    stream, _ = fluidd_box
+    _, calls, state, _ = material_client
+    operate = printctl.operate
+
+    def changed(*args, **kwargs):
+        state["plus4_box box1"]["path_changes"] += 2
+        operate(*args, **kwargs)
+
+    monkeypatch.setattr(printctl, "operate", changed)
+    stream.call("printer.gcode.script", {"script": FLUIDD_PICK})
+    with pytest.raises(slicer.Failure, match="Check Box"):
+        stream.call("printer.print.start", {"filename": "parts/colour.gcode"})
+    assert not calls
+
+
+def test_fluidd_slot_picker_one_start_per_connection(fluidd_box, material_client):
+    stream, job = fluidd_box
+    request, calls, _, server = material_client
+    start = {"filename": "parts/colour.gcode"}
+    assert "save_variables" not in request("/printer/objects/list")[1]["result"]["objects"]
+    assert stream.call("printer.gcode.script", {"script": FLUIDD_PICK}) == "ok"
+    with pytest.raises(slicer.Failure):
+        fluidd_session(server).call("printer.print.start", start)
+    assert not calls
+    assert stream.call("printer.print.start", start) == "ok"
+    with pytest.raises(slicer.Failure):
+        stream.call("printer.print.start", start)
+    assert calls == [("start-auto", job.replace(b"T1\nT0", b"T0\nT1"))]
+    assert server.history.selection("tmp0.gcode")["consumable"] == [2, 1]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "stale",
+        "expired",
+        "extra",
+        "duplicate",
+        "invalid",
+        "unavailable",
+        "missing",
+        "changed",
+        "replaced",
+        "new_sensor",
+        "wrong_file",
+        "disabled",
+    ],
+)
+def test_fluidd_slot_picker_fail_closed(fluidd_box, material_client, change, monkeypatch):
+    stream, job = fluidd_box
+    request, calls, state, server = material_client
+    box = state["plus4_box box1"]
+    script = FLUIDD_PICK
+    name = "parts/colour.gcode"
+    if change == "extra":
+        script += "\nG28"
+    elif change == "invalid":
+        script = script.replace("slot1", "slot16")
+    elif change == "duplicate":
+        script = script.replace("t1", "t0")
+    elif change == "unavailable":
+        script = script.replace("slot1", "slot3")
+    elif change == "missing":
+        script = script.splitlines()[0]
+    elif change == "stale":
+        box["motion_edges"] += 1
+    if change in ("extra", "duplicate", "invalid", "unavailable", "stale"):
+        with pytest.raises(slicer.Failure):
+            stream.call("printer.gcode.script", {"script": script})
+    else:
+        assert stream.call("printer.gcode.script", {"script": script}) == "ok"
+    if change == "expired":
+        monkeypatch.setattr(slicer.box_view, "time", SimpleNamespace(monotonic=lambda: 10**12))
+    elif change == "changed":
+        box["motion_edges"] += 1
+    elif change == "new_sensor":
+        box["lane_changes"][1] += 1
+    elif change == "replaced":
+        assert request("/server/files/upload", upload(job, "colour.gcode", path="parts"))[0] == 201
+    elif change == "wrong_file":
+        name = "other.gcode"
+        assert request("/server/files/upload", upload(job, name))[0] == 201
+    elif change == "disabled":
+        server.job_mapping = False
+    with pytest.raises(slicer.Failure):
+        stream.call("printer.print.start", {"filename": name})
+    assert not calls
+
+
+@pytest.mark.parametrize("attempt", ["history", "maintenance", "invalid_script", "relabeled"])
+def test_fluidd_slot_picker_invalidates_old_choice(fluidd_box, material_client, attempt):
+    stream, _ = fluidd_box
+    _, calls, _, server = material_client
+    start = {"filename": "parts/colour.gcode"}
+    assert stream.call("printer.gcode.script", {"script": FLUIDD_PICK}) == "ok"
+    if attempt == "history":
+        with pytest.raises(slicer.Failure):
+            stream.call("printer.print.start", {"filename": "parts/stale [Plate 1, run 000001]"})
+    elif attempt == "maintenance":
+        server.restarting = True
+        with pytest.raises(slicer.Failure):
+            stream.call("printer.print.start", start)
+        server.restarting = False
+    elif attempt == "invalid_script":
+        with pytest.raises(slicer.Failure):
+            stream.call("printer.gcode.script", {"script": FLUIDD_PICK, "other": "x"})
+    else:
+        server.box_view.observe(
+            server.snapshot(), tag=(server.catalog.public, 1, {"material": 3, "color": 2})
+        )
+    with pytest.raises(slicer.Failure):
+        stream.call("printer.print.start", start)
+    assert not calls
 
 
 def test_studio_box_status_for_clients_without_identification(material_client, tmp_path):

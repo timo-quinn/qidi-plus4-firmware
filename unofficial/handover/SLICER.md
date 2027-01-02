@@ -115,7 +115,33 @@ and check the actual spools. A lane number cannot establish filament identity.
 Local Studio uploads still have to pass import against the commissioned
 temperatures in the original tool order. Remote Studio imports check the
 requested order. Queue starts and immediate print-on-upload use the original
-order. A later local start without the field also uses the original order.
+order. Ordinary API starts without the field use the original order.
+The stock web client sends its choices separately.
+
+### Choose Box lanes in Fluidd
+
+For the 2.1.3 QIDI Tech dashboard, combine `--control --job-mapping`
+with an automatic Box profile and a [filament catalogue](#qidi-client-library-and-materials).
+Give each present spool a [current label](#box-status-and-material-labels)
+with an unambiguous catalogue name, type and matching RGB colour. Open
+**Jobs**, select the file, choose **Print** and check the proposed lanes
+against the loaded spools. Leave the Box enabled. This path uses the
+default plate of a saved archive. Use [Re-Print](#print-history) for
+a previous plate and its recorded assignment.
+
+The dashboard sees a read-only view of Box variables. The tool list
+comes from bare tool commands in the prepared file. Slicer colours and
+types help the dashboard suggest lanes. They cannot select tools.
+Re-upload or rescan files that predate tool indexing.
+
+The stock dialog sends one batch of `value_tN` slot choices followed
+by a separate start. The first message has no filename. Only the next
+start on that WebSocket can use the choices, within five seconds, for
+a file revision already displayed with exactly those tools. No Klipper
+variables are saved. A failed start consumes the choices. If the path,
+motion counters or labels change, refresh Jobs and choose again.
+With this integration enabled, a direct start from Jobs without a valid
+selection fails. Queue and upload actions do not use dialog selections.
 
 ### Stock local print options
 
@@ -2787,6 +2813,17 @@ The `added` action carries the job when first seen in progress. A
 completion and earlier jobs interrupted by a new selection. Pauses and
 progress samples do not create extra rows. Reload the history list after
 reconnecting. This keeps the stock **Re-Print** tab current during a session.
+
+Fluidd groups entries by filename and sends just that name to reprint.
+For a saved local plate or mapped job the bridge adds a label such as
+`parts/pair.3mf [Plate 2, T0=1B, T1=1A, run 000002]` in the Fluidd
+WebSocket history. The original path stays in metadata and in the
+library. Selecting this row looks up that run again and starts the
+original revision with its recorded plate and lane numbers. Check that
+the correct spools are still installed. The record identifies lanes,
+not the physical spools. A renamed or replaced file, missing run or
+incompatible lane assignment prevents the reprint. Open Jobs for a new
+selection instead.
 
 | Request | Behaviour |
 | --- | --- |

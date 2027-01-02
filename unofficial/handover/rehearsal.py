@@ -1011,6 +1011,98 @@ def reversed_plate(job):
     )
 
 
+def stock_dashboard(bridge):
+    from . import bridge_rpc
+
+    client = bridge_rpc.Session(bridge, live=True)
+    client.call(
+        "server.connection.identify",
+        {
+            "type": "web",
+            "client_name": "QIDI Tech",
+            "version": "1.30.4",
+            "url": "https://example.invalid",
+        },
+    )
+    return client
+
+
+def dashboard_mapping(work):
+    """Play back the stock first-print dialogue with two reversed file tools."""
+    from .slicer import Server
+
+    catalog = work / "dashboard.cfg"
+    catalog.write_text(
+        "[fila1]\nfilament=PLA\ntype=PLA\nmin_temp=190\nmax_temp=220\n"
+        "box_min_temp=0\nbox_max_temp=40\n[colordict]\n1=#112233\n2=#ABCDEF\n[vendor_list]\n1=Example\n"
+    )
+    job = work / "colour.gcode"
+    job.write_bytes(
+        b"; filament_type = PLA;PLA\n; filament_colour = #ABCDEF;#112233\n"
+        + reversed_plate((work / "test.gcode").read_bytes())
+    )
+    with Server(
+        work, "b" * 64, port=0, control=True, job_mapping=True, filament_catalog=catalog
+    ) as bridge:
+        bridge.prepare_upload(bridge.library, job.name, job)
+        for lane in range(2):
+            bridge.box_view.observe(
+                bridge.snapshot(),
+                tag=(bridge.catalog.public, lane, {"material": 1, "color": lane + 1}),
+            )
+        client = stock_dashboard(bridge)
+        variables = client.call("printer.objects.subscribe", {"objects": {"save_variables": None}})[
+            "status"
+        ]["save_variables"]["variables"]
+        assert variables["box_count"] == 1, variables
+        [file] = client.call(
+            "server.files.get_directory", {"root": "gcodes", "path": "gcodes", "extended": True}
+        )["files"]
+        assert file["used_extruders"] == [0, 1] and file["preset_colours"] == ["#ABCDEF", "#112233"]
+        script = "\n".join(
+            f"SAVE_VARIABLE VARIABLE=value_t{i} VALUE=\"'slot{1 - i}'\"" for i in range(2)
+        )
+        assert client.call("printer.gcode.script", {"script": script}) == "ok"
+        assert client.call("printer.print.start", {"filename": job.name}) == "ok"
+        print("Verified Fluidd first print with reversed Box lanes", flush=True)
+
+
+def reprint_plates(work):
+    """Restore a prior Fluidd selection across a bridge restart."""
+    import zipfile
+
+    from .slicer import Server
+
+    library = work / "library"
+    library.mkdir(mode=0o700)
+    archive = work / "pair.3mf"
+    job = (work / "test.gcode").read_bytes()
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("Metadata/plate_1.gcode", job.replace(b"G1 X24", b"G1 X18"))
+        z.writestr("Metadata/plate_2.gcode", reversed_plate(job))
+    options = {"port": 0, "library": library, "control": True, "job_mapping": True}
+    with Server(work, "b" * 64, **options) as bridge:
+        bridge.prepare_upload(bridge.library, archive.name, archive)
+        metadata = bridge.library.metadata(archive.name, plate="2")
+        metadata["consumable"] = [1, 0]
+        bridge.history.stage("tmppriorjob.gcode", metadata)
+        previous = bridge.snapshot()
+        previous["status"]["print_stats"].update(
+            filename="tmppriorjob.gcode",
+            state="complete",
+            total_duration=12,
+            print_duration=10,
+            filament_used=1,
+        )
+        bridge.history.observe(previous, force=True)
+    with Server(work, "b" * 64, **options) as bridge:
+        client = stock_dashboard(bridge)
+        [row] = client.call("server.history.list", {})["jobs"]
+        assert "Plate 2, T0=1B, T1=1A" in row["filename"], row
+        assert client.call("printer.print.start", {"filename": row["filename"]}) == "ok"
+        print("Verified Fluidd plate reprint and Box assignments after restart", flush=True)
+
+
 def remote_start(work, lanes):
     """Feed a selected 3MF plate through real loopback HTTP and TLS."""
     import base64
@@ -2746,6 +2838,10 @@ def exercise(work, process, guarded):
             assert status()["plus4_handover"]["colour"]["phase"] == "initial_stable"
             assert len(status()["bed_mesh"]["mesh_matrix"]) == 25
             print("Verified cold mesh, entry travel and automatic feed", flush=True)
+        elif (work / "dashboard-mapping").exists():
+            dashboard_mapping(work)
+        elif (work / "reprint-plates").exists():
+            reprint_plates(work)
         elif (work / "remote").exists():
             remote_start(work, [0, 1])
         elif guarded == "studio-auto":
@@ -3713,6 +3809,9 @@ MATERIAL_CASES = {
 
 
 def simulate(payload, work, guarded):
+    if guarded in ("reprint-plates", "dashboard-mapping"):
+        (work / guarded).touch()
+        guarded = "auto"
     if guarded == "queue-plates":
         (work / guarded).touch()
         guarded = "studio-plates"
@@ -4266,6 +4365,8 @@ if __name__ == "__main__":
         *MATERIAL_CASES,
         "studio-plates",
         "queue-plates",
+        "dashboard-mapping",
+        "reprint-plates",
         "panel-plates",
         *STATION_CASES,
         "reload-off",

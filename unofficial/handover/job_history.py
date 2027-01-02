@@ -138,7 +138,7 @@ class History:
                coalesce(start_time,started) AS started,coalesce(end_time,ended),
                coalesce(total_duration,elapsed),coalesce(print_duration,duration),
                coalesce(filament_used,filament),
-               jobs.id IS NOT NULL AND (filename IS NULL OR filename=runs.name),user
+               jobs.name=runs.name AND (filename IS NULL OR filename=runs.name),user
         FROM runs LEFT JOIN jobs ON jobs.id=runs.revision
                   LEFT JOIN run_edits ON run=serial
         WHERE status NOT IN ('staged','removed')
@@ -318,6 +318,42 @@ class History:
             "user": user,
             "auxiliary_data": [],
         }
+
+    @staticmethod
+    def fluidd_job(job):
+        """Fluidd deduplicates and restarts history entries by filename alone."""
+        metadata = job["metadata"]
+        if not job["exists"] or "uid" in metadata:
+            return job
+        parts = []
+        if "plateindex" in metadata:
+            parts.append("Plate " + metadata["plateindex"])
+        if "consumable" in metadata:
+            parts.extend(
+                f"T{i}=1{'ABCD'[slot]}"
+                for i, slot in enumerate(metadata["consumable"])
+                if slot >= 0
+            )
+        if not parts:
+            return job
+        # Keep the parent folder for relative thumbnails. The closing bracket
+        # cannot be a saved file suffix. Never rewrite shared event objects.
+        parts.append("run " + job["job_id"])
+        return dict(job, filename=job["filename"] + " [" + ", ".join(parts) + "]")
+
+    def reprint(self, label):
+        match = re.search(r", run ([0-9A-F]{6,15})\]$", label)
+        if not match:
+            raise Failure(400, "Invalid reprint selection")
+        job = self.jobs({"uid": match[1]}, single=True)["job"]
+        if (
+            not job["exists"]
+            or job["status"] == "in_progress"
+            or job["filename"] == label
+            or self.fluidd_job(job)["filename"] != label
+        ):
+            raise Failure(409, "History selection changed")
+        return job["metadata"]
 
     def jobs(self, params, *, single=False):
         sql = self.SELECT

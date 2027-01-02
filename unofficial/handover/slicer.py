@@ -2640,9 +2640,15 @@ class Server(ThreadingHTTPServer):
                 }
             if path in ("/printer/objects/list", "/printer/objects/query"):
                 projected = {}
-                if path.endswith("/list") or params.keys() & set(box_view.OBJECTS):
+                picker = caller.picker if caller else None
+                mapping = picker and (path.endswith("/list") or "save_variables" in params)
+                if mapping or path.endswith("/list") or params.keys() & set(box_view.OBJECTS):
                     projected = self.box_view.observe(
                         report, studio=studio or self.studio_box_status
+                    )
+                if mapping:
+                    projected["save_variables"] = (
+                        {} if path.endswith("/list") else picker.variables(report)
                     )
                 if self.more and (path.endswith("/list") or "output_pin sound" in params):
                     # xindi reads this flag separately from general.sound.
@@ -2891,6 +2897,31 @@ class Server(ThreadingHTTPServer):
             require(not params)
             self.stop_flow(report)
         elif path == "/printer/print/start":
+            if (
+                caller
+                and caller.fluidd
+                and isinstance(params.get("filename"), str)
+                and params["filename"].endswith("]")
+            ):
+                require(set(params) == {"filename"})
+                with self.exclusive():
+                    status = self.snapshot()["status"]
+                    if status["print_stats"]["state"] not in ("standby", "complete", "cancelled"):
+                        raise Failure(409, "Printer is busy")
+                    selected = self.history.reprint(params["filename"])
+                    assignment = None
+                    if "consumable" in selected:
+                        require(self.job_mapping)
+                        assignment = Assignment(status["plus4_handover"], selected["consumable"])
+                    self.start(
+                        selected["filename"],
+                        selected["uuid"],
+                        plate=selected.get("plateindex"),
+                        assignment=assignment,
+                    )
+                return "ok"
+            if caller and caller.picker:
+                return caller.picker.start(params)
             if self.cloud and params.get("fileurl"):
                 with self.exclusive():
                     self.cloud.submit(report, params, received)
@@ -2922,6 +2953,9 @@ class Server(ThreadingHTTPServer):
             if path == "/printer/gcode/script":
                 require(set(params) == {"script"} and isinstance(params["script"], str))
                 command = params["script"].strip().upper()
+                if caller and caller.picker and command.startswith("SAVE_VARIABLE"):
+                    caller.picker.select(report, params["script"])
+                    return "ok"
                 if self.more and command in ("BEEP_ON", "BEEP_OFF"):
                     require(params["script"].isascii() and params["script"].upper() == command)
                     self.preferences.config(

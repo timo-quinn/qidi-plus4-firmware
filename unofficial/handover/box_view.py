@@ -11,9 +11,9 @@ import time
 import uuid
 
 if __package__:
-    from .job_library import Failure
+    from .job_library import Assignment, Failure
 else:
-    from job_library import Failure
+    from job_library import Assignment, Failure
 
 
 FILE = "filament-0.4.json"
@@ -662,3 +662,131 @@ class BoxView:
         for lane, key in enumerate(STEPPERS):
             view[key] = {"runout_button": int(not box["present"][lane]) if box else None}
         return view
+
+
+class FluiddBox:
+    """One QIDI Tech dashboard connection, never a Klipper variable store."""
+
+    def __init__(self, server):
+        self.server = server
+        self.files = {}
+        self.shown = None
+        self.pending = None
+
+    def describe(self, name, item):
+        tools = item.get("box_tools", [])
+        if not tools or "uuid" not in item:
+            return dict(item, used_extruders=[], preset_colours=[])
+        if len(self.files) >= 512 and name not in self.files:
+            del self.files[next(iter(self.files))]
+        self.files[name] = (item["uuid"], tuple(tools))
+        colours = [s.strip() for s in item.get("filament_colour", "").split(";")]
+        types = [s.strip() for s in item.get("filament_type", "").split(";")]
+        width = max(tools) + 1
+        return dict(
+            item,
+            used_extruders=tools,
+            filament_type=";".join((types + [""] * width)[:width]),
+            preset_colours=[
+                c if re.fullmatch("#[a-fA-F0-9]{6}", c) else ""
+                for c in (colours + [""] * width)[:width]
+            ],
+        )
+
+    def sample(self, report):
+        status = report["status"]
+        box = status.get(MONITOR, {})
+        variables = {"enable_box": 1, "box_count": 0}
+        if not online(box) or not self.server.job_mapping:
+            return variables, None
+        view = self.server.box_view
+        with view.lock:
+            # Labels are replaced as a unit. Keep the full material identity,
+            # even when two presets have the same type and colour.
+            labels = view.labels.copy()
+        catalog = self.server.catalog.public
+        for lane, present in enumerate(box["present"]):
+            if not present:
+                continue
+            label = labels.get(lane)
+            if not label or label[0] != box["lane_changes"][lane]:
+                return variables, None
+            info = label[1]
+            vendor = info["vendor_str"]
+            rgb = info["color_rgb_str"][0]
+            matches = [
+                int(k)
+                for k, name in catalog["filament"].items()
+                if info["filament_str"] in (name, vendor + " " + name)
+                and catalog["type"][k] == info["filament_type"]
+            ]
+            colour = next(
+                (int(k) for k, v in catalog["colordict"].items() if v.upper() == rgb.upper()), None
+            )
+            if len(matches) != 1 or colour is None:
+                return variables, None
+            variables[f"filament_slot{lane}"] = matches[0]
+            variables[f"color_slot{lane}"] = colour
+        variables["box_count"] = 1
+        if (
+            status["print_stats"]["state"] not in ("standby", "complete", "cancelled")
+            or status["webhooks"]["state"] != "ready"
+            or box["path_occupied"]
+            or type(box.get("path_changes")) is not int
+        ):
+            return variables, None
+        return variables, (
+            tuple(box["present"]),
+            tuple(box["lane_changes"]),
+            box["path_changes"],
+            box["motion_edges"],
+            labels,
+        )
+
+    def variables(self, report):
+        values, self.shown = self.sample(report)
+        return {"variables": values}
+
+    def verify(self, report, expected):
+        self.server.box_view.observe(report)
+        if not expected or self.sample(report)[1] != expected:
+            raise Failure(409, "Check Box labels and filament path")
+
+    def select(self, report, script):
+        self.pending = None
+        values = [-1] * 16
+        if not 0 < len(script) <= 1024:
+            raise Failure(400, "Expected a dashboard tool selection")
+        for line in script.splitlines():
+            match = re.fullmatch(
+                "SAVE_VARIABLE VARIABLE=value_t([0-9]|1[0-5]) VALUE=\"'slot([0-3])'\"", line
+            )
+            if not match or values[int(match[1])] != -1:
+                raise Failure(400, "Expected one slot selection per tool")
+            values[int(match[1])] = int(match[2])
+        expected = self.shown
+        self.verify(report, expected)
+        assignment = Assignment(report["status"]["plus4_handover"], values)
+        if not all(expected[0][lane] for lane in assignment.requested if lane >= 0):
+            raise Failure(409, "Selected spool unavailable")
+        # The filename arrives in the next RPC. Freeze the revisions the
+        # client saw before its choice, even if a file refresh intervenes.
+        self.pending = (time.monotonic() + 5, assignment, expected, self.files.copy())
+
+    def start(self, params):
+        pending, self.pending = self.pending, None
+        if not pending or set(params) != {"filename"} or not isinstance(params["filename"], str):
+            raise Failure(409, "Choose Box lanes for this print")
+        deadline, assignment, expected, files = pending
+        name = params["filename"]
+        revision, tools = files.get(name, (None, ()))
+        if not revision or tuple(assignment.tools) != tools or time.monotonic() >= deadline:
+            raise Failure(409, "Reselect the file and Box lanes")
+
+        def checked():
+            self.verify(self.server.snapshot(), expected)
+
+        with self.server.exclusive():
+            checked()
+            self.server.start(name, revision, assignment=assignment, before_dispatch=checked)
+        return "ok"

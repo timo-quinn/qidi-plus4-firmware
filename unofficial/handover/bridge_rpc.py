@@ -1,5 +1,6 @@
 """Moonraker JSON-RPC subset shared by HTTP and live status sessions."""
 
+import copy
 import hmac
 import json
 import secrets
@@ -11,8 +12,10 @@ from concurrent.futures import Future, TimeoutError
 from urllib.parse import quote
 
 if __package__:
+    from .box_view import FluiddBox
     from .job_library import Failure
 else:
+    from box_view import FluiddBox
     from job_library import Failure
 
 LEVELLING = {
@@ -422,6 +425,7 @@ class Session:
         self.identified = False
         self.failed_mesh_save = False
         self.fluidd = False
+        self.picker = None
         self.studio_incidents = None
         self.flush_at = None
         self.previous = {}
@@ -505,10 +509,16 @@ class Session:
 
     def query(self, fields):
         return self.server.invoke(
-            "GET", "/printer/objects/query", fields, studio=self.studio_incidents is not None
+            "GET",
+            "/printer/objects/query",
+            fields,
+            studio=self.studio_incidents is not None,
+            caller=self if self.picker else None,
         )
 
     def call(self, method, args):
+        if self.picker and method == "printer.gcode.script":
+            self.picker.pending = None
         if self.token:
             self.server.accounts.identify(self.token)
         if self.live and method == "server.connection.identify":
@@ -550,6 +560,14 @@ class Session:
                 "qidi tech",
                 "fluidd",
             )
+            if (
+                self.fluidd
+                and args["client_name"].lower() == "qidi tech"
+                and self.server.job_mapping
+                and self.server.catalog
+                and self.server.mode() == "start-auto"
+            ):
+                self.picker = FluiddBox(self.server)
             return {"connection_id": self.identity}
         if not self.authorized:
             raise Failure(401, "API key required")
@@ -634,13 +652,38 @@ class Session:
                 self.failed_mesh_save = True
             elif self.failed_mesh_save and instruction.split() == ["BED_MESH_PROFILE", "REMOVE"]:
                 raise Failure(409, "Profile save failed. Check the existing mesh before removal.")
+        if self.fluidd and method == "printer.print.start":
+            try:
+                return self.server.invoke(verb, path, args, caller=self)
+            finally:
+                if self.picker:
+                    self.picker.pending = None
         if (
             method in MAINTENANCE
+            or (self.picker and method in ("printer.objects.list", "printer.gcode.script"))
             or method.startswith(("machine.usb.", "access."))
             or (self.live and method == "server.extensions.request")
         ):
             return self.server.invoke(verb, path, args, caller=self)
         result = self.server.invoke(verb, path, args)
+        if (
+            self.picker
+            and method == "server.files.get_directory"
+            and args.get("extended") == "true"
+        ):
+            root = args.get("path", args.get("root", "gcodes")).rstrip("/")
+            if root == "gcodes" or root.startswith("gcodes/"):
+                for i, item in enumerate(result["files"]):
+                    name = (root[6:].strip("/") + "/" + item["filename"]).lstrip("/")
+                    result["files"][i] = self.picker.describe(name, item)
+        if self.picker and method == "server.files.metadata" and "plateindex" not in args:
+            return self.picker.describe(args["filename"], result)
+        if self.fluidd and method == "server.history.list":
+            return dict(
+                result, jobs=[self.server.history.fluidd_job(job) for job in result["jobs"]]
+            )
+        if self.fluidd and method == "server.history.get_job":
+            return dict(result, job=self.server.history.fluidd_job(result["job"]))
         if saving:
             self.failed_mesh_save = False
         if self.live and method == "server.sensors.list":
@@ -658,6 +701,10 @@ class Session:
     def notifications(self):
         # Expand each transfer after coalescing, so both views share one queue slot.
         for event in self.server.events.pending(self):
+            if self.fluidd and event["method"] == "notify_history_changed":
+                detail = event["params"][0]
+                job = self.server.history.fluidd_job(detail["job"])
+                event = dict(event, params=[dict(detail, job=job)])
             yield event
             if event["method"] != "notify_slice_download_print":
                 continue
@@ -806,11 +853,18 @@ def websocket(handler, authorized, *, admin=False, token=None):
         # Keep the WebSocket available for status and cancellation during
         # a Box operation, home or calibration. Never enqueue a second operation.
         nonlocal pending
+        receiver = client
+        if client.picker and payload["method"] == "printer.print.start":
+            # Detach before scheduling. A later frame can neither change this
+            # start nor reuse a selection rejected while the worker was busy.
+            receiver = copy.copy(client)
+            receiver.picker = copy.copy(client.picker)
+            client.picker.pending = None
         if pending is not None:
             if "id" in payload:
                 return error(409, "Operation in progress", payload.get("id"))
             return None
-        pending = worker.submit(client.respond, payload)
+        pending = worker.submit(receiver.respond, payload)
         return None
 
     try:

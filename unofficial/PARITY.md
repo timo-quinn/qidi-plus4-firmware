@@ -29,7 +29,7 @@ or establish that the stock configuration enables every listed module.
 
 | Interface | Offline evidence |
 | --- | --- |
-| [Per-job Box assignments](handover/SLICER.md#per-job-box-assignments) and [page 121](handover/SLICER.md#assign-lanes-on-the-213-panel) | HTTP, JSON-RPC, loopback HTTPS downloads and panel replay with reversed tool numbers, material and colour suggestions, and manual swaps. One commissioned Box, up to four distinct primary lanes. Physical routing, label accuracy and vendor client behaviour remain unverified. |
+| [Per-job Box assignments](handover/SLICER.md#per-job-box-assignments) and [page 121](handover/SLICER.md#assign-lanes-on-the-213-panel) | HTTP, JSON-RPC, loopback HTTPS downloads and panel replay with reversed tool numbers, material and colour suggestions, and manual swaps. One commissioned Box, up to four distinct primary lanes. Physical routing, label accuracy and desktop and mobile client behaviour remain unverified. |
 | [MQTT controls](handover/REPORTING.md#local-broker-controls) | Connect, disconnect, select a provisioned region, publish and subscribe once over a disposable TLS broker. [Network and Server panel replays](handover/REPORTING.md#mqtt-regions-on-the-213-panel) cover pagination, shared client and panel selection, restart persistence, stale gestures and binding loss. Vendor regions and physical panel behaviour remain unverified. |
 | [Extension requests](handover/SLICER.md#agent-events-and-service-status) | Target an agent over a WebSocket, match replies by connection and ID, reject forged responses and expire pending calls. |
 | [Announcement feeds](handover/SLICER.md#printer-announcements) | Add, remove and refresh HTTPS subscriptions, recover the cache and retain local incidents independently. |
@@ -69,6 +69,16 @@ tuning, manual control, panel and dashboard warmup cancellation and
 shutdown with file-output MCUs. The native two-object replay exercised
 the stock dashboard command through HTTP and checked simulated motion
 for both the excluded and remaining parts.
+In the [stock Jobs dialog](handover/SLICER.md#choose-box-lanes-in-fluidd),
+Chromium displayed 1B and 1A and sent the two slot choices before the
+filename. One simulated start received the swapped tools. The stock
+[Re-Print tab](handover/SLICER.md#print-history) kept plates 2 and 10
+of one archive separate. Reprinting plate 2 used its own tool order
+despite plate 10 being the default. Separate packaged Klippy replays
+(`dashboard-mapping` and `reprint-plates`) checked the final position
+and Box step packets, including a history selection after a bridge restart.
+Neither replay measured filament travel.
+
 In Chromium the stock History tab showed a corrected filename and
 `100.0 kB` for a simulated 102,400-byte SD job. The client displayed
 `0.1 kB` for a legacy entry with a null size.
