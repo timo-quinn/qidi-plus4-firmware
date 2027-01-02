@@ -1304,6 +1304,62 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "panel-updates").exists():
+        from json import dumps
+        from unittest.mock import patch
+
+        from . import slicer
+
+        library = work / "library"
+        library.mkdir(mode=0o700)
+        path = work / "versions.json"
+        row = {"version": "1.0", "remote_version": "1.1", "rollback_version": None}
+        path.write_text(dumps({"system": row}))
+        path.chmod(0o600)
+        installed = []
+
+        def installer(*args, **options):
+            assert args[0] == "--user" and args[-1] == "plus4-update-system.service"
+            if args[1] == "show":
+                return "LoadState=loaded\nType=oneshot\nActiveState=inactive\nRemainAfterExit=no\n"
+            assert args[1] == "start" and options == {"timeout": 180}
+            assert api(work, "plus4/ownership", action="inspect")["sealed"]
+            installed.append(row["remote_version"])
+            row.update(version="1.1", rollback_version="1.0")
+            path.write_text(dumps({"system": row}))
+
+        bridge = slicer.Server(
+            work,
+            "b" * 64,
+            port=0,
+            library=library,
+            control=True,
+            update_state=path,
+            panel_updates=True,
+        )
+        with patch.object(slicer, "systemctl", installer), bridge as server:
+            session = accessories.panel_session()
+            server.refresh_panel()
+            assert panel_cycle(work, session, 3)["page"] == 3
+            assert panel_cycle(work, session, 3, 37, 32)["page"] == 32
+            assert panel_cycle(work, session, 32, 6, 66)["page"] == 66
+            assert b"vis b6,1\xff\xff\xff" in panel_cycle(work, session, 66)["frames"]
+            assert panel_cycle(work, session, 66, 6)["page"] == 66
+            wait(lambda: server.panel_response)
+            assert server.panel_response[1] == "accepted", server.panel_response
+            server.refresh_panel()
+            assert b't8.txt="Installed"\xff\xff\xff' in panel_cycle(work, session, 66)["frames"]
+            assert b't6.txt="1.1"\xff\xff\xff' in panel_cycle(work, session, 66, 7, 32)["frames"]
+            assert installed == ["1.1"]
+            assert api(work, "plus4/ownership", action="inspect") == {
+                "profile": SHA,
+                "idle": True,
+                "sealed": False,
+            }
+            print(
+                "Verified panel update reservation and release with simulated installer", flush=True
+            )
+        return
     if (work / "panel-accounts").exists():
         from .slicer import Server
 
@@ -3997,7 +4053,13 @@ def simulate(payload, work, guarded):
             "heater_bed": {"pid_kp": 30, "pid_ki": 2, "pid_kd": 40},
         },
     }
-    if guarded in ("client-restarts", "panel-restarts", "dashboard-restarts", "panel-accounts"):
+    if guarded in (
+        "client-restarts",
+        "panel-restarts",
+        "dashboard-restarts",
+        "panel-accounts",
+        "panel-updates",
+    ):
         (work / guarded).touch()
         guarded = False
     if guarded == "dashboard-tune":
@@ -4022,6 +4084,7 @@ def simulate(payload, work, guarded):
             "panel-warmup",
             "panel-restarts",
             "panel-accounts",
+            "panel-updates",
             "power-loss-panel",
             "power-loss-panel-path",
             "power-loss-discard",
@@ -4475,6 +4538,7 @@ if __name__ == "__main__":
         "client-restarts",
         "dashboard-restarts",
         "panel-accounts",
+        "panel-updates",
         "panel-restarts",
         "dashboard-level",
         "dashboard-tune",

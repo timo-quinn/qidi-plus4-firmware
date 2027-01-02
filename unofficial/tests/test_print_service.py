@@ -221,7 +221,8 @@ def test_client_restart_checks_machine_under_lock(gate, case):
 @pytest.mark.parametrize(
     "case", ["ok", "other", "printing", "disconnected", "wrong-profile", "warm"]
 )
-def test_panel_restart_rechecks_connection_under_lock(gate, case):
+@pytest.mark.parametrize("hold", [False, True])
+def test_panel_maintenance_rechecks_connection_under_lock(gate, case, hold):
     gate.device.panel = "2.1.3"
     gate.device.state = "fault" if case == "disconnected" else "connected"
     gate.obj["plus4_panel"] = {
@@ -250,10 +251,17 @@ def test_panel_restart_rechecks_connection_under_lock(gate, case):
         get_client_connection=lambda: SimpleNamespace(is_closed=lambda: False),
         send=replies.append,
     )
-    invoke = gate.handlers["plus4/panel_restart"]
+    if hold:
+        params["ticket"] = "e" * 32
+    invoke = gate.handlers["plus4/panel_hold" if hold else "plus4/panel_restart"]
     if case == "ok":
         invoke(req)
-        assert calls == [("restart", [True])] and replies == [{"accepted": "restart"}]
+        if hold:
+            assert gate.locked and replies == [{"held": "e" * 32}] and not calls
+            gate.handlers["plus4/reject_power"](req)
+            assert not gate.locked and replies[-1] == {"released": True}
+        else:
+            assert calls == [("restart", [True])] and replies == [{"accepted": "restart"}]
     else:
         with pytest.raises(ValueError):
             invoke(req)

@@ -1921,6 +1921,9 @@ def register(printer, profile):
     printer.lookup_object("webhooks").register_endpoint(
         "plus4/hold_power", lambda req: restart(req, power=True)
     )
+    printer.lookup_object("webhooks").register_endpoint(
+        "plus4/panel_hold", lambda req: restart(req, power=True, from_panel=True)
+    )
     printer.lookup_object("webhooks").register_endpoint("plus4/reject_power", reject_power)
     printer.lookup_object("webhooks").register_endpoint("plus4/restart_status", restart_status)
     manual = Manual(printer)

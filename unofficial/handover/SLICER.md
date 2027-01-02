@@ -1337,7 +1337,9 @@ releases respectively. Use null when no recovery release exists.
 | `POST full` | `machine.update.full` | Install the advertised set together. |
 | `POST recover` | `machine.update.recover` | Select a component by name to restore its previous release. Hard resets and dependency changes are disabled. |
 
-All writes require the bridge API key and `--control`. Provision
+API writes require the bridge API key and `--control`. The
+[offline panel action](#offline-system-update-from-the-213-panel) has
+separate permission. Provision
 `plus4-update-NAME.service`, `plus4-update-full.service` and
 `plus4-recover-NAME.service` only for operations you authorise. Replace
 `NAME` with the corresponding inventory name. Each unit must be loaded,
@@ -2479,17 +2481,52 @@ From these tabs you can return Home, open Controls or browse Files. Only an enab
 opens its corresponding Network or System tab. Wait for an outstanding
 export or restart request to finish before changing tabs.
 
-The Update tab shows the independent base package version. It does
-not report a companion revision, identify the installed panel resource
-or check for releases. The stock `refresh_page_update` at ELF address
-`0x642da8` writes the host version to `t6` on page 32. The companion
-hides both update actions and ignores presses on widgets 6 and 7 there.
-It cannot install firmware from this screen.
+By default the Update tab shows the independent base package version
+and disables both update actions. The number does not identify the
+panel resource or companion revision. The optional
+[offline system update](#offline-system-update-from-the-213-panel)
+uses the installed version from the local inventory instead.
 
 The 2.1.3 click handler maps tabs 0 and 3 to pages 21 and 31. The
 companion leaves those pages to the existing panel resource, as the
 stock page refresh loop does. No language setting is written to the
 host. Check the artwork and language behaviour on a dedicated bench.
+
+### Offline system update from the 2.1.3 panel
+
+Anyone with access to this panel can request the prepared system update.
+Enable it only on an attended bench with an independently verified release.
+Use `--panel-updates --control --library /private/jobs` and configure the
+[local update manager](#local-update-manager) with a `system` record.
+The panel can select only that component. It cannot request recovery,
+a full update, other components, a URL or the stock installer.
+
+1. From idle Home open Settings and select Update. Page 32 displays
+   the installed system version. A busy or unavailable inventory shows
+   `Check host`. Both version strings must fit in 16 ASCII characters.
+2. Tap the offline check. On page 66 wait for the confirm button and
+   check the entire target version. Back returns without installing.
+   If the versions match, the screen reports `Up to date`. A stale
+   selection must be opened again. The confirmation expires in 30 seconds.
+3. Confirm once. The bridge checks the saved inventory including recovery
+   versions, obtains a cold idle reservation from Klippy for the same
+   connected panel and checks the inventory again before starting.
+   Any change invalidates the selection. Keep the release immutable for
+   the entire operation. The display cannot verify its contents.
+4. Wait for `Installed` or `Check host`. The former means that the local
+   installer reported the expected version and returned control. It
+   does not establish activation, successful boot or hardware readiness.
+   On failure or timeout inspect the host before another attempt. Leaving
+   the screen does not stop an accepted installation. An uncertain
+   installer process can leave Klippy locked.
+
+The 2.1.3 xindi export writes the version to `t6` (lines 49564–49619).
+Widget 6 opens the offline check and widget 7 the online path
+(158377–158420). Page 66 uses `t7`, `t8` and `b6` for availability
+(46086–46148) and widgets 6 and 7 for install and back (159691–159735).
+The independent bridge keeps the result on page 66. The labels and
+confirmation timeout are independent choices. Check text clipping and
+touch behaviour on the actual resource. Online updating remains disabled.
 
 ### More settings and material notices
 

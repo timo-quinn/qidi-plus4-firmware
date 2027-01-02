@@ -112,7 +112,16 @@ def replay(tmp_path, monkeypatch, request):
     manual = getattr(request, "param", False) == "manual"
     logs = getattr(request, "param", False) == "logs"
     restarts = getattr(request, "param", False) == "restarts"
-    if restarts:
+    updates = getattr(request, "param", False) == "updates"
+    if updates:
+        inventory = tmp_path / "versions.json"
+        inventory.write_text(
+            json.dumps(
+                {"system": {"version": "1.0", "remote_version": "1.1", "rollback_version": None}}
+            )
+        )
+        inventory.chmod(0o600)
+    if restarts or updates:
         (tmp_path / "library").mkdir(mode=0o700)
         status["plus4_handover"]["panel"] = "connected"
     level = getattr(request, "param", False) == "level"
@@ -143,9 +152,12 @@ def replay(tmp_path, monkeypatch, request):
         or adjust
         or wifi
         or restarts
+        or updates
         or accounts,
         panel_restarts=restarts,
-        library=tmp_path / "library" if restarts or accounts else None,
+        library=tmp_path / "library" if restarts or accounts or updates else None,
+        panel_updates=updates,
+        update_state=inventory if updates else None,
         accounts=accounts,
         panel_accounts=accounts,
         wifi=wifi,
@@ -2112,6 +2124,155 @@ def test_network_and_diagnostic_tabs_require_their_own_gestures(replay, monkeypa
     assert tick(29, 1, 62)[0] == 62
     assert tick(62, 33, 3)[0] == 3
     assert not server.panel_response
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux panel socket")
+@pytest.mark.parametrize("replay", ["updates"], indirect=True)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "back",
+        "expired",
+        "changed",
+        "rollback",
+        "during-hold",
+        "declined",
+        "hot",
+        "wrong-version",
+        "disconnected",
+        "busy",
+        "immediate",
+        "new-bridge",
+        "timeout",
+        "lost",
+        "corrupt",
+        "long",
+        "current",
+        "repeated",
+    ],
+)
+def test_panel_update(replay, monkeypatch, case):
+    tick, server, status = replay
+    path = server.updates.path
+    inventory = json.loads(path.read_text())
+    row = inventory["system"]
+    calls = []
+    original = printctl.request
+
+    def save():
+        path.write_text(json.dumps(inventory))
+
+    def endpoint(work, method, **kw):
+        if method == "plus4/ownership":
+            return {"profile": "0" * 64, "idle": case != "hot", "sealed": False}
+        if method == "plus4/panel_hold":
+            assert kw["instance"] == "a" * 32 and kw["panel"] == "c" * 32
+            calls.append("hold")
+            if case == "declined":
+                raise RuntimeError("Changed panel")
+            if case == "during-hold":
+                row["remote_version"] = "1.2"
+                save()
+            return {"held": kw["ticket"]}
+        if method == "plus4/reject_power":
+            calls.append("release")
+            return {"released": True}
+        return original(work, method, **kw)
+
+    def installer(*args, **kw):
+        assert args[0] == "--user" and args[-1] == "plus4-update-system.service"
+        if args[1] == "show":
+            return "LoadState=loaded\nType=oneshot\nActiveState=inactive\nRemainAfterExit=no\n"
+        assert args[1] == "start" and kw == {"timeout": 180}
+        calls.append("install")
+        if case == "timeout":
+            raise subprocess.TimeoutExpired("installer", 180)
+        row.update(version="1.7" if case == "wrong-version" else "1.1", rollback_version="1.0")
+        save()
+
+    monkeypatch.setattr(slicer, "systemctl", installer)
+    monkeypatch.setattr(printctl, "request", endpoint)
+    if case in ("corrupt", "long", "current"):
+        row["remote_version"] = {"corrupt": 'a"b', "long": "x" * 40, "current": "1.0"}[case]
+        save()
+        server.refresh_panel()
+    page, frames = tick(3, 37, 32)
+    assert page == 32 and b"vis b7,0" in frames
+    assert tick(32, 7)[0] == 32
+    if case in ("corrupt", "long"):
+        assert b"vis b6,0" in frames and tick(32, 6)[0] == 32
+        assert not calls
+        return
+    assert b't6.txt="1.0"' in frames and b"vis b6,1" in frames
+    page, frames = tick(32, 6, 66)
+    assert page == 66 and b"vis b6,0" in frames
+    if case == "immediate":
+        assert b"vis b6,0" in tick(66, 6)[1] and not calls
+        return
+    assert tick(66, bytes([101, 32, 6, 0]) + END)[0] == 66
+    page, frames = tick(66)
+    if case == "current":
+        assert b"vis b6,0" in frames and b't8.txt="Up to date"' in frames
+        assert tick(66, 6)[0] == 66 and not calls
+        return
+    assert b't7.txt="Install 1.1?"' in frames and b"vis b6,1" in frames
+    if case == "back":
+        assert tick(66, 7, 32)[0] == 32 and not calls
+        return
+    if case == "expired":
+        for _ in range(31):
+            tick(66)
+        assert b"vis b6,0" in tick(66, 6)[1] and not calls
+        return
+    if case == "disconnected":
+        status["plus4_handover"]["panel"] = "disconnected"
+        assert tick(66, 6, 3)[0] == 3 and not calls
+        return
+    if case == "busy":
+        with server.updates.lock:
+            server.refresh_panel()
+        assert b"vis b6,0" in tick(66, 6)[1] and not calls
+        return
+    if case == "new-bridge":
+        server.updates = slicer.updates.Manager(path, server.events)
+        server.refresh_panel()
+        assert b"vis b6,0" in tick(66, 6)[1] and not calls
+        return
+    if case in ("changed", "rollback"):
+        row["rollback_version" if case == "rollback" else "remote_version"] = "1.3"
+        save()
+    if case == "lost":
+        sent = []
+        monkeypatch.setattr(accessories.panel_files, "send_box", lambda *a: sent.append(a[-1]))
+    assert b"vis b6,0" in tick(66, 6)[1]
+    if case == "lost":
+        tick(66, 6)
+        assert len(sent) == 1 and not calls
+        return
+    success = case in ("success", "repeated")
+    assert reply(server) == ("accepted" if success else "declined")
+    server.refresh_panel()
+    page, frames = tick(66, 6)
+    assert page == 66 and b"vis b6,0" in frames
+    assert (b't8.txt="Installed"' if success else b't8.txt="Check host"') in frames
+    if case == "repeated":
+        tick(66, 6)
+        assert b't6.txt="1.1"' in tick(66, 7, 32)[1]
+    assert calls == {
+        "hot": [],
+        "changed": [],
+        "rollback": [],
+        "declined": ["hold"],
+        "during-hold": ["hold", "release"],
+        "timeout": ["hold", "install"],
+    }.get(case, ["hold", "install", "release"])
+    assert server.power_pending == (case == "timeout")
+
+
+def test_panel_update_requires_independent_permission(tmp_path):
+    with pytest.raises(ValueError, match="update"):
+        slicer.Server(tmp_path, "a" * 64, port=0, panel_updates=True, control=True)
 
 
 def test_read_only_settings_tabs_and_navigation(replay, monkeypatch):

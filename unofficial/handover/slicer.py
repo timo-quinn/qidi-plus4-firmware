@@ -606,6 +606,7 @@ class Server(ThreadingHTTPServer):
         client_restarts=False,
         dashboard_restarts=False,
         panel_restarts=False,
+        panel_updates=False,
         host_power=False,
         user_services=(),
         update_state=None,
@@ -640,6 +641,11 @@ class Server(ThreadingHTTPServer):
         self.dashboard_restarts = dashboard_restarts
         self.client_restarts = client_restarts
         self.panel_restarts = panel_restarts
+        if panel_updates and not (control and library and update_state):
+            raise ValueError(
+                "Panel updates require control, a persistent library and an update inventory"
+            )
+        self.panel_updates = panel_updates
         if (user_services or host_power) and not control:
             raise ValueError("Host controls require control mode")
         self.user_services = set(user_services)
@@ -796,6 +802,7 @@ class Server(ThreadingHTTPServer):
         self.panel_socket = (
             panel_more
             or panel_restarts
+            or panel_updates
             or panel_mqtt
             or panel_accounts
             or panel_network_test is not None
@@ -843,6 +850,8 @@ class Server(ThreadingHTTPServer):
         self.box_view.catalog = self.catalog
         self.events = bridge_rpc.Notifications()
         self.updates = updates.Manager(update_state, self.events)
+        if panel_updates and "system" not in self.updates.names:
+            raise ValueError("Panel updates require a system record")
         self.status_queries = itertools.count()
         initial = self.snapshot(history=True)
         if expected_instance and self.instance != expected_instance:
@@ -1037,6 +1046,9 @@ class Server(ThreadingHTTPServer):
                 reload_route=Path(self.inbox.name).name if self.panel_reload else "",
                 diagnostics_route=Path(self.inbox.name).name if self.panel_diagnostics else "",
                 restart_route=Path(self.inbox.name).name if self.panel_restarts else "",
+                updates=self.updates.panel_view(Path(self.inbox.name).name, self.power_pending)
+                if self.panel_updates
+                else None,
                 network=addresses,
                 icons=bool(self.pictures and self.pictures.icons),
                 job_mapping=self.job_mapping and self.panel_start,
@@ -1124,6 +1136,25 @@ class Server(ThreadingHTTPServer):
                 require(status["plus4_handover"].get("panel") == "connected")
                 self.panel_stamp = stamp
                 self.accounts.panel_change(action, *args)
+            return
+        if action == "panel-update":
+            require(
+                self.panel_updates
+                and len(args) == 1
+                and math.isfinite(stamp)
+                and stamp > self.panel_stamp
+            )
+            with self.exclusive():
+                _report, info = self.maintenance_state()
+                status = self.check_panel(panel, stamp, permission=self.panel_updates)
+                require(status["plus4_handover"].get("panel") == "connected")
+                self.panel_stamp = stamp
+                self.updates.panel_apply(
+                    args[0],
+                    lambda unit, check: self.install(
+                        unit, info["profile"], stamp, panel=panel, before_start=check
+                    ),
+                )
             return
         if action == "panel-restart":
             require(
@@ -2198,16 +2229,17 @@ class Server(ThreadingHTTPServer):
                 info["service_state"][service] = {"active_state": "unknown", "sub_state": "unknown"}
         return report
 
-    def hold(self, profile, sample):
+    def hold(self, profile, sample, *, panel=None):
         ticket = secrets.token_hex(16)
         held = printctl.request(
             self.work,
-            "plus4/hold_power",
+            "plus4/panel_hold" if panel else "plus4/hold_power",
             instance=self.instance,
             profile=profile,
             sample=sample,
             ticket=ticket,
             timeout=3,
+            **({"panel": panel} if panel else {}),
         )
         if held != {"held": ticket}:
             raise Failure(503, "Check host power reservation")
@@ -2223,7 +2255,7 @@ class Server(ThreadingHTTPServer):
         self.power_pending = False
 
     @contextlib.contextmanager
-    def install(self, unit, profile, sample):
+    def install(self, unit, profile, sample, *, panel=None, before_start=None):
         try:
             listing = systemctl(
                 "--user", "show", "--property=LoadState,Type,ActiveState,RemainAfterExit", unit
@@ -2238,7 +2270,15 @@ class Server(ThreadingHTTPServer):
             "RemainAfterExit": "no",
         }:
             raise Failure(503, "Expected an idle one-shot installer")
-        ticket = self.hold(profile, sample)
+        ticket = self.hold(profile, sample, panel=panel)
+        try:
+            if before_start:
+                before_start()
+                if self.closing.is_set():
+                    raise Failure(409, "Bridge stopping")
+        except Exception:
+            self.release(ticket)
+            raise
         try:
             systemctl("--user", "start", unit, timeout=180)
         except (FileNotFoundError, PermissionError):
@@ -3761,6 +3801,11 @@ def main():
         help="Allow API-key clients to power off or reboot a cold idle host",
     )
     parser.add_argument(
+        "--panel-updates",
+        action="store_true",
+        help="Allow a confirmed local system update from the cold idle 2.1.3 panel",
+    )
+    parser.add_argument(
         "--panel-restarts",
         action="store_true",
         help="Allow the connected 2.1.3 panel to request cold idle Klippy and controller restarts",
@@ -3951,6 +3996,7 @@ def serve(args, work, key, expected):
         client_restarts=args.client_restarts,
         dashboard_restarts=args.dashboard_restarts,
         panel_restarts=args.panel_restarts,
+        panel_updates=args.panel_updates,
         user_services=args.user_service,
         update_state=args.update_state,
         host_power=args.host_power,

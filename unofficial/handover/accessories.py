@@ -1755,7 +1755,13 @@ def _cycle(session, port, work, stop):
                 and (not box or panel_files.material_page(current["status"]))
                 and (not network or catalog.network)
                 and (not adjust or catalog.adjust_route)
-                and (not settings or catalog.system_route or catalog.network or catalog.more)
+                and (
+                    not settings
+                    or catalog.system_route
+                    or catalog.network
+                    or catalog.more
+                    or catalog.updates
+                )
             ):
                 page = None
                 if adjust:

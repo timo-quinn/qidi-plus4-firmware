@@ -77,6 +77,40 @@ class Manager:
         self.events = events
         self.lock = threading.Lock()
         self.names = set(read(path))
+        self.offer = None
+
+    def panel_view(self, route, blocked):
+        # Bind a single confirmation to the entire inventory, including rollback.
+        unavailable = [route, "", "", ""]
+        if blocked or not self.lock.acquire(False):
+            return unavailable
+        try:
+            try:
+                items = self.inventory()
+            except Failure:
+                self.offer = None
+                return unavailable
+            row = items["system"]
+            current, target = row["version"], row["remote_version"]
+            if max(len(current), len(target)) > 16:
+                self.offer = None
+                return unavailable
+            if not self.offer or self.offer[1] != items:
+                self.offer = (secrets.token_hex(16), items)
+            return [route, self.offer[0], current, target]
+        finally:
+            self.lock.release()
+
+    def panel_apply(self, token, install):
+        offer = self.offer
+        if not offer or not isinstance(token, str) or token != offer[0]:
+            raise Failure(409, "No matching panel offer")
+
+        def before_start():
+            if self.inventory() != offer[1]:
+                raise Failure(409, "Update inventory changed during reservation")
+
+        return self.apply("system", {}, lambda unit: install(unit, before_start), offer=offer)
 
     def inventory(self):
         items = read(self.path)
@@ -122,7 +156,7 @@ class Manager:
             raise Failure(404, "Unknown update component")
         return name
 
-    def apply(self, action, args, install):
+    def apply(self, action, args, install, *, offer=None):
         name = self.select(action, args)
         if not self.lock.acquire(False):
             raise Failure(409, "Update already running")
@@ -135,7 +169,14 @@ class Manager:
             )
 
         try:
+            previous, self.offer = self.offer, None
             before = self.inventory()
+            if offer and (
+                previous is not offer
+                or offer[1] != before
+                or before["system"]["version"] == before["system"]["remote_version"]
+            ):
+                raise Failure(409, "Panel selection changed")
             recover = action == "recover"
             key = "rollback_version" if recover else "remote_version"
             targets = {

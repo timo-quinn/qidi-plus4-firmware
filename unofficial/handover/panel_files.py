@@ -56,6 +56,7 @@ class Catalog(NamedTuple):
     restart_route: str = ""
     plates: object = None
     accounts: object = None
+    updates: object = None
 
     @property
     def system_route(self):
@@ -90,6 +91,7 @@ def publish(
     mqtt=None,
     restart_route="",
     accounts=None,
+    updates=None,
 ):
     tool_lists = {} if job_mapping else None
 
@@ -164,6 +166,7 @@ def publish(
                 restart_route,
                 plates,
                 accounts,
+                updates,
             ),
         ],
         ensure_ascii=False,
@@ -264,6 +267,7 @@ def read(work, status):
             or not panel_wifi.valid(catalog.wifi)
             or type(catalog.icons) is not bool
             or not panel_more.valid(catalog.more)
+            or not PanelUpdate.valid(catalog.updates)
             or not panel_accounts.valid(catalog.accounts)
             or catalog.accounts is not None
             and not catalog.network
@@ -383,6 +387,7 @@ class Browser:
         self.mqtt = panel_mqtt.View()
         self.accounts = panel_accounts.View()
         self.restart_pending = None
+        self.update = PanelUpdate()
         self.icons = panel_images.Icons()
 
     def select(self, catalog, name, revision):
@@ -1077,6 +1082,7 @@ SETTINGS_PAGES = (
     28,
     51,
     52,
+    66,
     105,
     106,
     107,
@@ -1151,13 +1157,15 @@ NAV_RELEASES = {
     (58, 37, 33),
     (29, 6, 51),
     (29, 6, 52),
+    (32, 6, 66),
+    (66, 7, 32),
     (35, 13, 113),
     (35, 13, 114),
     (114, 20, 133),
     (133, 2, 114),
 } | {
     (source, key, target)
-    for source in (*SETTINGS_TABS.values(), 63, 88, 90, 91, 105, 106)
+    for source in (*SETTINGS_TABS.values(), 63, 66, 88, 90, 91, 105, 106)
     for key, target in (*SETTINGS_TABS.items(), (35, 4))
     if source != target
 }
@@ -1339,6 +1347,85 @@ def latency_lines(browser, catalog):
     yield f"vis t8,{int(router is not None)}"
 
 
+class PanelUpdate:
+    """One local system offer on the stock offline update confirmation page."""
+
+    def __init__(self):
+        self.shown = self.selected = self.pending = None
+        self.ready = False
+        self.result = ""
+        self.until = 0
+
+    @staticmethod
+    def valid(value):
+        if value is None:
+            return True
+        return (
+            isinstance(value, list)
+            and len(value) == 4
+            and re.fullmatch(r"tmp[a-z0-9_]{8}", value[0])
+            and (
+                value[1:] == ["", "", ""]
+                or (
+                    re.fullmatch("[a-f0-9]{32}", value[1])
+                    and all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,15}", v) for v in value[2:])
+                )
+            )
+        )
+
+    def menu(self, offer):
+        self.shown = offer
+        yield f"vis b6,{int(bool(offer and offer[1]))}"
+        yield "vis b7,0"
+        current = offer[2] or "Check host" if offer else f"Base {printing.BASE_VERSION}"
+        yield f't6.txt="{current}"'
+
+    def open(self, offer, stamp):
+        if not offer or not offer[1] or offer != self.shown:
+            return False
+        self.selected = offer
+        self.pending = None
+        self.ready = False
+        self.until = stamp + 30
+        self.result = "Up to date" if offer[2] == offer[3] else ""
+        return True
+
+    def observe(self, catalog, stamp, panel, report):
+        if self.pending:
+            if catalog.response[:1] == [self.pending]:
+                self.result = "Installed" if catalog.response[1:] == ["accepted"] else "Check host"
+                self.pending = None
+            elif stamp >= self.until:
+                self.result = "Check host"
+                self.pending = None
+            return None
+        if self.result:
+            return None
+        if catalog.updates != self.selected or stamp >= self.until:
+            self.result = "Check again"
+            return None
+        if not report["events"]:
+            # Both pages use widget 6. Require a quiet sample after navigation.
+            self.ready = True
+        elif self.ready and report.get("widget") == 6:
+            self.pending = uuid.uuid4().hex
+            self.until = stamp + 195
+            return [self.pending, stamp, panel, "panel-update", self.selected[1]]
+        return None
+
+    def lines(self):
+        if self.pending or self.result:
+            yield "vis b6,0"
+            yield "vis t7,0"
+            yield 't8.txt="%s"' % ("Installing" if self.pending else self.result)
+            yield "vis t8,1"
+        else:
+            yield "vis t8,0"
+            yield f't7.txt="Install {self.selected[3]}?"'
+            yield "vis t7,1"
+            yield f"vis b6,{int(self.ready)}"
+
+
 def settings_lines(page, browser, catalog, widget):
     if page == 29:
         yield f"vis b6,{int(bool(catalog.diagnostics_route and not browser.restart_pending))}"
@@ -1348,10 +1435,9 @@ def settings_lines(page, browser, catalog, widget):
         for button in (7, 8):
             yield f"vis b{button},{int(restarts)}"
     elif page == 32:
-        # The base package and the paired HMI have different version numbers.
-        yield "vis b6,0"
-        yield "vis b7,0"
-        yield f't6.txt="Base {printing.BASE_VERSION}"'
+        yield from browser.update.menu(catalog.updates)
+    elif page == 66:
+        yield from browser.update.lines()
     elif page == 62:
         yield from network_lines(browser, catalog, widget)
     elif page in panel_accounts.PAGES:
@@ -1708,7 +1794,16 @@ def browse(
             (catalog.adjust_route and catalog.adjust_route == session.browser.route)
             if adjusting
             else (
-                (catalog.system_route or catalog.network or catalog.more)
+                (catalog.system_route or catalog.network or catalog.more or catalog.updates)
+                and (
+                    source != 66
+                    or (
+                        catalog.updates
+                        and session.browser.update.selected
+                        and catalog.updates[0] == session.browser.update.selected[0]
+                        and status["plus4_handover"].get("panel") == "connected"
+                    )
+                )
                 and catalog.system_route == session.browser.route
                 and (source != 33 or catalog.more)
                 and (source != 62 or catalog.network)
@@ -1791,7 +1886,8 @@ def browse(
         network_tab
         or (adjusting and source not in (15, 16))
         or (
-            source in (*SETTINGS_TABS.values(), 63)
+            source in (*SETTINGS_TABS.values(), 63, 66)
+            and not session.browser.update.pending
             and not session.browser.request
             and not session.browser.restart_pending
         )
@@ -1993,6 +2089,17 @@ def browse(
                     widget,
                     catalog.more,
                 ]
+        elif source == 32 and widget == 6:
+            if status["plus4_handover"].get("panel") == "connected" and browser.update.open(
+                catalog.updates, session.stamp
+            ):
+                page = 66
+        elif source == 66:
+            if widget == 7 and not browser.update.pending:
+                page = 32
+            else:
+                route = catalog.updates[0]
+                message = browser.update.observe(catalog, session.stamp, browser.panel, report)
         elif source == 29:
             if browser.restart_pending:
                 if (
@@ -2246,12 +2353,14 @@ def refresh(session, port, work, stop, sample, keypad_input):
         "box": None,
         "initialized": False,
     }
-    if session.page in (14, 16, 107) and (
+    if session.page in (14, 16, 66, 107) and (
         not 0 < session.stamp - previous <= 2 or session.confirmed != status.get("plus4_panel")
     ):
         session.browser.motion = None
         if session.page == 107:
             session.browser.until = 0
+        if session.page == 66 and not session.browser.update.pending:
+            session.browser.update.until = 0
     if result is not None:
         report["entry"] = result["value"] if result.get("kind") == "setting" else -1
         report["events"] = [result.get("kind", "discard")]
