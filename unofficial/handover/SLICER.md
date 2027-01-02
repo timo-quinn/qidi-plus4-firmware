@@ -2395,7 +2395,10 @@ The 2.1.3 `go_to_network` routine at `0x6286cc` opens page 62.
 controls. Scanning and joining require [separate permission](#panel-wi-fi-setup).
 The optional [Link pairing flow](REPORTING.md#pair-a-link-account-from-the-panel)
 requires a separate authorised signer, HTTPS service and pinned broker.
-Changing LAN mode remains unavailable.
+Alternatively, [enable the MQTT switch and Server list](REPORTING.md#mqtt-regions-on-the-213-panel)
+for preconfigured broker profiles. This controls the bridge's reporting
+session. It leaves the printer's LAN interfaces, firewall and local access
+unchanged. LAN-only isolation remains unavailable.
 
 ### Panel network diagnostics
 

@@ -589,6 +589,7 @@ class Server(ThreadingHTTPServer):
         panel_reload=False,
         panel_diagnostics=None,
         panel_network=False,
+        panel_mqtt=False,
         panel_network_test=None,
         wifi=False,
         wifi_save=False,
@@ -739,6 +740,18 @@ class Server(ThreadingHTTPServer):
             )
         if panel_network_test and not (panel_network and control):
             raise ValueError("--panel-network-test requires --panel-network and --control")
+        if panel_mqtt:
+            if (
+                not (panel_network and mqtt_control and library)
+                or device_report_profile
+                or mqtt_jobs
+            ):
+                raise ValueError(
+                    "--panel-mqtt requires --panel-network, --mqtt-control and --library without device reports or broker jobs"
+                )
+            if len(regions) >= 32 or any(len(name) > 24 for name in regions):
+                raise ValueError("Panel supports 32 MQTT regions of up to 24 characters")
+        self.panel_mqtt = panel_mqtt
         self.model_config = dashboard.model_config(
             model_config,
             private=(
@@ -784,6 +797,7 @@ class Server(ThreadingHTTPServer):
         self.wifi = panel_wifi.Controller(work, wifi_save, forget=wifi_forget) if wifi else None
         self.panel_socket = (
             panel_more
+            or panel_mqtt
             or panel_network_test is not None
             or panel_pairing is not None
             or wifi
@@ -944,6 +958,7 @@ class Server(ThreadingHTTPServer):
                     models=mqtt_models,
                     queries=mqtt_queries,
                     control=mqtt_control,
+                    panel=panel_mqtt,
                     regions=regions,
                     publish=mqtt_publish,
                     subscribe=mqtt_subscribe,
@@ -1023,6 +1038,7 @@ class Server(ThreadingHTTPServer):
                 job_mapping=self.job_mapping and self.panel_start,
                 pairing=self.pairing.snapshot() if self.pairing else None,
                 more=more,
+                mqtt=self.broker.panel_status() if self.panel_mqtt else None,
                 network_test=[
                     Path(self.inbox.name).name,
                     self.network_test.interfaces,
@@ -1094,6 +1110,13 @@ class Server(ThreadingHTTPServer):
             all(isinstance(v, str) and re.fullmatch("[a-f0-9]{32}", v) for v in (request, panel))
             and type(stamp) in (int, float)
         )
+        if action in ("mqtt-connect", "mqtt-disconnect", "mqtt-region"):
+            require(self.panel_mqtt and len(args) == 2 and stamp > self.panel_stamp)
+            status = self.check_panel(panel, stamp, permission=True)
+            require(status["plus4_handover"].get("panel") == "connected")
+            self.panel_stamp = stamp
+            self.broker.request(action, {}, panel=args)
+            return
         if action in ("more-toggle", "notice-hide"):
             require(
                 self.more
@@ -3658,6 +3681,11 @@ def main():
         help="Show selected wlan0 and eth0 IPv4 addresses on the 2.1.3 panel",
     )
     parser.add_argument(
+        "--panel-mqtt",
+        action="store_true",
+        help="Allow the idle 2.1.3 panel to switch MQTT and choose a provisioned region",
+    )
+    parser.add_argument(
         "--panel-network-test",
         type=Path,
         help="Allow an idle panel gateway and TLS timing check using this private profile",
@@ -3762,6 +3790,7 @@ def serve(args, work, key, expected):
         panel_reload=args.panel_reload,
         panel_diagnostics=args.panel_diagnostics,
         panel_network=args.panel_network,
+        panel_mqtt=args.panel_mqtt,
         panel_network_test=args.panel_network_test,
         wifi=args.panel_wifi,
         wifi_save=args.panel_wifi_save,

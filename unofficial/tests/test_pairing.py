@@ -594,6 +594,231 @@ def test_network_diagnostics_without_account(bench, monkeypatch, outcome):
         assert not bench.mqtt.exists()
 
 
+@pytest.fixture
+def regions(bench, loopback_broker):
+    library = bench.work / "library"
+    library.mkdir(mode=0o700)
+    paths = {}
+    for name in ("default", "one", "two", "three", "four", "five"):
+        path = bench.work / "private" / (name + ".json")
+        record = dict(
+            loopback_broker,
+            host="127.0.0.1",
+            client_id="bench-" + name,
+            username="fixture",
+            password="disposable",
+            serial="example",
+            version="test",
+            ver="one",
+            shard="shard-" + name,
+            user="operator",
+            bound=True,
+            mapping={"standby": ["summary", "idle"]},
+        )
+        path.write_text(json.dumps(record))
+        path.chmod(0o600)
+        paths[name] = path
+    return {
+        "control": True,
+        "port": 0,
+        "library": library,
+        "mqtt_profile": paths.pop("default"),
+        "mqtt_control": True,
+        "panel_network": True,
+        "panel_mqtt": True,
+        "network_interfaces": ["eth0"],
+        "mqtt_servers": [f"{name}={path}" for name, path in paths.items()],
+    }
+
+
+def test_panel_mqtt_regions_and_disconnect_survive_restart(bench, regions):
+    def cycle(page, widget=None, target=None):
+        server.refresh_panel()
+        return rehearsal.panel_cycle(bench.work, session, page, widget, target)["frames"]
+
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+        session = accessories.panel_session()
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            wait(lambda: server.broker.online)
+            cycle(3)
+            network = cycle(3, 1, 62)
+            assert b"vis b21,1\xff\xff\xff" in network
+            assert b"b10.picc=248\xff\xff\xff" in network
+            lines = cycle(62, 21, 63)
+            assert b'servert1.txt="default"\xff\xff\xff' in lines
+            assert b"server1.picc=254\xff\xff\xff" in lines
+            assert b"b7.picc=253\xff\xff\xff" in lines
+            assert b"b8.picc=254\xff\xff\xff" in lines
+            assert b'servert1.txt="five"\xff\xff\xff' in cycle(63, 8)
+            assert b"server2.picc=250\xff\xff\xff" in cycle(63, 11)
+            assert not server.panel_response
+            assert b"page 108\xff\xff\xff" in cycle(63, 10, 108)
+            wait(lambda: server.panel_response[1:] == ["accepted"])
+            assert server.broker.region == "five" and server.broker.online
+            assert server.broker.profile["shard"] == "shard-five"
+            cycle(108, None, 109)
+            cycle(109, 0, 63)
+            assert b"server1.picc=254\xff\xff\xff" in cycle(63, 8)
+            assert b'servert1.txt="default"\xff\xff\xff' in cycle(63, 7)
+            cycle(63, 9, 62)
+            contents = (bench.work / "panel-library.json").read_text()
+            for private in ("disposable", "127.0.0.1", "shard-five", "operator", "five.json"):
+                assert private not in contents
+            server.panel_response = []
+            cycle(62, 10)
+            wait(lambda: server.panel_response[1:] == ["accepted"])
+            assert not server.broker.enabled and not server.broker.online
+            assert b"b10.picc=249\xff\xff\xff" in cycle(62)
+            assert b"vis b21,0\xff\xff\xff" in cycle(62, 21)
+        finally:
+            server.shutdown()
+            thread.join()
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+        assert not server.broker.enabled and server.broker.region == "five"
+        session = accessories.panel_session()
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            cycle(3)
+            assert b"b10.picc=249\xff\xff\xff" in cycle(3, 1, 62)
+            cycle(62, 10)
+            wait(lambda: server.panel_response[1:] == ["accepted"])
+            assert server.broker.online and server.broker.region == "five"
+            assert b"b10.picc=248\xff\xff\xff" in cycle(62)
+            assert server.invoke("POST", "/server/mqtt/server_change", {"server": "two"}) == {
+                "server": "two"
+            }
+            assert b"server3.picc=254\xff\xff\xff" in cycle(62, 21, 63)
+        finally:
+            server.shutdown()
+            thread.join()
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+        assert server.broker.enabled and server.broker.region == "two"
+    with pytest.raises(ValueError, match="region"):
+        slicer.Server(bench.work, "b" * 64, **dict(regions, mqtt_servers=[]))
+
+
+def test_panel_mqtt_permissions_and_stale_input(bench, regions, monkeypatch):
+    for key in ("panel_network", "library", "mqtt_control"):
+        with pytest.raises(ValueError):
+            slicer.Server(bench.work, "b" * 64, **dict(regions, **{key: None}))
+    with slicer.Server(bench.work, "b" * 64, **dict(regions, panel_mqtt=False)) as server:
+        session = accessories.panel_session()
+        server.refresh_panel()
+        rehearsal.panel_cycle(bench.work, session, 3)
+        frames = rehearsal.panel_cycle(bench.work, session, 3, 1, 62)["frames"]
+        assert b"vis b21,0\xff\xff\xff" in frames
+        assert rehearsal.panel_cycle(bench.work, session, 62, 10)["page"] == 62
+        assert server.broker.enabled and not server.panel_response
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+        sent = []
+        monkeypatch.setattr(accessories.panel_files, "send_box", lambda w, r, m: sent.append(m))
+        session = accessories.panel_session()
+        server.refresh_panel()
+        rehearsal.panel_cycle(bench.work, session, 3)
+        rehearsal.panel_cycle(bench.work, session, 3, 1, 62)
+        rehearsal.panel_cycle(bench.work, session, 62, 21, 63)
+        rehearsal.panel_cycle(bench.work, session, 63, 11, 108)
+        [msg] = sent
+        for bad in ("new-host", "one\n", 1, True):
+            server.panel_request(json.dumps([*msg[:-1], bad]).encode())
+            assert server.panel_response == [msg[0], "declined"]
+        bench.status["plus4_handover"]["panel"] = "fault"
+        server.panel_request(json.dumps(msg).encode())
+        assert server.panel_response == [msg[0], "declined"]
+        bench.status["plus4_handover"]["panel"] = "connected"
+        assert server.broker.region == "default" and server.broker.enabled
+        server.invoke("POST", "/server/mqtt/disconnect", {})
+        server.panel_request(json.dumps(msg).encode())
+        assert server.panel_response == [msg[0], "declined"]
+        assert not server.broker.enabled
+        server.refresh_panel()
+        rehearsal.panel_cycle(bench.work, session, 108, None, 110)
+        rehearsal.panel_cycle(bench.work, session, 110, 0, 62)
+
+
+def test_panel_mqtt_busy_replay_and_binding_loss(bench, regions):
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+
+        def send(action, token):
+            message = [secrets.token_hex(16), time.monotonic(), "c" * 32, action, token, None]
+            server.panel_request(json.dumps(message).encode())
+            return server.panel_response[1]
+
+        token = server.broker.panel_status()["token"]
+        with server.broker.transition:
+            assert send("mqtt-disconnect", token) == "declined"
+        assert server.broker.enabled
+        bench.status["print_stats"]["state"] = "printing"
+        assert send("mqtt-disconnect", token) == "declined"
+        bench.status["print_stats"]["state"] = "standby"
+        assert send("mqtt-disconnect", token) == "accepted"
+        assert send("mqtt-connect", token) == "declined"
+        token = server.broker.panel_status()["token"]
+        mqtt_report.revocation(regions["mqtt_profile"]).touch()
+        assert send("mqtt-connect", token) == "declined"
+        assert not server.broker.enabled
+
+
+def test_panel_mqtt_confirmation_and_lost_result(bench, regions, monkeypatch):
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+        sent = []
+        monkeypatch.setattr(accessories.panel_files, "send_box", lambda w, r, m: sent.append(m))
+
+        def open_server():
+            session = accessories.panel_session()
+            server.refresh_panel()
+            rehearsal.panel_cycle(bench.work, session, 3)
+            rehearsal.panel_cycle(bench.work, session, 3, 1, 62)
+            rehearsal.panel_cycle(bench.work, session, 62, 21, 63)
+            return session
+
+        with pytest.raises(ValueError, match="Unconfirmed"):
+            rehearsal.panel_cycle(bench.work, open_server(), 63, 11, 109)
+        assert not sent
+        session = open_server()
+        server.broker.online = True
+        server.refresh_panel()
+        rehearsal.panel_cycle(bench.work, session, 63, 11)
+        assert not sent
+        rehearsal.panel_cycle(bench.work, session, 63, 11, 108)
+        server.panel_response = ["d" * 32, "accepted"]
+        server.refresh_panel()
+        rehearsal.panel_cycle(bench.work, session, 108, 11)
+        assert len(sent) == 1
+        session.browser.mqtt.until = 0
+        rehearsal.panel_cycle(bench.work, session, 108, None, 110)
+        rehearsal.panel_cycle(bench.work, session, 110, 0, 63)
+        rehearsal.panel_cycle(bench.work, session, 63, 9, 62)
+        rehearsal.panel_cycle(bench.work, session, 62, 10)
+        rehearsal.panel_cycle(bench.work, session, 62, 10)
+        assert [m[3] for m in sent] == ["mqtt-region", "mqtt-disconnect"]
+
+
+def test_panel_mqtt_failed_change_keeps_previous_region_offline(bench, regions, monkeypatch):
+    def reject(profile, *args, **kwargs):
+        assert profile["shard"] == "shard-two"
+        raise ssl.SSLError("test")
+
+    monkeypatch.setattr(mqtt_report, "connected", reject)
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+        server.invoke("POST", "/server/mqtt/disconnect", {})
+        stop = threading.Event()
+        thread = threading.Thread(target=server.broker.run, args=(stop,))
+        thread.start()
+        try:
+            with pytest.raises(slicer.Failure):
+                server.invoke("POST", "/server/mqtt/server_change", {"server": "two"})
+            assert not server.broker.enabled and server.broker.region == "default"
+        finally:
+            stop.set()
+            thread.join()
+    with slicer.Server(bench.work, "b" * 64, **regions) as server:
+        assert not server.broker.enabled and server.broker.region == "default"
+
+
 def test_gateway_echo_uses_only_one_matching_default_route(monkeypatch):
     checks = pairing.device_report
     monkeypatch.setattr(checks.shutil, "which", lambda name, path: "/bin/" + name)

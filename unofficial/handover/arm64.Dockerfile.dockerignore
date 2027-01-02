@@ -8,6 +8,7 @@
 !unofficial/handover/panel_files.py
 !unofficial/handover/panel_images.py
 !unofficial/handover/panel_more.py
+!unofficial/handover/panel_mqtt.py
 !unofficial/handover/panel_wifi.py
 !unofficial/handover/feed.py
 !unofficial/handover/colours.py

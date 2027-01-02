@@ -7,7 +7,9 @@ import ssl
 import sys
 import threading
 import time
+import uuid
 from collections import deque
+from pathlib import Path
 
 if __package__:
     from . import mqtt_controls, mqtt_report, printctl, reporting
@@ -46,6 +48,7 @@ class Broker:
         models=False,
         queries=False,
         control=False,
+        panel=False,
         regions=None,
         publish=(),
         subscribe=(),
@@ -111,6 +114,45 @@ class Broker:
         self.retry_at = 0
         self.outbox = deque(maxlen=8)
         self._online = False
+        self.panel_token = None
+        if panel:
+            self.panel_token = uuid.uuid4().hex
+            with server.library.connect() as db:
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='mqtt_selection'"
+                ).fetchone():
+                    db.execute(
+                        "CREATE TABLE mqtt_selection (id INTEGER PRIMARY KEY CHECK(id=1),"
+                        "region TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN(0,1)))"
+                    )
+                    db.execute("INSERT INTO mqtt_selection VALUES(1,'default',1)")
+                row = db.execute("SELECT region,enabled FROM mqtt_selection WHERE id=1").fetchone()
+                if not row or row[0] not in self.paths or row[1] not in (0, 1):
+                    raise ValueError("Invalid saved MQTT region or switch")
+                self.region, self.enabled = row[0], bool(row[1])
+                self.profile = self.profiles[self.region]
+
+    def panel_status(self):
+        with self.lock:
+            return {
+                "route": Path(self.server.inbox.name).name,
+                "names": list(self.paths),
+                "region": self.region,
+                "enabled": self.enabled,
+                "online": self.online,
+                "busy": self.transition.locked(),
+                "token": self.panel_token,
+            }
+
+    def save_selection(self):
+        if self.panel_token:
+            with self.server.library.connect() as db:
+                changed = db.execute(
+                    "UPDATE mqtt_selection SET region=?,enabled=? WHERE id=1",
+                    (self.region, self.enabled),
+                )
+                if changed.rowcount != 1:
+                    raise Failure(503, "MQTT settings unavailable")
 
     @property
     def online(self):
@@ -121,6 +163,8 @@ class Broker:
         with self.lock:
             if value and self.connection and self.connection.is_set():
                 return
+            if self.panel_token and value != self._online:
+                self.panel_token = uuid.uuid4().hex
             self._online = value
             if not value:
                 self.outbox.clear()
@@ -182,7 +226,7 @@ class Broker:
             if mqtt_report.read(self.paths[name]) != self.profiles[name]:
                 raise ValueError("Broker provisioning changed")
 
-    def request(self, action, args):
+    def request(self, action, args, *, panel=None):
         if not self.local_control:
             raise Failure(403, "Local MQTT controls disabled")
         if action in ("publish", "subscribe"):
@@ -191,6 +235,23 @@ class Broker:
             raise Failure(409, "Broker transition in progress")
         try:
             with self.lock:
+                if panel is not None:
+                    token, name = panel
+                    if not self.panel_token or token != self.panel_token:
+                        raise Failure(409, "Stale panel selection")
+                    if (
+                        action == "mqtt-region"
+                        and self.enabled
+                        and isinstance(name, str)
+                        and name in self.paths
+                    ):
+                        action, args = "server_change", {"server": name}
+                    elif name is None and action == (
+                        "mqtt-disconnect" if self.enabled else "mqtt-connect"
+                    ):
+                        action = action[5:]
+                    else:
+                        raise Failure(400, "Invalid panel selection")
                 return self.change(action, args)
         finally:
             self.transition.release()
@@ -208,30 +269,54 @@ class Broker:
                 }
         elif action not in ("connect", "disconnect") or args:
             raise Failure(400, "Unexpected broker request")
+        if self.panel_token:
+            self.panel_token = uuid.uuid4().hex
+            if action != "disconnect":
+                if self.failed:
+                    raise Failure(503, "MQTT unavailable")
+                try:
+                    self.check_binding(region)
+                except (ValueError, OSError) as exc:
+                    raise Failure(503, "MQTT binding unavailable") from exc
         deadline = time.monotonic() + 12
         if action == "disconnect" or region != self.region:
-            self.enabled = False
-            self.retry_at = 0
-            if self.connection:
-                self.connection.cancel.set()
-            self.online = False
-            self.lock.notify_all()
+            self.disable()
+            self.save_selection()
             if not self.lock.wait_for(lambda: self.connection is None, timeout=12):
                 raise Failure(504, "Broker disconnect timed out")
             if action == "disconnect":
                 return {"mqtt_status": "offline"}
+        previous = self.region
+        activating = self.panel_token and not self.enabled
         self.region = region
         self.profile = self.profiles[region]
         self.enabled = True
         self.lock.notify_all()
-        while not self.online and not self.stopping():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise Failure(504, "Broker connection timed out")
-            self.lock.wait(min(0.1, remaining))
-        if self.stopping():
-            raise Failure(503, "MQTT unavailable")
+        try:
+            while not self.online and not self.stopping():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Failure(504, "Broker connection timed out")
+                self.lock.wait(min(0.1, remaining))
+            if self.stopping():
+                raise Failure(503, "MQTT unavailable")
+            if activating:
+                self.save_selection()
+        except (Failure, sqlite3.Error):
+            if activating:
+                self.disable()
+                self.region = previous
+                self.profile = self.profiles[previous]
+            raise
         return {"server": region} if action == "server_change" else {"mqtt_status": "online"}
+
+    def disable(self):
+        self.enabled = False
+        self.retry_at = 0
+        if self.connection:
+            self.connection.cancel.set()
+        self.online = False
+        self.lock.notify_all()
 
     def run(self, stop):
         delay = 2

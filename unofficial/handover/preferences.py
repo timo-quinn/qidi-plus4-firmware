@@ -39,7 +39,8 @@ def validate(value, depth=0):
 
 
 # These are client preferences, separate from live controller flags.
-# Account, network and broker configuration never enter the library.
+# Account credentials, network settings and broker profiles stay outside the library.
+# The optional panel broker switch has a separate table excluded from preference backups.
 DEFAULTS = {
     "general": {
         "video": "1",

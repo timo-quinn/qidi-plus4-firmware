@@ -368,7 +368,7 @@ the same serial, version fields, bound user and device topic. The
 primary profile is named `default`. The bridge rechecks the primary
 and selected profiles on each connection. Restart after editing them.
 Binding loss stops the worker even if a client requests reconnection.
-The region choice and manual disconnect last until the bridge restarts.
+By default the region choice and manual disconnect last until the bridge restarts.
 Region switching is unavailable with `--mqtt-jobs` or
 `--device-report-profile` because those features rely on a fixed origin.
 Only provision regions trusted with the same data and topic permissions.
@@ -381,6 +381,55 @@ The permission flags, limits and region provisioning are independent
 bridge choices. The [TLS tests](../tests/test_cloud.py) use synthetic
 profiles on a loopback broker. Vendor regions and app behaviour remain
 unverified.
+
+### MQTT regions on the 2.1.3 panel
+
+To let anyone at the idle panel switch reporting on or off and choose a
+broker, add these options to the [bridge](SLICER.md) on the printer.
+Use a dedicated private library directory and keep the [broker
+profiles](#connect-an-authorised-broker) outside it.
+
+```sh
+--library /private/jobs --control --panel-network --network-interface eth0 \
+  --mqtt-control --mqtt-profile /private/main.json \
+  --mqtt-server lab=/private/lab.json --panel-mqtt
+```
+
+The switch on Network (62) controls this bridge's MQTT connection.
+It shows whether reporting is enabled. Check `server.mqtt.mqtt_status`
+for actual connectivity. **Off does not isolate the printer from the
+internet.** Local clients retain access and separately configured services
+such as notification delivery keep their own permissions. The stock switch
+also changes host packet filtering (`set_mks_connection_method` and
+`set_isnet`, lines 49916–49948 and 26174–26361). This implementation
+leaves the host firewall untouched.
+While enabled, open Server (63) to see up to five profiles per page.
+Refresh returns to the first page. Choose a row to request a switch.
+Wait for the result and tap back to see the current selection.
+
+Use up to 32 names including `default`, each with 1–24 ASCII letters,
+digits, underscores or hyphens. Pick short public labels. Only labels and
+switch state appear on the screen. No broker discovery or arbitrary
+address entry is available. Pairing, device reports and broker job requests
+require separate configurations.
+
+With `--panel-mqtt`, both local client and panel changes persist in
+`jobs.sqlite3`. The bridge starts enabled on `default` on first use.
+Keep the flag, library and profile names stable across restarts. Removing
+the flag or using a fresh library starts reporting on the primary profile.
+If a saved name disappears, restore its profile before restarting.
+Once switching begins the bridge saves the previous region as disabled,
+then commits the new selection when connected. A failed connection leaves
+reporting off. Recheck the profiles and switch it back on to retry.
+
+The 2.1.3 xindi export describes Network and Server controls in
+`decompiled.c` lines 50169–50252, 53170–53410 and 159420–159617.
+Lines 55954–55989 and 160857–160871 cover progress and result navigation.
+The bridge uses page 108 while waiting, 109 for confirmed success and
+110 for failure or no confirmation within 15 seconds. The failure artwork
+is inferred. [Offline replays](../tests/test_pairing.py) use a local TLS
+broker and simulated panel. Physical rendering and QIDI service
+interoperability remain unverified.
 
 ## Broker job requests
 

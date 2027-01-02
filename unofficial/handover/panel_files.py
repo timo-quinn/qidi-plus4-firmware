@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from . import panel_images, panel_more, panel_wifi, printing
+    from . import panel_images, panel_more, panel_mqtt, panel_wifi, printing
 else:
     import panel_images
     import panel_more
+    import panel_mqtt
     import panel_wifi
     import printing
 
@@ -50,6 +51,7 @@ class Catalog(NamedTuple):
     pairing: object = None
     network_test: object = None
     more: object = None
+    mqtt: object = None
 
 
 def publish(
@@ -77,6 +79,7 @@ def publish(
     pairing=None,
     network_test=None,
     more=None,
+    mqtt=None,
 ):
     tool_lists = {} if job_mapping else None
 
@@ -138,6 +141,7 @@ def publish(
                 pairing,
                 network_test,
                 more,
+                mqtt,
             ),
         ],
         ensure_ascii=False,
@@ -201,6 +205,9 @@ def read(work, status):
             or not panel_wifi.valid(catalog.wifi)
             or type(catalog.icons) is not bool
             or not panel_more.valid(catalog.more)
+            or not panel_mqtt.valid(catalog.mqtt)
+            or catalog.mqtt is not None
+            and (not catalog.network or catalog.pairing)
             or catalog.network_test is not None
             and not (
                 catalog.network
@@ -311,6 +318,7 @@ class Browser:
         self.box = BoxSelection()
         self.settings = BoxSettings()
         self.wifi = panel_wifi.View()
+        self.mqtt = panel_mqtt.View()
         self.icons = panel_images.Icons()
 
     def select(self, catalog, name, revision):
@@ -964,7 +972,17 @@ def box_lines(status, materials, notice=None):
 
 
 SETTINGS_TABS = {0: 21, 1: 62, 2: 29, 3: 31, 4: 32, 5: 33}
-SETTINGS_PAGES = (*SETTINGS_TABS.values(), 28, 51, 52, 105, 106, 107, *panel_wifi.PAGES)
+SETTINGS_PAGES = (
+    *SETTINGS_TABS.values(),
+    28,
+    51,
+    52,
+    105,
+    106,
+    107,
+    *panel_wifi.PAGES,
+    *panel_mqtt.PAGES,
+)
 ADJUST_PAGES = (95, 14, 15, 16, 61)
 
 
@@ -994,6 +1012,10 @@ NAV_RELEASES = {
     (62, 8, 22),
     (62, 20, 28),
     (62, 20, 105),
+    (62, 21, 63),
+    (63, 9, 62),
+    *((63, key, 108) for key in range(10, 15)),
+    *((src, 0, dest) for src in (109, 110) for dest in (62, 63)),
     (62, 22, 106),
     (106, 9, 62),
     (105, 8, 107),
@@ -1020,7 +1042,7 @@ NAV_RELEASES = {
     (133, 2, 114),
 } | {
     (source, key, target)
-    for source in (*SETTINGS_TABS.values(), 105, 106)
+    for source in (*SETTINGS_TABS.values(), 63, 105, 106)
     for key, target in (*SETTINGS_TABS.items(), (35, 4))
     if source != target
 }
@@ -1210,6 +1232,8 @@ def settings_lines(page, browser, catalog, widget):
         yield f't6.txt="Base {printing.BASE_VERSION}"'
     elif page == 62:
         yield from network_lines(browser, catalog, widget)
+    elif page == 63:
+        yield from browser.mqtt.rows(catalog.mqtt)
     elif page == 106:
         yield from latency_lines(browser, catalog)
     elif page == 33:
@@ -1253,8 +1277,7 @@ def network_lines(browser, catalog, widget):
         yield f't6.txt="{catalog.pairing[3][:14]}"'
     yield f"vis t6,{int(linked)}"
     yield f"vis t3,{int(browser.pair_button is not None and not linked)}"
-    for item in ("b10", "b21"):
-        yield f"vis {item},0"
+    yield from browser.mqtt.network(catalog.mqtt)
     for index, name in ((6, "wlan0"), (7, "eth0")):
         yield f"vis b{index},{int(name in addresses)}"
         yield f"b{index}.picc={248 if selected == name else 249}"
@@ -1560,6 +1583,15 @@ def browse(
                 and (source != 33 or catalog.more)
                 and (source != 62 or catalog.network)
                 and (
+                    source not in panel_mqtt.PAGES
+                    or (
+                        catalog.mqtt
+                        and session.browser.mqtt.shown
+                        and session.browser.mqtt.shown["route"] == catalog.mqtt["route"]
+                        and status["plus4_handover"].get("panel") == "connected"
+                    )
+                )
+                and (
                     source not in panel_wifi.PAGES
                     or (catalog.wifi_route and session.browser.wifi.route == catalog.wifi_route)
                 )
@@ -1607,7 +1639,7 @@ def browse(
     tab = settings_valid and (
         network_tab
         or (adjusting and source not in (15, 16))
-        or (source in SETTINGS_TABS.values() and not session.browser.request)
+        or (source in (*SETTINGS_TABS.values(), 63) and not session.browser.request)
     )
     controls = tab and widget == 34
     if (
@@ -1764,6 +1796,16 @@ def browse(
                 and (target != 33 or catalog.more)
             ):
                 page = target
+        elif source in panel_mqtt.PAGES or (
+            source == 62
+            and catalog.mqtt
+            and widget in (None, 10, 21)
+            and status["plus4_handover"].get("panel") == "connected"
+        ):
+            page, message = browser.mqtt.update(
+                source, widget, catalog, session.stamp, browser.panel
+            )
+            route = catalog.mqtt["route"]
         elif source == 33:
             if browser.more_pending:
                 if catalog.response[:1] == [browser.more_pending] or session.stamp >= browser.until:

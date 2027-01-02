@@ -30,7 +30,7 @@ or establish that the stock configuration enables every listed module.
 | Interface | Offline evidence |
 | --- | --- |
 | [Per-job Box assignments](handover/SLICER.md#per-job-box-assignments) and [page 121](handover/SLICER.md#assign-lanes-on-the-213-panel) | HTTP, JSON-RPC, loopback HTTPS downloads and panel replay with reversed tool numbers, material and colour suggestions, and manual swaps. One commissioned Box, up to four distinct primary lanes. Physical routing, label accuracy and vendor client behaviour remain unverified. |
-| [MQTT controls](handover/REPORTING.md#local-broker-controls) | Connect, disconnect, select a provisioned region, publish and subscribe once over a disposable TLS broker. |
+| [MQTT controls](handover/REPORTING.md#local-broker-controls) | Connect, disconnect, select a provisioned region, publish and subscribe once over a disposable TLS broker. [Network and Server panel replays](handover/REPORTING.md#mqtt-regions-on-the-213-panel) cover pagination, shared client and panel selection, restart persistence, stale gestures and binding loss. Vendor regions and physical panel behaviour remain unverified. |
 | [Extension requests](handover/SLICER.md#agent-events-and-service-status) | Target an agent over a WebSocket, match replies by connection and ID, reject forged responses and expire pending calls. |
 | [Announcement feeds](handover/SLICER.md#printer-announcements) | Add, remove and refresh HTTPS subscriptions, recover the cache and retain local incidents independently. |
 | [Local accounts](handover/SLICER.md#local-accounts) | Create, list, identify, reset, change passwords and delete accounts. Exercise login, refresh, logout and revocation over HTTP, WebSockets and the camera stream. |

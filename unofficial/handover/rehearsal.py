@@ -2910,6 +2910,16 @@ def exercise(work, process, guarded):
 
             from .panel_images import encode
 
+            # Exercise the idle guards and offline switch without starting a broker worker.
+            private = work / "panel-mqtt"
+            private.mkdir(mode=0o700)
+            profile = work / "broker.json"
+            profile.write_text(
+                '{"host":"127.0.0.1","port":8883,"client_id":"bench","serial":"example",'
+                '"version":"test","ver":"one","shard":"local","user":"operator","bound":true,'
+                '"username":"fixture","password":"disposable","mapping":{"standby":["summary","idle"]}}'
+            )
+            profile.chmod(0o600)
             with Server(
                 work,
                 "a" * 64,
@@ -2917,6 +2927,10 @@ def exercise(work, process, guarded):
                 control=True,
                 wifi=True,
                 panel_network=True,
+                library=private,
+                panel_mqtt=True,
+                mqtt_control=True,
+                mqtt_profile=profile,
                 network_interfaces=["wlan0"],
             ) as setup:
                 # Exercise the real idle guards and datagrams without a radio.
@@ -2938,6 +2952,18 @@ def exercise(work, process, guarded):
                 setup.wifi.scan, setup.wifi.join = scan, join
                 setup.refresh_panel()
                 assert panel_cycle(work, session, 3, 1, 62)["page"] == 62
+                assert (
+                    b'servert1.txt="default"' + END
+                    in panel_cycle(work, session, 62, 21, 63)["frames"]
+                )
+                assert panel_cycle(work, session, 63, 9, 62)["page"] == 62
+                assert panel_cycle(work, session, 62, 10)["page"] == 62
+                wait(lambda: setup.panel_response)
+                assert setup.panel_response[1] == "accepted" and not setup.broker.enabled
+                setup.refresh_panel()
+                assert b"vis b21,0" + END in panel_cycle(work, session, 62)["frames"]
+                print("Verified panel MQTT region list and reporting switch", flush=True)
+                setup.panel_response = []
                 assert panel_cycle(work, session, 62, 8, 22)["page"] == 22
                 wait(lambda: setup.panel_response)
                 assert setup.panel_response[1] == "accepted", setup.panel_response
