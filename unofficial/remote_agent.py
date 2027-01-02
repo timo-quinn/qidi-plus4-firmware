@@ -65,7 +65,9 @@ def metadata(version):
     return {
         "version": version,
         "architecture": "arm64",
-        "scope": "retained-controllers-diagnostics",
+        "scope": "retained-controllers-supervised"
+        if version == "0.1.0-alpha.18"
+        else "retained-controllers-diagnostics",
     }
 
 
@@ -476,7 +478,7 @@ def main(action, port, version, sha):
 
     if action in ("activate", "status", "rollback") and not unprivileged():
         raise Refusal("Trials require an unprivileged SSH account")
-    if version != "0.1.0-alpha.17":
+    if version != "0.1.0-alpha.18":
         raise Refusal("Unsupported host version")
     if action in ("check", "stage", "activate"):
         check()

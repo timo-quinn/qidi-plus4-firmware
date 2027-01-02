@@ -610,6 +610,7 @@ class Server(ThreadingHTTPServer):
         host_power=False,
         user_services=(),
         update_state=None,
+        host_store=None,
         expected_instance=None,
         announcement_origin=None,
         announcement_ca=None,
@@ -641,6 +642,17 @@ class Server(ThreadingHTTPServer):
         self.dashboard_restarts = dashboard_restarts
         self.client_restarts = client_restarts
         self.panel_restarts = panel_restarts
+        self.host_store = None
+        if host_store is not None:
+            if update_state is not None:
+                raise ValueError("Select either a host store or a site update inventory")
+            if __package__:
+                from .host_store import Store
+            else:
+                from host_store import Store
+            self.host_store = Store(host_store)
+            self.host_store.inventory()
+            update_state = self.host_store.path
         if panel_updates and not (control and library and update_state):
             raise ValueError(
                 "Panel updates require control, a persistent library and an update inventory"
@@ -1151,8 +1163,8 @@ class Server(ThreadingHTTPServer):
                 self.panel_stamp = stamp
                 self.updates.panel_apply(
                     args[0],
-                    lambda unit, check: self.install(
-                        unit, info["profile"], stamp, panel=panel, before_start=check
+                    lambda unit, expected: self.install(
+                        unit, info["profile"], stamp, expected, panel=panel
                     ),
                 )
             return
@@ -2255,7 +2267,20 @@ class Server(ThreadingHTTPServer):
         self.power_pending = False
 
     @contextlib.contextmanager
-    def install(self, unit, profile, sample, *, panel=None, before_start=None):
+    def install(self, unit, profile, sample, expected, *, panel=None):
+        if self.host_store:
+            ticket = self.hold(profile, sample, panel=panel)
+            try:
+                if self.closing.is_set():
+                    raise Failure(409, "Bridge stopping")
+                with self.host_store.install(unit, expected):
+                    yield
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise Failure(503, "Check the independent host store") from exc
+            finally:
+                # This synchronous installer cannot outlive the call.
+                self.release(ticket)
+            return
         try:
             listing = systemctl(
                 "--user", "show", "--property=LoadState,Type,ActiveState,RemainAfterExit", unit
@@ -2272,10 +2297,8 @@ class Server(ThreadingHTTPServer):
             raise Failure(503, "Expected an idle one-shot installer")
         ticket = self.hold(profile, sample, panel=panel)
         try:
-            if before_start:
-                before_start()
-                if self.closing.is_set():
-                    raise Failure(409, "Bridge stopping")
+            if self.closing.is_set() or self.updates.inventory() != expected:
+                raise Failure(409, "Update interrupted or inventory changed")
         except Exception:
             self.release(ticket)
             raise
@@ -2376,7 +2399,9 @@ class Server(ThreadingHTTPServer):
                 return self.updates.apply(
                     path.rsplit("/", 1)[1],
                     params,
-                    lambda unit: self.install(unit, info["profile"], report["eventtime"]),
+                    lambda unit, expected: self.install(
+                        unit, info["profile"], report["eventtime"], expected
+                    ),
                 )
             if service:
                 try:
@@ -3785,6 +3810,11 @@ def main():
         help="Provision a new MQTT profile (read-only by default) from Network on the 2.1.3 panel",
     )
     parser.add_argument(
+        "--host-store",
+        type=Path,
+        help="Private independent host releases instead of site installer units",
+    )
+    parser.add_argument(
         "--update-state",
         type=Path,
         help="Trusted local installer inventory for independently provisioned units",
@@ -3999,6 +4029,7 @@ def serve(args, work, key, expected):
         panel_updates=args.panel_updates,
         user_services=args.user_service,
         update_state=args.update_state,
+        host_store=args.host_store,
         host_power=args.host_power,
         expected_instance=expected,
         control=args.control,

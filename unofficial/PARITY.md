@@ -1,8 +1,8 @@
 # Stock 2.1.3 compatibility
 
-The independent firmware and its [handover companion](handover/README.md)
-are development builds. The companion is assembled separately from the
-alpha.17 package. The stock reference is [Plus4 2.1.3](../docs/firmware/FIRMWARE-2.1.3.md).
+The [alpha.18 ARM64 host release](INSTALL.md) combines the independent firmware
+and [handover supervisor](handover/README.md) in one ZIP. The installer and
+stock-first recovery have been exercised on fixtures and virtual machines. The stock reference is [Plus4 2.1.3](../docs/firmware/FIRMWARE-2.1.3.md).
 A successful replay establishes software behaviour with synthetic inputs.
 No row here certifies physical operation or endorsement by QIDI.
 
@@ -36,7 +36,7 @@ or establish that the stock configuration enables every listed module.
 | [Local accounts](handover/SLICER.md#local-accounts) | Create, list, identify, reset, change passwords and delete accounts. Exercise login, refresh, logout and revocation over HTTP, WebSockets and the camera stream. |
 | [Optional power and WLED controls](handover/SLICER.md#case-light-and-wled) | Case-light output through a Klipper device and WLED status and commands through a loopback HTTPS fixture. |
 | [Service and host maintenance](handover/SLICER.md#service-and-host-maintenance) | Packaged bridge, Klippy and firmware restarts, service and host power requests with simulated system commands, supervisor lock transfer and refusal cases. [System page 29](handover/SLICER.md#restarts-from-the-213-panel) requested both cold restarts in packaged Klippy with synthetic controllers. Error-page recovery and physical controller reconnection remain unverified. |
-| [Local update manager](handover/SLICER.md#local-update-manager) | Status, component and full updates and recovery against an installer fixture. Version mismatches and unconfigured installer units fail. |
+| [Local update manager](handover/SLICER.md#local-update-manager) | Status, component and full updates and recovery against an installer fixture. Packaged touchscreen staging from alpha.16 to alpha.18 and JSON-RPC rollback after a bridge restart cover the inactive host store. Live ownership changes require hlab. Version mismatches and unconfigured installer units fail. |
 
 The inventory covers method names referenced by one client. It excludes
 stock service enrolment, transport details, payload variants, measurements

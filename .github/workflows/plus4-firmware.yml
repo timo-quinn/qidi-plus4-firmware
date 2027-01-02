@@ -13,10 +13,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     outputs:
       artifact: ${{ steps.meta.outputs.artifact }}
-      deb: ${{ steps.meta.outputs.deb }}
+      zip: ${{ steps.meta.outputs.zip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,14 +41,14 @@ jobs:
           import os
           import sys
           sys.path.insert(0, os.environ["GITHUB_WORKSPACE"])
-          from unofficial.plus4_firmware import DEB, PACKAGE, VERSION
+          from unofficial.plus4_firmware import PACKAGE, VERSION
 
           tag = f"plus4-v{VERSION}"
           if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != tag:
               sys.exit(f"Expected release tag {tag}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"artifact={PACKAGE}-{VERSION}-arm64", file=output)
-              print(f"deb={DEB}", file=output)
+              print(f"zip=plus4-host-{VERSION}-arm64.zip", file=output)
 
       - name: Install video and broker test tools
         run: |
@@ -81,15 +81,21 @@ jobs:
           cd "$RUNNER_TEMP/stack/usr/share/plus4-unofficial/recipe"
           /usr/bin/python3 -B -m unofficial.simulate ..
 
+      - name: Assemble and emulate the supervised host release
+        run: |
+          docker buildx build --platform linux/amd64 -f unofficial/remote.Dockerfile \
+            --output type=local,dest="$RUNNER_TEMP/host" "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/host"
+          sha256sum --check SHA256SUMS
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.meta.outputs.artifact }}
           if-no-files-found: error
           compression-level: 0
           path: |
-            ${{ runner.temp }}/release/${{ steps.meta.outputs.deb }}
-            ${{ runner.temp }}/release/manifest.json
-            ${{ runner.temp }}/release/SHA256SUMS
+            ${{ runner.temp }}/host/${{ steps.meta.outputs.zip }}
+            ${{ runner.temp }}/host/SHA256SUMS
 
   publish:
     needs: build
@@ -107,11 +113,11 @@ jobs:
       - name: Publish the verified files as a GitHub prerelease
         working-directory: release
         env:
-          DEB: ${{ needs.build.outputs.deb }}
+          ZIP: ${{ needs.build.outputs.zip }}
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --prerelease --latest=false --title "Plus4 Unofficial $GITHUB_REF_NAME" \
-            --notes "Experimental X-7 V1.0 printer, panel bridge and Box build. No QIDI binaries. For inspection only. Boot, printing and recovery are unverified. Do not install or flash." \
-            "$DEB" manifest.json SHA256SUMS
+            --notes "Experimental X-7 V1.0 printer, panel bridge and Box build. No QIDI binaries. Supervised ARM64 host for isolated bench testing with hlab. Physical boot, printing and recovery are unverified. See unofficial/INSTALL.md." \
+            "$ZIP" SHA256SUMS

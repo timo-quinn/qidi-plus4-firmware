@@ -620,6 +620,8 @@ def test_explicit_uart_only_provision(tmp_path, printing):
             "recipe/unofficial/remote_agent.py",
             Path(agent.__file__).read_bytes().replace(b"\r\n", b"\n"),
         )
+        for name in provision.RUNTIME:
+            z.write(provision.HERE / name, "recipe/unofficial/handover/" + name)
     args = archive, digest(archive.read_bytes()), tmp_path / "provisioned"
     for opts in (
         {"box": "none"},

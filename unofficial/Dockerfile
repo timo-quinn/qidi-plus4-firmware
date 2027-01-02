@@ -6,9 +6,13 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     python3-can python3-numpy python3-yaml
 ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /src
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg python3-pil
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssl mosquitto python3-venv && python3 -m venv --system-site-packages /venv && /venv/bin/python -m pip install paho-mqtt==2.1.0 PyJWT==2.15.1 qrcode==7.4.2
+RUN apt-get update && apt-get install --no-install-recommends -y zbar-tools
+RUN /venv/bin/python -m pip install --only-binary=:all: websockets==16.0
 COPY LICENSE NOTICE ./
 COPY unofficial/ ./unofficial/
-RUN python3 -m pytest -q unofficial/tests
+RUN --network=none /venv/bin/python -m pytest -q unofficial/tests
 RUN python3 -m unofficial.plus4_firmware build --out /release && \
     python3 -m unofficial.plus4_firmware verify --out /release && \
     cd /release && sha256sum --check SHA256SUMS

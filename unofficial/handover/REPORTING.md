@@ -1,5 +1,7 @@
 # MQTT reporting and remote print requests
 
+For the consolidated alpha.18 release, start with [the hlab installation guide](../INSTALL.md).
+
 [reporting.py](reporting.py) implements the report lifecycle described in
 the [2.1.3 MQTT comparison](../../docs/firmware/FIRMWARE-2.1.3-MQTT.md).
 The handover includes the library and an optional TLS client,

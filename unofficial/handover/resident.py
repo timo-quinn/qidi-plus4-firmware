@@ -200,6 +200,19 @@ def recover_previous(c, r):
 
 
 def dispatch(c, action, sha, profile=""):
+    if action == "permanent":
+        c.ensure(record(c) is None and c.session_state() == "stock", "not in stock state")
+        c.ensure(not profile or re.fullmatch("[a-f0-9]{64}", profile), "invalid profile")
+        c.check_platform()
+        c.verify_release(sha)
+        prerequisites(c, c.snapshot())
+        if profile:
+            c.printing.check_manifest(c, {"sha256": sha, "box": c.health()}, profile)
+        # Hold control.lock across both services. Only the recovery handler can
+        # mint the same-boot proof consumed below, after verifying stock health.
+        c.operate("handover", sha)
+        c.operate("restore", "")
+        action = "promote-print" if profile else "promote"
     c.ensure(
         (action == "promote-print" and re.fullmatch("[a-f0-9]{64}", profile))
         or (action != "promote-print" and not profile),

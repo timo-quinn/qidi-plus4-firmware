@@ -28,12 +28,8 @@ def check():
         == b"success"
     )
     if stage == "activate":
-        assert call("handover", bench.ZIP_SHA) == "diagnostics"
-        assert call("restore") == "stock"
-        if printing:
-            assert call("promote-print", bench.ZIP_SHA, bench.PROFILE) == state
-        else:
-            assert call("promote", bench.ZIP_SHA) == state
+        profile = [bench.PROFILE] if printing else []
+        assert call("permanent", bench.ZIP_SHA, *profile) == state
     if stage == "revoke":
         assert call("handover-status") == state
         assert call("restore") == "stock"
@@ -59,7 +55,7 @@ def check():
         runs = DIRECTORY / (bench.PROFILE + ".runs")
         assert runs.stat().st_mode & 0o777 == 0o600
         (record,) = json.loads(runs.read_bytes())
-        assert record[2] == "completed" and record[4:] == [17, 12, 42]
+        assert record[2] == "completed" and record[4:] == [17, 12, 42, None]
         print("HISTORY_PERSISTED", stage, flush=True)
     if printing and stage == "resume":
         bench.CASE.write_text("busy")

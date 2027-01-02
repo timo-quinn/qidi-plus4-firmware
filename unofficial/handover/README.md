@@ -1,6 +1,8 @@
 # Supervised Plus4 service handover
 
-This experimental companion to the alpha.17 ARM64 host ZIP exercises a
+For the consolidated alpha.18 release, start with [the hlab installation guide](../INSTALL.md).
+
+The supervisor bundled in the alpha.18 ARM64 host ZIP exercises a
 temporary switch from the stock service stack to diagnostic Klippy.
 The [file-only trial](../REMOTE.md) remains the first test. Handover
 disconnects the stock screen client, API and Klippy and opens the real
@@ -20,7 +22,7 @@ clients to start jobs or manage services during the test.
 
 ## Assemble offline
 
-From the source root on Linux, use an independently verified alpha.17
+From the source root on Linux, use an independently verified alpha.18
 host ZIP and a new output path. Use the ZIP digest, not a package digest.
 
 ```sh
@@ -31,16 +33,16 @@ python3 -m unofficial.handover.provision \
 
 This only creates files. It checks archive members, the digest and the
 bundled receiver, retains the ZIP and adds the readiness extra to the
-extracted tree. Review the service and companion scripts separately.
-The ZIP digest does not authenticate these additions.
+extracted tree. The ZIP covers the units and supervisor. The separate commissioning
+manifest has its own digest.
 
-An administrator would need to provision the complete tree under
+For manual installation without hlab, provision the complete tree under
 `/usr/local/lib/plus4-handover` as root, keeping modes and timestamps,
 with no links or group or other write access. The system manager must
 load the supplied static `plus4-handover.service` from
 `/etc/systemd/system/` without overrides. Reload after placement and
 leave the unit disabled. Keep this tree independent of the user-writable
-trial. No client command installs it or sets up privilege escalation.
+trial. The hlab installer automates placement using existing administrator access.
 Grant only the fixed coordinator actions below to a trusted operator.
 Never grant general Python, shell or systemctl privileges for this test.
 
@@ -133,7 +135,7 @@ unsupported.
   `/etc/initramfs-tools/`. Keep scripts root-owned. The environment must
   expose the unmounted block device as `ROOT`, preserve `/run` across
   root switch and run the check **before** filesystem repair, journal
-  replay or mount. No image or boot files are installed by this project.
+  replay or mount. Only an explicit --prepare-boot regenerates the current initramfs.
   Verify the boot path on a spare host before enabling promotion.
 - The [pre-mount step](https://manpages.debian.org/bookworm/initramfs-tools-core/initramfs-tools.7.en.html)
   uses `dumpe2fs` to reject a missing journal, unclean filesystem or
@@ -227,7 +229,7 @@ The manifest, restored trial and recovery record bind this mode to `none`.
 Do not switch profiles or attach hardware during handover or recovery.
 A missing Box on a normally provisioned host still fails preflight.
 
-This option belongs to the companion. The separate alpha.17 file-only
+This option belongs to the companion. The separate alpha.18 file-only
 trial still requires a Box. It cannot validate this installation. The
 packaged tests use synthetic devices. The two-controller handover still
 needs attended verification on a suitable bench.
@@ -1446,13 +1448,13 @@ stock restart, failed stock restart with retry, late activity, startup
 failure and timeout, watchdog, runtime expiry and client loss. The guest
 does not exercise the printer's kernel, serial devices or stock services.
 
-The separate launcher check needs a local alpha.17 host ZIP and its
+The separate launcher check needs a local alpha.18 host ZIP and its
 `SHA256SUMS` file in the archive directory. Use only a trusted build.
 From the repository root run the following command.
 
 ```sh
 docker buildx build --platform linux/amd64 --output type=cacheonly \
-  --build-context archive=artifacts/unofficial/host-alpha.17 \
+  --build-context archive=artifacts/unofficial/host-alpha.18 \
   -f unofficial/handover/arm64.Dockerfile .
 ```
 
@@ -1489,10 +1491,10 @@ the verified ZIP and `SHA256SUMS`.
 
 ```sh
 docker buildx build --platform linux/amd64 --output type=cacheonly \
-  --build-context archive=artifacts/unofficial/host-alpha.17 \
+  --build-context archive=artifacts/unofficial/host-alpha.18 \
   -f unofficial/handover/print.Dockerfile unofficial
 docker buildx build --platform linux/amd64 --output type=cacheonly \
-  --build-context archive=artifacts/unofficial/host-alpha.17 \
+  --build-context archive=artifacts/unofficial/host-alpha.18 \
   --build-arg PRINT_MODE=1 -f unofficial/handover/arm64.Dockerfile .
 docker buildx build --platform linux/amd64 --output type=cacheonly \
   --build-arg PRINT_MODE=1 -f unofficial/handover/power.Dockerfile unofficial

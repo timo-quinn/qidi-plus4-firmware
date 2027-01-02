@@ -1,13 +1,14 @@
 # Remote installation with retained controllers
 
-## Alpha.17 scope
+For the consolidated alpha.18 release, start with [the hlab installation guide](INSTALL.md).
+
+## Inactive staging and file-only trials
 
 The first step toward a remote host installation is **inactive staging**.
 Only the explicit `stage` action writes a bundle. The existing system,
 configuration, controllers, Beacon and display stay in service. Nothing
 selects this copy at boot. A separate explicit native command can start
-a bounded, file-only service. There is no live device handover, working
-replacement Moonraker service or hardware qualification yet.
+a bounded, file-only service. Live handover requires the separate install and permanent commands.
 
 ### Build and rehearse offline
 
@@ -17,15 +18,14 @@ directory. From the repository root run
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/remote.Dockerfile \
-  --output type=local,dest=artifacts/unofficial/host-alpha.17 \
-  artifacts/unofficial/0.1.0-alpha.17
-(cd artifacts/unofficial/host-alpha.17 && sha256sum -c SHA256SUMS)
+  --output type=local,dest=artifacts/unofficial/host-alpha.18 \
+  artifacts/unofficial/0.1.0-alpha.18
+(cd artifacts/unofficial/host-alpha.18 && sha256sum -c SHA256SUMS)
 ```
 
 The additional [build](remote.Dockerfile) downloads ARM64 dependencies
 from Ubuntu Noble. Archive versions can change. Keep the resulting ZIP and
-its trusted digest together in private build records. The public release
-workflow does not publish this separate runtime. The [packer](remote_bundle.py)
+its trusted digest together in private build records. The release workflow publishes the host ZIP and its checksum together. The [packer](remote_bundle.py)
 includes independent Klippy, the recipe, licensing files and an isolated
 Python 3.12 runtime. Three dictionaries from this independent build are
 included for replay. It excludes flash images, vendor dictionaries,
@@ -60,7 +60,7 @@ commands contact the target. Only use them after arranging bench access.
 ```sh
 python3 -m unofficial.remote check bench16
 python3 -m unofficial.remote stage bench16 \
-  --bundle artifacts/unofficial/host-alpha.17/plus4-host-0.1.0-alpha.17-arm64.zip \
+  --bundle artifacts/unofficial/host-alpha.18/plus4-host-0.1.0-alpha.18-arm64.zip \
   --sha256 "$TRUSTED_SHA256"
 ```
 
@@ -89,7 +89,7 @@ paths and sizes, rejects links, verifies the extracted files and rechecks
 preflight before renaming the private directory into place. It assigns fixed
 Klippy timestamps so the packaged helper stays newer than its sources and
 Klipper can load it without invoking a compiler. The destination
-is `.plus4-unofficial/0.1.0-alpha.17` under the SSH user's home. A matching
+is `.plus4-unofficial/0.1.0-alpha.18` under the SSH user's home. A matching
 repeat reports `unchanged`. Differences block replacement. After a lost
 connection, repeat with the same trusted ZIP to check the result. An
 interrupted transfer may leave temporary files. Inspect them separately.
@@ -105,7 +105,7 @@ The Go client checks the receiver digest before sending it. Provide the
 same trusted host ZIP for staging and activation.
 
 ```sh
-bundle=artifacts/unofficial/host-alpha.17/plus4-host-0.1.0-alpha.17-arm64.zip
+bundle=artifacts/unofficial/host-alpha.18/plus4-host-0.1.0-alpha.18-arm64.zip
 hlab printer firmware unofficial check bench16
 hlab printer firmware unofficial stage bench16 --bundle "$bundle" --sha256 "$TRUSTED_SHA256" --yes
 hlab printer firmware unofficial activate bench16 --bundle "$bundle" --sha256 "$TRUSTED_SHA256" --yes

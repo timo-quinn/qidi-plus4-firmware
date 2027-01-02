@@ -7,6 +7,9 @@ unofficial/**
 !unofficial/README.md
 !unofficial/REMOTE.md
 !unofficial/handover/*.py
+!unofficial/handover/*.md
+!unofficial/handover/*Dockerfile*
+!unofficial/INSTALL.md
 !unofficial/handover/*.service
 !unofficial/handover/*.sh
 !unofficial/configs/
@@ -14,6 +17,7 @@ unofficial/**
 !unofficial/configs/smoke-test-printer.cfg
 !unofficial/configs/*/plus4-*.config
 !unofficial/tests/test_*.py
+!unofficial/tests/conftest.py
 !unofficial/printer/*.py
 !unofficial/printer/*.cfg
 !unofficial/printer/README.md

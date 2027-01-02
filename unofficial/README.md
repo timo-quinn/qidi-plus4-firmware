@@ -1,12 +1,12 @@
-# Plus4 Unofficial 0.1.0-alpha.17
+# Plus4 Unofficial 0.1.0-alpha.18
 
 [Stock compatibility](PARITY.md) · [Printer](printer/README.md) · [Screen](screen/README.md) · [Box](box/README.md) · [Board settings](configs/README.md) · [Builder](plus4_firmware.py)
 
-**For development and inspection only. Do not install or flash this alpha.**
+**Experimental bench release.** See [Install with hlab](INSTALL.md) for the single ARM64 host ZIP.
 The X-7 V1.0 ARM64 package builds from upstream source without a QIDI firmware
 download, compiled vendor module, printer backup or saved calibration. It has
-no operating system, Debian maintainer scripts, automatic service activation or
-flasher. Physical boot, recovery and printing remain unverified.
+no operating system or flasher. Installation leaves stock services running.
+Permanent activation requires a separate request and clean boot evidence. Physical boot, recovery and printing remain unverified.
 
 **Regenerate older commissioning profiles.** Klipper reads legacy commands
 such as `PLUS4_STOP` and `PLUS4_BOX_STATUS` as `PLUS4`. In earlier alphas
@@ -318,7 +318,7 @@ From a clean checkout at the repository root, choose a fresh output path.
 
 ```sh
 docker buildx build --platform linux/amd64 -f unofficial/Dockerfile \
-  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.17 .
+  --output type=local,dest=artifacts/unofficial/0.1.0-alpha.18 .
 ```
 
 Alternatively, on x86-64 Ubuntu 24.04 with network access to GitHub, use
@@ -333,10 +333,10 @@ sudo apt-get install --no-install-recommends \
   python3-serial python3-greenlet python3-cffi python3-jinja2 python3-can python3-numpy python3-yaml
 python3 -m unofficial.plus4_firmware build
 python3 -m unofficial.plus4_firmware verify
-cd artifacts/unofficial/0.1.0-alpha.17
+cd artifacts/unofficial/0.1.0-alpha.18
 sha256sum -c SHA256SUMS
-dpkg-deb --contents plus4-unofficial-0.1.0-alpha.17-arm64.deb
-dpkg-deb -x plus4-unofficial-0.1.0-alpha.17-arm64.deb stack
+dpkg-deb --contents plus4-unofficial-0.1.0-alpha.18-arm64.deb
+dpkg-deb -x plus4-unofficial-0.1.0-alpha.18-arm64.deb stack
 cd stack/usr/share/plus4-unofficial/recipe
 /usr/bin/python3 -B -m unofficial.simulate ..
 ```
@@ -414,6 +414,5 @@ Under `/usr/share/plus4-unofficial/` the package contains the following.
   modules in their repository layout along with the project license and notice.
 
 The [workflow](../.github/workflows/plus4-firmware.yml) builds on pull
-requests, pushes to `main` and manual runs. It uploads the three verified
-files as an Actions artifact. Only a matching version tag such as
-`plus4-v0.1.0-alpha.17` publishes a GitHub prerelease.
+requests, pushes to `main` and manual runs. It uploads the supervised host ZIP and its SHA256SUMS as an Actions artifact. Only a matching version tag such as
+`plus4-v0.1.0-alpha.18` publishes a GitHub prerelease.

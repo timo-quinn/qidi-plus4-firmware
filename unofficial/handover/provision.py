@@ -1,75 +1,17 @@
 """Assemble a separate administrator-controlled handover tree offline."""
 
 import argparse
-import hashlib
 import json
-import os
-import shutil
 import tempfile
-import zipfile
 from pathlib import Path
 
 from .. import remote_agent as agent
 from . import control, printing
+from .install import RUNTIME, extract, permissions
+
+__all__ = ["RUNTIME", "prepare"]
 
 HERE = Path(__file__).resolve().parent
-EXTRA = "host/klipper/klippy/extras/plus4_handover.py"
-
-RUNTIME = (
-    "candidate.py",
-    "accounts.py",
-    "accessories.py",
-    "box_environment.py",
-    "panel_files.py",
-    "panel_images.py",
-    "panel_more.py",
-    "panel_mqtt.py",
-    "panel_accounts.py",
-    "panel_wifi.py",
-    "feed.py",
-    "incidents.py",
-    "colours.py",
-    "reload_store.py",
-    "runout.py",
-    "station.py",
-    "control.py",
-    "resident.py",
-    "printing.py",
-    "printctl.py",
-    "slicer.py",
-    "octoprint.py",
-    "box_view.py",
-    "job_library.py",
-    "cloud.py",
-    "updates.py",
-    "usb.py",
-    "job_history.py",
-    "run_log.py",
-    "power_loss.py",
-    "preferences.py",
-    "dashboard.py",
-    "peripherals.py",
-    "announcements.py",
-    "lighting.py",
-    "manual.py",
-    "print_status.py",
-    "bridge_rpc.py",
-    "camera.py",
-    "timelapse.py",
-    "reporting.py",
-    "mqtt_controls.py",
-    "mqtt_bridge.py",
-    "mqtt_report.py",
-    "device_report.py",
-    "pairing.py",
-    "notifier.py",
-    "studio.py",
-    "premount.sh",
-    "initramfs-hook.sh",
-    control.UNIT,
-    control.resident.BOOT,
-    control.resident.UNIT,
-)
 
 
 def qualify(calibration, trace, machine, box, slot):
@@ -201,31 +143,9 @@ def prepare(
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         root = Path(temp) / "plus4-handover"
         root.mkdir()
-        archive = root / "host.zip"
-        shutil.copyfile(bundle, archive)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
-            raise ValueError("Unexpected host digest")
-        tree = root / "payload"
-        with zipfile.ZipFile(archive) as z:
-            names = agent.members(z, control.VERSION)
-            if EXTRA in names or "recipe/unofficial/remote_agent.py" not in names:
-                raise ValueError("Expected unmodified alpha.17 host ZIP")
-            if z.read("recipe/unofficial/remote_agent.py") != Path(
-                agent.__file__
-            ).read_bytes().replace(b"\r\n", b"\n"):
-                raise ValueError("Receiver and ZIP versions differ")
-            for name in sorted(names):
-                target = tree / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with z.open(name) as src, target.open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                if name.startswith("host/klipper/klippy/"):
-                    stamp = 946684802 if name == agent.HELPER else 946684800
-                    os.utime(target, (stamp, stamp))
-        for name in RUNTIME:
-            shutil.copyfile(HERE / name, root / name)
-        shutil.copyfile(tree / "recipe/unofficial/remote_agent.py", root / "remote_agent.py")
-        shutil.copyfile(root / "candidate.py", tree / EXTRA)
+        extract(
+            root, bundle, sha, control, Path(agent.__file__).read_bytes().replace(b"\r\n", b"\n")
+        )
         if no_box:
             (root / "uart-only").write_bytes(b"v1\n")
         if (
@@ -262,13 +182,7 @@ def prepare(
                 feed=feed,
                 colours=colours_from(colours, machine, box, slot) if colours else None,
             )
-        for path in root.rglob("*"):
-            executable = (
-                path.is_relative_to(tree) and path.relative_to(tree).as_posix() in agent.EXECUTABLES
-            )
-            path.chmod(0o755 if path.is_dir() or executable else 0o644)
-        archive.chmod(0o600)
-        root.chmod(0o755)
+        permissions(root, agent)
         root.rename(out)
 
 

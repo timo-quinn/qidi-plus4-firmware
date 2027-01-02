@@ -99,7 +99,17 @@ def test_no_stock_inputs():
         assert len(sha) == 40 and int(sha, 16)
     for dest, path in fw.local_inputs().items():
         assert path.is_file() and not path.is_symlink()
-        assert path.suffix in {"", ".md", ".cfg", ".py", ".config"}
+        if path.suffix in {".sh", ".service"}:
+            assert path.parent == fw.ROOT / "handover"
+            assert path.name in {
+                "premount.sh",
+                "initramfs-hook.sh",
+                "plus4-resident.service",
+                "plus4-handover.service",
+                "plus4-boot.service",
+            }
+        else:
+            assert path.suffix in {"", ".md", ".cfg", ".py", ".config"}
         relative = path.resolve().relative_to(fw.ROOT.parent).as_posix()
         assert relative.startswith("unofficial/") or relative in {"LICENSE", "NOTICE"}
         assert dest == "recipe/" + relative

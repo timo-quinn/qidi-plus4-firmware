@@ -18,6 +18,7 @@
 !unofficial/handover/runout.py
 !unofficial/handover/station.py
 !unofficial/handover/provision.py
+!unofficial/handover/install.py
 !unofficial/handover/plus4-boot.service
 !unofficial/handover/plus4-resident.service
 !unofficial/handover/plus4-handover.service
@@ -30,6 +31,7 @@
 !unofficial/handover/cloud.py
 !unofficial/handover/pairing.py
 !unofficial/handover/updates.py
+!unofficial/handover/host_store.py
 !unofficial/handover/usb.py
 !unofficial/handover/job_history.py
 !unofficial/handover/run_log.py

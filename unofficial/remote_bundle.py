@@ -14,6 +14,7 @@ def files(stack, arm):
         name = f"plus4-{board}-klipper.dict"
         yield "replay/" + name, stack / "firmware" / name
     yield "host/klipper/klippy/extras/plus4_trial.py", stack / "recipe/unofficial/trial.py"
+    yield "recipe/BEACON-LICENSE", stack / "host/beacon/LICENSE"
     for folder in ("recipe", "host/klipper"):
         for path in sorted((stack / folder).rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts:

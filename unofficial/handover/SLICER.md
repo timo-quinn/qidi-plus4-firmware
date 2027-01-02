@@ -1,5 +1,7 @@
 # Connecting a slicer on a commissioned bench
 
+For the consolidated alpha.18 release, start with [the hlab installation guide](../INSTALL.md).
+
 The [handover companion](README.md#commissioned-single-spool-printing)
 includes `slicer.py`, `octoprint.py`, `job_library.py` and `studio.py`. The bridge uses
 the host Python standard library including `sqlite3`. It requires no

@@ -683,7 +683,7 @@ def panel_cycle(
     return dict(report, frames=frames)
 
 
-def slicer_request(work, path, body=None, *, studio=False):
+def slicer_request(work, path, body=None, *, studio=False, host_store=None):
     import http.client
     import json
 
@@ -700,6 +700,7 @@ def slicer_request(work, path, body=None, *, studio=False):
         control=True,
         studio_profile=studio,
         library=library,
+        host_store=host_store,
         power_caselight=(work / "dashboard-manual").exists(),
         manual_controls=(work / "dashboard-manual").exists()
         or (work / "dashboard-tune").exists()
@@ -1304,6 +1305,64 @@ def exercise(work, process, guarded):
         "idle": True,
         "sealed": False,
     }
+    if (work / "host-store").exists():
+        from .host_store import Store
+        from .slicer import Server
+
+        library = work / "library"
+        library.mkdir(mode=0o700)
+        root = work / "releases"
+        root.mkdir(mode=0o700)
+        store = Store(root)
+        old = "0.1.0-alpha.16"
+        new = printing.BASE_VERSION
+        for label, folder in ((old, Path("/previous")), (new, Path("/zip"))):
+            digest, name = (folder / "SHA256SUMS").read_text().split()
+            assert name == f"plus4-host-{label}-arm64.zip"
+            store.prepare(label, folder / name, digest, initial=label == old)
+        with Server(
+            work,
+            "1" * 64,
+            port=0,
+            control=True,
+            library=library,
+            host_store=root,
+            panel_updates=True,
+        ) as server:
+            server.refresh_panel()
+            session = accessories.panel_session()
+            assert panel_cycle(work, session, 3)["page"] == 3
+            assert (
+                f't6.txt="{old}"'.encode() + b"\xff" * 3
+                in panel_cycle(work, session, 3, 37, 32)["frames"]
+            )
+            assert panel_cycle(work, session, 32, 6, 66)["page"] == 66
+            assert (
+                f't7.txt="Install {new}?"'.encode() + b"\xff" * 3
+                in panel_cycle(work, session, 66)["frames"]
+            )
+            panel_cycle(work, session, 66, 6)
+            wait(lambda: server.panel_response, timeout=90)
+            assert server.panel_response[1] == "accepted", server.panel_response
+            assert store.inventory()["system"]["version"] == new
+            assert not api(work, "plus4/ownership", action="inspect")["sealed"]
+            print(f"Verified offline panel installation from alpha.16 to {new}", flush=True)
+        result = slicer_request(
+            work,
+            "/server/jsonrpc",
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "machine.update.recover",
+                "params": {"name": "system"},
+            },
+            host_store=root,
+        )
+        assert result["result"] == "ok", result
+        assert store.inventory()["system"]["version"] == old
+        assert not api(work, "plus4/ownership", action="inspect")["sealed"]
+        print("Verified JSON-RPC recovery to alpha.16 after bridge restart", flush=True)
+        return
     if (work / "panel-updates").exists():
         from json import dumps
         from unittest.mock import patch
@@ -4059,6 +4118,7 @@ def simulate(payload, work, guarded):
         "dashboard-restarts",
         "panel-accounts",
         "panel-updates",
+        "host-store",
     ):
         (work / guarded).touch()
         guarded = False
@@ -4085,6 +4145,7 @@ def simulate(payload, work, guarded):
             "panel-restarts",
             "panel-accounts",
             "panel-updates",
+            "host-store",
             "power-loss-panel",
             "power-loss-panel-path",
             "power-loss-discard",

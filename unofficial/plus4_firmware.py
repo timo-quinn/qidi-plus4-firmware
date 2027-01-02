@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CONFIGS = ROOT / "configs"
-VERSION = "0.1.0-alpha.17"
+VERSION = "0.1.0-alpha.18"
 DEB_VERSION = VERSION.replace("-alpha.", "~alpha")
 PACKAGE = "plus4-unofficial"
 DEB = f"{PACKAGE}-{VERSION}-arm64.deb"
@@ -432,6 +432,15 @@ def inspect_package(package: Path) -> dict:
 
 
 def local_inputs() -> dict[str, Path]:
+    # Read the explicit allowlist from this recipe, including when run by path.
+    module = ast.parse((ROOT / "handover/install.py").read_bytes())
+    (runtime,) = (
+        ast.literal_eval(stmt.value)
+        for stmt in module.body
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "RUNTIME" for t in stmt.targets)
+    )
+
     # Preserve the source layout so the same CLI works from the extracted recipe.
     inputs = [
         ROOT.parent / "LICENSE",
@@ -445,6 +454,11 @@ def local_inputs() -> dict[str, Path]:
         ROOT / "remote_agent.py",
         ROOT / "remote_bundle.py",
         ROOT / "REMOTE.md",
+        ROOT / "INSTALL.md",
+        *(
+            ROOT / "handover" / name
+            for name in (*runtime, "provision.py", "README.md", "SLICER.md", "REPORTING.md")
+        ),
         ROOT / "moonraker.py",
         ROOT / "__main__.py",
         *(ROOT / component / name for component, files in MODULES.items() for name in files),

@@ -207,7 +207,7 @@ def check_ports(box, stock, candidate_pid=None, panel=False):
 
 
 def validate_uarts(status):
-    # The pinned alpha.17 receiver checks a three-controller set only.
+    # The staging receiver checks a three-controller set only.
     # Keep it byte-identical and verify this smaller set independently.
     ensure(
         status.get("webhooks", {}).get("state") == "ready"
@@ -350,6 +350,17 @@ def verify_release(sha):
     extra = "host/klipper/klippy/extras/plus4_handover.py"
     with zipfile.ZipFile(archive) as z:
         expected = agent.members(z, VERSION) | {extra}
+        if __package__:
+            from .install import RUNTIME
+        else:
+            from install import RUNTIME
+        for name in (*RUNTIME, "remote_agent.py"):
+            trusted(BASE / name)
+            prefix = "recipe/unofficial/" + ("" if name == "remote_agent.py" else "handover/")
+            ensure(
+                prefix + name in expected and (BASE / name).read_bytes() == z.read(prefix + name),
+                "changed supervisor file",
+            )
         for path in tree.rglob("*"):
             trusted(path)
             if path.is_dir():
@@ -651,7 +662,12 @@ def main(args):
             recover_with_deadline(token)
         return
     ensure(
-        args and len(args) == {"promote-print": 3, "promote": 2, "handover": 2}.get(args[0], 1),
+        args
+        and (
+            len(args) in (2, 3)
+            if args[0] == "permanent"
+            else len(args) == {"promote-print": 3, "promote": 2, "handover": 2}.get(args[0], 1)
+        ),
         "unexpected arguments",
     )
     with (STATE / "control.lock").open("a") as lock:

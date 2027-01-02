@@ -106,11 +106,7 @@ class Manager:
         if not offer or not isinstance(token, str) or token != offer[0]:
             raise Failure(409, "No matching panel offer")
 
-        def before_start():
-            if self.inventory() != offer[1]:
-                raise Failure(409, "Update inventory changed during reservation")
-
-        return self.apply("system", {}, lambda unit: install(unit, before_start), offer=offer)
+        return self.apply("system", {}, install, offer=offer)
 
     def inventory(self):
         items = read(self.path)
@@ -189,7 +185,7 @@ class Manager:
                 return "ok"
             unit = "plus4-" + ("recover" if recover else "update") + "-" + name + ".service"
             notify("Running local installer", False)
-            with install(unit):
+            with install(unit, before):
                 after = self.inventory()
                 if any(after[n]["version"] != v for n, v in targets.items()):
                     raise Failure(502, "Installed versions do not match the requested change")
