@@ -513,6 +513,7 @@ They accept raw Klipper commands beyond this helper's checks.
 | `pause`, `resume` | Pause or resume a supervised job. |
 | `power-loss-status` | Inspect the checkpoint when commissioned with `--power-loss`. Read only. |
 | `power-loss-resume --checkpoint TOKEN` | Release one [attended continuation](#interrupted-external-spool-jobs) after inspection. |
+| `power-loss-permit --checkpoint TOKEN` | After the same inspection, wait for [one paired panel confirmation](#interrupted-prints-on-the-213-panel). |
 | `permit-resume` | Allow one paired touchscreen resume for an ordinary pause with a verified external feed or armed Box lane. |
 | `resume-filament` | Confirm a completed manual M600 change and request resume. |
 | `cancel`, `cooldown` | Request cancellation or the profile stop macro. Verify targets and actual temperatures. |
@@ -588,6 +589,39 @@ checks restored fan commands, position, part selection, incremental
 extrusion and final heater targets. A second replay checks that a part
 exclusion leaves no resumable selection after the restart. This exercises process loss. Power failure on real media,
 motor position, heat, adhesion and safe physical access remain unverified.
+
+### Interrupted prints on the 2.1.3 panel
+
+**Simulation only.** With both power-loss recovery and a paired 2.1.3
+panel commissioned, an available checkpoint opens the interruption
+dialog on the next quiet Home refresh. No motion or heating starts on
+boot. The stock display handler selects page 56 on interruption and
+maps controls 0 and 1 to resume and clear. Control 2 clears a display
+flag and supplies no permission to start or discard.
+
+* **Resume** without a release returns Home and keeps the checkpoint.
+  Complete the [inspection and preparation](#interrupted-external-spool-jobs),
+  including the [Box checks](#interrupted-automatic-box-jobs) if applicable.
+  To require a touch for the final step, run
+  `printctl.py power-loss-permit --checkpoint TOKEN --yes` as the service
+  user. Keep the command running. It verifies and stages the continuation,
+  checks the live machine and waits up to 30 seconds for a fresh press on
+  the newly offered dialog. A touch on an earlier dialog cannot approve it.
+  Confirm only if the route and part remain safe. Check the command result
+  and actual printer state before any further action.
+* **Clear** requests permanent discard of the recovery copy on a cold,
+  idle printer. This also cancels a pending release. The writer retires
+  the checkpoint and private source asynchronously. Verify
+  `power-loss-status` and check for storage errors. An immediate loss of
+  power can interrupt deletion.
+
+The panel returns Home before submitting either control. The regular
+print page follows a verified active job. Neither Home nor a button press
+proves that a continuation started. Disconnects, changed evidence or a
+timeout while waiting cancel the release. The same single-use admission
+and checkpoint consumption apply as for local resume. Always inspect
+after an uncertain outcome. The panel receives opaque offer and release
+identifiers through local Klippy status, without the private job record.
 
 ### Interrupted automatic Box jobs
 
@@ -1568,6 +1602,14 @@ a T0 to T1 change, remove the runtime jobs and restart from a private
 copy. They check the T1 feed, 215 °C target, incremental extrusion,
 return to T0, heater shutdown and motor packets. `power-loss-box-missing`
 removes T1 on restart and checks for a retained record and zero steps.
+The `power-loss-panel`, `power-loss-panel-lane` and `power-loss-panel-box`
+replays use page 56 after process loss. They exercise a press before
+permission, refusal of a competing operator command and a fresh touch
+after permission. With a connected Box and an external spool,
+`power-loss-panel-path` briefly occupies and clears the shared path
+between observations. The changed counter revokes permission and leaves
+the checkpoint available. `power-loss-discard` clears a pending checkpoint
+without starting the continuation.
 
 The `start-spare` replay requests `T1` with both primary lanes empty.
 Only the assigned `T1` spare may produce forward or reverse packets.

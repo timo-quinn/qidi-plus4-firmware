@@ -1536,6 +1536,72 @@ def test_export_diagnostics_from_confirmed_settings_page(replay, tmp_path, monke
     assert data["print_state"] == "standby"
 
 
+@pytest.mark.parametrize("button,armed", [(0, False), (0, True), (1, False), (1, True)])
+def test_interruption_display_requires_current_release(replay, monkeypatch, button, armed):
+    tick, _, status = replay
+    status["plus4_handover"]["panel"] = "connected"
+    status["toolhead"] = {"print_time": 5.5}
+    permit = "e" * 32 if armed else ""
+    status["plus4_recovery"] = {"offer": "d" * 32, "permit": permit}
+    calls = []
+    read = printctl.request
+
+    def send(work, method, **args):
+        if method != "plus4/power_loss":
+            return read(work, method, **args)
+        calls.append(args)
+        return {"accepted": args["action"]}
+
+    monkeypatch.setattr(printctl, "request", send)
+    assert tick(3, None, 56)[0] == 56
+    assert tick(56, 2)[0] == 56
+    assert tick(56, bytes([101, 56, button, 0]) + END)[0] == 56
+    assert not calls
+    assert tick(56, button, 3)[0] == 3
+    assert tick(3, bytes([101, 56, button, 0]) + END)[0] == 3
+    assert tick(3)[0] == 3
+    if button or armed:
+        assert calls == [
+            {
+                "action": "panel-discard" if button else "panel-resume",
+                "offer": "d" * 32,
+                "permit": permit,
+                "panel": "c" * 32,
+                "instance": "a" * 32,
+                "sample": 15,
+                "print_time": 5.5,
+                "timeout": 1.5,
+            }
+        ]
+    else:
+        assert not calls
+        status["plus4_recovery"]["permit"] = "f" * 32
+        assert tick(3, None, 56)[0] == 56
+
+
+@pytest.mark.parametrize("change", ["expired", "armed", "job", "wrong-page", "sleep", "renew"])
+def test_interruption_display_drops_racing_touch(replay, change):
+    tick, _, status = replay
+    status["plus4_handover"]["panel"] = "connected"
+    status["toolhead"] = {"print_time": 5.5}
+    point = status["plus4_recovery"] = {"offer": "d" * 32, "permit": "e" * 32}
+    if change == "armed":
+        point["permit"] = ""
+    assert tick(3, None, 56)[0] == 56
+    if change == "wrong-page":
+        with pytest.raises(ValueError, match="destination"):
+            tick(56, 0, 17)
+    elif change == "sleep":
+        assert tick(56, bytes([101, 56, 0, 1]) + END + b"\x86" + END)[0] == 56
+        assert tick(56, b"\x87" + END, 3)[0] == 3
+    else:
+        if change == "job":
+            del status["plus4_recovery"]
+        else:
+            point["permit"] = "" if change == "expired" else "f" * 32
+        assert tick(56, 0, 3)[0] == 3
+
+
 @pytest.mark.parametrize("state,page", [("standby", 44), ("cancelled", 45)])
 def test_fault_display_tracks_current_box_failure(replay, state, page):
     tick, server, status = replay

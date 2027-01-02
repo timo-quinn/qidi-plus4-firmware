@@ -248,7 +248,43 @@ assert recover(None,'power-loss-status')=={'state':'empty'}
     )
 
 
-@pytest.mark.parametrize("failure", ["check", "dispatch", "old", "ok"])
+@pytest.mark.parametrize("case", ["accept", "timeout", "stall", "old", "change", "disconnect"])
+def test_panel_release_consumes_one_fresh_touch(case):
+    approval = plr.PanelApproval()
+    clock = [10.0]
+    req = SimpleNamespace(
+        error=ValueError, get_float=lambda key: clock[0] if case != "old" else 9.9
+    )
+    permits = set()
+
+    def pause(deadline):
+        clock[0] = deadline + (2 if case == "stall" else 0)
+        if case == "timeout":
+            return
+        approval.confirm(req, clock[0])
+        with pytest.raises(ValueError):
+            approval.confirm(req, clock[0])
+
+    def verify(now):
+        status = approval.get_status(now)
+        assert set(status) == {"offer", "permit"} and status["permit"]
+        permits.add(status["permit"])
+        if now > 10 and case in ("change", "disconnect"):
+            raise ValueError("Operator or evidence lost")
+
+    reactor = SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    if case == "accept":
+        assert approval.wait(req, reactor, verify) == 10.1
+    else:
+        with pytest.raises(ValueError):
+            approval.wait(req, reactor, verify)
+    assert len(permits) == 1 and not approval.get_status(clock[0])["permit"]
+    assert approval.touched is None
+    with pytest.raises(ValueError):
+        approval.confirm(req, clock[0])
+
+
+@pytest.mark.parametrize("failure", ["check", "dispatch", "old", "ok", "panel", "timeout"])
 def test_operator_is_single_use_after_admission(recovery, tmp_path, monkeypatch, failure):
     store, last = recovery
     row = store.inspect(last)
@@ -265,10 +301,17 @@ def test_operator_is_single_use_after_admission(recovery, tmp_path, monkeypatch,
         actions.append(action)
         if action == "inspect":
             return info
-        assert params["instance"] == info["instance"] and params["sample"] == 10.5
+        assert params["instance"] == info["instance"]
+        assert params["sample"] == (19.5 if action == "resume" and failure == "panel" else 10.5)
         assert params["checkpoint"] == row["checkpoint"]
         assert (folder / params["filename"]).read_bytes().endswith(TAIL)
+        if action == "permit":
+            assert store.path.exists()
+            if failure == "timeout":
+                raise RuntimeError("Touch timed out")
+            return {"accepted": "permit", "sample": 19.5}
         if action == "check":
+            assert failure not in ("panel", "timeout")
             assert store.path.exists()
             if failure == "check":
                 raise RuntimeError("cold gate refused")
@@ -288,17 +331,17 @@ def test_operator_is_single_use_after_admission(recovery, tmp_path, monkeypatch,
     def submit():
         return printctl.recovery(
             tmp_path,
-            "power-loss-resume",
+            "power-loss-permit" if failure in ("panel", "timeout") else "power-loss-resume",
             "old" if failure == "old" else row["checkpoint"],
             store.root,
         )
 
-    if failure == "ok":
+    if failure in ("ok", "panel"):
         assert submit() == {"accepted": "resume"}
     else:
         with pytest.raises((RuntimeError, ValueError)):
             submit()
-    if failure in {"old", "check"}:
+    if failure in {"old", "check", "timeout"}:
         assert store.path.exists() and not list(folder.iterdir())
         assert "resume" not in actions
     else:

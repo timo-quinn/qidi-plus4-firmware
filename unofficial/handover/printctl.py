@@ -465,7 +465,12 @@ def recovery(work, action, checkpoint=None, directory=None):
     if action == "power-loss-status":
         return info
     record = info["record"]
-    if action != "power-loss-resume" or not record or checkpoint != record["checkpoint"]:
+    permit = action == "power-loss-permit"
+    if (
+        (not permit and action != "power-loss-resume")
+        or not record
+        or checkpoint != record["checkpoint"]
+    ):
         raise ValueError("Select the current checkpoint after inspection")
     store = power_loss.Store(directory or power_loss.ROOT, info["profile"])
     last = next(run_log.decode([info["last"]]))
@@ -482,11 +487,16 @@ def recovery(work, action, checkpoint=None, directory=None):
             "sample": sample["eventtime"],
             "print_time": sample["status"]["toolhead"]["print_time"],
         }
-        if request(work, method, action="check", **params) != {"accepted": "check"}:
+        if permit:
+            answer = request(work, method, action="permit", timeout=35, **params)
+            if answer.get("accepted") != "permit" or type(answer.get("sample")) not in (int, float):
+                raise ValueError("Recovery not confirmed on panel")
+            params["sample"] = answer["sample"]
+        elif request(work, method, action="check", **params) != {"accepted": "check"}:
             raise ValueError("Recovery unavailable")
         # Fail closed across a second power loss, even if submission is ambiguous.
         store.consume(checkpoint)
-    except Exception:
+    except (Exception, KeyboardInterrupt):
         (work / "printer_data/gcodes" / name).unlink()
         raise
     return request(
@@ -503,6 +513,7 @@ def main():
             "trace-load",
             *AIR_TESTS,
             "power-loss-status",
+            "power-loss-permit",
             "power-loss-resume",
             "prepare",
             "prepare-start",
@@ -526,8 +537,8 @@ def main():
         parser.error(
             "Use --job only and always with prepare-start, prepare-auto, start, start-colour or start-auto"
         )
-    if (args.action == "power-loss-resume") != (args.checkpoint is not None):
-        parser.error("Use --checkpoint only and always with power-loss-resume")
+    if (args.action in ("power-loss-resume", "power-loss-permit")) != (args.checkpoint is not None):
+        parser.error("Use --checkpoint only and always with power-loss-resume or power-loss-permit")
     if args.action not in ("status", "trace-load", "power-loss-status") and not args.yes:
         parser.error("Explicit --yes required for printer controls")
     try:

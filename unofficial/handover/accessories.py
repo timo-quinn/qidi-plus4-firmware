@@ -1,6 +1,7 @@
 """Optional commissioned hardware. Runs in the unprivileged Klippy process."""
 
 import logging
+import re
 import threading
 import time
 import uuid
@@ -310,6 +311,27 @@ class ResumeGate:
             helper.note_filament_present = observe
         printer.lookup_object("webhooks").register_endpoint("plus4/panel_resume", self.handle)
 
+    def external_supply(self, now):
+        """Bind either kind of paired release to an unchanged external filament path."""
+        switch = self.inlet.get_status(now)
+        if (
+            self.devices.slot is not None
+            or switch.get("enabled") is not True
+            or switch.get("filament_detected") is not True
+        ):
+            return None
+        if getattr(self.devices, "uart_only", False):
+            return self.inlet_epoch
+        box = self.printer.lookup_object("plus4_box box1").get_status(now)
+        changes, edges = box.get("path_changes"), box.get("motion_edges")
+        if (
+            box.get("online") is not True
+            or box.get("path_occupied") is not False
+            or not all(type(n) is int and n >= 0 for n in (changes, edges))
+        ):
+            return None
+        return self.inlet_epoch, changes, edges
+
     def paused(self, now):
         lookup = self.printer.lookup_object
         stats = lookup("print_stats")
@@ -317,24 +339,9 @@ class ResumeGate:
         sd = lookup("virtual_sdcard")
         job = lookup("plus4_job").get_status(now)
         if self.external:
-            switch = self.inlet.get_status(now)
-            if (
-                self.devices.slot is not None
-                or switch.get("enabled") is not True
-                or switch.get("filament_detected") is not True
-            ):
+            supply = self.external_supply(now)
+            if supply is None:
                 return None
-            supply = self.inlet_epoch
-            if not getattr(self.devices, "uart_only", False):
-                box = lookup("plus4_box box1").get_status(now)
-                changes, edges = box.get("path_changes"), box.get("motion_edges")
-                if (
-                    box.get("online") is not True
-                    or box.get("path_occupied") is not False
-                    or not all(type(n) is int and n >= 0 for n in (changes, edges))
-                ):
-                    return None
-                supply = (self.inlet_epoch, changes, edges)
         else:
             guard = lookup("plus4_box_guard")
             if guard.slot != self.devices.slot or guard.reason is not None:
@@ -476,6 +483,7 @@ def panel_session():
 
     session = PairedSession("2.1.3", "2.1.3", controls=True, initialize=True)
     session.notice = None
+    session.interruption = session.offered = None
     session.dismissed = {}
     return session
 
@@ -1236,6 +1244,7 @@ def suspend(session, work, events):
         session.controls_view = session.quiet_view = session.tuning_view = None
         session.keypad = session.home = session.late_release = None
         session.notice = None
+        session.interruption = None
         session.gestures = []
         session.box = session.box_count = None
         if source in (28, 106, 107):
@@ -1376,7 +1385,6 @@ def open_notice(session, display, stop, current, report):
 
 
 def notice_cycle(session, display, stop, sample, current):
-    from unofficial.screen import bench
     from unofficial.screen.protocol import END
 
     page = session.page
@@ -1414,6 +1422,13 @@ def notice_cycle(session, display, stop, sample, current):
             session.notice = notice
             return report
         session.dismissed[notice.kind] = notice
+    session.notice = None
+    return leave_dialog(session, display, stop, report, status, deadline, target)
+
+
+def leave_dialog(session, display, stop, report, status, deadline, target):
+    from unofficial.screen import bench
+
     session.seen.pop(target, None)
     page, count = bench._refresh(
         display,
@@ -1426,8 +1441,91 @@ def notice_cycle(session, display, stop, sample, current):
         navigate=target,
     )
     session.confirmed = status["plus4_panel"]
-    session.notice = None
     return dict(report, page=page, properties=count)
+
+
+def interruption(status):
+    recovery = status.get("plus4_recovery") or {}
+    device = status.get("plus4_handover") or {}
+    identity = (device.get("instance"), recovery.get("offer"), recovery.get("permit"))
+    if (
+        device.get("panel") == "connected"
+        and all(isinstance(v, str) and re.fullmatch("[0-9a-f]{32}", v) for v in identity[:2])
+        and isinstance(identity[2], str)
+        and (not identity[2] or re.fullmatch("[0-9a-f]{32}", identity[2]))
+    ):
+        return identity
+    return None
+
+
+def interruption_cycle(session, display, work, stop, sample, current):
+    from unofficial.screen import bench
+    from unofficial.screen.protocol import END
+
+    events = []
+    while display.in_waiting:
+        packet = display.read(7)
+        if (
+            len(events) >= 2
+            or len(packet) != 7
+            or packet[:2] != b"\x65\x38"
+            or packet[2] > 2
+            or packet[3] > 1
+            or packet[4:] != END
+        ):
+            raise ValueError("Unexpected interrupted print gesture")
+        events.append((packet[2], packet[3]))
+    previous = session.stamp
+    session.stamp, status, deadline = sample(previous)
+    target = job_page(session.confirmed, status)
+    keypad_confirm(display, stop, current, 56)
+    report = {
+        "page": 56,
+        "action": None,
+        "box": None,
+        "sleeping": False,
+        "initialized": False,
+        "properties": 1,
+        "events": ["touch"] * len(events),
+    }
+    button = events[0][0] if events else None
+    if events == [(button, 1)]:
+        session.deferred_release = bytes([101, 56, button, 0]) + END
+    point = session.interruption
+    valid = target == 3 and not current["notice"] and interruption(status) == point
+    if valid and (
+        button not in (0, 1)
+        or events not in ([(button, 1)], [(button, 1), (button, 0)])
+        or not 0 < session.stamp - previous <= 2
+    ):
+        return report
+    report = leave_dialog(session, display, stop, report, status, deadline, target)
+    session.interruption = None
+    instance, offer, permit = point
+    if (
+        valid
+        and (button == 1 or permit)
+        and not display.in_waiting
+        and not stop.is_set()
+        and bench.monotonic() < deadline
+    ):
+        try:
+            printctl.request(
+                work,
+                "plus4/power_loss",
+                action="panel-discard" if button else "panel-resume",
+                offer=offer,
+                permit=permit,
+                instance=instance,
+                panel=session.confirmed["instance"],
+                sample=session.stamp,
+                print_time=status["toolhead"]["print_time"],
+                timeout=1.5,
+            )
+        except (OSError, RuntimeError):
+            # Never repeat a request with an ambiguous result.
+            logging.getLogger(__name__).warning("Check interrupted print status before retrying")
+    return report
 
 
 def cycle(session, port, work, stop):
@@ -1459,7 +1557,13 @@ def _cycle(session, port, work, stop):
             timeout=0.75,
             objects={
                 **dict.fromkeys(
-                    (*OBJECTS, "plus4_panel", "output_pin caselight", "plus4_handover")
+                    (
+                        *OBJECTS,
+                        "plus4_panel",
+                        "output_pin caselight",
+                        "plus4_handover",
+                        "plus4_recovery",
+                    )
                 ),
                 "toolhead": ["print_time"],
             },
@@ -1507,6 +1611,8 @@ def _cycle(session, port, work, stop):
         return power
     if getattr(session, "notice", None):
         return notice_cycle(session, display, stop, sample, current)
+    if getattr(session, "interruption", None):
+        return interruption_cycle(session, display, work, stop, sample, current)
     before = session.stamp
     if getattr(session, "browser", None) is not None:
         report = panel_files.refresh(session, display, work, stop, sample, keypad_input)
@@ -1583,12 +1689,22 @@ def _cycle(session, port, work, stop):
             and confirmed == session.confirmed
             and 0 < session.stamp - before <= 2
             and data.get("panel") == "connected"
-            and current.get("notice")
+            and (current.get("notice") or interruption(current["status"]))
             and current["status"]["print_stats"]["state"]
             in ("standby", "cancelled", "complete", "error")
             and job_page(confirmed, current["status"]) == 3
         ):
-            return open_notice(session, display, stop, current, report)
+            if current.get("notice"):
+                return open_notice(session, display, stop, current, report)
+            point = interruption(current["status"])
+            if point != session.offered and (
+                point[2] or not session.offered or point[:2] != session.offered[:2]
+            ):
+                keypad_confirm(display, stop, current, 56, opening=True)
+                session.interruption = session.offered = point
+                session.page = 56
+                session.home = None
+                return dict(report, page=56, properties=1)
         if (
             report["page"] == 35
             and report["properties"]

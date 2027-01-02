@@ -8,6 +8,7 @@ import re
 import stat
 import tempfile
 import threading
+import uuid
 from collections import deque
 from pathlib import Path
 
@@ -631,6 +632,49 @@ class Writer:
                 self.fault = True
 
 
+class PanelApproval:
+    """One local operator waiting for a touch. Never publish the checkpoint or path."""
+
+    def __init__(self):
+        self.offer = uuid.uuid4().hex
+        self.permit = ""
+        self.touched = None
+        self.started = None
+
+    def get_status(self, eventtime):
+        return {"offer": self.offer, "permit": self.permit} if self.offer else {}
+
+    def confirm(self, req, now):
+        stamp = req.get_float("sample")
+        if (
+            not self.permit
+            or self.touched is not None
+            or not self.started <= stamp <= now < self.started + 30
+        ):
+            raise req.error("No live operator release")
+        self.touched = stamp
+
+    def wait(self, req, reactor, verify):
+        self.started = now = reactor.monotonic()
+        self.permit = uuid.uuid4().hex
+        try:
+            previous = now
+            while True:
+                if not previous <= now < min(previous + 2, self.started + 30):
+                    raise req.error("Panel release expired")
+                verify(now)
+                if self.touched is not None:
+                    if not 0 <= now - self.touched < 2:
+                        raise req.error("Stale panel release")
+                    return self.touched
+                previous = now
+                reactor.pause(now + 0.1)
+                now = reactor.monotonic()
+        finally:
+            self.permit = ""
+            self.touched = self.started = None
+
+
 def install(printer, device, profile, log, directory=ROOT):
     if __package__:
         from .printing import idle
@@ -674,6 +718,9 @@ def install(printer, device, profile, log, directory=ROOT):
                 pending = record
         except (ValueError, OSError, RecursionError):
             pass
+    panel = PanelApproval() if pending and device.panel else None
+    if panel:
+        printer.add_object("plus4_recovery", panel)
     start, finish = stats.note_start, stats._note_finish
 
     def note_start():
@@ -683,6 +730,8 @@ def install(printer, device, profile, log, directory=ROOT):
         if not fresh:
             return
         pending = None
+        if panel:
+            panel.offer = None
         worker.finish()
         if stats.filename == continuation or log.storage != "ready" or not log.recent:
             return
@@ -810,6 +859,45 @@ def install(printer, device, profile, log, directory=ROOT):
         gcode.register_command("EXCLUDE_OBJECT", invalidate_exclusion)
         reactor.register_timer(advance, reactor.NOW)
 
+    def available(req, now):
+        if (
+            not pending
+            or log.storage != "ready"
+            or not log.recent
+            or log.recent[-1] != last
+            or worker.job
+            or req.get_str("instance") != device.instance
+            or mutex.test()
+            or req.get_client_connection().is_closed()
+            or lookup("toolhead").get_status(now)["print_time"] != req.get_float("print_time")
+            or lookup("pause_resume").pause_command_sent is not False
+            or not idle(printer)
+        ):
+            raise req.error("Stale or unavailable recovery")
+
+    def proof(req, now):
+        try:
+            ready(sample(now), pending, device)
+            if colours:
+                return colours.recovery_ready(pending, now)
+            if device.slot is not None:
+                return armed_lane(lookup("plus4_box_guard"), pending["lane"], now, "idle")
+            if panel:
+                supply = device.resume.external_supply(now)
+                check(supply is not None)
+                return supply
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise req.error("Recovery requires matching preparation and clearance")
+        return None
+
+    def paired(req, now):
+        if not panel or device.state != "connected" or device.stop.is_set():
+            raise req.error("Recovery panel unavailable")
+        view = lookup("plus4_panel").get_status(now)
+        if view.get("profile") != "2.1.3" or view.get("job") != 0:
+            raise req.error("Recovery panel busy")
+        return view["instance"]
+
     def release(req):
         nonlocal pending, continuation, admission
         action = req.get_str("action")
@@ -833,38 +921,56 @@ def install(printer, device, profile, log, directory=ROOT):
             )
             return
         now = reactor.monotonic()
+        available(req, now)
+        stamp = req.get_float("sample")
+        if not 0 <= now - stamp < 2:
+            raise req.error("Stale recovery request")
+        if action != "resume" and admission and now - admission[1] < 2:
+            raise req.error("Recovery already admitted")
+        if action in ("panel-discard", "panel-resume"):
+            if (
+                paired(req, now) != req.get_str("panel")
+                or panel.offer != req.get_str("offer")
+                or panel.permit != req.get_str("permit")
+                or panel.touched is not None
+            ):
+                raise req.error("Recovery offer changed")
+            if action == "panel-discard":
+                pending = panel.offer = None
+                worker.finish()
+            else:
+                panel.confirm(req, now)
+            req.send({"accepted": action})
+            return
         name = req.get_str("filename")
         if (
-            action not in ("check", "resume")
-            or not pending
+            action not in ("check", "permit", "resume")
             or not NAME.fullmatch(name)
-            or log.storage != "ready"
-            or not log.recent
-            or log.recent[-1] != last
-            or worker.job
-            or req.get_str("instance") != device.instance
             or req.get_str("checkpoint") != pending["checkpoint"]
-            or mutex.test()
-            or req.get_client_connection().is_closed()
-            or not 0 <= now - req.get_float("sample") < 2
-            or lookup("toolhead").get_status(now)["print_time"] != req.get_float("print_time")
-            or lookup("pause_resume").pause_command_sent is not False
-            or not idle(printer)
+            or (panel and panel.permit)
         ):
             raise req.error("Stale or unavailable recovery")
-        try:
-            ready(sample(now), pending, device)
-            evidence = None
-            if colours:
-                evidence = colours.recovery_ready(pending, now)
-            elif device.slot is not None:
-                evidence = armed_lane(lookup("plus4_box_guard"), pending["lane"], now, "idle")
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise req.error("Recovery requires matching preparation and clearance")
-        request = (name, req.get_float("sample"), req.get_float("print_time"), evidence)
-        if action == "check":
+        evidence = proof(req, now)
+        identity = None
+        if action == "permit":
+            identity = paired(req, now)
+
+            def verify(at):
+                available(req, at)
+                if paired(req, at) != identity or proof(req, at) != evidence:
+                    raise req.error("Panel or filament changed during confirmation")
+
+            stamp = panel.wait(req, reactor, verify)
+        elif action == "resume" and admission and admission[-1]:
+            identity = paired(req, now)
+        request = (name, stamp, req.get_float("print_time"), evidence, identity)
+        if action in ("check", "permit"):
             admission = request
-            req.send({"accepted": "check"})
+            req.send(
+                {"accepted": "check"}
+                if action == "check"
+                else {"accepted": "permit", "sample": stamp}
+            )
             return
         if request != admission or store.path.exists():
             raise req.error("Missing or unconsumed recovery admission")
@@ -872,6 +978,8 @@ def install(printer, device, profile, log, directory=ROOT):
         mutex.lock()
         try:
             point, pending = pending, None
+            if panel:
+                panel.offer = None
             continuation = name
             if colours:
                 colours.reset_start()

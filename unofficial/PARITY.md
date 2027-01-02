@@ -231,6 +231,15 @@ confirmation and finished without driving the feeder. These tests
 replace homing, heater readings,
 sensor changes and the motion clock with fixture data.
 
+The [page 56 interruption dialog](handover/README.md#interrupted-prints-on-the-213-panel)
+uses the 2.1.3 display controller's resume and clear controls. The independent
+implementation requires a live, checkpoint-specific operator release for
+a restart and returns through confirmed Home. Packaged process-loss
+replays cover external, confirmed-lane and automatic Box continuation,
+plus discard and refusal after a transient shared-path change.
+Actual power interruption, physical screen behaviour and
+travel over a retained part remain unverified.
+
 The network view matched the 2.1.3 Moonraker `machine.py` and
 `proc_stats.py` handlers on 32 synthetic wired and wireless snapshots
 and 32 sets of interface counters. Tests cover opt-in filtering, traffic

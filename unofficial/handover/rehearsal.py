@@ -591,9 +591,22 @@ def load_config(config):
         else:
             status(SWITCH, enabled=True, filament_detected=True)
             if not devices.uart_only and (
-                (Path.cwd() / "panel-level").exists() or (Path.cwd() / "panel-resume").exists()
+                Path("panel-level").exists()
+                or Path("panel-resume").exists()
+                or Path("power-loss-panel-path").exists()
             ):
                 printer.lookup_object(MONITOR).on_sample(epoch, 0x3F)
+                if Path("power-loss-panel-path").exists():
+
+                    def crossing(now):
+                        if not Path("crossing").exists():
+                            return now + 0.05
+                        box = printer.lookup_object(MONITOR)
+                        box.on_sample(now, 0x2F)
+                        box.on_sample(now, 0x3F)
+                        return printer.get_reactor().NEVER
+
+                    printer.get_reactor().register_timer(crossing, epoch + 0.05)
         if manual:
             status("heater_generic chamber", temperature=22.0)
         else:
@@ -1232,6 +1245,60 @@ def exercise(work, process, guarded):
                     thread.join()
             expected = wait_restart(work, *server.restarting)
             assert (server.instance == expected) == endpoint.startswith("server/")
+
+    def panel_recovery(record, directory):
+        session = accessories.panel_session()
+        assert panel_cycle(work, session, 3)["page"] == 3
+        assert panel_cycle(work, session, 3, destination=56)["page"] == 56
+        assert panel_cycle(work, session, 56, 2)["page"] == 56
+        discard = (work / "power-loss-discard").exists()
+        assert panel_cycle(work, session, 56, int(discard), 3)["page"] == 3
+        assert status()["extruder"]["target"] == 0
+        if discard:
+            wait(lambda: not (directory / (SHA + ".plr.json")).exists())
+            assert printctl.recovery(work, "power-loss-status")["state"] == "empty"
+            assert panel_cycle(work, session, 3)["page"] == 3
+            print("Verified panel discard of interrupted job", flush=True)
+            return
+        assert printctl.recovery(work, "power-loss-status")["record"] == record
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                printctl.recovery, work, "power-loss-permit", record["checkpoint"], directory
+            )
+            wait(
+                lambda: (
+                    future.done()
+                    or api(work, "objects/query", objects={"plus4_recovery": None})["status"][
+                        "plus4_recovery"
+                    ].get("permit")
+                )
+            )
+            if future.done():
+                raise AssertionError(future.result())
+            try:
+                printctl.recovery(work, "power-loss-resume", record["checkpoint"], directory)
+            except RuntimeError:
+                assert printctl.recovery(work, "power-loss-status")["record"] == record
+            else:
+                raise AssertionError("Concurrent recovery bypassed operator wait")
+            assert panel_cycle(work, session, 3, destination=56)["page"] == 56
+            assert status()["extruder"]["target"] == 0
+            if (work / "power-loss-panel-path").exists():
+                (work / "crossing").touch()
+                try:
+                    future.result(timeout=5)
+                except RuntimeError:
+                    assert panel_cycle(work, session, 56, 0, 3)["page"] == 3
+                    assert printctl.recovery(work, "power-loss-status")["record"] == record
+                    assert status()["extruder"]["target"] == 0
+                    print("Verified panel refusal after transient path crossing", flush=True)
+                    return
+                raise AssertionError("Missed transient filament path crossing")
+            assert panel_cycle(work, session, 56, 0, 3)["page"] == 3
+            result = future.result(timeout=90)
+            print("Verified panel release of interrupted job", flush=True)
+            return result
+
     if (work / "box-recovery").exists():
 
         def inspect_box():
@@ -1263,7 +1330,12 @@ def exercise(work, process, guarded):
         ), info
         assert record["hotend"] == 215 and record["xyz"] == [21, 20, 1.5], record
         try:
-            result = printctl.recovery(work, "power-loss-resume", record["checkpoint"], directory)
+            if (work / "power-loss-panel-box").exists():
+                result = panel_recovery(record, directory)
+            else:
+                result = printctl.recovery(
+                    work, "power-loss-resume", record["checkpoint"], directory
+                )
         except RuntimeError:
             if not (work / "power-loss-box-missing").exists():
                 raise
@@ -1341,9 +1413,14 @@ def exercise(work, process, guarded):
             assert inspect()["state"] == "available" and status()["extruder"]["target"] == 0
         else:
             raise AssertionError("Admitted stale recovery")
-        assert printctl.recovery(work, "power-loss-resume", token, directory) == {
-            "accepted": "resume"
-        }
+        if (work / "power-loss-discard").exists() or (work / "power-loss-panel-path").exists():
+            panel_recovery(info["record"], directory)
+            return
+        if (work / "power-loss-panel").exists() or (work / "power-loss-panel-lane").exists():
+            result = panel_recovery(info["record"], directory)
+        else:
+            result = printctl.recovery(work, "power-loss-resume", token, directory)
+        assert result == {"accepted": "resume"}
         wait(lambda: status()["print_stats"]["state"] == "paused")
         assert not (directory / (SHA + ".plr.json")).exists()
         assert not inspect()["record"]
@@ -3609,6 +3686,18 @@ def simulate(payload, work, guarded):
     if guarded in ("dashboard", "octoprint"):
         (work / guarded).touch()
         guarded = False
+    if guarded in (
+        "power-loss-panel",
+        "power-loss-panel-path",
+        "power-loss-discard",
+        "power-loss-panel-box",
+        "power-loss-panel-lane",
+    ):
+        (work / guarded).touch()
+        guarded = {
+            "power-loss-panel-box": "power-loss-box",
+            "power-loss-panel-lane": "power-loss-lane",
+        }.get(guarded, "power-loss")
     exclusion = guarded == "power-loss-exclusion"
     if exclusion:
         (work / "exclude-before-loss").touch()
@@ -3616,7 +3705,9 @@ def simulate(payload, work, guarded):
     box_recovery = guarded in ("power-loss-box", "power-loss-box-missing", "power-loss-spare")
     lane_recovery = guarded == "power-loss-lane"
     recovery = guarded == "power-loss" or box_recovery or lane_recovery
-    uart_only = guarded == "panel-external" or guarded == "power-loss"
+    uart_only = guarded == "panel-external" or (
+        guarded == "power-loss" and not (work / "power-loss-panel-path").exists()
+    )
     if box_recovery:
         (work / guarded).touch()
         (work / "materials").touch()
@@ -3689,6 +3780,9 @@ def simulate(payload, work, guarded):
         for name in (
             "panel-warmup",
             "panel-restarts",
+            "power-loss-panel",
+            "power-loss-panel-path",
+            "power-loss-discard",
             "panel-level",
             "panel-resume",
             "dashboard-tune",
@@ -4139,6 +4233,11 @@ if __name__ == "__main__":
         "panel-resume",
         "panel-external",
         "power-loss",
+        "power-loss-panel",
+        "power-loss-panel-path",
+        "power-loss-panel-box",
+        "power-loss-panel-lane",
+        "power-loss-discard",
         "power-loss-exclusion",
         "power-loss-lane",
         "power-loss-box",
